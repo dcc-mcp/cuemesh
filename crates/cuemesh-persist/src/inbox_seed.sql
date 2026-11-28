@@ -1,0 +1,28 @@
+WITH candidates AS MATERIALIZED (
+    SELECT 'conversation:' || s.id AS id, 'conversation' AS kind, s.agent_id,
+        'history' AS source,
+        COALESCE((SELECT substr(content,1,120) FROM messages
+                  WHERE session_id=s.id AND role='user' ORDER BY seq LIMIT 1),'Conversation') AS title,
+        substr(m.content,1,240) AS preview, s.updated_at,
+        json_object('session_id',s.id,'message_seq',m.seq,'run_id',NULL) AS target,
+        0 AS pending
+    FROM sessions s JOIN messages m ON m.id = (
+        SELECT id FROM messages WHERE session_id=s.id ORDER BY seq DESC, created_at DESC, id DESC LIMIT 1)
+    WHERE NOT EXISTS (SELECT 1 FROM inbox_items WHERE id='conversation:' || s.id)
+      AND NOT EXISTS (SELECT 1 FROM tasks WHERE session_id=s.id AND source='provider-check')
+    UNION ALL
+    SELECT 'approval:' || a.id, 'approval', s.agent_id, 'approval',
+        'Approval ' || a.status, substr(a.summary,1,240),
+        COALESCE(a.decided_at,a.created_at),
+        json_object('approval_id',a.id,'run_id',a.run_id,'session_id',a.session_id),
+        a.status='pending'
+    FROM approvals a LEFT JOIN sessions s ON s.id=a.session_id
+    WHERE NOT EXISTS (SELECT 1 FROM inbox_items WHERE id='approval:' || a.id)
+), numbered AS MATERIALIZED (
+    SELECT *, (SELECT n - 1 FROM inbox_next_revision) + ROW_NUMBER() OVER (ORDER BY updated_at, id) AS rev
+    FROM candidates
+)
+INSERT INTO inbox_items
+    (id,kind,agent_id,source,title,preview,updated_at,target,activity_revision,revision,read_through,pending)
+SELECT id,kind,agent_id,source,title,preview,updated_at,target,rev,rev,CASE WHEN pending THEN 0 ELSE rev END,pending
+FROM numbered WHERE true ON CONFLICT(id) DO NOTHING;

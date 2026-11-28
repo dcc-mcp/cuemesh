@@ -1,0 +1,303 @@
+use super::*;
+use reqwest::Url;
+use serde_json::Map;
+use std::collections::BTreeMap;
+
+const REGISTRY: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
+const OFFICIAL_METADATA: &str = "/_meta/io.modelcontextprotocol.registry~1official/status";
+const REMOTE_TRANSPORT: &str = "streamable-http";
+
+#[derive(Deserialize)]
+pub(super) struct SearchQuery {
+    q: String,
+    cursor: Option<String>,
+}
+
+pub(super) async fn search_plugins(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let q = query.q.trim();
+    if !(3..=100).contains(&q.chars().count()) || q.chars().any(char::is_control) {
+        return Err(ServerError::InvalidRequest(
+            "plugin query must contain 3 to 100 characters without control characters".into(),
+        ));
+    }
+    let mut request = state
+        .registry_client
+        .get(REGISTRY)
+        .timeout(Duration::from_secs(8))
+        .query(&[("search", q), ("limit", "30"), ("version", "latest")]);
+    if let Some(cursor) = query.cursor {
+        if cursor.len() > 4096 {
+            return Err(ServerError::InvalidRequest(
+                "plugin cursor is too long".into(),
+            ));
+        }
+        request = request.query(&[("cursor", cursor)]);
+    }
+    let page: Value = request
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| ServerError::BadGateway("MCP Registry request failed".into()))?
+        .json()
+        .await
+        .map_err(|_| ServerError::BadGateway("MCP Registry returned invalid JSON".into()))?;
+    let entries = page["servers"].as_array().ok_or_else(|| {
+        ServerError::BadGateway("MCP Registry did not return a server list".into())
+    })?;
+    let plugins: Vec<_> = entries.iter().filter_map(registry_entry).collect();
+    Ok(Json(json!({
+        "source": "mcp-registry",
+        "plugins": plugins,
+        "next_cursor": page.pointer("/metadata/nextCursor"),
+    })))
+}
+
+fn registry_entry(entry: &Value) -> Option<Value> {
+    if entry.pointer(OFFICIAL_METADATA).and_then(Value::as_str) != Some("active") {
+        return None;
+    }
+    let server = &entry["server"];
+    let id = server["name"].as_str()?;
+    let version = server["version"].as_str()?;
+    let remotes: Vec<_> = server["remotes"]
+        .as_array()?
+        .iter()
+        .filter_map(|remote| {
+            let url = parse_endpoint(remote["url"].as_str()?)?;
+            if remote["type"].as_str() != Some(REMOTE_TRANSPORT) || url.scheme() != "https" {
+                return None;
+            }
+            let headers: Vec<_> = remote["headers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|header| header["name"].as_str())
+                .collect();
+            Some(json!({
+                "transport": REMOTE_TRANSPORT,
+                "endpoint": url.as_str(),
+                "host": url.host_str(),
+                "declared_headers": headers,
+            }))
+        })
+        .collect();
+    if remotes.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "id": id, "name": server["title"].as_str().unwrap_or(id),
+        "description": server["description"], "version": version,
+        "review": "community", "remotes": remotes,
+    }))
+}
+
+fn parse_endpoint(endpoint: &str) -> Option<Url> {
+    let url = Url::parse(endpoint).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query().is_none())
+    .then_some(url)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PluginPreference {
+    enabled: bool,
+}
+
+pub(super) async fn set_agent_plugin(
+    State(state): State<AppState>,
+    Path((id, plugin_id)): Path<(String, String)>,
+    Json(request): Json<PluginPreference>,
+) -> Result<Json<Value>, ServerError> {
+    require_binding(&state, &id, &plugin_id)?;
+    state
+        .store
+        .set_plugin_enabled(&id, &plugin_id, request.enabled)
+        .await?;
+    Ok(Json(json!({
+        "agent_id": id, "plugin_id": plugin_id, "enabled": request.enabled,
+    })))
+}
+
+pub(super) fn require_binding(
+    state: &AppState,
+    id: &str,
+    plugin_id: &str,
+) -> Result<(), ServerError> {
+    let agent = state.directory.agent(id)?;
+    state.directory.mcp_server(id, plugin_id)?;
+    let supported = agent.entrypoints.get("acp").is_some_and(is_claude_cli)
+        && state
+            .directory
+            .set()
+            .mcp_catalog(plugin_id)
+            .is_some_and(|entry| entry.transport.as_deref() == Some(REMOTE_TRANSPORT));
+    if !supported {
+        return Err(ServerError::InvalidRequest(
+            "plugin toggling requires a declared Claude Streamable HTTP binding".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn claude_config(
+    directory: &Directory,
+    agent: &cuemesh_manifest::AgentManifest,
+    overrides: &BTreeMap<String, bool>,
+) -> Result<Option<String>, ServerError> {
+    let mut managed = false;
+    let mut config = Map::new();
+    for binding in &agent.mcp_servers.items {
+        let Some(plugin) = directory.set().mcp_catalog(&binding.reference) else {
+            continue;
+        };
+        if plugin.transport.as_deref() != Some(REMOTE_TRANSPORT) {
+            continue;
+        }
+        managed = true;
+        let enabled = overrides
+            .get(&plugin.id)
+            .copied()
+            .or(binding.enabled)
+            .unwrap_or(true);
+        if !enabled || agent.capabilities.mcp == Capability::Unsupported {
+            continue;
+        }
+        let endpoint = plugin
+            .extra
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .and_then(parse_endpoint)
+            .ok_or_else(|| {
+                ServerError::InvalidRequest(format!(
+                    "plugin {} needs an HTTP(S) endpoint",
+                    plugin.id
+                ))
+            })?;
+        let mut server = json!({ "type": "http", "url": endpoint.as_str() });
+        if let Some(variable) = plugin.extra.get("token_env") {
+            let variable = variable
+                .as_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                })
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(format!(
+                        "plugin {} has an invalid token_env",
+                        plugin.id
+                    ))
+                })?;
+            if endpoint.scheme() != "https"
+                || std::env::var(variable)
+                    .ok()
+                    .is_none_or(|value| value.trim().is_empty())
+            {
+                return Err(ServerError::InvalidRequest(format!(
+                    "plugin {} requires HTTPS and a configured token",
+                    plugin.id
+                )));
+            }
+            // Claude Code expands the reference from its environment. Its argument
+            // list contains only the variable name.
+            server["headers"] = json!({ "Authorization": format!("Bearer ${{{variable}}}") });
+        }
+        config.insert(plugin.id.clone(), server);
+    }
+    Ok(managed.then(|| json!({ "mcpServers": config }).to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_only_projects_active_streamable_https_servers() {
+        let mut credential_url = Url::parse("https://example.com/mcp").unwrap();
+        credential_url.set_username("fixture-user").unwrap();
+        credential_url
+            .set_password(Some("fixture-password"))
+            .unwrap();
+        let mut entry = json!({
+            "_meta": {"io.modelcontextprotocol.registry/official": {"status": "active"}},
+            "server": {
+                "name": "example.com/test", "version": "1.0.0",
+                "remotes": [
+                    {"type": "sse", "url": "https://example.com/sse"},
+                    {"type": "streamable-http", "url": credential_url.as_str()},
+                    {"type": "streamable-http", "url": "https://example.com/mcp",
+                        "headers": [{"name": "Authorization", "value": "placeholder"}]}
+                ]
+            }
+        });
+        let plugin = registry_entry(&entry).unwrap();
+        assert_eq!(plugin["remotes"].as_array().unwrap().len(), 1);
+        assert_eq!(plugin["remotes"][0]["host"], "example.com");
+        assert_eq!(
+            plugin["remotes"][0]["declared_headers"],
+            json!(["Authorization"])
+        );
+        assert!(!plugin.to_string().contains("placeholder"));
+        *entry.pointer_mut(OFFICIAL_METADATA).unwrap() = json!("deprecated");
+        assert!(registry_entry(&entry).is_none());
+    }
+
+    #[test]
+    fn claude_mount_uses_effective_agent_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  mcpServers:
+    - id: documentation
+      transport: streamable-http
+      endpoint: https://example.com/mcp
+agents:
+  - id: selected
+    type: claude
+    mcpServers:
+      items: [{ ref: documentation, enabled: false }]
+  - id: unbound
+    type: claude
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
+        let overrides = BTreeMap::from([("documentation".into(), true)]);
+        let selected = directory.agent("selected").unwrap();
+        let defaults = BTreeMap::new();
+        assert_eq!(
+            claude_config(&directory, selected, &defaults)
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"mcpServers":{}}"#)
+        );
+        let enabled: Value = serde_json::from_str(
+            &claude_config(&directory, selected, &overrides)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            enabled["mcpServers"]["documentation"]["url"],
+            "https://example.com/mcp"
+        );
+        assert!(
+            claude_config(&directory, directory.agent("unbound").unwrap(), &overrides)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

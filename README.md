@@ -4,6 +4,14 @@ CueMesh is a lightweight, local-first backend for building apps around existing
 agents. One HTTP API connects agent runtimes and MCP tools, keeps conversation
 history, and runs durable tasks. Start with a single process and SQLite.
 
+## Build a team
+
+Copy the two folders under `skills/` into your agent's skill directory. Use the [team Skill](skills/cuemesh-teams/SKILL.md) to configure agent roles,
+instructions and WeCom or Feishu routing. The [extensions Skill](skills/cuemesh-extensions/SKILL.md)
+covers per-agent MCP plugins, marketplace discovery and custom channel bridges.
+See the [extension API](docs/extensions.md) for the catalog and the Python
+SuperAgent workflow.
+
 ## Local build
 
 ```powershell
@@ -150,4 +158,5 @@ The DCC-MCP adapter connects to a declared endpoint or the local gateway at
 `http://127.0.0.1:9765`. It discovers gateway tools, loads skills, and calls tools.
 ACP, AG-UI, and A2A are available for protocol clients. The
 [frontend contract](docs/frontend-contract.md) describes the current
-conversation and event behavior.
+conversation and event behavior. See [Inbox, settings and backups](docs/inbox-and-settings.md)
+for cross-client inbox state, runtime checks, and workspace snapshots.

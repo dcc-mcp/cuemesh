@@ -4,6 +4,9 @@ CueMesh connects agent workspaces to local and remote runtimes through one API.
 It supplies agent profiles, conversations, tasks, channels, and usage data for
 Web, desktop, and other clients.
 
+See [Inbox, settings and backups](inbox-and-settings.md) for inbox SSE,
+provider checks, connections, devices, history migration, and backup restore.
+
 ## Connect
 
 The frontend starts with these requests.
@@ -133,6 +136,10 @@ Each channel includes a redacted `status` object with `configured`,
 `transport`, and `connected`. It never returns secret values. WebSocket
 channels report `connected` only after the CueMesh process has an active
 connection to the platform.
+
+See the [extension API](extensions.md) for plugin search, remote MCP bindings,
+and `POST /api/v1/channels/{id}/ingress` for external bridges. A completed
+prompt run includes `output` in `GET /api/v1/runs/{id}`.
 
 ## Usage and billing
 

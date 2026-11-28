@@ -18,6 +18,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Paths,
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
     Serve {
         #[arg(long, value_enum, default_value_t = RunMode::Local)]
         mode: RunMode,
@@ -59,6 +63,16 @@ enum Command {
     Check {
         #[arg(long, env = "CUEMESH_DIR", default_value_os_t = default_manifest_dir())]
         dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCommand {
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        home: PathBuf,
     },
 }
 
@@ -151,6 +165,12 @@ fn default_state_file() -> PathBuf {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Backup {
+            command: BackupCommand::Restore { from, home },
+        } => {
+            cuemesh_server::restore_backup(&from, &home)?;
+            println!("Restored CueMesh home at {}", home.display());
+        }
         Command::Paths => {
             println!(
                 "{}",
@@ -160,7 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "database": default_database_arg(),
                     "daemon_state": default_state_file(),
                     "logs": cuemesh_home().join("logs"),
-                    "upgrades": cuemesh_home().join("upgrades")
+                    "upgrades": cuemesh_home().join("upgrades"),
+                    "backups": cuemesh_home().join("backups")
                 }))?
             );
         }
@@ -190,7 +211,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let store = Arc::new(SqliteStore::open(&store_path)?);
             store.migrate().await?;
             let directory = Directory::new(set);
-            let state = AppState::new(directory, store, mode_name, bind, token)?;
+            let state = AppState::new(directory, store, mode_name, bind, token)?
+                .with_backup_directory(cuemesh_home().join("backups"));
             println!("CueMesh listening on http://{address}");
             serve(TcpListener::bind(address).await?, state).await?;
         }

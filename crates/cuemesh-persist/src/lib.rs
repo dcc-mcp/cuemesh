@@ -1,4 +1,7 @@
+pub mod backup;
+mod inbox;
 mod turns;
+pub use inbox::{InboxEdit, InboxFilter};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -6,6 +9,8 @@ use cuemesh_core::{
     ApprovalRecord, EventRecord, MessageRecord, RunRecord, SessionRecord, TaskRecord, UsageRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +18,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
+    #[error("revision is stale")]
+    StaleRevision,
+    #[error("file operation failed: {0}")]
+    Io(#[from] std::io::Error),
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("serialization error: {0}")]
@@ -28,6 +37,28 @@ pub enum PersistError {
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn migrate(&self) -> Result<(), PersistError>;
+    async fn inbox_page(&self, filter: InboxFilter) -> Result<Value, PersistError>;
+    async fn inbox_item(&self, id: &str) -> Result<Value, PersistError>;
+    async fn edit_inbox(&self, id: &str, edit: InboxEdit) -> Result<Value, PersistError>;
+    async fn inbox_changes(&self, after: i64) -> Result<Vec<(i64, String)>, PersistError>;
+    async fn settings(&self, key: &str) -> Result<(i64, Value), PersistError>;
+    async fn merge_settings(
+        &self,
+        key: &str,
+        revision: i64,
+        patch: Value,
+    ) -> Result<(i64, Value), PersistError>;
+    fn snapshot_database(&self, destination: &Path) -> Result<(), PersistError>;
+    async fn plugin_overrides(
+        &self,
+        agent_id: &str,
+    ) -> Result<BTreeMap<String, bool>, PersistError>;
+    async fn set_plugin_enabled(
+        &self,
+        agent_id: &str,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<(), PersistError>;
     async fn upsert_session(&self, session: &SessionRecord) -> Result<(), PersistError>;
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError>;
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError>;
@@ -91,6 +122,11 @@ pub trait Store: Send + Sync {
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError>;
     async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError>;
+    async fn message_content(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<String>, PersistError>;
     async fn upsert_run(&self, run: &RunRecord) -> Result<(), PersistError>;
     async fn list_runs(&self) -> Result<Vec<RunRecord>, PersistError>;
     async fn get_run(&self, id: &str) -> Result<Option<RunRecord>, PersistError>;
@@ -142,6 +178,20 @@ impl SqliteStore {
     }
 }
 
+fn read_settings(connection: &Connection, key: &str) -> Result<(i64, Value), PersistError> {
+    let entry: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT revision, value FROM workspace_settings WHERE key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match entry {
+        Some((revision, value)) => Ok((revision, serde_json::from_str(&value)?)),
+        None => Ok((0, serde_json::json!({}))),
+    }
+}
+
 fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
         id: row.get(0)?,
@@ -155,6 +205,66 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> 
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn inbox_page(&self, filter: InboxFilter) -> Result<Value, PersistError> {
+        inbox::page(&mut *self.connection()?, filter)
+    }
+
+    async fn inbox_item(&self, id: &str) -> Result<Value, PersistError> {
+        inbox::item(&*self.connection()?, id)
+    }
+
+    async fn edit_inbox(&self, id: &str, edit: InboxEdit) -> Result<Value, PersistError> {
+        inbox::edit(&mut *self.connection()?, id, edit)
+    }
+
+    async fn inbox_changes(&self, after: i64) -> Result<Vec<(i64, String)>, PersistError> {
+        inbox::changes(&*self.connection()?, after)
+    }
+
+    async fn settings(&self, key: &str) -> Result<(i64, Value), PersistError> {
+        read_settings(&*self.connection()?, key)
+    }
+
+    async fn merge_settings(
+        &self,
+        key: &str,
+        revision: i64,
+        patch: Value,
+    ) -> Result<(i64, Value), PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (current, _) = read_settings(&transaction, key)?;
+        if current != revision {
+            return Err(PersistError::StaleRevision);
+        }
+        transaction.execute(
+            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+             ON CONFLICT(key) DO UPDATE SET revision = revision + 1, value = json_patch(value, excluded.value)",
+            params![key, patch.to_string()],
+        )?;
+        let updated = read_settings(&transaction, key)?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    fn snapshot_database(&self, destination: &Path) -> Result<(), PersistError> {
+        let source = self
+            .connection()?
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
+        let path = destination.to_string_lossy();
+        if let Some(source) = source {
+            let reader =
+                Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            reader.busy_timeout(Duration::from_secs(5))?;
+            reader.execute("VACUUM INTO ?1", [path.as_ref()])?;
+        } else {
+            self.connection()?
+                .execute("VACUUM INTO ?1", [path.as_ref()])?;
+        }
+        Ok(())
+    }
     async fn migrate(&self) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute_batch(
@@ -261,6 +371,12 @@ impl Store for SqliteStore {
                 PRIMARY KEY(agent_id, source, external_id)
             );
             CREATE INDEX IF NOT EXISTS tasks_session_status ON tasks(session_id, status);
+            CREATE TABLE IF NOT EXISTS agent_plugin_overrides (
+                agent_id TEXT NOT NULL,
+                plugin_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                PRIMARY KEY(agent_id, plugin_id)
+            );
             CREATE TABLE IF NOT EXISTS channel_inbox (
                 channel_id TEXT NOT NULL,
                 platform_event_id TEXT NOT NULL,
@@ -276,6 +392,7 @@ impl Store for SqliteStore {
             );
             "#,
         )?;
+        inbox::migrate(&connection)?;
         // Earlier local databases could contain tied message sequences.
         connection.execute_batch(
             "BEGIN IMMEDIATE;
@@ -321,6 +438,33 @@ impl Store for SqliteStore {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    async fn plugin_overrides(
+        &self,
+        agent_id: &str,
+    ) -> Result<BTreeMap<String, bool>, PersistError> {
+        let connection = self.connection()?;
+        let mut query = connection
+            .prepare("SELECT plugin_id, enabled FROM agent_plugin_overrides WHERE agent_id = ?1")?;
+        let overrides = query
+            .query_map([agent_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(overrides)
+    }
+
+    async fn set_plugin_enabled(
+        &self,
+        agent_id: &str,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<(), PersistError> {
+        self.connection()?.execute(
+            "INSERT INTO agent_plugin_overrides (agent_id, plugin_id, enabled) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id, plugin_id) DO UPDATE SET enabled = excluded.enabled",
+            params![agent_id, plugin_id, enabled],
+        )?;
         Ok(())
     }
 
@@ -619,6 +763,21 @@ impl Store for SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    async fn message_content(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<String>, PersistError> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT content FROM messages WHERE id = ?1 AND session_id = ?2",
+                params![id, session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     async fn upsert_run(&self, run: &RunRecord) -> Result<(), PersistError> {

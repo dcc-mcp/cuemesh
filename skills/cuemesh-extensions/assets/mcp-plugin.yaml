@@ -1,0 +1,16 @@
+# Merge into an existing Team manifest and use the agent's original type.
+catalogs:
+  mcpServers:
+    - id: documentation
+      name: Documentation
+      transport: streamable-http
+      endpoint: https://mcp.context7.com/mcp
+      token_env: CONTEXT7_TOKEN
+agents:
+  - id: coordinator
+    type: claude
+    mcpServers:
+      policy: declared-only
+      items:
+        - ref: documentation
+          enabled: true

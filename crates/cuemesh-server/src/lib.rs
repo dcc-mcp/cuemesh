@@ -1,6 +1,11 @@
+mod backups;
+pub use backups::restore_backup;
 mod conversations;
 mod feishu;
+mod inbox;
+mod plugins;
 mod runtime_discovery;
+mod settings;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -10,7 +15,7 @@ use axum::response::{
     sse::{Event, KeepAlive, Sse},
     Html, IntoResponse, Response,
 };
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use conversations::*;
@@ -51,6 +56,8 @@ pub struct AppState {
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<dyn Adapter>,
     pub monica_adapter: Arc<dyn Adapter>,
+    backup_dir: Option<std::path::PathBuf>,
+    registry_client: reqwest::Client,
     acp_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AcpProcess>>>>>,
     acp_cuemesh_sessions: Arc<Mutex<HashMap<String, String>>>,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
@@ -109,6 +116,10 @@ fn entrypoint_cwd(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
 }
 
 impl AppState {
+    pub fn with_backup_directory(mut self, directory: std::path::PathBuf) -> Self {
+        self.backup_dir = Some(directory);
+        self
+    }
     pub fn new(
         directory: Directory,
         store: Arc<dyn Store>,
@@ -127,6 +138,8 @@ impl AppState {
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
+            backup_dir: None,
+            registry_client: reqwest::Client::new(),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             acp_cuemesh_sessions: Arc::new(Mutex::new(HashMap::new())),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
@@ -151,6 +164,16 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(web_app))
         .route("/api/v1/runtime", get(get_runtime))
+        .route("/api/v1/inbox", get(inbox::list))
+        .route("/api/v1/backups", get(backups::list).post(backups::create))
+        .route("/api/v1/backups/{id}", get(backups::download))
+        .route("/api/v1/backups/{id}/restore", post(backups::restore))
+        .route("/api/v1/inbox/events", get(inbox::events))
+        .route(
+            "/api/v1/inbox/{id}",
+            get(inbox::detail).patch(inbox::preferences),
+        )
+        .route("/api/v1/inbox/{id}/read", put(inbox::mark_read))
         .route("/api/v1/daemon/status", get(get_daemon_status))
         .route("/api/v1/upgrade", get(get_upgrade))
         .route("/api/v1/gateway", get(get_gateway))
@@ -161,7 +184,31 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/manifests", get(list_manifests))
         .route("/api/v1/manifests/{id}", get(get_manifest))
         .route("/api/v1/agents", get(list_agents))
-        .route("/api/v1/agents/{id}", get(get_agent))
+        .route(
+            "/api/v1/agents/{id}",
+            get(settings::get_agent).patch(settings::patch_agent),
+        )
+        .route("/api/v1/providers", get(settings::list_providers))
+        .route(
+            "/api/v1/settings/preferences",
+            get(settings::get_preferences).patch(settings::patch_preferences),
+        )
+        .route("/api/v1/providers/{id}", get(settings::get_provider))
+        .route(
+            "/api/v1/providers/{id}/checks",
+            post(settings::check_provider),
+        )
+        .route("/api/v1/operations/{id}", get(settings::get_operation))
+        .route("/api/v1/devices", get(settings::list_devices))
+        .route("/api/v1/devices/{id}", get(settings::get_device))
+        .route(
+            "/api/v1/connections",
+            get(settings::list_connections).post(settings::connect),
+        )
+        .route(
+            "/api/v1/connections/{id}",
+            get(settings::get_connection).delete(settings::disconnect),
+        )
         .route("/api/v1/agents/{id}/manifests", get(list_agent_manifests))
         .route("/api/v1/agents/{id}/skills", get(list_skills))
         .route("/api/v1/agents/{id}/skills/{skill_id}", get(get_skill))
@@ -186,6 +233,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions/{id}/runs", post(create_session_run))
         .route("/api/v1/sessions/{id}", get(get_session))
         .route(
+            "/api/v1/sessions/{id}/export",
+            get(settings::export_session),
+        )
+        .route(
             "/api/v1/sessions/{id}/messages",
             get(list_messages).post(post_message),
         )
@@ -204,8 +255,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/v1/approvals", get(list_approvals))
         .route("/api/v1/approvals/{id}", post(decide_approval))
+        .route("/api/v1/plugins/search", get(plugins::search_plugins))
+        .route(
+            "/api/v1/agents/{id}/plugins/{plugin_id}",
+            post(plugins::set_agent_plugin),
+        )
         .route("/api/v1/channels", get(list_channels))
         .route("/api/v1/channels/{id}/messages", post(send_channel_message))
+        .route("/api/v1/channels/{id}/ingress", post(ingest_bridge_event))
         .route("/api/v1/channels/feishu/events", post(ingest_feishu))
         .route("/api/v1/channels/wecom/events", post(ingest_wecom))
         .route("/api/v1/agents/{id}/acp", post(acp_request))
@@ -230,11 +287,20 @@ fn cors_layer() -> CorsLayer {
         })
         .filter(|origins| !origins.is_empty());
     let layer = CorsLayer::new()
-        .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
+        .allow_methods([
+            http::Method::GET,
+            http::Method::POST,
+            http::Method::PUT,
+            http::Method::PATCH,
+            http::Method::DELETE,
+            http::Method::OPTIONS,
+        ])
+        .expose_headers([header::ETAG, header::CONTENT_DISPOSITION])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,
+            header::IF_MATCH,
             http::HeaderName::from_static("x-cuemesh-token"),
             http::HeaderName::from_static("last-event-id"),
             http::HeaderName::from_static("idempotency-key"),
@@ -313,8 +379,12 @@ pub enum ServerError {
     Adapter(#[from] AdapterError),
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("If-Match is required")]
+    PreconditionRequired,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("{0}")]
+    BadGateway(String),
     #[error("resource not found: {0}")]
     NotFound(String),
 }
@@ -322,11 +392,16 @@ pub enum ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::Directory(_) | Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Directory(_) | Self::NotFound(_) | Self::Persist(PersistError::NotFound(_)) => {
+                StatusCode::NOT_FOUND
+            }
+            Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
+            Self::Persist(PersistError::StaleRevision) => StatusCode::PRECONDITION_FAILED,
             Self::Adapter(AdapterError::NotImplemented(_))
             | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
             Self::Adapter(AdapterError::AuthorizationRequired(_)) => StatusCode::FORBIDDEN,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
             Self::Persist(_) | Self::Adapter(_) | Self::Serialization(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -353,6 +428,42 @@ struct RuntimeResponse {
 struct UsageQuery {
     agent_id: Option<String>,
     source: Option<String>,
+    from: Option<String>,
+    until: Option<String>,
+    group_by: Option<UsageGroup>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageGroup {
+    Agent,
+    Provider,
+    Model,
+}
+
+#[derive(Default, Serialize)]
+struct UsageTotals {
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    total_tokens: i64,
+    input_bytes: i64,
+    output_bytes: i64,
+    total_bytes: i64,
+    cost_micros: i64,
+}
+
+impl UsageTotals {
+    fn add(&mut self, record: &UsageRecord) {
+        self.requests = self.requests.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(record.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(record.output_tokens);
+        self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
+        self.input_bytes = self.input_bytes.saturating_add(record.input_bytes);
+        self.output_bytes = self.output_bytes.saturating_add(record.output_bytes);
+        self.total_bytes = self.input_bytes.saturating_add(self.output_bytes);
+        self.cost_micros = self.cost_micros.saturating_add(record.cost_micros);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -508,54 +619,53 @@ async fn get_usage(
     State(state): State<AppState>,
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<Value>, ServerError> {
-    let records = state.store.list_usage().await?;
-    let records = records
-        .into_iter()
-        .filter(|record| {
-            query
-                .agent_id
+    let parse = |value: Option<&str>| {
+        value
+            .map(chrono::DateTime::parse_from_rfc3339)
+            .transpose()
+            .map_err(|_| {
+                ServerError::InvalidRequest("usage bounds must be RFC3339 timestamps".into())
+            })
+    };
+    let from = parse(query.from.as_deref())?;
+    let until = parse(query.until.as_deref())?;
+    if matches!((from, until), (Some(from), Some(until)) if from >= until) {
+        return Err(ServerError::InvalidRequest(
+            "usage from must be before until".into(),
+        ));
+    }
+    let mut records = state.store.list_usage().await?;
+    records.retain(|record| {
+        query
+            .agent_id
+            .as_deref()
+            .is_none_or(|agent| record.agent_id == agent)
+            && query
+                .source
                 .as_deref()
-                .is_none_or(|agent_id| record.agent_id == agent_id)
-                && query
-                    .source
-                    .as_deref()
-                    .is_none_or(|source| record.source == source)
-        })
-        .collect::<Vec<_>>();
-    let summary = records.iter().fold(
-        json!({
-            "requests": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "input_bytes": 0,
-            "output_bytes": 0,
-            "total_bytes": 0,
-            "cost_micros": 0
-        }),
-        |mut summary, record| {
-            for (field, value) in [
-                ("requests", 1),
-                ("input_tokens", record.input_tokens),
-                ("output_tokens", record.output_tokens),
-                ("input_bytes", record.input_bytes),
-                ("output_bytes", record.output_bytes),
-                ("cost_micros", record.cost_micros),
-            ] {
-                summary[field] = json!(summary[field].as_i64().unwrap_or_default() + value);
-            }
-            summary["total_tokens"] = json!(
-                summary["input_tokens"].as_i64().unwrap_or_default()
-                    + summary["output_tokens"].as_i64().unwrap_or_default()
-            );
-            summary["total_bytes"] = json!(
-                summary["input_bytes"].as_i64().unwrap_or_default()
-                    + summary["output_bytes"].as_i64().unwrap_or_default()
-            );
-            summary
-        },
-    );
-    Ok(Json(json!({ "summary": summary, "records": records })))
+                .is_none_or(|source| record.source == source)
+            && ((from.is_none() && until.is_none())
+                || chrono::DateTime::parse_from_rfc3339(&record.created_at).is_ok_and(|at| {
+                    from.is_none_or(|min| at >= min) && until.is_none_or(|max| at < max)
+                }))
+    });
+    let mut summary = UsageTotals::default();
+    let mut groups: std::collections::BTreeMap<&str, UsageTotals> = Default::default();
+    for record in &records {
+        summary.add(record);
+        let value = match query.group_by {
+            Some(UsageGroup::Agent) => Some(&record.agent_id),
+            Some(UsageGroup::Provider) => Some(&record.provider),
+            Some(UsageGroup::Model) => Some(&record.model),
+            None => None,
+        };
+        if let Some(value) = value {
+            groups.entry(value).or_default().add(record);
+        }
+    }
+    Ok(Json(
+        json!({"summary": summary, "records": records, "groups": groups}),
+    ))
 }
 
 async fn ingest_usage(
@@ -641,15 +751,10 @@ async fn get_manifest(
     ))
 }
 
-async fn list_agents(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "agents": state.directory.agent_views() }))
-}
-
-async fn get_agent(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<cuemesh_core::AgentView>, ServerError> {
-    Ok(Json(state.directory.agent_view(&id)?))
+async fn list_agents(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    Ok(Json(
+        json!({ "agents": settings::agent_views(&state).await? }),
+    ))
 }
 
 async fn list_agent_manifests(
@@ -743,7 +848,15 @@ async fn list_mcp_servers(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let agent = state.directory.agent(&id)?;
-    let declared = state.directory.mcp_servers(&id)?;
+    let mut declared = state.directory.mcp_servers(&id)?;
+    if let Some(items) = declared.items.as_mut() {
+        let overrides = state.store.plugin_overrides(&id).await?;
+        for item in items {
+            if let Some(enabled) = overrides.get(&item.id) {
+                item.enabled = *enabled;
+            }
+        }
+    }
     let servers = state
         .adapter_for(agent.agent_type)
         .list_mcp_servers(agent, declared)
@@ -1258,7 +1371,11 @@ async fn get_run(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     if let Some(task) = state.store.get_task(&id).await? {
-        return Ok(Json(prompt_run(&task)));
+        let mut run = prompt_run(&task);
+        if task.status == "completed" {
+            run["output"] = json!(run_output(&state, &task).await?);
+        }
+        return Ok(Json(run));
     }
     let run = state
         .store
@@ -1342,10 +1459,18 @@ async fn acp_request_inner(
             "ACP endpoint environment variable is not set: {variable}"
         )));
     }
+    let instructions = settings::instructions(state, agent).await?;
     if is_claude_cli(entrypoint) {
+        let mcp_config = if request.method == "session/prompt" {
+            let overrides = state.store.plugin_overrides(id).await?;
+            plugins::claude_config(&state.directory, agent, &overrides)?
+        } else {
+            None
+        };
         return claude_cli_request(
             entrypoint,
-            agent.instructions.as_deref(),
+            instructions.as_deref(),
+            mcp_config.as_deref(),
             request,
             delta_sink,
         )
@@ -1358,7 +1483,7 @@ async fn acp_request_inner(
         "params": request.params
     });
     let mut rpc = rpc;
-    inject_agent_instructions(&mut rpc, agent.instructions.as_deref());
+    inject_agent_instructions(&mut rpc, instructions.as_deref());
     if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
         if let Some(cwd) = entrypoint_cwd(entrypoint) {
             rpc["params"]["cwd"] = json!(cwd);
@@ -1449,7 +1574,7 @@ async fn acp_request_inner(
         ));
     }
 
-    let process = spawn_agent_process(entrypoint, agent.instructions.as_deref()).await?;
+    let process = spawn_agent_process(entrypoint, instructions.as_deref(), None).await?;
     let process = Arc::new(Mutex::new(process));
     let mut process_guard = process.lock().await;
     let response = if request.method == "session/new" {
@@ -1493,6 +1618,7 @@ async fn acp_request_inner(
 async fn claude_cli_request(
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
+    mcp_config: Option<&str>,
     request: AcpRequest,
     delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<Json<Value>, ServerError> {
@@ -1514,7 +1640,7 @@ async fn claude_cli_request(
         }))),
         "session/prompt" => {
             let prompt = claude_cli_text_blocks(&request.params)?;
-            let mut process = spawn_agent_process(entrypoint, instructions).await?;
+            let mut process = spawn_agent_process(entrypoint, instructions, mcp_config).await?;
             let output = claude_cli_send_prompt(
                 &mut process,
                 &prompt,
@@ -1609,6 +1735,7 @@ fn inject_agent_instructions(rpc: &mut Value, instructions: Option<&str>) {
 async fn spawn_agent_process(
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
+    mcp_config: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
     let command = entrypoint.command.as_ref().ok_or_else(|| {
         ServerError::InvalidRequest("ACP entrypoint needs command or endpoint".to_string())
@@ -1621,6 +1748,9 @@ async fn spawn_agent_process(
     let program = program.unwrap_or_else(|| command[0].clone().into());
     let mut process = Command::new(program);
     process.args(&command[1..]);
+    if let Some(config) = mcp_config {
+        process.args(["--strict-mcp-config", "--mcp-config", config]);
+    }
     if is_claude_cli(entrypoint) {
         process.args([
             "--print",
@@ -2636,6 +2766,46 @@ async fn ingest_feishu(
     accept_channel_event(&state, channel, &headers, payload).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeEvent {
+    event_id: String,
+    conversation_id: String,
+    text: String,
+}
+
+async fn ingest_bridge_event(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(event): Json<BridgeEvent>,
+) -> Result<(StatusCode, Json<Value>), ServerError> {
+    let channel = find_channel(&state, &id)?;
+    if channel.channel_type != "bridge" {
+        return Err(ServerError::NotFound(id));
+    }
+    identifier(&event.event_id, "event_id")?;
+    identifier(&event.conversation_id, "conversation_id")?;
+    validate_prompt(&event.text)?;
+
+    let agent_id = channel
+        .route
+        .get("default_agent")
+        .and_then(Value::as_str)
+        .filter(|agent| agent_uses_acp(&state, agent))
+        .ok_or_else(|| ServerError::InvalidRequest("bridge requires an ACP agent".into()))?;
+    let session =
+        open_channel_session(&state, agent_id, &channel.id, &event.conversation_id).await?;
+    // A session is scoped to the channel and conversation, so the platform event ID is
+    // sufficient here.
+    use sha2::Digest;
+    let key = format!(
+        "bridge:{}",
+        hex::encode(Sha256::digest(event.event_id.as_bytes()))
+    );
+    let run = enqueue_prompt(&state, &session, &event.text, "bridge", Some(&key)).await?;
+    Ok((StatusCode::ACCEPTED, Json(prompt_run(&run))))
+}
+
 async fn ingest_wecom(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2745,25 +2915,23 @@ async fn process_http_channel_message(
     let Some(session_id) = run.session_id.as_deref() else {
         return;
     };
-    let output = match await_output(&state, &run).await {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = state
-                .store
-                .append_event(&event(
-                    session_id,
-                    "channel.reply.failed",
-                    json!({ "channel_id": channel.id, "error": error.to_string() }),
-                ))
-                .await;
-            return;
-        }
-    };
-    let Some(output) = output else {
+    if channel.channel_type != "feishu" {
+        return;
+    }
+    let Ok(Some(output)) = await_output(&state, &run).await else {
         return;
     };
-    if channel.channel_type == "feishu" {
-        let _ = send_feishu_reply(&channel, &payload, &output).await;
+    if !matches!(
+        send_feishu_reply(&channel, &payload, &output).await,
+        Ok(true)
+    ) {
+        let mut failed = event(
+            session_id,
+            "channel.reply.failed",
+            json!({"channel_id": channel.id, "run_id": run.id, "error": "Feishu did not acknowledge the reply."}),
+        );
+        failed.id = format!("evt_{}_delivery_failed", run.id);
+        let _ = state.store.append_event(&failed).await;
     }
 }
 
@@ -3076,6 +3244,12 @@ async fn list_channels(State(state): State<AppState>) -> Json<Value> {
                 let app_credentials = channel_env_is_set(channel, "app_id_env")
                     && channel_env_is_set(channel, "app_secret_env");
                 access_token || app_credentials
+            } else if channel.channel_type == "bridge" {
+                channel
+                    .route
+                    .get("default_agent")
+                    .and_then(Value::as_str)
+                    .is_some_and(|agent| agent_uses_acp(&state, agent))
             } else {
                 true
             };
@@ -3107,15 +3281,15 @@ fn channel_env_value(channel: &cuemesh_manifest::Channel, key: &str) -> Option<S
         .filter(|value| !value.trim().is_empty())
 }
 
-async fn agent_card(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
+async fn agent_card(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    Ok(Json(json!({
         "name": state.directory.team().metadata.name,
         "description": state.directory.team().metadata.description,
         "protocolVersion": "1.0",
         "url": format!("http://{}/a2a", state.bind),
         "capabilities": { "streaming": true, "pushNotifications": false },
-        "agents": state.directory.agent_views()
-    }))
+        "agents": settings::agent_views(&state).await?
+    })))
 }
 
 fn manifest_summary(file: &ManifestRecord) -> Value {
@@ -3204,6 +3378,7 @@ pub fn validate_bind(mode: &str, bind: &str, token: Option<&str>) -> Result<Sock
         .map_err(|error| format!("invalid bind address: {error}"))?;
     let is_loopback = matches!(address.ip(), IpAddr::V4(ip) if ip.is_loopback())
         || matches!(address.ip(), IpAddr::V6(ip) if ip.is_loopback());
+    let token = token.filter(|token| !token.trim().is_empty());
     if mode == "remote" && token.is_none() {
         return Err("remote mode requires CUEMESH_TOKEN or --token".to_string());
     }

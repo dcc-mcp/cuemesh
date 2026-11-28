@@ -1,0 +1,33 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio
+  description: A production coordinator and specialist reviewer.
+agents:
+  - id: coordinator
+    type: claude
+    name: Production Coordinator
+    avatar: "🎬"
+    instructions: |
+      Turn the user's request into a short work brief with concrete acceptance criteria.
+    entrypoints:
+      acp:
+        command: [claude]
+        protocol: claude-cli
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported
+  - id: reviewer
+    type: workbuddy
+    name: Specialist Reviewer
+    avatar: "🔎"
+    instructions: |
+      Review the supplied work brief, identify missing criteria, and return a concise verdict.
+    entrypoints:
+      acp:
+        command: [codebuddy, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

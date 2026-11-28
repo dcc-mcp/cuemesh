@@ -1,0 +1,25 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio
+  manifest: studio-channels
+channels:
+  - id: wecom-studio
+    type: wecom
+    route:
+      default_agent: coordinator
+      transport: websocket
+      bot_id_env: CUEMESH_WECOM_BOT_ID
+      secret_env: CUEMESH_WECOM_SECRET
+  - id: feishu-studio
+    type: feishu
+    route:
+      default_agent: coordinator
+      verification_token_env: CUEMESH_FEISHU_VERIFICATION_TOKEN
+      encrypt_key_env: CUEMESH_FEISHU_ENCRYPT_KEY
+      app_id_env: CUEMESH_FEISHU_APP_ID
+      app_secret_env: CUEMESH_FEISHU_APP_SECRET
+  - id: external-studio
+    type: bridge
+    route:
+      default_agent: coordinator

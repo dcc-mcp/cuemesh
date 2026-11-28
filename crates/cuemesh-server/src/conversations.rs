@@ -46,6 +46,15 @@ pub(super) fn request_key(headers: &HeaderMap) -> Result<Option<&str>, ServerErr
         .transpose()
 }
 
+pub(super) fn validate_prompt(content: &str) -> Result<(), ServerError> {
+    if content.trim().is_empty() || content.len() > 256 * 1024 {
+        return Err(ServerError::InvalidRequest(
+            "prompt must be 1 to 262144 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn identifier(value: &str, field: &str) -> Result<(), ServerError> {
     if value.trim().is_empty() || value.len() > 200 || value.chars().any(char::is_control) {
         return Err(ServerError::InvalidRequest(format!(
@@ -91,11 +100,7 @@ pub(super) async fn enqueue_turn(
     session: &SessionRecord,
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
-    if request.content.trim().is_empty() || request.content.len() > 256 * 1024 {
-        return Err(ServerError::InvalidRequest(
-            "prompt must be 1 to 262144 bytes".into(),
-        ));
-    }
+    validate_prompt(request.content)?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
@@ -282,13 +287,7 @@ pub(super) async fn run_output(
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     let id = assistant_id(task);
-    Ok(state
-        .store
-        .list_messages(session_id)
-        .await?
-        .into_iter()
-        .find(|message| message.id == id)
-        .map(|message| message.content))
+    Ok(state.store.message_content(session_id, &id).await?)
 }
 
 pub(super) async fn await_output(
@@ -464,7 +463,7 @@ pub(super) async fn run_events(
     )))
 }
 
-fn cursor(query: EventQuery, headers: &HeaderMap) -> Result<i64, ServerError> {
+pub(super) fn cursor(query: EventQuery, headers: &HeaderMap) -> Result<i64, ServerError> {
     let last = headers
         .get("last-event-id")
         .map(|value| {

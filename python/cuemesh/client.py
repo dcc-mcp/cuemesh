@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin
+from urllib.parse import quote, urlencode, urljoin
 from urllib.request import Request, urlopen
 
 
@@ -55,6 +57,7 @@ class CueMeshClient:
         body: Mapping[str, Any] | list[Any] | None = None,
         query: Mapping[str, Any] | None = None,
         accept: str = "application/json",
+        if_match: int | None = None,
         idempotency_key: str | None = None,
     ) -> Any:
         """Call an arbitrary CueMesh JSON endpoint."""
@@ -68,6 +71,8 @@ class CueMeshClient:
                 url = f"{url}?{encoded}"
         payload = None
         headers = {"Accept": accept}
+        if if_match is not None:
+            headers["If-Match"] = f'"{if_match}"'
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         if self.token:
@@ -119,6 +124,15 @@ class CueMeshClient:
 
     def mcp_servers(self, agent_id: str) -> Any:
         return self.request("GET", f"/api/v1/agents/{agent_id}/mcp")
+
+    def search_plugins(self, query: str, *, cursor: str | None = None) -> Any:
+        return self.request("GET", "/api/v1/plugins/search", query={"q": query, "cursor": cursor})
+
+    def set_agent_plugin(self, agent_id: str, plugin_id: str, *, enabled: bool) -> Any:
+        agent_id, plugin_id = quote(agent_id, safe=""), quote(plugin_id, safe="")
+        return self.request(
+            "POST", f"/api/v1/agents/{agent_id}/plugins/{plugin_id}", body={"enabled": enabled},
+        )
 
     def mcp_tools(self, agent_id: str, server_id: str) -> Any:
         return self.request("GET", f"/api/v1/agents/{agent_id}/mcp/{server_id}/tools")
@@ -172,6 +186,20 @@ class CueMeshClient:
     def run(self, run_id: str) -> Any:
         return self.request("GET", f"/api/v1/runs/{run_id}")
 
+    def wait_for_run(self, run_id: str, *, timeout: float = 600.0) -> Any:
+        """Wait for a terminal prompt run. A timeout leaves the run queued or running."""
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and non-negative")
+        deadline = time.monotonic() + timeout
+        while True:
+            run = self.run(run_id)
+            if run["status"] in {"completed", "failed", "cancelled"}:
+                return run
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"CueMesh run {run_id} did not finish")
+            time.sleep(min(0.25, remaining))
+
     def cancel_run(self, run_id: str) -> Any:
         return self.request("POST", f"/api/v1/runs/{run_id}/cancel")
 
@@ -212,8 +240,60 @@ class CueMeshClient:
     def scheduler(self) -> Any:
         return self.request("GET", "/api/v1/scheduler")
 
+    def inbox(
+        self, *, view: str | None = None, kind: str | None = None,
+        agent_id: str | None = None, limit: int | None = None, cursor: str | None = None,
+    ) -> Any:
+        return self.request(
+            "GET", "/api/v1/inbox",
+            query={"view": view, "kind": kind, "agent_id": agent_id, "limit": limit, "cursor": cursor},
+        )
+
+    def inbox_events(self, *, after: int = -1) -> Iterator[SseEvent]:
+        yield from self._sse_request("GET", "/api/v1/inbox/events", query={"after": after})
+
+    def mark_inbox_read(self, item_id: str, through: int) -> Any:
+        return self.request(
+            "PUT", f"/api/v1/inbox/{quote(item_id, safe='')}/read", body={"through": through},
+        )
+
+    def update_inbox(
+        self, item_id: str, revision: int, *, pinned: bool | None = None,
+        archived: bool | None = None,
+    ) -> Any:
+        body = {key: value for key, value in {"pinned": pinned, "archived": archived}.items()
+                if value is not None}
+        return self.request(
+            "PATCH", f"/api/v1/inbox/{quote(item_id, safe='')}", body=body, if_match=revision,
+        )
+
+    def export_session(self, session_id: str) -> Any:
+        return self.request("GET", f"/api/v1/sessions/{quote(session_id, safe='')}/export")
+
+    def providers(self) -> Any:
+        return self.request("GET", "/api/v1/providers")
+
+    def create_backup(self) -> Any:
+        return self.request("POST", "/api/v1/backups", body={})
+
+    def list_backups(self) -> Any:
+        return self.request("GET", "/api/v1/backups")
+
+    def restore_backup(self, backup_id: str) -> Any:
+        return self.request("POST", f"/api/v1/backups/{quote(backup_id, safe='')}/restore", body={})
+
     def channels(self) -> Any:
         return self.request("GET", "/api/v1/channels")
+
+    def submit_channel_event(
+        self, channel_id: str, conversation_id: str, event_id: str, text: str,
+    ) -> Any:
+        """Submit an event normalized by a trusted external channel adapter."""
+        return self.request(
+            "POST",
+            f"/api/v1/channels/{quote(channel_id, safe='')}/ingress",
+            body={"conversation_id": conversation_id, "event_id": event_id, "text": text},
+        )
 
     def send_channel_message(self, channel_id: str, text: str, *, session_id: str | None = None) -> Any:
         return self.request(
@@ -356,6 +436,9 @@ class AsyncCueMeshClient:
     async def run(self, run_id: str) -> Any:
         return await asyncio.to_thread(self._sync.run, run_id)
 
+    async def wait_for_run(self, run_id: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self._sync.wait_for_run, run_id, **kwargs)
+
     async def cancel_run(self, run_id: str) -> Any:
         return await asyncio.to_thread(self._sync.cancel_run, run_id)
 
@@ -367,6 +450,13 @@ class AsyncCueMeshClient:
 
     async def channels(self) -> Any:
         return await asyncio.to_thread(self._sync.channels)
+
+    async def submit_channel_event(
+        self, channel_id: str, conversation_id: str, event_id: str, text: str,
+    ) -> Any:
+        return await asyncio.to_thread(
+            self._sync.submit_channel_event, channel_id, conversation_id, event_id, text
+        )
 
     async def usage(self, **kwargs: Any) -> Any:
         return await asyncio.to_thread(self._sync.usage, **kwargs)
