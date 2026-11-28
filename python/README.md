@@ -44,3 +44,5 @@ dependency.
 Use the same base URL for local and remote CueMesh. Remote calls send the
 provided token as both `Authorization: Bearer` and `x-cuemesh-token` so the
 client matches the backend contract.
+
+The optional `wechat` extra adds QR pairing for the [personal WeChat bridge](../docs/wechat.md).

@@ -7,7 +7,7 @@ history, and runs durable tasks. Start with a single process and SQLite.
 ## Build a team
 
 Copy the two folders under `skills/` into your agent's skill directory. Use the [team Skill](skills/cuemesh-teams/SKILL.md) to configure agent roles,
-instructions and WeCom or Feishu routing. The [extensions Skill](skills/cuemesh-extensions/SKILL.md)
+instructions and WeCom, Feishu, or [personal WeChat](docs/wechat.md) routing. The [extensions Skill](skills/cuemesh-extensions/SKILL.md)
 covers per-agent MCP plugins, marketplace discovery and custom channel bridges.
 See the [extension API](docs/extensions.md) for the catalog and the Python
 SuperAgent workflow.

@@ -1,6 +1,6 @@
 ---
 name: cuemesh-teams
-description: Builds and validates CueMesh agent teams with custom instructions, local or remote runtimes, durable conversations, and channel routing. Use when setting up a CueMesh team, connecting enterprise WeChat or Feishu, or assigning a workflow to multiple agents.
+description: Builds and validates CueMesh agent teams with custom instructions, local or remote runtimes, durable conversations, and channel routing. Use when setting up a CueMesh team, connecting WeCom, personal WeChat, or Feishu, or assigning a workflow to multiple agents.
 ---
 
 # Build a CueMesh team
@@ -15,3 +15,4 @@ description: Builds and validates CueMesh agent teams with custom instructions, 
 The user can configure agent avatars and instructions in the manifest. A CueMesh skill catalog entry describes a binding. Install the actual Skill in the directory used by the selected runtime and check that runtime can load it.
 
 Use the companion `cuemesh-extensions` Skill for the plugin catalog, MCP bindings, and external channel adapters.
+`nFor personal WeChat, use the [iLink bridge](../../docs/wechat.md). Pair the owner account in a local terminal and route to an existing ACP member.

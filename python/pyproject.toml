@@ -10,6 +10,12 @@ requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "loonghao", email = "hal.long@outlook.com" }]
 
+[project.optional-dependencies]
+wechat = ["qrcode[pil]>=8,<9"]
+
+[project.scripts]
+cuemesh-wechat = "cuemesh.wechat:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cuemesh", "cuemesh.*"]

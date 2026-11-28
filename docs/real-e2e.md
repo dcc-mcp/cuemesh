@@ -1,6 +1,6 @@
 # CueMesh real environment checks
 
-This runbook keeps platform credentials in the process environment. Do not
+For WeCom, Feishu, and Monica, keep platform credentials in the process environment. Do not
 put the values in a manifest, SQLite database, issue, or chat message.
 
 ## Claude Code through Web, Desktop, and WeCom
@@ -62,6 +62,13 @@ Invoke-RestMethod http://127.0.0.1:7492/api/v1/channels
 The WeCom channel must report `configured: true`, `transport: "websocket"`,
 and `connected: true`. Send one message to the bot from the enterprise WeChat
 client and verify the same session receives the user and assistant messages.
+
+## Personal WeChat
+
+Use the [iLink bridge](wechat.md) and confirm pairing in the personal WeChat
+client. Send a unique test phrase, check that CueMesh saved the user message and
+Claude reply in the same session, and confirm the reply appears on the phone.
+Open the conversation from the CueMesh inbox in Desktop to check shared history.
 
 ## Feishu
 
