@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CueMesh Console</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --ink: #e9f0ed;
+        --muted: #8c9a96;
+        --canvas: #0e1516;
+        --surface: #142020;
+        --surface-2: #1a2928;
+        --line: rgba(215, 240, 232, 0.12);
+        --mint: #77e0b7;
+        --amber: #e7b875;
+        --danger: #ef8e8e;
+        --radius: 14px;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--canvas); color: var(--ink); font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
+      button, select, textarea { font: inherit; }
+      button { border: 0; border-radius: 9px; padding: 9px 13px; cursor: pointer; color: var(--canvas); background: var(--mint); font-weight: 700; }
+      button.secondary { color: var(--ink); background: var(--surface-2); border: 1px solid var(--line); }
+      button:disabled { cursor: wait; opacity: .55; }
+      header { display: flex; justify-content: space-between; align-items: end; padding: 28px 32px 22px; border-bottom: 1px solid var(--line); }
+      .brand { display: flex; align-items: center; gap: 13px; }
+      .mark { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid rgba(119,224,183,.45); border-radius: 11px; color: var(--mint); font-size: 19px; }
+      h1, h2, p { margin: 0; }
+      h1 { font-size: 22px; letter-spacing: -.03em; }
+      .eyebrow { color: var(--mint); font: 11px ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .16em; text-transform: uppercase; }
+      .subtitle { margin-top: 4px; color: var(--muted); font-size: 13px; }
+      .header-actions { display: flex; align-items: center; gap: 10px; }
+      .layout { display: grid; grid-template-columns: 250px minmax(420px, 1fr) 300px; min-height: calc(100vh - 91px); }
+      aside, main, .inspector { padding: 22px; }
+      aside, .inspector { background: rgba(20,32,32,.68); }
+      aside { border-right: 1px solid var(--line); }
+      .inspector { border-left: 1px solid var(--line); }
+      .section-label { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; margin-bottom: 10px; }
+      .agent-list, .session-list { display: grid; gap: 7px; margin-bottom: 26px; }
+      .agent, .session { width: 100%; text-align: left; color: var(--ink); background: transparent; border: 1px solid transparent; padding: 11px; border-radius: 10px; }
+      .agent:hover, .session:hover, .agent.active, .session.active { background: var(--surface-2); border-color: var(--line); }
+      .agent-row { display: flex; align-items: center; gap: 9px; }
+      .avatar { width: 30px; height: 30px; flex: 0 0 30px; display: grid; place-items: center; border-radius: 9px; background: #213a35; border: 1px solid rgba(119,224,183,.22); font-size: 17px; }
+      .agent-copy { min-width: 0; }
+      .agent-name, .session-name { display: block; font-size: 13px; font-weight: 700; }
+      .agent-meta, .session-meta { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      main { display: flex; flex-direction: column; min-width: 0; }
+      .conversation-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+      .conversation-title { font-size: 16px; font-weight: 700; }
+      .conversation-id { color: var(--muted); font: 11px ui-monospace, monospace; }
+      #messages { flex: 1; min-height: 430px; overflow: auto; display: grid; align-content: start; gap: 12px; padding: 4px 2px 18px; }
+      .empty { display: grid; place-items: center; min-height: 400px; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); }
+      .message { max-width: 84%; padding: 13px 15px; border-radius: 13px; white-space: pre-wrap; line-height: 1.55; font-size: 13px; }
+      .message.user { justify-self: end; background: #23453f; border: 1px solid rgba(119,224,183,.18); }
+      .message.assistant { justify-self: start; background: var(--surface); border: 1px solid var(--line); }
+      .message.pending { opacity: .82; border-color: rgba(119,224,183,.36); }
+      .message.pending::after { content: ' ·'; animation: pulse 1s steps(3, end) infinite; }
+      @keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+      .message-meta { margin-bottom: 5px; color: var(--muted); font: 10px ui-monospace, monospace; text-transform: uppercase; }
+      .composer { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+      textarea { width: 100%; min-height: 70px; resize: vertical; padding: 12px; color: var(--ink); background: #0b1112; border: 1px solid var(--line); border-radius: 10px; outline: none; }
+      textarea:focus { border-color: rgba(119,224,183,.7); box-shadow: 0 0 0 3px rgba(119,224,183,.1); }
+      .composer button { align-self: end; height: 42px; }
+      .card { padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 14px; }
+      .card h2 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .12em; margin-bottom: 12px; }
+      .metric { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid rgba(215,240,232,.07); font-size: 12px; }
+      .metric:last-child { border-bottom: 0; }
+      .metric strong { color: var(--ink); font-weight: 700; text-align: right; }
+      .status { display: inline-flex; align-items: center; gap: 6px; color: var(--mint); }
+      .status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 4px rgba(119,224,183,.1); }
+      .task-list { display: grid; gap: 8px; }
+      .task { padding: 9px; background: var(--surface-2); border-radius: 9px; font-size: 11px; }
+      .task-top { display: flex; justify-content: space-between; gap: 8px; }
+      .task-status { color: var(--mint); font-family: ui-monospace, monospace; }
+      .task-copy { margin-top: 6px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .instructions { color: var(--muted); font-size: 12px; line-height: 1.55; white-space: pre-wrap; }
+      .agent-profile { display: flex; align-items: center; gap: 10px; margin-top: 5px; color: var(--muted); font-size: 12px; }
+      .agent-profile .avatar { width: 36px; height: 36px; flex-basis: 36px; font-size: 20px; }
+      .agent-profile-copy { min-width: 0; }
+      .agent-profile-description { margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .live-status { min-height: 18px; color: var(--amber); font-size: 11px; }
+      @media (max-width: 1050px) { .layout { grid-template-columns: 210px minmax(360px, 1fr); } .inspector { grid-column: 1 / -1; border: 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; } }
+      @media (max-width: 720px) { header { padding: 20px; } .layout { display: block; } aside, main, .inspector { padding: 16px; border: 0; } aside { border-bottom: 1px solid var(--line); } .inspector { display: block; } .message { max-width: 94%; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><div class="mark">⌁</div><div><div class="eyebrow">CueMesh Console</div><h1>Agent workbench</h1><p class="subtitle">对话、频道与可恢复任务的本地验证台</p></div></div>
+      <div class="header-actions"><span id="runtime-status" class="status">连接中</span><button id="refresh" class="secondary">刷新状态</button></div>
+    </header>
+    <div class="layout">
+      <aside>
+        <div class="section-label">Agents</div><div id="agents" class="agent-list"></div>
+        <div class="section-label">Sessions</div><div id="sessions" class="session-list"></div>
+        <button id="new-session" class="secondary" style="width:100%">新建 session</button>
+      </aside>
+      <main>
+        <div class="conversation-head"><div><div id="conversation-title" class="conversation-title">选择一个 agent</div><div id="conversation-id" class="conversation-id"></div><div id="agent-profile" class="agent-profile"></div><div id="live-status" class="live-status"></div></div><button id="enqueue" class="secondary">加入恢复队列</button></div>
+        <div id="messages"><div class="empty">选择 agent 后开始测试</div></div>
+        <form id="composer" class="composer"><textarea id="input" placeholder="输入一条消息，验证前端到 agent 的完整链路"></textarea><button id="send">发送</button></form>
+      </main>
+      <section class="inspector">
+        <div class="card"><h2>Runtime</h2><div id="runtime"></div></div>
+        <div class="card"><h2>Scheduler</h2><div id="scheduler"></div></div>
+        <div class="card"><h2>Channels</h2><div id="channels"></div></div>
+        <div class="card"><h2>Instructions</h2><div id="instructions" class="instructions">选择 agent 查看</div></div>
+        <div class="card"><h2>Tasks</h2><div id="tasks" class="task-list"></div></div>
+      </section>
+    </div>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      let agents = [], sessions = [], currentAgent = null, currentSession = null;
+      let currentMessages = [], liveReply = null, sending = false;
+      async function api(path, options) { const response = await fetch(path, options); if (!response.ok) throw new Error(await response.text()); return response.json(); }
+      function button(text, className, onClick) { const element = document.createElement('button'); element.type = 'button'; element.textContent = text; element.className = className || ''; element.onclick = onClick; return element; }
+      function avatar(agent) { return agent?.avatar || (agent?.name || agent?.id || '?').slice(0, 1).toUpperCase(); }
+      function renderAgents() { $('agents').replaceChildren(...agents.map(agent => { const element = button('', 'agent' + (currentAgent?.id === agent.id ? ' active' : ''), () => selectAgent(agent)); const row = document.createElement('span'); row.className = 'agent-row'; const icon = document.createElement('span'); icon.className = 'avatar'; icon.textContent = avatar(agent); const copy = document.createElement('span'); copy.className = 'agent-copy'; const name = document.createElement('span'); name.className = 'agent-name'; name.textContent = agent.name || agent.id; const meta = document.createElement('span'); meta.className = 'agent-meta'; meta.textContent = `${agent.provider || agent.type}${agent.model ? ` · ${agent.model}` : ''}`; copy.append(name, meta); row.append(icon, copy); element.append(row); return element; })); }
+      function renderSessions() { $('sessions').replaceChildren(...sessions.slice(0, 8).map(session => { const element = button('', 'session' + (currentSession?.id === session.id ? ' active' : ''), () => openSession(session)); const name = document.createElement('span'); name.className = 'session-name'; name.textContent = session.id.slice(0, 16); const meta = document.createElement('span'); meta.className = 'session-meta'; meta.textContent = `${session.status} · ${new Date(session.updated_at).toLocaleTimeString()}`; element.append(name, meta); return element; })); }
+      function renderProfile(agent) { $('agent-profile').replaceChildren(); if (!agent) return; const icon = document.createElement('span'); icon.className = 'avatar'; icon.textContent = avatar(agent); const copy = document.createElement('span'); copy.className = 'agent-profile-copy'; const runtime = document.createElement('strong'); runtime.textContent = `${agent.provider || agent.type}${agent.model ? ` · ${agent.model}` : ''}`; const description = document.createElement('div'); description.className = 'agent-profile-description'; description.textContent = agent.description || '未声明 agent 描述'; copy.append(runtime, description); $('agent-profile').append(icon, copy); }
+      function renderMessages(messages = currentMessages) { const all = liveReply ? [...messages, liveReply] : messages; if (!all.length) { $('messages').replaceChildren(Object.assign(document.createElement('div'), { className: 'empty', textContent: '这个 session 还没有消息' })); return; } $('messages').replaceChildren(...all.map(message => { const card = document.createElement('div'); card.className = `message ${message.role}${message.pending ? ' pending' : ''}`; const meta = document.createElement('div'); meta.className = 'message-meta'; meta.textContent = `${message.pending ? 'assistant · live' : message.role} · ${new Date(message.created_at).toLocaleTimeString()}`; const body = document.createElement('div'); body.textContent = message.content || (message.pending ? 'Claude 正在生成…' : ''); card.append(meta, body); return card; })); $('messages').scrollTop = $('messages').scrollHeight; }
+      function renderMetrics(target, values) { target.replaceChildren(...Object.entries(values).map(([key, value]) => { const row = document.createElement('div'); row.className = 'metric'; const label = document.createElement('span'); label.textContent = key; const valueNode = document.createElement('strong'); valueNode.textContent = value ?? '—'; row.append(label, valueNode); return row; })); }
+      function setSending(value) { sending = value; $('send').disabled = value; $('enqueue').disabled = value; $('send').textContent = value ? '生成中…' : '发送'; if (!value) $('live-status').textContent = ''; }
+      function watchRun(id) {
+        return new Promise((resolve, reject) => {
+          const events = new EventSource('/api/v1/runs/' + encodeURIComponent(id) + '/events');
+          function finish(error) { events.close(); error ? reject(error) : resolve(); }
+          events.addEventListener('prompt.delta', event => {
+            liveReply.content += JSON.parse(event.data).delta || '';
+            renderMessages();
+          });
+          events.addEventListener('prompt.completed', () => finish());
+          events.addEventListener('prompt.failed', event => finish(new Error(JSON.parse(event.data).error || '运行失败')));
+          events.addEventListener('prompt.cancelled', () => finish(new Error('运行已取消')));
+          events.onerror = () => {
+            if (events.readyState === EventSource.CLOSED) finish(new Error('运行事件流已关闭'));
+          };
+        });
+      }
+      async function refreshConversation() { if (!currentSession) return; const data = await api(`/api/v1/sessions/${currentSession.id}/messages`); currentMessages = data.messages || []; renderMessages(); await loadSessions(); await loadInspector(); }
+      async function selectAgent(agent) {
+        if (sending) return;
+        currentAgent = agent;
+        currentSession = null;
+        currentMessages = [];
+        renderAgents();
+        renderProfile(agent);
+        $('conversation-title').textContent = agent.name || agent.id;
+        $('instructions').textContent = agent.instructions || '这个 agent 没有声明 instructions';
+        await loadSessions();
+        if (currentAgent.id !== agent.id) return;
+        if (sessions.length) await openSession(sessions[0]);
+        else await createSession();
+      }
+      async function createSession() {
+        if (!currentAgent || sending) return;
+        const agentId = currentAgent.id;
+        const session = await api('/api/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent_id: agentId }) });
+        if (currentAgent.id !== agentId) return;
+        sessions.unshift(session);
+        await openSession(session);
+      }
+      async function openSession(session) {
+        if (sending || session.agent_id !== currentAgent?.id) return;
+
+        currentSession = session;
+        liveReply = null;
+        $('conversation-id').textContent = session.id;
+        renderSessions();
+        const { messages } = await api(`/api/v1/sessions/${session.id}/messages`);
+        if (currentSession?.id !== session.id) return;
+        currentMessages = messages || [];
+        renderMessages();
+
+      }
+      async function loadSessions() {
+        const { sessions: allSessions = [] } = await api('/api/v1/sessions');
+        sessions = allSessions.filter(session => session.agent_id === currentAgent?.id);
+        renderSessions();
+      }
+      async function loadInspector() { const [runtime, scheduler, channels, tasks] = await Promise.all([api('/api/v1/runtime'), api('/api/v1/scheduler'), api('/api/v1/channels'), api('/api/v1/tasks')]); $('runtime-status').textContent = `${runtime.product} · ${runtime.mode}`; renderMetrics($('runtime'), { product: runtime.product, api: runtime.api_version, database: runtime.database, upgrade: runtime.upgrade_policy }); renderMetrics($('scheduler'), { status: scheduler.status, recovery: scheduler.recovery, lease: scheduler.lease, tick: scheduler.last_tick ? new Date(scheduler.last_tick).toLocaleTimeString() : '—' }); renderMetrics($('channels'), { count: channels.channels?.length || 0, configured: channels.channels?.map(channel => channel.id).join(', ') || '—' }); $('tasks').replaceChildren(...(tasks.tasks || []).slice(0, 8).map(task => { const card = document.createElement('div'); card.className = 'task'; const top = document.createElement('div'); top.className = 'task-top'; const id = document.createElement('strong'); id.textContent = task.id.slice(0, 15); const status = document.createElement('span'); status.className = 'task-status'; status.textContent = task.status; top.append(id, status); const copy = document.createElement('div'); copy.className = 'task-copy'; copy.textContent = task.prompt; card.append(top, copy); return card; })); }
+      $('composer').onsubmit = async event => {
+        event.preventDefault();
+        if (sending || !currentSession || !$('input').value.trim()) return;
+        const content = $('input').value.trim();
+        $('input').value = '';
+        setSending(true);
+        liveReply = { role: 'assistant', content: '', created_at: new Date().toISOString(), pending: true };
+        currentMessages = [...currentMessages, { role: 'user', content, created_at: new Date().toISOString() }];
+        renderMessages();
+        let failure;
+        try {
+          const run = await api('/api/v1/sessions/' + currentSession.id + '/runs', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID() },
+            body: JSON.stringify({ content }),
+          });
+          await watchRun(run.id);
+        } catch (error) {
+          failure = error.message;
+        } finally {
+          liveReply = null;
+          setSending(false);
+          try { await refreshConversation(); } catch (error) { failure ||= error.message; }
+          if (failure) $('live-status').textContent = failure;
+        }
+      };
+      $('enqueue').onclick = async () => { if (sending || !currentAgent || !$('input').value.trim()) return; const prompt = $('input').value.trim(); $('input').value = ''; await api('/api/v1/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent_id: currentAgent.id, session_id: currentSession?.id, prompt }) }); await loadInspector(); };
+      $('new-session').onclick = createSession; $('refresh').onclick = () => Promise.all([loadSessions(), loadInspector(), refreshConversation()]);
+      (async function boot() { try { agents = (await api('/api/v1/agents')).agents || []; renderAgents(); if (agents[0]) await selectAgent(agents[0]); await loadInspector(); } catch (error) { $('runtime-status').textContent = error.message; } })();
+    </script>
+  </body>
+</html>

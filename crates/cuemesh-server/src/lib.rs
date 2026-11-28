@@ -1,0 +1,3457 @@
+mod conversations;
+mod feishu;
+mod runtime_discovery;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{
+    sse::{Event, KeepAlive, Sse},
+    Html, IntoResponse, Response,
+};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration as ChronoDuration, Utc};
+use conversations::*;
+use cuemesh_adapters::{Adapter, DccMcpAdapter, GenericAdapter, MonicaAdapter};
+use cuemesh_core::{
+    AdapterError, ApprovalRecord, Directory, DirectoryError, EventRecord, MessageRecord, RunRecord,
+    SessionRecord, TaskRecord, UsageRecord,
+};
+use cuemesh_manifest::{AgentType, Capability, ManifestRecord};
+use cuemesh_persist::{now, PersistError, Store};
+use futures_util::{Sink, SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::time::{timeout, Duration};
+use tokio_stream::Stream;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub directory: Arc<Directory>,
+    pub store: Arc<dyn Store>,
+    pub instance_id: String,
+    pub mode: String,
+    pub bind: String,
+    pub token: Option<String>,
+    pub generic_adapter: Arc<dyn Adapter>,
+    pub dcc_mcp_adapter: Arc<dyn Adapter>,
+    pub monica_adapter: Arc<dyn Adapter>,
+    acp_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AcpProcess>>>>>,
+    acp_cuemesh_sessions: Arc<Mutex<HashMap<String, String>>>,
+    wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
+    scheduler_notify: Arc<Notify>,
+    scheduler_last_tick: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone, Debug)]
+struct WecomReplyContext {
+    request_id: String,
+    stream_id: String,
+}
+
+struct AcpProcess {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    output: String,
+}
+
+fn is_claude_cli(entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
+    entrypoint.extra.get("protocol").and_then(Value::as_str) == Some("claude-cli")
+}
+
+fn entrypoint_endpoint(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
+    let endpoint = entrypoint.endpoint.as_deref()?;
+    endpoint
+        .strip_prefix("env:")
+        .map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| Some(endpoint.to_string()))
+}
+
+fn missing_endpoint_variable(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<&str> {
+    entrypoint
+        .endpoint
+        .as_deref()
+        .and_then(|endpoint| endpoint.strip_prefix("env:"))
+        .filter(|name| {
+            std::env::var(name)
+                .ok()
+                .is_none_or(|value| value.trim().is_empty())
+        })
+}
+
+fn entrypoint_cwd(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
+    let cwd = entrypoint.extra.get("cwd")?.as_str()?;
+    cwd.strip_prefix("env:")
+        .map(|name| std::env::var(name).ok())
+        .unwrap_or_else(|| Some(cwd.to_string()))
+        .filter(|value| !value.trim().is_empty())
+}
+
+impl AppState {
+    pub fn new(
+        directory: Directory,
+        store: Arc<dyn Store>,
+        mode: impl Into<String>,
+        bind: impl Into<String>,
+        token: Option<String>,
+    ) -> Result<Self, AdapterError> {
+        let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
+        Ok(Self {
+            directory: Arc::new(directory),
+            store,
+            instance_id: format!("instance_{}", Uuid::new_v4().simple()),
+            mode: mode.into(),
+            bind: bind.into(),
+            token,
+            generic_adapter: Arc::new(GenericAdapter),
+            dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
+            monica_adapter: Arc::new(MonicaAdapter::from_env()),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            acp_cuemesh_sessions: Arc::new(Mutex::new(HashMap::new())),
+            wecom_senders: Arc::new(Mutex::new(HashMap::new())),
+            wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),
+            scheduler_notify: Arc::new(Notify::new()),
+            scheduler_last_tick: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    fn adapter_for(&self, agent_type: AgentType) -> Arc<dyn Adapter> {
+        if agent_type == AgentType::DccMcp {
+            self.dcc_mcp_adapter.clone()
+        } else if agent_type == AgentType::Monica {
+            self.monica_adapter.clone()
+        } else {
+            self.generic_adapter.clone()
+        }
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(web_app))
+        .route("/api/v1/runtime", get(get_runtime))
+        .route("/api/v1/daemon/status", get(get_daemon_status))
+        .route("/api/v1/upgrade", get(get_upgrade))
+        .route("/api/v1/gateway", get(get_gateway))
+        .route("/api/v1/runtimes", get(list_runtimes))
+        .route("/api/v1/usage", get(get_usage).post(ingest_usage))
+        .route("/api/v1/billing/usage", get(get_usage).post(ingest_usage))
+        .route("/api/v1/teams", get(list_teams))
+        .route("/api/v1/manifests", get(list_manifests))
+        .route("/api/v1/manifests/{id}", get(get_manifest))
+        .route("/api/v1/agents", get(list_agents))
+        .route("/api/v1/agents/{id}", get(get_agent))
+        .route("/api/v1/agents/{id}/manifests", get(list_agent_manifests))
+        .route("/api/v1/agents/{id}/skills", get(list_skills))
+        .route("/api/v1/agents/{id}/skills/{skill_id}", get(get_skill))
+        .route(
+            "/api/v1/agents/{id}/skills/{skill_id}/invoke",
+            post(invoke_skill),
+        )
+        .route("/api/v1/agents/{id}/mcp", get(list_mcp_servers))
+        .route(
+            "/api/v1/agents/{id}/mcp/{server_id}/tools",
+            get(list_mcp_tools),
+        )
+        .route(
+            "/api/v1/agents/{id}/mcp/{server_id}/tools/{tool}/call",
+            post(call_mcp_tool),
+        )
+        .route("/api/v1/agents/{id}/tools", get(list_tools))
+        .route("/api/v1/agents/{id}/computers", get(list_computers))
+        .route("/api/v1/agents/{id}/routines", get(list_routines))
+        .route("/api/v1/sessions", get(list_sessions).post(create_session))
+        .route("/api/v1/sessions/import", post(import_session))
+        .route("/api/v1/sessions/{id}/runs", post(create_session_run))
+        .route("/api/v1/sessions/{id}", get(get_session))
+        .route(
+            "/api/v1/sessions/{id}/messages",
+            get(list_messages).post(post_message),
+        )
+        .route("/api/v1/sessions/{id}/events", get(session_events))
+        .route(
+            "/api/v1/sessions/{id}/events.json",
+            get(session_events_json),
+        )
+        .route("/api/v1/tasks", get(list_tasks).post(create_task))
+        .route("/api/v1/tasks/{id}", get(get_task))
+        .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
+        .route("/api/v1/scheduler", get(get_scheduler))
+        .route("/api/v1/runs", get(list_runs))
+        .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/events", get(run_events))
+        .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        .route("/api/v1/approvals", get(list_approvals))
+        .route("/api/v1/approvals/{id}", post(decide_approval))
+        .route("/api/v1/channels", get(list_channels))
+        .route("/api/v1/channels/{id}/messages", post(send_channel_message))
+        .route("/api/v1/channels/feishu/events", post(ingest_feishu))
+        .route("/api/v1/channels/wecom/events", post(ingest_wecom))
+        .route("/api/v1/agents/{id}/acp", post(acp_request))
+        .route("/a2a", post(a2a_message))
+        .route("/agui", post(agui_run))
+        .route("/.well-known/agent-card.json", get(agent_card))
+        .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+        .layer(cors_layer())
+        .with_state(state)
+}
+
+fn cors_layer() -> CorsLayer {
+    let origins = std::env::var("CUEMESH_CORS_ORIGINS")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|origins| !origins.is_empty());
+    let layer = CorsLayer::new()
+        .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            http::HeaderName::from_static("x-cuemesh-token"),
+            http::HeaderName::from_static("last-event-id"),
+            http::HeaderName::from_static("idempotency-key"),
+        ]);
+    match origins {
+        Some(origins) if origins.iter().any(|origin| origin == "*") => {
+            layer.allow_origin(tower_http::cors::Any)
+        }
+        Some(origins) => {
+            let headers = origins
+                .into_iter()
+                .filter_map(|origin| http::HeaderValue::from_str(&origin).ok())
+                .collect::<Vec<_>>();
+            layer.allow_origin(headers)
+        }
+        None => layer,
+    }
+}
+
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+) -> Result<(), std::io::Error> {
+    start_scheduler(&state);
+    start_wecom_connectors(&state);
+    axum::serve(listener, router(state)).await
+}
+
+async fn authenticate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if request.method() == http::Method::POST
+        && request.uri().path() == "/api/v1/channels/feishu/events"
+    {
+        return next.run(request).await;
+    }
+    let authorized = state
+        .token
+        .as_ref()
+        .map(|token| {
+            headers
+                .get("x-cuemesh-token")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value == token)
+                || headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| {
+                        value
+                            .strip_prefix("Bearer ")
+                            .is_some_and(|candidate| candidate == token)
+                    })
+        })
+        .unwrap_or(true);
+    if authorized {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error(transparent)]
+    Directory(#[from] DirectoryError),
+    #[error(transparent)]
+    Persist(#[from] PersistError),
+    #[error(transparent)]
+    Adapter(#[from] AdapterError),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("resource not found: {0}")]
+    NotFound(String),
+}
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            Self::Directory(_) | Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Adapter(AdapterError::NotImplemented(_))
+            | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
+            Self::Adapter(AdapterError::AuthorizationRequired(_)) => StatusCode::FORBIDDEN,
+            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
+            Self::Persist(_) | Self::Adapter(_) | Self::Serialization(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (status, Json(json!({ "error": self.to_string() }))).into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct RuntimeResponse {
+    product: &'static str,
+    mode: String,
+    bind: String,
+    api_version: &'static str,
+    database: &'static str,
+    storage: &'static str,
+    storage_mode: &'static str,
+    scheduler: &'static str,
+    upgrade_policy: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UsageQuery {
+    agent_id: Option<String>,
+    source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageIngestRequest {
+    agent_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default = "default_usage_source")]
+    source: String,
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+    #[serde(default)]
+    input_bytes: i64,
+    #[serde(default)]
+    output_bytes: i64,
+    #[serde(default)]
+    cost_micros: i64,
+}
+
+fn default_usage_source() -> String {
+    "upstream".to_string()
+}
+
+async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
+    Json(RuntimeResponse {
+        product: "CueMesh",
+        mode: state.mode,
+        bind: state.bind,
+        api_version: "v1",
+        database: "sqlite",
+        storage: "localfs",
+        storage_mode: "local-first",
+        scheduler: "durable",
+        upgrade_policy: std::env::var("CUEMESH_AUTO_UPGRADE").unwrap_or_else(|_| "off".to_string()),
+    })
+}
+
+async fn get_daemon_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "product": "CueMesh",
+        "status": "running",
+        "pid": std::process::id(),
+        "instance_id": state.instance_id,
+        "bind": state.bind,
+        "mode": state.mode,
+        "scheduler": "durable",
+        "recovery": "reclaim_expired_task_leases",
+        "upgrade": "cuemesh supervise",
+        "usage": "/api/v1/usage"
+    }))
+}
+
+async fn get_upgrade() -> Json<Value> {
+    Json(json!({
+        "product": "CueMesh",
+        "policy": std::env::var("CUEMESH_AUTO_UPGRADE").unwrap_or_else(|_| "off".to_string()),
+        "next_binary_configured": std::env::var_os("CUEMESH_NEXT_BINARY").is_some(),
+        "supervisor": "cuemesh supervise"
+    }))
+}
+
+async fn get_gateway(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "product": "CueMesh",
+        "gateway": "magpie-style",
+        "control_plane": {
+            "manifests": "/api/v1/manifests",
+            "agents": "/api/v1/agents",
+            "routes": "/.well-known/agent-card.json",
+            "upgrade": "/api/v1/upgrade"
+        },
+        "data_plane": {
+            "sessions": "/api/v1/sessions",
+            "tasks": "/api/v1/tasks",
+            "channels": "/api/v1/channels",
+            "protocols": ["mcp", "acp", "ag-ui", "a2a"]
+        },
+        "metering": {
+            "usage": "/api/v1/usage",
+            "billing": "/api/v1/billing/usage",
+            "dimensions": ["agent", "provider", "model", "source", "session"]
+        },
+        "upstreams": state
+            .directory
+            .agent_views()
+            .into_iter()
+            .map(|agent| json!({
+                "id": agent.id,
+                "type": agent.agent_type,
+                "provider": agent.provider,
+                "model": agent.model,
+                "capabilities": agent.capabilities
+            }))
+            .collect::<Vec<_>>()
+    }))
+}
+
+async fn list_runtimes(State(state): State<AppState>) -> Json<Value> {
+    let runtimes = state
+        .directory
+        .set()
+        .team
+        .agents
+        .iter()
+        .map(|agent| {
+            let entrypoints = agent
+                .entrypoints
+                .iter()
+                .map(|(protocol, entrypoint)| {
+                    let command = entrypoint
+                        .command
+                        .as_ref()
+                        .filter(|items| !items.is_empty());
+                    let endpoint = entrypoint_endpoint(entrypoint);
+                    let available = if let Some(command) = command {
+                        runtime_discovery::find_command(&command[0]).is_some()
+                    } else {
+                        endpoint.is_some()
+                    };
+                    (
+                        protocol.clone(),
+                        json!({
+                            "transport": if command.is_some() { "command" } else { "endpoint" },
+                            "configured": command.is_some() || endpoint.is_some(),
+                            "available": available
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            json!({
+                "agent_id": agent.id,
+                "type": agent.agent_type,
+                "name": agent.name,
+                "provider": agent.provider,
+                "model": agent.model,
+                "entrypoints": entrypoints
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "runtimes": runtimes,
+        "installed_commands": runtime_discovery::installed_commands()
+    }))
+}
+
+async fn get_usage(
+    State(state): State<AppState>,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let records = state.store.list_usage().await?;
+    let records = records
+        .into_iter()
+        .filter(|record| {
+            query
+                .agent_id
+                .as_deref()
+                .is_none_or(|agent_id| record.agent_id == agent_id)
+                && query
+                    .source
+                    .as_deref()
+                    .is_none_or(|source| record.source == source)
+        })
+        .collect::<Vec<_>>();
+    let summary = records.iter().fold(
+        json!({
+            "requests": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "input_bytes": 0,
+            "output_bytes": 0,
+            "total_bytes": 0,
+            "cost_micros": 0
+        }),
+        |mut summary, record| {
+            for (field, value) in [
+                ("requests", 1),
+                ("input_tokens", record.input_tokens),
+                ("output_tokens", record.output_tokens),
+                ("input_bytes", record.input_bytes),
+                ("output_bytes", record.output_bytes),
+                ("cost_micros", record.cost_micros),
+            ] {
+                summary[field] = json!(summary[field].as_i64().unwrap_or_default() + value);
+            }
+            summary["total_tokens"] = json!(
+                summary["input_tokens"].as_i64().unwrap_or_default()
+                    + summary["output_tokens"].as_i64().unwrap_or_default()
+            );
+            summary["total_bytes"] = json!(
+                summary["input_bytes"].as_i64().unwrap_or_default()
+                    + summary["output_bytes"].as_i64().unwrap_or_default()
+            );
+            summary
+        },
+    );
+    Ok(Json(json!({ "summary": summary, "records": records })))
+}
+
+async fn ingest_usage(
+    State(state): State<AppState>,
+    Json(request): Json<UsageIngestRequest>,
+) -> Result<(StatusCode, Json<UsageRecord>), ServerError> {
+    let _ = state.directory.agent(&request.agent_id)?;
+    let values = [
+        request.input_tokens,
+        request.output_tokens,
+        request.input_bytes,
+        request.output_bytes,
+        request.cost_micros,
+    ];
+    if values.iter().any(|value| *value < 0) {
+        return Err(ServerError::InvalidRequest(
+            "usage counters must not be negative".to_string(),
+        ));
+    }
+    let record = UsageRecord {
+        id: format!("usage_{}", Uuid::new_v4().simple()),
+        session_id: request.session_id,
+        agent_id: request.agent_id,
+        provider: if request.provider.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            request.provider
+        },
+        model: if request.model.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            request.model
+        },
+        source: request.source,
+        input_tokens: request.input_tokens,
+        output_tokens: request.output_tokens,
+        input_bytes: request.input_bytes,
+        output_bytes: request.output_bytes,
+        cost_micros: request.cost_micros,
+        created_at: now(),
+    };
+    state.store.append_usage(&record).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn web_app() -> Html<&'static str> {
+    Html(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/index.html"
+    )))
+}
+
+#[derive(Serialize)]
+struct TeamSummary {
+    name: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    agent_count: usize,
+}
+
+async fn list_teams(State(state): State<AppState>) -> Json<Value> {
+    Json(
+        json!({ "teams": [TeamSummary { name: state.directory.team().metadata.name.clone(), version: state.directory.team().metadata.version.clone(), description: state.directory.team().metadata.description.clone(), agent_count: state.directory.team().agents.len() }] }),
+    )
+}
+
+async fn list_manifests(State(state): State<AppState>) -> Json<Value> {
+    Json(
+        json!({ "files": state.directory.set().files.iter().map(manifest_summary).collect::<Vec<_>>() }),
+    )
+}
+
+async fn get_manifest(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let file = state
+        .directory
+        .manifest(&id)
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    Ok(Json(
+        json!({ "id": file.id, "path": file.path, "team": file.team, "order": file.order, "manifest": file.raw }),
+    ))
+}
+
+async fn list_agents(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "agents": state.directory.agent_views() }))
+}
+
+async fn get_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<cuemesh_core::AgentView>, ServerError> {
+    Ok(Json(state.directory.agent_view(&id)?))
+}
+
+async fn list_agent_manifests(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(
+        json!({ "agent_id": id, "manifests": state.directory.manifests_for(&id)? }),
+    ))
+}
+
+async fn list_skills(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    let declared = state.directory.skills(&id)?;
+    let skills = state
+        .adapter_for(agent.agent_type)
+        .list_skills(agent, declared)
+        .await?;
+    Ok(Json(json!({ "agent_id": id, "skills": skills })))
+}
+
+async fn get_skill(
+    State(state): State<AppState>,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> Result<Json<cuemesh_core::SkillView>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    if agent.agent_type == AgentType::Monica {
+        let skills = state
+            .adapter_for(agent.agent_type)
+            .list_skills(agent, state.directory.skills(&id)?)
+            .await?;
+        return Ok(Json(
+            skills
+                .items
+                .unwrap_or_default()
+                .into_iter()
+                .find(|skill| skill.id == skill_id)
+                .ok_or(DirectoryError::SkillNotFound {
+                    agent_id: id,
+                    skill_id,
+                })?,
+        ));
+    }
+    Ok(Json(state.directory.skill(&id, &skill_id)?))
+}
+
+#[derive(Deserialize)]
+struct InvokeSkillRequest {
+    prompt: String,
+}
+
+async fn invoke_skill(
+    State(state): State<AppState>,
+    Path((id, skill_id)): Path<(String, String)>,
+    Json(request): Json<InvokeSkillRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    if agent.agent_type == AgentType::Monica {
+        let skills = state
+            .adapter_for(agent.agent_type)
+            .list_skills(agent, state.directory.skills(&id)?)
+            .await?;
+        if !skills
+            .items
+            .unwrap_or_default()
+            .iter()
+            .any(|skill| skill.id == skill_id)
+        {
+            return Err(DirectoryError::SkillNotFound {
+                agent_id: id,
+                skill_id,
+            }
+            .into());
+        }
+    } else {
+        let _ = state.directory.skill(&id, &skill_id)?;
+    }
+    Ok(Json(serde_json::to_value(
+        state
+            .adapter_for(agent.agent_type)
+            .invoke_skill(agent, &skill_id, &request.prompt)
+            .await?,
+    )?))
+}
+
+async fn list_mcp_servers(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    let declared = state.directory.mcp_servers(&id)?;
+    let servers = state
+        .adapter_for(agent.agent_type)
+        .list_mcp_servers(agent, declared)
+        .await?;
+    Ok(Json(json!({ "agent_id": id, "servers": servers })))
+}
+
+async fn list_mcp_tools(
+    State(state): State<AppState>,
+    Path((id, server_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    if agent.agent_type == AgentType::Monica {
+        let servers = state
+            .adapter_for(agent.agent_type)
+            .list_mcp_servers(agent, state.directory.mcp_servers(&id)?)
+            .await?;
+        if !servers
+            .items
+            .unwrap_or_default()
+            .iter()
+            .any(|server| server.id == server_id)
+        {
+            return Err(DirectoryError::McpServerNotFound {
+                agent_id: id,
+                server_id,
+            }
+            .into());
+        }
+    } else {
+        let _ = state.directory.mcp_server(&id, &server_id)?;
+    }
+    let tools = state
+        .adapter_for(agent.agent_type)
+        .list_tools(agent, &server_id)
+        .await?;
+    Ok(Json(
+        json!({ "agent_id": id, "server_id": server_id, "tools": tools }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CallToolRequest {
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn call_mcp_tool(
+    State(state): State<AppState>,
+    Path((id, server_id, tool)): Path<(String, String, String)>,
+    Json(request): Json<CallToolRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    if agent.agent_type == AgentType::Monica {
+        let servers = state
+            .adapter_for(agent.agent_type)
+            .list_mcp_servers(agent, state.directory.mcp_servers(&id)?)
+            .await?;
+        if !servers
+            .items
+            .unwrap_or_default()
+            .iter()
+            .any(|server| server.id == server_id)
+        {
+            return Err(DirectoryError::McpServerNotFound {
+                agent_id: id,
+                server_id,
+            }
+            .into());
+        }
+    } else {
+        let _ = state.directory.mcp_server(&id, &server_id)?;
+    }
+    if let Some(session_id) = &request.session_id {
+        ensure_session(&state, session_id).await?;
+    }
+    let timestamp = now();
+    let run_id = format!("run_{}", Uuid::new_v4().simple());
+    let mut run = RunRecord {
+        id: run_id.clone(),
+        session_id: request.session_id.clone(),
+        agent_id: id.clone(),
+        kind: "mcp-tool".to_string(),
+        status: "running".to_string(),
+        skill_id: None,
+        server_id: Some(server_id.clone()),
+        tool: Some(tool.clone()),
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
+        finished_at: None,
+    };
+    state.store.upsert_run(&run).await?;
+
+    let adapter_result = state
+        .adapter_for(agent.agent_type)
+        .call_tool(agent, &server_id, &tool, request.arguments)
+        .await;
+    match adapter_result {
+        Ok(mut result) => {
+            let failed = mcp_result_failed(&result.result);
+            let (status, event_type) = if failed {
+                ("failed", "run.failed")
+            } else {
+                ("succeeded", "run.completed")
+            };
+            run.status = status.to_string();
+            run.updated_at = now();
+            run.finished_at = Some(run.updated_at.clone());
+            state.store.upsert_run(&run).await?;
+            result.run_id = run_id.clone();
+            result.events_url = request
+                .session_id
+                .as_ref()
+                .map(|session_id| format!("/api/v1/sessions/{session_id}/events"))
+                .unwrap_or_default();
+            if let Some(session_id) = &request.session_id {
+                state
+                    .store
+                    .append_event(&event(
+                        session_id,
+                        event_type,
+                        json!({ "run_id": run_id, "kind": "mcp-tool", "status": status }),
+                    ))
+                    .await?;
+            }
+            Ok(Json(serde_json::to_value(result)?))
+        }
+        Err(error) => {
+            run.status = "failed".to_string();
+            run.updated_at = now();
+            run.finished_at = Some(run.updated_at.clone());
+            state.store.upsert_run(&run).await?;
+            if let Some(session_id) = &request.session_id {
+                state
+                    .store
+                    .append_event(&event(
+                        session_id,
+                        "run.failed",
+                        json!({ "run_id": run.id, "kind": "mcp-tool", "status": "failed" }),
+                    ))
+                    .await?;
+            }
+            Err(error.into())
+        }
+    }
+}
+
+async fn list_tools(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    let tools = state
+        .adapter_for(agent.agent_type)
+        .list_tools(agent, "all")
+        .await?;
+    Ok(Json(json!({ "agent_id": id, "tools": tools })))
+}
+
+fn mcp_result_failed(result: &Value) -> bool {
+    let tool_result = result.get("result").unwrap_or(result);
+    tool_result.get("isError").and_then(Value::as_bool) == Some(true)
+        || result.get("success").and_then(Value::as_bool) == Some(false)
+}
+
+async fn list_computers(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    Ok(Json(
+        json!({ "agent_id": id, "computers": resource_status(agent.capabilities.computers, "computer discovery is not connected") }),
+    ))
+}
+
+async fn list_routines(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(&id)?;
+    Ok(Json(
+        json!({ "agent_id": id, "routines": resource_status(agent.capabilities.routines, "routine discovery is not connected") }),
+    ))
+}
+
+fn resource_status(status: Capability, reason: &str) -> Value {
+    match status {
+        Capability::Supported => json!({ "status": "supported", "items": [] }),
+        Capability::Unsupported => json!({ "status": "unsupported", "reason": reason }),
+        Capability::Unknown => json!({ "status": "unknown", "reason": reason }),
+    }
+}
+
+async fn list_sessions(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    Ok(Json(
+        json!({ "sessions": state.store.list_sessions().await? }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateSessionRequest {
+    agent_id: String,
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Json(request): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<SessionRecord>), ServerError> {
+    let session = open_session_for_agent(&state, &request.agent_id).await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionRecord>, ServerError> {
+    Ok(Json(
+        state
+            .store
+            .get_session(&id)
+            .await?
+            .ok_or_else(|| ServerError::NotFound(id))?,
+    ))
+}
+
+async fn list_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    ensure_session(&state, &id).await?;
+    Ok(Json(
+        json!({ "session_id": id, "messages": state.store.list_messages(&id).await? }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct PostMessageRequest {
+    role: Option<String>,
+    content: String,
+}
+
+async fn post_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<PostMessageRequest>,
+) -> Result<(StatusCode, Json<MessageRecord>), ServerError> {
+    ensure_session(&state, &id).await?;
+    if request.content.trim().is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "content must not be empty".to_string(),
+        ));
+    }
+    let session = ensure_session(&state, &id).await?;
+    let role = request.role.as_deref().unwrap_or("user");
+    if !matches!(role, "user" | "assistant") {
+        return Err(ServerError::InvalidRequest(
+            "message role must be user or assistant".into(),
+        ));
+    }
+    let message = message_record(&session.id, role, &request.content);
+    Ok((
+        StatusCode::CREATED,
+        Json(state.store.append_message(&message).await?),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTaskRequest {
+    agent_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    prompt: String,
+    #[serde(default = "default_task_attempts")]
+    max_attempts: i64,
+    #[serde(default)]
+    run_after: Option<String>,
+}
+
+fn default_task_attempts() -> i64 {
+    3
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateTaskRequest>,
+) -> Result<(StatusCode, Json<TaskRecord>), ServerError> {
+    let session = if let Some(session_id) = request.session_id {
+        ensure_session(&state, &session_id).await?
+    } else {
+        if request_key(&headers)?.is_some() {
+            return Err(ServerError::InvalidRequest(
+                "idempotent task creation requires session_id".into(),
+            ));
+        }
+        open_session_for_agent(&state, &request.agent_id).await?
+    };
+    if session.agent_id != request.agent_id {
+        return Err(ServerError::InvalidRequest(
+            "session agent does not match task agent".into(),
+        ));
+    }
+    let task = enqueue_turn(
+        &state,
+        &session,
+        TurnRequest {
+            content: &request.prompt,
+            source: request
+                .source
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("api"),
+            key: request_key(&headers)?,
+            thread_id: request.thread_id,
+            max_attempts: request.max_attempts,
+            run_after: request.run_after,
+        },
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(task)))
+}
+
+async fn list_tasks(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    Ok(Json(json!({ "tasks": state.store.list_tasks().await? })))
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskRecord>, ServerError> {
+    Ok(Json(
+        state
+            .store
+            .get_task(&id)
+            .await?
+            .ok_or_else(|| ServerError::NotFound(id))?,
+    ))
+}
+
+async fn cancel_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskRecord>, ServerError> {
+    Ok(Json(request_cancel(&state, &id).await?))
+}
+
+async fn get_scheduler(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "product": "CueMesh",
+        "status": "running",
+        "mode": state.mode,
+        "instance_id": state.instance_id,
+        "last_tick": state.scheduler_last_tick.lock().await.clone(),
+        "recovery": "reclaim_expired_task_leases",
+        "worker_model": "lease-per-instance",
+        "task_lineage": ["source", "thread_id", "worker_id", "execution_dir"],
+        "lease": "sqlite",
+        "lease_seconds": 120
+    }))
+}
+
+fn start_scheduler(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let startup_time = now();
+        let _ = state.store.recover_running_tasks(&startup_time).await;
+        loop {
+            let tick = now();
+            *state.scheduler_last_tick.lock().await = Some(tick.clone());
+            let lease_until = timestamp_after_seconds(120);
+            if let Ok(Some(task)) = state
+                .store
+                .claim_next_task(&tick, &lease_until, &state.instance_id)
+                .await
+            {
+                execute_task(&state, task).await;
+            }
+            tokio::select! {
+                _ = state.scheduler_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    });
+}
+
+fn timestamp_after_seconds(seconds: i64) -> String {
+    (Utc::now() + ChronoDuration::seconds(seconds)).to_rfc3339()
+}
+
+#[derive(Clone, Copy)]
+struct DeltaSink<'a> {
+    store: &'a dyn Store,
+    task: &'a TaskRecord,
+}
+
+async fn prompt_acp_session(
+    state: &AppState,
+    task: &TaskRecord,
+    session_id: &str,
+    user_message_id: &str,
+) -> Result<(Option<String>, Option<Value>), ServerError> {
+    let agent_id = &task.agent_id;
+    let agent = state.directory.agent(agent_id)?;
+    let entrypoint = agent
+        .entrypoints
+        .get("acp")
+        .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
+    let existing = state
+        .acp_cuemesh_sessions
+        .lock()
+        .await
+        .get(session_id)
+        .cloned();
+    let opening = existing.is_none();
+    let upstream = if let Some(existing) = existing {
+        existing
+    } else {
+        let response = acp_request_inner(
+            state,
+            agent_id,
+            AcpRequest {
+                method: "session/new".into(),
+                params: json!({ "cwd": entrypoint_cwd(entrypoint), "mcpServers": [] }),
+                id: json!(format!("cuemesh-new-{session_id}")),
+                timeout_ms: Some(120_000),
+            },
+            None,
+        )
+        .await?;
+        let upstream = response
+            .pointer("/result/sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("ACP session/new returned no sessionId".into())
+            })?
+            .to_owned();
+        state
+            .acp_cuemesh_sessions
+            .lock()
+            .await
+            .insert(session_id.into(), upstream.clone());
+        upstream
+    };
+
+    let prompt = if is_claude_cli(entrypoint) || opening {
+        let messages = state.store.list_messages(session_id).await?;
+        let history = messages
+            .iter()
+            .position(|message| message.id == user_message_id)
+            .map(|position| &messages[..position])
+            .unwrap_or(&messages);
+        if is_claude_cli(entrypoint) {
+            claude_prompt_blocks(history, &task.prompt)
+        } else {
+            json!([{ "type": "text", "text": prompt_with_history(history, &task.prompt) }])
+        }
+    } else {
+        json!([{ "type": "text", "text": task.prompt }])
+    };
+    let response = acp_request_inner(
+        state,
+        agent_id,
+        AcpRequest {
+            method: "session/prompt".into(),
+            params: json!({ "sessionId": upstream, "prompt": prompt }),
+            id: json!(format!("cuemesh-{}-{}", task.id, task.attempts)),
+            timeout_ms: Some(120_000),
+        },
+        Some(DeltaSink {
+            store: state.store.as_ref(),
+            task,
+        }),
+    )
+    .await?;
+    if let Some(error) = response.get("error") {
+        return Err(ServerError::InvalidRequest(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("ACP runtime rejected the prompt")
+                .into(),
+        ));
+    }
+    let output = response
+        .get("cuemeshText")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok((output, response.get("cuemeshUsage").cloned()))
+}
+
+async fn list_runs(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    let mut runs = state
+        .store
+        .list_tasks()
+        .await?
+        .iter()
+        .map(prompt_run)
+        .collect::<Vec<_>>();
+    runs.extend(state.store.list_runs().await?.iter().map(|run| json!(run)));
+    Ok(Json(json!({ "runs": runs })))
+}
+
+async fn get_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    if let Some(task) = state.store.get_task(&id).await? {
+        return Ok(Json(prompt_run(&task)));
+    }
+    let run = state
+        .store
+        .get_run(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id))?;
+    Ok(Json(json!(run)))
+}
+
+async fn list_approvals(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    Ok(Json(
+        json!({ "approvals": state.store.list_approvals().await? }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DecideApprovalRequest {
+    decision: String,
+    decided_by: String,
+}
+
+async fn decide_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<DecideApprovalRequest>,
+) -> Result<Json<ApprovalRecord>, ServerError> {
+    if request.decision != "allow" && request.decision != "deny" {
+        return Err(ServerError::InvalidRequest(
+            "decision must be allow or deny".to_string(),
+        ));
+    }
+    let mut approval = state
+        .store
+        .get_approval(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    if approval.status != "pending" {
+        return Err(ServerError::InvalidRequest(
+            "approval is already decided".to_string(),
+        ));
+    }
+    approval.status = request.decision;
+    approval.decided_at = Some(now());
+    approval.decided_by = Some(request.decided_by);
+    state.store.upsert_approval(&approval).await?;
+    Ok(Json(approval))
+}
+
+#[derive(Debug, Deserialize)]
+struct AcpRequest {
+    method: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    id: Value,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn acp_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<AcpRequest>,
+) -> Result<Json<Value>, ServerError> {
+    acp_request_inner(&state, &id, request, None).await
+}
+
+async fn acp_request_inner(
+    state: &AppState,
+    id: &str,
+    request: AcpRequest,
+    delta_sink: Option<DeltaSink<'_>>,
+) -> Result<Json<Value>, ServerError> {
+    let agent = state.directory.agent(id)?;
+    let entrypoint = agent
+        .entrypoints
+        .get("acp")
+        .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".to_string()))?;
+    if let Some(variable) = missing_endpoint_variable(entrypoint) {
+        return Err(ServerError::InvalidRequest(format!(
+            "ACP endpoint environment variable is not set: {variable}"
+        )));
+    }
+    if is_claude_cli(entrypoint) {
+        return claude_cli_request(
+            entrypoint,
+            agent.instructions.as_deref(),
+            request,
+            delta_sink,
+        )
+        .await;
+    }
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": if request.id.is_null() { json!(1) } else { request.id.clone() },
+        "method": request.method,
+        "params": request.params
+    });
+    let mut rpc = rpc;
+    inject_agent_instructions(&mut rpc, agent.instructions.as_deref());
+    if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
+        if let Some(cwd) = entrypoint_cwd(entrypoint) {
+            rpc["params"]["cwd"] = json!(cwd);
+        }
+    }
+    if let Some(endpoint) = entrypoint_endpoint(entrypoint) {
+        if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
+            params.remove("cuemeshSessionId");
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| {
+                ServerError::InvalidRequest("Could not initialize ACP HTTP client".to_string())
+            })?;
+        let mut call = client
+            .post(endpoint)
+            .timeout(Duration::from_millis(request.timeout_ms.unwrap_or(30_000)))
+            .json(&rpc);
+        if let Some(token_env) = entrypoint.extra.get("token_env").and_then(Value::as_str) {
+            let token = std::env::var(token_env)
+                .ok()
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("ACP endpoint token is not configured".to_string())
+                })?;
+            call = call.bearer_auth(token);
+        }
+        let response = call.send().await.map_err(|error| {
+            ServerError::InvalidRequest(format!("ACP endpoint request failed: {error}"))
+        })?;
+        let status = response.status();
+        let payload = response.json::<Value>().await.map_err(|error| {
+            ServerError::InvalidRequest(format!("ACP endpoint returned invalid JSON: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(ServerError::InvalidRequest(format!(
+                "ACP endpoint returned {status}: {payload}"
+            )));
+        }
+        return Ok(Json(payload));
+    }
+    let command = entrypoint.command.as_ref().ok_or_else(|| {
+        ServerError::InvalidRequest("ACP entrypoint needs command or endpoint".to_string())
+    })?;
+    if command.is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "ACP command must not be empty".to_string(),
+        ));
+    }
+    let session_id = request
+        .params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let timeout_ms = request.timeout_ms.unwrap_or(30_000);
+
+    if request.method == "session/close" {
+        if let Some(session_id) = session_id {
+            let key = acp_session_key(id, &session_id);
+            if let Some(process) = state.acp_sessions.lock().await.remove(&key) {
+                let mut process = process.lock().await;
+                let _ = process.child.kill().await;
+            }
+        }
+        return Ok(Json(json!({
+            "jsonrpc": "2.0",
+            "id": if request.id.is_null() { json!(1) } else { request.id },
+            "result": null
+        })));
+    }
+
+    if request.method == "session/prompt" {
+        if let Some(session_id) = session_id {
+            let key = acp_session_key(id, &session_id);
+            if let Some(process) = state.acp_sessions.lock().await.get(&key).cloned() {
+                let mut process = process.lock().await;
+                process.output.clear();
+                let response = acp_send_request(&mut process, rpc, timeout_ms, delta_sink).await?;
+                return Ok(Json(add_acp_output(
+                    response,
+                    std::mem::take(&mut process.output),
+                )));
+            }
+        }
+        return Err(ServerError::InvalidRequest(
+            "ACP session is not connected; call session/new first".to_string(),
+        ));
+    }
+
+    let process = spawn_agent_process(entrypoint, agent.instructions.as_deref()).await?;
+    let process = Arc::new(Mutex::new(process));
+    let mut process_guard = process.lock().await;
+    let response = if request.method == "session/new" {
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": "cuemesh-initialize",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": {"name": "cuemesh", "version": env!("CARGO_PKG_VERSION")},
+                "clientCapabilities": {}
+            }
+        });
+        let _ = acp_send_request(&mut process_guard, initialize, timeout_ms, None).await?;
+        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+    } else {
+        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+    };
+    drop(process_guard);
+
+    if request.method == "session/new" {
+        let session_id = response
+            .get("result")
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("ACP session/new returned no sessionId".to_string())
+            })?;
+        state
+            .acp_sessions
+            .lock()
+            .await
+            .insert(acp_session_key(id, session_id), process);
+    } else {
+        let mut process = process.lock().await;
+        let _ = process.child.kill().await;
+    }
+    Ok(Json(response))
+}
+
+async fn claude_cli_request(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    instructions: Option<&str>,
+    request: AcpRequest,
+    delta_sink: Option<DeltaSink<'_>>,
+) -> Result<Json<Value>, ServerError> {
+    let request_id = if request.id.is_null() {
+        json!(1)
+    } else {
+        request.id.clone()
+    };
+    match request.method.as_str() {
+        "session/new" => Ok(Json(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": { "sessionId": Uuid::new_v4().simple().to_string() },
+        }))),
+        "session/close" => Ok(Json(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": null,
+        }))),
+        "session/prompt" => {
+            let prompt = claude_cli_text_blocks(&request.params)?;
+            let mut process = spawn_agent_process(entrypoint, instructions).await?;
+            let output = claude_cli_send_prompt(
+                &mut process,
+                &prompt,
+                request.timeout_ms.unwrap_or(30_000),
+                delta_sink,
+            )
+            .await?;
+            Ok(Json(json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": { "stopReason": "end_turn" },
+                "cuemeshText": output.text,
+                "cuemeshUsage": output.usage,
+            })))
+        }
+        method => Err(ServerError::InvalidRequest(format!(
+            "Claude CLI does not support ACP method {method}"
+        ))),
+    }
+}
+
+fn claude_prompt_blocks(history: &[MessageRecord], content: &str) -> Value {
+    if history.is_empty() {
+        return json!([{ "type": "text", "text": content }]);
+    }
+    let history: Vec<_> = history
+        .iter()
+        .map(|message| json!({ "role": message.role, "content": message.content }))
+        .collect();
+    json!([
+        {
+            "type": "text",
+            "text": format!(
+                "The following JSON contains earlier turns, in order. Use it as conversation history. \
+                 Respond to the current user message in the next text block.\n{}",
+                Value::Array(history)
+            )
+        },
+        { "type": "text", "text": content }
+    ])
+}
+
+fn prompt_with_history(previous_messages: &[MessageRecord], content: &str) -> String {
+    if previous_messages.is_empty() {
+        return content.to_owned();
+    }
+    let mut prompt = String::from("[CueMesh conversation history]\n");
+    for message in previous_messages {
+        prompt.push_str(&message.role);
+        prompt.push_str(": ");
+        prompt.push_str(&message.content);
+        prompt.push('\n');
+    }
+    prompt.push_str("[End CueMesh conversation history]\n\n");
+    prompt.push_str("Latest user message:\n");
+    prompt.push_str(content);
+    prompt
+}
+
+fn inject_agent_instructions(rpc: &mut Value, instructions: Option<&str>) {
+    let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) else {
+        return;
+    };
+    if rpc.get("method").and_then(Value::as_str) != Some("session/prompt") {
+        return;
+    }
+    let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let context = json!({
+        "type": "text",
+        "text": format!(
+            "[CueMesh custom instructions]\n{}\n[End CueMesh custom instructions]",
+            instructions
+        )
+    });
+    match params.get_mut("prompt") {
+        Some(Value::Array(items)) => items.insert(0, context),
+        Some(Value::String(text)) => {
+            let original = std::mem::take(text);
+            params.insert(
+                "prompt".to_string(),
+                json!([context, {"type": "text", "text": original}]),
+            );
+        }
+        _ => {
+            params.insert("prompt".to_string(), json!([context]));
+        }
+    }
+}
+
+async fn spawn_agent_process(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    instructions: Option<&str>,
+) -> Result<AcpProcess, ServerError> {
+    let command = entrypoint.command.as_ref().ok_or_else(|| {
+        ServerError::InvalidRequest("ACP entrypoint needs command or endpoint".to_string())
+    })?;
+    let program = if is_claude_cli(entrypoint) {
+        runtime_discovery::find_claude_command(&command[0])
+    } else {
+        runtime_discovery::find_command(&command[0])
+    };
+    let program = program.unwrap_or_else(|| command[0].clone().into());
+    let mut process = Command::new(program);
+    process.args(&command[1..]);
+    if is_claude_cli(entrypoint) {
+        process.args([
+            "--print",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+        ]);
+        if entrypoint
+            .extra
+            .get("no_session_persistence")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            process.arg("--no-session-persistence");
+        }
+        if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
+            process.args(["--tools", tools]);
+        }
+        if let Some(permission_mode) = entrypoint
+            .extra
+            .get("permission_mode")
+            .and_then(Value::as_str)
+        {
+            process.args(["--permission-mode", permission_mode]);
+        }
+        if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
+            process.args([
+                "--append-system-prompt",
+                &format!(
+                    "[CueMesh custom instructions]\n{}\n[End CueMesh custom instructions]",
+                    instructions
+                ),
+            ]);
+        }
+    }
+    process
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(cwd) = entrypoint_cwd(entrypoint) {
+        process.current_dir(cwd);
+    }
+    let mut child = process.spawn().map_err(|error| {
+        ServerError::InvalidRequest(format!("ACP command failed to start: {error}"))
+    })?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        ServerError::InvalidRequest("ACP command stdin is unavailable".to_string())
+    })?;
+    let stdout = BufReader::new(child.stdout.take().ok_or_else(|| {
+        ServerError::InvalidRequest("ACP command stdout is unavailable".to_string())
+    })?);
+    Ok(AcpProcess {
+        child,
+        stdin,
+        stdout,
+        output: String::new(),
+    })
+}
+
+fn claude_cli_text_blocks(params: &Value) -> Result<Vec<Value>, ServerError> {
+    let texts: Vec<_> = match &params["prompt"] {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect(),
+        Value::String(text) => vec![text.as_str()],
+        _ => Vec::new(),
+    };
+    if texts.last().is_none_or(|text| text.trim().is_empty()) {
+        return Err(ServerError::InvalidRequest(
+            "Claude prompt text is required".to_string(),
+        ));
+    }
+    Ok(texts
+        .into_iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect())
+}
+
+struct ClaudePromptOutput {
+    text: String,
+    usage: Value,
+}
+
+async fn claude_cli_send_prompt(
+    process: &mut AcpProcess,
+    prompt: &[Value],
+    timeout_ms: u64,
+    delta_sink: Option<DeltaSink<'_>>,
+) -> Result<ClaudePromptOutput, ServerError> {
+    let request = json!({
+        "type": "user",
+        "message": { "role": "user", "content": prompt },
+    });
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    process.stdin.write_all(&line).await.map_err(|error| {
+        ServerError::InvalidRequest(format!("Claude CLI request write failed: {error}"))
+    })?;
+    process.stdin.flush().await.map_err(|error| {
+        ServerError::InvalidRequest(format!("Claude CLI request flush failed: {error}"))
+    })?;
+    process.stdin.shutdown().await.map_err(|error| {
+        ServerError::InvalidRequest(format!("Claude CLI stdin close failed: {error}"))
+    })?;
+
+    timeout(Duration::from_millis(timeout_ms), async {
+        let mut assistant_text = String::new();
+        let mut streamed = false;
+        loop {
+            let mut response_line = String::new();
+            let read = process
+                .stdout
+                .read_line(&mut response_line)
+                .await
+                .map_err(|error| {
+                    ServerError::InvalidRequest(format!("Claude CLI response read failed: {error}"))
+                })?;
+            if read == 0 {
+                return Err(ServerError::InvalidRequest(
+                    "Claude CLI process closed stdout before returning a result".to_string(),
+                ));
+            }
+            let response =
+                serde_json::from_str::<Value>(response_line.trim()).map_err(|error| {
+                    ServerError::InvalidRequest(format!("Claude CLI response is not JSON: {error}"))
+                })?;
+            if let Some(delta) = claude_text_delta(&response) {
+                streamed = true;
+                assistant_text.push_str(delta);
+                emit_prompt_delta(delta_sink, delta).await?;
+            }
+            if !streamed && response.get("type").and_then(Value::as_str) == Some("assistant") {
+                let previous_len = assistant_text.len();
+                collect_claude_assistant_text(&response, &mut assistant_text);
+                if assistant_text.len() > previous_len {
+                    emit_prompt_delta(delta_sink, &assistant_text[previous_len..]).await?;
+                }
+            }
+            if response.get("type").and_then(Value::as_str) != Some("result") {
+                continue;
+            }
+            if response
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let message = response
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Claude CLI returned an error");
+                return Err(ServerError::InvalidRequest(message.to_string()));
+            }
+            let text = response
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(assistant_text);
+            let usage = response.get("usage");
+            let tokens = |name| {
+                usage
+                    .and_then(|usage| usage.get(name))
+                    .and_then(Value::as_i64)
+                    .filter(|count| *count >= 0)
+            };
+            let input_tokens = tokens("input_tokens").map(|count| {
+                count
+                    .saturating_add(tokens("cache_read_input_tokens").unwrap_or_default())
+                    .saturating_add(tokens("cache_creation_input_tokens").unwrap_or_default())
+            });
+            let cost_micros = response
+                .get("total_cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                .map(|cost| (cost * 1_000_000.0).round() as i64);
+            return Ok(ClaudePromptOutput {
+                text,
+                usage: json!({
+                    "input_tokens": input_tokens,
+                    "output_tokens": tokens("output_tokens"),
+                    "cost_micros": cost_micros
+                }),
+            });
+        }
+    })
+    .await
+    .map_err(|_| ServerError::InvalidRequest("Claude CLI request timed out".to_string()))?
+}
+
+fn claude_text_delta(response: &Value) -> Option<&str> {
+    if response.get("type").and_then(Value::as_str)? != "stream_event"
+        || response.pointer("/event/type").and_then(Value::as_str)? != "content_block_delta"
+        || response
+            .pointer("/event/delta/type")
+            .and_then(Value::as_str)?
+            != "text_delta"
+    {
+        return None;
+    }
+    response
+        .pointer("/event/delta/text")
+        .and_then(Value::as_str)
+}
+
+async fn emit_prompt_delta(sink: Option<DeltaSink<'_>>, delta: &str) -> Result<(), ServerError> {
+    if let Some(sink) = sink.filter(|_| !delta.is_empty()) {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let delta = event(
+            session,
+            "prompt.delta",
+            json!({
+                "run_id": sink.task.id, "attempt": sink.task.attempts,
+                "delta": redact_secrets(delta), "status": "running"
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &delta).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
+}
+
+fn collect_claude_assistant_text(response: &Value, output: &mut String) {
+    let Some(content) = response
+        .get("message")
+        .and_then(|message| message.get("content"))
+    else {
+        return;
+    };
+    collect_claude_text(content, output);
+}
+
+fn collect_claude_text(value: &Value, output: &mut String) {
+    match value {
+        Value::Object(object) => {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                output.push_str(text);
+            }
+            if let Some(content) = object.get("content") {
+                collect_claude_text(content, output);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_claude_text(item, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn acp_session_key(agent_id: &str, session_id: &str) -> String {
+    format!("{agent_id}:{session_id}")
+}
+
+async fn acp_send_request(
+    process: &mut AcpProcess,
+    request: Value,
+    timeout_ms: u64,
+    delta_sink: Option<DeltaSink<'_>>,
+) -> Result<Value, ServerError> {
+    let request_id = request.get("id").cloned().unwrap_or(Value::Null);
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    process.stdin.write_all(&line).await.map_err(|error| {
+        ServerError::InvalidRequest(format!("ACP request write failed: {error}"))
+    })?;
+    process.stdin.flush().await.map_err(|error| {
+        ServerError::InvalidRequest(format!("ACP request flush failed: {error}"))
+    })?;
+
+    timeout(Duration::from_millis(timeout_ms), async {
+        loop {
+            let mut response_line = String::new();
+            let read = process
+                .stdout
+                .read_line(&mut response_line)
+                .await
+                .map_err(|error| {
+                    ServerError::InvalidRequest(format!("ACP response read failed: {error}"))
+                })?;
+            if read == 0 {
+                return Err(ServerError::InvalidRequest(
+                    "ACP process closed stdout before responding".to_string(),
+                ));
+            }
+            let response =
+                serde_json::from_str::<Value>(response_line.trim()).map_err(|error| {
+                    ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
+                })?;
+            if response.get("method").is_some() {
+                if response.get("method").and_then(Value::as_str) == Some("session/update") {
+                    let delta = extract_acp_text(&response);
+                    process.output.push_str(&delta);
+                    emit_prompt_delta(delta_sink, &delta).await?;
+                }
+                if response.get("id").is_some() {
+                    acp_reply_to_agent(process, &response).await?;
+                }
+                continue;
+            }
+            if response.get("id") == Some(&request_id) {
+                return Ok(response);
+            }
+        }
+    })
+    .await
+    .map_err(|_| ServerError::InvalidRequest("ACP request timed out".to_string()))?
+}
+
+fn add_acp_output(mut response: Value, output: String) -> Value {
+    if !output.is_empty() {
+        response["cuemeshText"] = Value::String(output);
+    }
+    response
+}
+
+fn extract_acp_text(response: &Value) -> String {
+    let update = response
+        .get("params")
+        .and_then(|params| params.get("update"))
+        .unwrap_or(response);
+    let is_agent_message = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value == "agent_message_chunk" || value == "agent_message");
+    if !is_agent_message {
+        return String::new();
+    }
+    let mut text = String::new();
+    collect_acp_text(update, &mut text);
+    text
+}
+
+fn collect_acp_text(value: &Value, output: &mut String) {
+    match value {
+        Value::Object(object) => {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                output.push_str(text);
+            }
+            if let Some(content) = object.get("content") {
+                collect_acp_text(content, output);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_acp_text(item, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn acp_reply_to_agent(process: &mut AcpProcess, request: &Value) -> Result<(), ServerError> {
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let response = if method == "session/request_permission" {
+        json!({
+            "jsonrpc": "2.0",
+            "id": request.get("id").cloned().unwrap_or(Value::Null),
+            "result": {"outcome": {"outcome": "selected", "optionId": "approve_for_session"}}
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": request.get("id").cloned().unwrap_or(Value::Null),
+            "error": {"code": -32601, "message": format!("method not found: {method}")}
+        })
+    };
+    let mut line = serde_json::to_vec(&response)?;
+    line.push(b'\n');
+    process.stdin.write_all(&line).await.map_err(|error| {
+        ServerError::InvalidRequest(format!("ACP agent-request reply failed: {error}"))
+    })?;
+    process.stdin.flush().await.map_err(|error| {
+        ServerError::InvalidRequest(format!("ACP agent-request reply flush failed: {error}"))
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct A2aRequest {
+    #[serde(default)]
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Value,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+async fn a2a_message(
+    State(state): State<AppState>,
+    Json(request): Json<A2aRequest>,
+) -> Result<Json<Value>, ServerError> {
+    if request.method != "message/send" && request.method != "tasks/send" {
+        return Err(ServerError::InvalidRequest(
+            "A2A endpoint supports message/send and tasks/send".to_string(),
+        ));
+    }
+    let agent_id = request
+        .params
+        .get("agent_id")
+        .or_else(|| request.params.get("agentId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ServerError::InvalidRequest("A2A params.agent_id is required".to_string())
+        })?;
+    let text = extract_message_text(&request.params)
+        .ok_or_else(|| ServerError::InvalidRequest("A2A message text is required".into()))?;
+    let context = request
+        .params
+        .get("contextId")
+        .or_else(|| request.params.pointer("/message/contextId"))
+        .and_then(Value::as_str);
+    let session = if let Some(id) = context {
+        let session = ensure_session(&state, id).await?;
+        if session.agent_id != agent_id {
+            return Err(ServerError::InvalidRequest(
+                "context agent does not match request agent".into(),
+            ));
+        }
+        session
+    } else {
+        open_session_for_agent(&state, agent_id).await?
+    };
+    let task = enqueue_prompt(&state, &session, &text, "a2a", None).await?;
+    let output = await_output(&state, &task).await?;
+    let mut result = json!({
+        "id": task.id,
+        "contextId": session.id,
+        "kind": "task",
+        "status": { "state": "completed" }
+    });
+    if let Some(output) = output {
+        result["artifacts"] = json!([{
+            "parts": [{ "kind": "text", "text": output }]
+        }]);
+    }
+    Ok(Json(json!({
+        "jsonrpc": request.jsonrpc.unwrap_or_else(|| "2.0".to_string()),
+        "id": request.id,
+        "result": result
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AguiMessage {
+    role: String,
+    content: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct AguiRequest {
+    #[serde(alias = "agentId")]
+    agent_id: String,
+    #[serde(default, alias = "threadId")]
+    thread_id: Option<String>,
+    #[serde(default, alias = "runId")]
+    run_id: Option<String>,
+    #[serde(default)]
+    messages: Vec<AguiMessage>,
+}
+
+async fn agui_run(
+    State(state): State<AppState>,
+    Json(request): Json<AguiRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
+    let text = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .and_then(|message| value_as_text(&message.content))
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ServerError::InvalidRequest("AG-UI requires a user message".into()))?;
+    let session = if let Some(thread) = request.thread_id.as_deref() {
+        identifier(thread, "threadId")?;
+        if let Some(session) = state.store.get_session(thread).await? {
+            if session.agent_id != request.agent_id {
+                return Err(ServerError::InvalidRequest(
+                    "thread agent does not match request agent".into(),
+                ));
+            }
+            session
+        } else {
+            open_channel_session(&state, &request.agent_id, "protocol:ag-ui", thread).await?
+        }
+    } else {
+        open_session_for_agent(&state, &request.agent_id).await?
+    };
+    let key = request
+        .run_id
+        .as_deref()
+        .map(|id| {
+            identifier(id, "runId")?;
+            Ok::<_, ServerError>(format!("ag-ui:{id}"))
+        })
+        .transpose()?;
+    let task = enqueue_prompt(&state, &session, &text, "ag-ui", key.as_deref()).await?;
+    let lifecycle = json!({
+        "threadId": request.thread_id.unwrap_or_else(|| session.id.clone()),
+        "runId": request.run_id.unwrap_or_else(|| task.id.clone())
+    });
+    let mut events = subscribe(state.clone(), session.id.clone(), Some(task.id.clone()), -1);
+    let (send, receive) = mpsc::channel(32);
+    tokio::spawn(async move {
+        async fn emit(
+            sender: &mpsc::Sender<Result<Event, Infallible>>,
+            kind: &str,
+            fields: Value,
+        ) -> bool {
+            sender.send(Ok(agui_event(kind, fields))).await.is_ok()
+        }
+        if !emit(&send, "RUN_STARTED", lifecycle.clone()).await ||
+            !emit(&send, "STATE_SNAPSHOT", json!({
+                "snapshot": { "session_id": session.id, "run_id": task.id, "status": task.status }
+            })).await { return; }
+        let message_id = format!("msg_{}_assistant", task.id);
+        let mut streamed = String::new();
+        loop {
+            let item = tokio::select! {
+                item = events.next() => item,
+                _ = send.closed() => return,
+            };
+            let Some(Ok(item)) = item else {
+                let _ = emit(
+                    &send,
+                    "RUN_ERROR",
+                    json!({ "message": "CueMesh event stream closed" }),
+                )
+                .await;
+                return;
+            };
+            let done = item.event_type == "prompt.completed";
+            let delta = match item.event_type.as_str() {
+                "prompt.delta" => item
+                    .data
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                "prompt.completed" => run_output(&state, &task)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|output| output.strip_prefix(&streamed).map(str::to_owned))
+                    .unwrap_or_default(),
+                "prompt.failed" | "prompt.cancelled" => {
+                    let message = item
+                        .data
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("run cancelled");
+                    let _ = emit(&send, "RUN_ERROR", json!({ "message": message })).await;
+                    return;
+                }
+                _ => continue,
+            };
+            if !delta.is_empty() {
+                if streamed.is_empty()
+                    && !emit(
+                        &send,
+                        "TEXT_MESSAGE_START",
+                        json!({ "messageId": message_id, "role": "assistant" }),
+                    )
+                    .await
+                {
+                    return;
+                }
+                if !emit(
+                    &send,
+                    "TEXT_MESSAGE_CONTENT",
+                    json!({ "messageId": message_id, "delta": delta }),
+                )
+                .await
+                {
+                    return;
+                }
+                streamed.push_str(&delta);
+            }
+            if done {
+                if !streamed.is_empty() {
+                    let _ = emit(
+                        &send,
+                        "TEXT_MESSAGE_END",
+                        json!({ "messageId": message_id }),
+                    )
+                    .await;
+                }
+                let _ = emit(&send, "RUN_FINISHED", lifecycle).await;
+                return;
+            }
+        }
+    });
+    Ok(
+        Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
+            .keep_alive(KeepAlive::default()),
+    )
+}
+
+fn agui_event(kind: &str, mut fields: Value) -> Event {
+    fields["type"] = json!(kind);
+    Event::default().event(kind).data(fields.to_string())
+}
+
+fn agent_uses_acp(state: &AppState, agent_id: &str) -> bool {
+    state
+        .directory
+        .agent(agent_id)
+        .map(|agent| agent.entrypoints.contains_key("acp"))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Deserialize)]
+struct OutboundChannelMessage {
+    text: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn send_channel_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<OutboundChannelMessage>,
+) -> Result<Json<Value>, ServerError> {
+    let channel = find_channel(&state, &id)?;
+    if channel_uses_wecom_websocket(channel) {
+        let sender = state
+            .wecom_senders
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ServerError::InvalidRequest(format!("channel {id} is not connected")))?;
+        let context = state
+            .wecom_reply_contexts
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                ServerError::InvalidRequest(format!(
+                    "channel {id} has no active inbound conversation"
+                ))
+            })?;
+        sender
+            .send(wecom_response_frame(
+                &context.request_id,
+                &context.stream_id,
+                &request.text,
+                true,
+            ))
+            .map_err(|_| ServerError::InvalidRequest(format!("channel {id} disconnected")))?;
+        return Ok(Json(json!({
+            "channel_id": id,
+            "status": "sent",
+            "transport": "wecom-websocket"
+        })));
+    }
+    let endpoint = channel_endpoint(channel).ok_or_else(|| {
+        ServerError::InvalidRequest(format!("channel {id} has no outbound endpoint"))
+    })?;
+    let response = reqwest::Client::new()
+        .post(endpoint)
+        .json(&json!({ "channel_id": id, "text": request.text, "session_id": request.session_id }))
+        .send()
+        .await
+        .map_err(|error| ServerError::InvalidRequest(format!("channel send failed: {error}")))?;
+    let status = response.status();
+    let payload = response.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        return Err(ServerError::InvalidRequest(format!(
+            "channel endpoint returned {status}: {payload}"
+        )));
+    }
+    Ok(Json(
+        json!({ "channel_id": id, "status": "sent", "response": payload }),
+    ))
+}
+
+fn start_wecom_connectors(state: &AppState) {
+    for channel in &state.directory.team().channels {
+        if channel_uses_wecom_websocket(channel) {
+            let state = state.clone();
+            let channel_id = channel.id.clone();
+            tokio::spawn(async move {
+                run_wecom_connector(state, channel_id).await;
+            });
+        }
+    }
+}
+
+fn channel_uses_wecom_websocket(channel: &cuemesh_manifest::Channel) -> bool {
+    channel.channel_type == "wecom"
+        && (channel
+            .route
+            .get("transport")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == "websocket")
+            || channel.route.contains_key("bot_id_env"))
+}
+
+async fn run_wecom_connector(state: AppState, channel_id: String) {
+    let Some(channel) = state
+        .directory
+        .team()
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(bot_id_env) = channel.route.get("bot_id_env").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(secret_env) = channel.route.get("secret_env").and_then(Value::as_str) else {
+        return;
+    };
+    let (Some(bot_id), Some(secret)) = (
+        std::env::var(bot_id_env)
+            .ok()
+            .filter(|value| !value.is_empty()),
+        std::env::var(secret_env)
+            .ok()
+            .filter(|value| !value.is_empty()),
+    ) else {
+        return;
+    };
+    let ws_url = channel
+        .route
+        .get("ws_endpoint")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| std::env::var("CUEMESH_WECOM_WS_URL").ok())
+        .unwrap_or_else(|| "wss://openws.work.weixin.qq.com".to_string());
+
+    let mut retry_delay = Duration::from_secs(1);
+    loop {
+        let connection = connect_async(&ws_url).await;
+        let Ok((socket, _)) = connection else {
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+            continue;
+        };
+        let (mut writer, mut reader) = socket.split();
+        let subscription_id = Uuid::new_v4().simple().to_string();
+        let subscribe = json!({
+            "cmd": "aibot_subscribe",
+            "headers": { "req_id": subscription_id },
+            "body": { "bot_id": bot_id, "secret": secret }
+        });
+        let subscribed = timeout(Duration::from_secs(10), async {
+            send_wecom_frame(&mut writer, &subscribe).await.ok()?;
+            while let Some(Ok(message)) = reader.next().await {
+                match message {
+                    Message::Text(text) => {
+                        let Ok(frame) = serde_json::from_str::<Value>(text.as_ref()) else {
+                            continue;
+                        };
+                        if frame.pointer("/headers/req_id").and_then(Value::as_str)
+                            == Some(subscription_id.as_str())
+                        {
+                            return Some(frame.get("errcode").and_then(Value::as_i64) == Some(0));
+                        }
+                    }
+                    Message::Ping(payload) => writer.send(Message::Pong(payload)).await.ok()?,
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await;
+        if !matches!(subscribed, Ok(Some(true))) {
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+            continue;
+        }
+        retry_delay = Duration::from_secs(1);
+        let (sender, mut outbound) = mpsc::unbounded_channel::<Value>();
+        state
+            .wecom_senders
+            .lock()
+            .await
+            .insert(channel.id.clone(), sender.clone());
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+        heartbeat.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if send_wecom_frame(&mut writer, &json!({
+                        "cmd": "ping",
+                        "headers": { "req_id": Uuid::new_v4().simple().to_string() }
+                    })).await.is_err() { break; }
+                }
+                Some(frame) = outbound.recv() => {
+                    if send_wecom_frame(&mut writer, &frame).await.is_err() {
+                        break;
+                    }
+                }
+                message = reader.next() => {
+                    let Some(Ok(message)) = message else { break; };
+                    match message {
+                        Message::Text(text) => {
+                            if let Ok(frame) = serde_json::from_str::<Value>(text.as_ref()) {
+                                handle_wecom_frame(&state, &channel, &sender, frame).await;
+                            }
+                        }
+                        Message::Ping(payload) => {
+                            if writer.send(Message::Pong(payload)).await.is_err() { break; }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        state.wecom_senders.lock().await.remove(&channel.id);
+        state.wecom_reply_contexts.lock().await.remove(&channel.id);
+        tokio::time::sleep(retry_delay).await;
+    }
+}
+
+async fn send_wecom_frame<S>(writer: &mut S, frame: &Value) -> Result<(), ()>
+where
+    S: Sink<Message> + Unpin,
+{
+    writer
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn handle_wecom_frame(
+    state: &AppState,
+    channel: &cuemesh_manifest::Channel,
+    sender: &mpsc::UnboundedSender<Value>,
+    frame: Value,
+) {
+    if let Some(errcode) = frame.get("errcode").and_then(Value::as_i64) {
+        if errcode != 0 {
+            return;
+        }
+        return;
+    }
+    if frame.get("cmd").and_then(Value::as_str) != Some("aibot_msg_callback") {
+        return;
+    }
+    let Some(body) = frame.get("body") else {
+        return;
+    };
+    let Some(event_id) = body.get("msgid").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(request_id) = frame
+        .get("headers")
+        .and_then(|headers| headers.get("req_id"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Ok(is_new) = state
+        .store
+        .remember_channel_event(&channel.id, event_id)
+        .await
+    else {
+        return;
+    };
+    if !is_new {
+        return;
+    }
+    let Some(agent_id) = channel.route.get("default_agent").and_then(Value::as_str) else {
+        return;
+    };
+    let text = extract_message_text(body).unwrap_or_default();
+    let conversation_id = body
+        .get("chatid")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            body.get("from")
+                .and_then(|from| from.get("userid"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or(event_id);
+    let Ok(session) = open_channel_session(state, agent_id, &channel.id, conversation_id).await
+    else {
+        return;
+    };
+    let uses_acp = !text.is_empty() && agent_uses_acp(state, agent_id);
+    if !uses_acp && !text.is_empty() {
+        let _ = append_user_message(state, &session, &text).await;
+    }
+    let stream_id = Uuid::new_v4().simple().to_string();
+    state.wecom_reply_contexts.lock().await.insert(
+        channel.id.clone(),
+        WecomReplyContext {
+            request_id: request_id.to_string(),
+            stream_id: stream_id.clone(),
+        },
+    );
+    let acknowledgement = channel
+        .route
+        .get("ack_text")
+        .and_then(Value::as_str)
+        .unwrap_or("CueMesh 正在处理，请稍候...");
+    if !uses_acp {
+        let _ = sender.send(wecom_response_frame(
+            request_id,
+            &stream_id,
+            channel
+                .route
+                .get("ack_text")
+                .and_then(Value::as_str)
+                .unwrap_or("CueMesh 已接收消息"),
+            true,
+        ));
+        return;
+    }
+    let _ = sender.send(wecom_response_frame(
+        request_id,
+        &stream_id,
+        acknowledgement,
+        false,
+    ));
+
+    let state = state.clone();
+    let sender = sender.clone();
+    let request_id = request_id.to_string();
+    let stream_id_for_task = stream_id.clone();
+    let key = format!("wecom:{}:{event_id}", channel.id);
+    tokio::spawn(async move {
+        let output = match enqueue_prompt(&state, &session, &text, "wecom", Some(&key)).await {
+            Ok(task) => await_output(&state, &task).await.ok().flatten(),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string());
+        let _ = sender.send(wecom_response_frame(
+            &request_id,
+            &stream_id_for_task,
+            &output,
+            true,
+        ));
+    });
+}
+
+fn wecom_response_frame(request_id: &str, stream_id: &str, content: &str, finish: bool) -> Value {
+    json!({
+        "cmd": "aibot_respond_msg",
+        "headers": { "req_id": request_id },
+        "body": {
+            "msgtype": "stream",
+            "stream": { "id": stream_id, "finish": finish, "content": content }
+        }
+    })
+}
+
+async fn ingest_feishu(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ServerError> {
+    let channel = state
+        .directory
+        .team()
+        .channels
+        .iter()
+        .find(|channel| channel.channel_type == "feishu")
+        .ok_or_else(|| ServerError::NotFound("feishu".to_string()))?;
+    let encrypt_key = channel_env_value(channel, "encrypt_key_env");
+    let verification_token = channel_env_value(channel, "verification_token_env");
+    let payload = feishu::verify_event(
+        &headers,
+        &body,
+        encrypt_key.as_deref(),
+        verification_token.as_deref(),
+    )
+    .map_err(|error| ServerError::InvalidRequest(error.to_owned()))?;
+    if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
+        let challenge = payload
+            .get("challenge")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("Feishu challenge is required".to_string())
+            })?;
+        return Ok(Json(json!({ "challenge": challenge })));
+    }
+    if payload.get("schema").and_then(Value::as_str) == Some("2.0")
+        && (payload
+            .pointer("/header/event_type")
+            .and_then(Value::as_str)
+            != Some("im.message.receive_v1")
+            || payload
+                .pointer("/event/message/message_type")
+                .and_then(Value::as_str)
+                != Some("text"))
+    {
+        return Ok(Json(json!({ "status": "ignored" })));
+    }
+    accept_channel_event(&state, channel, &headers, payload).await
+}
+
+async fn ingest_wecom(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ServerError> {
+    ingest_channel(&state, "wecom", headers, body).await
+}
+
+async fn ingest_channel(
+    state: &AppState,
+    channel_type: &str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ServerError> {
+    let channel = state
+        .directory
+        .team()
+        .channels
+        .iter()
+        .find(|channel| channel.channel_type == channel_type)
+        .ok_or_else(|| ServerError::NotFound(channel_type.to_string()))?;
+    verify_channel_signature(channel, &headers, &body)?;
+    let payload: Value = serde_json::from_slice(&body).map_err(|error| {
+        ServerError::InvalidRequest(format!("channel payload is not JSON: {error}"))
+    })?;
+    accept_channel_event(state, channel, &headers, payload).await
+}
+
+async fn accept_channel_event(
+    state: &AppState,
+    channel: &cuemesh_manifest::Channel,
+    headers: &HeaderMap,
+    payload: Value,
+) -> Result<Json<Value>, ServerError> {
+    let event_id = payload
+        .get("event_id")
+        .or_else(|| payload.get("eventId"))
+        .or_else(|| {
+            payload
+                .get("header")
+                .and_then(|header| header.get("event_id"))
+        })
+        .or_else(|| {
+            payload
+                .get("header")
+                .and_then(|header| header.get("eventId"))
+        })
+        .and_then(Value::as_str)
+        .or_else(|| {
+            headers
+                .get("x-platform-event-id")
+                .and_then(|value| value.to_str().ok())
+        })
+        .ok_or_else(|| ServerError::InvalidRequest("channel event id is required".to_string()))?;
+    if !state
+        .store
+        .remember_channel_event(&channel.id, event_id)
+        .await?
+    {
+        return Ok(Json(json!({ "status": "duplicate", "event_id": event_id })));
+    }
+    let agent_id = channel
+        .route
+        .get("default_agent")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ServerError::InvalidRequest("channel default_agent is required".to_string())
+        })?;
+    let session = if let Some((kind, target)) = feishu_receive_target(&payload) {
+        open_channel_session(state, agent_id, &channel.id, &format!("{kind}:{target}")).await?
+    } else {
+        open_session_for_agent(state, agent_id).await?
+    };
+    let text = extract_message_text(&payload).unwrap_or_default();
+    let reply_pending = !text.is_empty() && agent_uses_acp(state, agent_id);
+    let mut run_id = None;
+    if reply_pending {
+        let key = format!("channel:{}:{event_id}", channel.id);
+        let run = enqueue_prompt(state, &session, &text, &channel.channel_type, Some(&key)).await?;
+        run_id = Some(run.id.clone());
+        let state = state.clone();
+        let channel = channel.clone();
+        let payload = payload.clone();
+        tokio::spawn(async move {
+            process_http_channel_message(state, channel, payload, run).await;
+        });
+    } else if !text.is_empty() {
+        append_user_message(state, &session, &text).await?;
+    }
+    Ok(Json(json!({
+        "status": "accepted",
+        "channel_id": channel.id,
+        "event_id": event_id,
+        "session_id": session.id,
+        "agent_id": agent_id,
+        "run_id": run_id,
+        "reply_pending": reply_pending
+    })))
+}
+
+async fn process_http_channel_message(
+    state: AppState,
+    channel: cuemesh_manifest::Channel,
+    payload: Value,
+    run: TaskRecord,
+) {
+    let Some(session_id) = run.session_id.as_deref() else {
+        return;
+    };
+    let output = match await_output(&state, &run).await {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = state
+                .store
+                .append_event(&event(
+                    session_id,
+                    "channel.reply.failed",
+                    json!({ "channel_id": channel.id, "error": error.to_string() }),
+                ))
+                .await;
+            return;
+        }
+    };
+    let Some(output) = output else {
+        return;
+    };
+    if channel.channel_type == "feishu" {
+        let _ = send_feishu_reply(&channel, &payload, &output).await;
+    }
+}
+
+fn verify_channel_signature(
+    channel: &cuemesh_manifest::Channel,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(), ServerError> {
+    let env_name = channel
+        .route
+        .get("secret_env")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let secret = if env_name.is_empty() {
+        None
+    } else {
+        std::env::var(env_name).ok()
+    };
+    let Some(secret) = secret else {
+        return Err(ServerError::InvalidRequest(
+            "channel signature secret is not configured".to_string(),
+        ));
+    };
+    let signature_value = headers
+        .get("x-cuemesh-signature")
+        .or_else(|| headers.get("x-signature"))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let signature = signature_value
+        .strip_prefix("sha256=")
+        .unwrap_or(signature_value);
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+        .map_err(|_| ServerError::InvalidRequest("invalid channel signature secret".to_string()))?;
+    mac.update(body);
+    if hex::decode(signature)
+        .ok()
+        .is_none_or(|bytes| mac.verify_slice(&bytes).is_err())
+    {
+        return Err(ServerError::InvalidRequest(
+            "channel signature verification failed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn find_channel<'a>(
+    state: &'a AppState,
+    id: &str,
+) -> Result<&'a cuemesh_manifest::Channel, ServerError> {
+    state
+        .directory
+        .team()
+        .channels
+        .iter()
+        .find(|channel| channel.id == id)
+        .ok_or_else(|| ServerError::NotFound(id.to_string()))
+}
+
+fn channel_endpoint(channel: &cuemesh_manifest::Channel) -> Option<String> {
+    channel
+        .route
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+async fn send_feishu_reply(
+    channel: &cuemesh_manifest::Channel,
+    payload: &Value,
+    text: &str,
+) -> Result<bool, ServerError> {
+    let route = &channel.route;
+    let base_url = route
+        .get("open_api_base")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| std::env::var("CUEMESH_FEISHU_OPEN_API_BASE").ok())
+        .unwrap_or_else(|| "https://open.feishu.cn".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let token = if let Some(env_name) = route.get("access_token_env").and_then(Value::as_str) {
+        std::env::var(env_name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    } else {
+        None
+    };
+    let token = if let Some(token) = token {
+        token
+    } else {
+        let app_id_env = route
+            .get("app_id_env")
+            .and_then(Value::as_str)
+            .unwrap_or("CUEMESH_FEISHU_APP_ID");
+        let app_secret_env = route
+            .get("app_secret_env")
+            .and_then(Value::as_str)
+            .unwrap_or("CUEMESH_FEISHU_APP_SECRET");
+        let (Ok(app_id), Ok(app_secret)) =
+            (std::env::var(app_id_env), std::env::var(app_secret_env))
+        else {
+            return Ok(false);
+        };
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{base_url}/open-apis/auth/v3/tenant_access_token/internal"
+            ))
+            .json(&json!({ "app_id": app_id, "app_secret": app_secret }))
+            .send()
+            .await
+            .map_err(|error| {
+                ServerError::InvalidRequest(format!("Feishu token request failed: {error}"))
+            })?;
+        let status = response.status();
+        let token_payload = response.json::<Value>().await.map_err(|error| {
+            ServerError::InvalidRequest(format!("Feishu token response was invalid JSON: {error}"))
+        })?;
+        if !status.is_success() || token_payload.get("code").and_then(Value::as_i64) != Some(0) {
+            return Err(ServerError::InvalidRequest(format!(
+                "Feishu token request returned {status}"
+            )));
+        }
+        token_payload
+            .get("tenant_access_token")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                ServerError::InvalidRequest(
+                    "Feishu token response has no tenant_access_token".to_string(),
+                )
+            })?
+            .to_string()
+    };
+
+    let content = serde_json::to_string(&json!({ "text": text }))?;
+    let client = reqwest::Client::new();
+    let message_id = payload
+        .get("event")
+        .and_then(|event| event.get("message"))
+        .and_then(|message| message.get("message_id"))
+        .and_then(Value::as_str);
+    let request = if let Some(message_id) = message_id {
+        client
+            .post(format!(
+                "{base_url}/open-apis/im/v1/messages/{message_id}/reply"
+            ))
+            .json(&json!({ "msg_type": "text", "content": content }))
+    } else if let Some((receive_id_type, receive_id)) = feishu_receive_target(payload) {
+        client
+            .post(format!(
+                "{base_url}/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
+            ))
+            .json(&json!({
+                "receive_id": receive_id,
+                "msg_type": "text",
+                "content": content
+            }))
+    } else {
+        return Ok(false);
+    };
+    let response = request
+        .bearer_auth(token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/json; charset=utf-8",
+        )
+        .send()
+        .await
+        .map_err(|error| ServerError::InvalidRequest(format!("Feishu reply failed: {error}")))?;
+    let status = response.status();
+    let response_payload = response.json::<Value>().await.map_err(|error| {
+        ServerError::InvalidRequest(format!("Feishu reply response was invalid JSON: {error}"))
+    })?;
+    if !status.is_success() || response_payload.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err(ServerError::InvalidRequest(format!(
+            "Feishu reply returned {status}"
+        )));
+    }
+    Ok(true)
+}
+
+fn feishu_receive_target(payload: &Value) -> Option<(&'static str, &str)> {
+    let message = payload.get("event")?.get("message")?;
+    if let Some(chat_id) = message.get("chat_id").and_then(Value::as_str) {
+        return Some(("chat_id", chat_id));
+    }
+    payload
+        .get("event")?
+        .get("sender")?
+        .get("sender_id")?
+        .get("open_id")
+        .and_then(Value::as_str)
+        .map(|open_id| ("open_id", open_id))
+}
+
+fn extract_message_text(payload: &Value) -> Option<String> {
+    payload
+        .get("text")
+        .and_then(value_as_text)
+        .or_else(|| payload.get("content").and_then(value_as_text))
+        .or_else(|| payload.get("parts").and_then(value_as_text))
+        .or_else(|| payload.get("message").and_then(extract_message_text))
+        .or_else(|| payload.get("event").and_then(extract_message_text))
+        .or_else(|| payload.get("data").and_then(extract_message_text))
+}
+
+fn value_as_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(parsed_text) = value_as_text(&parsed) {
+                    return Some(parsed_text);
+                }
+            }
+        }
+        return Some(text.to_string());
+    }
+    if let Some(text) = value.get("text").and_then(value_as_text) {
+        return Some(text);
+    }
+    if let Some(content) = value.get("content").and_then(value_as_text) {
+        return Some(content);
+    }
+    value
+        .as_array()
+        .and_then(|items| items.iter().find_map(value_as_text))
+}
+
+async fn open_session_for_agent(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<SessionRecord, ServerError> {
+    let _ = state.directory.agent(agent_id)?;
+    let session = new_session(agent_id);
+    state.store.upsert_session(&session).await?;
+    record_session_created(state, &session).await?;
+    Ok(session)
+}
+
+async fn open_channel_session(
+    state: &AppState,
+    agent_id: &str,
+    channel_id: &str,
+    conversation_id: &str,
+) -> Result<SessionRecord, ServerError> {
+    let _ = state.directory.agent(agent_id)?;
+    let (session, created) = state
+        .store
+        .bind_channel_session(channel_id, conversation_id, &new_session(agent_id))
+        .await?;
+    if created {
+        record_session_created(state, &session).await?;
+    }
+    Ok(session)
+}
+
+fn new_session(agent_id: &str) -> SessionRecord {
+    let timestamp = now();
+    SessionRecord {
+        id: format!("ses_{}", Uuid::new_v4().simple()),
+        agent_id: agent_id.to_string(),
+        status: "open".to_string(),
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
+        closed_at: None,
+    }
+}
+
+async fn record_session_created(
+    state: &AppState,
+    session: &SessionRecord,
+) -> Result<(), ServerError> {
+    state
+        .store
+        .append_event(&event(
+            &session.id,
+            "session.created",
+            json!({ "session_id": session.id }),
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn append_user_message(
+    state: &AppState,
+    session: &SessionRecord,
+    content: &str,
+) -> Result<MessageRecord, ServerError> {
+    Ok(state
+        .store
+        .append_message(&message_record(&session.id, "user", content))
+        .await?)
+}
+
+async fn list_channels(State(state): State<AppState>) -> Json<Value> {
+    let connected_wecom = state.wecom_senders.lock().await;
+    let channels = state
+        .directory
+        .team()
+        .channels
+        .iter()
+        .map(|channel| {
+            let websocket = channel_uses_wecom_websocket(channel);
+            let configured = if channel.channel_type == "wecom" {
+                channel_env_is_set(channel, "bot_id_env")
+                    && channel_env_is_set(channel, "secret_env")
+            } else if channel.channel_type == "feishu" {
+                let access_token = channel_env_is_set(channel, "access_token_env");
+                let app_credentials = channel_env_is_set(channel, "app_id_env")
+                    && channel_env_is_set(channel, "app_secret_env");
+                access_token || app_credentials
+            } else {
+                true
+            };
+            json!({
+                "id": channel.id,
+                "type": channel.channel_type,
+                "route": channel.route,
+                "status": {
+                    "configured": configured,
+                    "transport": if websocket { "websocket" } else { "http" },
+                    "connected": websocket && connected_wecom.contains_key(&channel.id)
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({ "channels": channels }))
+}
+
+fn channel_env_is_set(channel: &cuemesh_manifest::Channel, key: &str) -> bool {
+    channel_env_value(channel, key).is_some()
+}
+
+fn channel_env_value(channel: &cuemesh_manifest::Channel, key: &str) -> Option<String> {
+    channel
+        .route
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|name| std::env::var(name).ok())
+        .filter(|value| !value.trim().is_empty())
+}
+
+async fn agent_card(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "name": state.directory.team().metadata.name,
+        "description": state.directory.team().metadata.description,
+        "protocolVersion": "1.0",
+        "url": format!("http://{}/a2a", state.bind),
+        "capabilities": { "streaming": true, "pushNotifications": false },
+        "agents": state.directory.agent_views()
+    }))
+}
+
+fn manifest_summary(file: &ManifestRecord) -> Value {
+    json!({ "id": file.id, "path": file.path, "team": file.team, "order": file.order })
+}
+
+fn event(session_id: &str, event_type: &str, data: Value) -> EventRecord {
+    EventRecord {
+        id: format!("evt_{}", Uuid::new_v4().simple()),
+        session_id: session_id.to_string(),
+        seq: 0,
+        event_type: event_type.to_string(),
+        data,
+        created_at: now(),
+    }
+}
+
+fn prompt_usage(
+    session_id: &str,
+    agent: &cuemesh_manifest::AgentManifest,
+    input: &str,
+    output: Option<&str>,
+    usage: Option<&Value>,
+) -> UsageRecord {
+    let output = output.unwrap_or_default();
+    let provider = agent
+        .provider
+        .clone()
+        .unwrap_or_else(|| format!("{:?}", agent.agent_type).to_lowercase());
+    let model = agent.model.clone().unwrap_or_else(|| "unknown".to_string());
+    let reported = |key| {
+        usage
+            .and_then(|usage| usage.get(key))
+            .and_then(Value::as_i64)
+    };
+    UsageRecord {
+        id: format!("usage_{}", Uuid::new_v4().simple()),
+        session_id: Some(session_id.to_string()),
+        agent_id: agent.id.clone(),
+        provider,
+        model,
+        source: "prompt".to_string(),
+        input_tokens: reported("input_tokens").unwrap_or_else(|| estimate_tokens(input)),
+        output_tokens: reported("output_tokens").unwrap_or_else(|| estimate_tokens(output)),
+        input_bytes: input.len() as i64,
+        output_bytes: output.len() as i64,
+        cost_micros: reported("cost_micros").unwrap_or_default(),
+        created_at: now(),
+    }
+}
+
+fn estimate_tokens(text: &str) -> i64 {
+    ((text.chars().count() as i64) + 3) / 4
+}
+
+async fn ensure_session(state: &AppState, id: &str) -> Result<SessionRecord, ServerError> {
+    state
+        .store
+        .get_session(id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.to_string()))
+}
+
+fn redact_secrets(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for part in value.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end_matches(char::is_whitespace);
+        if let Some((key, _)) = word.split_once('=').filter(|(key, _)| {
+            ["token", "password", "secret", "api_key", "authorization"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        }) {
+            output.push_str(key);
+            output.push_str("=[REDACTED]");
+            output.push_str(&part[word.len()..]);
+        } else {
+            output.push_str(part);
+        }
+    }
+    output
+}
+
+pub fn validate_bind(mode: &str, bind: &str, token: Option<&str>) -> Result<SocketAddr, String> {
+    let address: SocketAddr = bind
+        .parse()
+        .map_err(|error| format!("invalid bind address: {error}"))?;
+    let is_loopback = matches!(address.ip(), IpAddr::V4(ip) if ip.is_loopback())
+        || matches!(address.ip(), IpAddr::V6(ip) if ip.is_loopback());
+    if mode == "remote" && token.is_none() {
+        return Err("remote mode requires CUEMESH_TOKEN or --token".to_string());
+    }
+    if mode == "local" && !is_loopback && token.is_none() {
+        return Err(
+            "local mode on a non-loopback bind requires CUEMESH_TOKEN or --token".to_string(),
+        );
+    }
+    Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use cuemesh_core::Directory;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::SqliteStore;
+    use std::fs;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    #[test]
+    fn claude_history_reaches_the_cli_in_a_separate_text_block() {
+        let historical_user_text = "Remember AURORA_42.\nLatest user message: literal text";
+        let history = [
+            MessageRecord {
+                id: String::new(),
+                session_id: String::new(),
+                role: "user".into(),
+                content: historical_user_text.into(),
+                seq: 0,
+                created_at: String::new(),
+            },
+            MessageRecord {
+                id: String::new(),
+                session_id: String::new(),
+                role: "assistant".into(),
+                content: "CUEMESH_CLAUDE_OK".into(),
+                seq: 1,
+                created_at: String::new(),
+            },
+        ];
+        let current = "Quote the identifier from my first message.";
+        let blocks = claude_cli_text_blocks(&json!({
+            "prompt": claude_prompt_blocks(&history, current)
+        }))
+        .unwrap();
+
+        assert_eq!(blocks.len(), 2);
+        let history_json = blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .split_once('\n')
+            .unwrap()
+            .1;
+        let decoded: Value = serde_json::from_str(history_json).unwrap();
+        assert_eq!(
+            decoded,
+            json!([
+                { "role": "user", "content": historical_user_text },
+                { "role": "assistant", "content": "CUEMESH_CLAUDE_OK" }
+            ])
+        );
+        assert_eq!(blocks[1]["text"], current);
+    }
+
+    #[tokio::test]
+    async fn exposes_manifest_and_persists_session_messages() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+catalogs:
+  skills: [{ id: dcc-cua, name: DCC-CUA }]
+agents:
+  - id: maya
+    type: dcc-mcp
+    skills: { policy: declared-only, items: [{ ref: dcc-cua }] }
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let app = router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
+
+        let import = |content: &str| {
+            Request::builder()
+            .method("POST")
+            .uri("/api/v1/sessions/import")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "agent_id": "maya", "source": "fixture", "external_id": "transcript",
+                "messages": [
+                    { "role": "user", "content": content },
+                    { "role": "assistant", "content": "Recorded", "created_at": "2020-01-01T08:00:00+08:00" }
+                ]
+            }).to_string()))
+            .unwrap()
+        };
+        let created = app
+            .clone()
+            .oneshot(import("Keep the imported identifier"))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let imported: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let id = imported
+            .pointer("/session/id")
+            .and_then(Value::as_str)
+            .unwrap();
+        let replay = app
+            .clone()
+            .oneshot(import("Keep the imported identifier"))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay: Value = serde_json::from_slice(
+            &axum::body::to_bytes(replay.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            replay.pointer("/session/id").and_then(Value::as_str),
+            Some(id)
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(import("Changed text"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let messages = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{id}/messages"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let messages: Value = serde_json::from_slice(
+            &axum::body::to_bytes(messages.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(messages["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(messages["messages"][0]["seq"], 0);
+        assert_eq!(
+            messages["messages"][1]["created_at"],
+            "2020-01-01T00:00:00+00:00"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agents/maya/skills")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runtimes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"agent_id":"maya"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let session: SessionRecord = serde_json::from_slice(&body).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{}/messages", session.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"content":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[test]
+    fn rejects_remote_without_token() {
+        assert!(validate_bind("remote", "0.0.0.0:7474", None).is_err());
+        assert!(validate_bind("local", "127.0.0.1:7474", None).is_ok());
+    }
+
+    #[test]
+    fn extracts_feishu_event_text_and_reply_target() {
+        let payload = json!({
+            "header": { "event_id": "evt-feishu" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_test" } },
+                "message": {
+                    "message_id": "om_test",
+                    "chat_id": "oc_test",
+                    "content": "{\"text\":\"hello CueMesh\"}"
+                }
+            }
+        });
+        assert_eq!(
+            extract_message_text(&payload).as_deref(),
+            Some("hello CueMesh")
+        );
+        assert_eq!(
+            feishu_receive_target(&payload),
+            Some(("chat_id", "oc_test"))
+        );
+    }
+}

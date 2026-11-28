@@ -1,0 +1,45 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-local
+  manifest: dcc-blender
+catalogs:
+  skills:
+    - id: dcc-cua
+      name: DCC-CUA
+      source: local
+    - id: blender-animation
+      name: Blender animation
+      source: dcc-mcp
+    - id: blender-scene
+      name: Blender scene
+      source: dcc-mcp
+  mcpServers:
+    - id: dcc-blender
+      name: DCC Blender MCP
+      transport: http
+agents:
+  - id: blender-dcc
+    type: dcc-mcp
+    name: Blender DCC Agent
+    description: Local Blender DCC-MCP agent connected through the Desktop gateway
+    entrypoints:
+      mcp:
+        endpoint: env:CUEMESH_DCC_MCP_URL
+    skills:
+      policy: declared-and-discover
+      items:
+        - ref: dcc-cua
+        - ref: blender-animation
+        - ref: blender-scene
+    mcpServers:
+      policy: declared-only
+      items:
+        - ref: dcc-blender
+          enabled: true
+    capabilities:
+      sessions: supported
+      skills: supported
+      mcp: supported
+      tools: supported
+      computers: unknown

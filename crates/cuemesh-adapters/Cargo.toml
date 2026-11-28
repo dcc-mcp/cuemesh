@@ -1,0 +1,14 @@
+[package]
+name = "cuemesh-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cuemesh-core = { path = "../cuemesh-core" }
+cuemesh-manifest = { path = "../cuemesh-manifest" }
+reqwest.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

@@ -1,0 +1,153 @@
+# CueMesh
+
+CueMesh is a lightweight, local-first backend for building apps around existing
+agents. One HTTP API connects agent runtimes and MCP tools, keeps conversation
+history, and runs durable tasks. Start with a single process and SQLite.
+
+## Local build
+
+```powershell
+cargo test --workspace
+cargo build --release
+```
+
+## Run locally
+
+Create a directory with one or more `*.cuemesh.yaml` files. An optional `cuemesh.yaml` controls include order.
+
+```powershell
+cargo run --bin cuemesh -- check --dir .\examples\cuemesh
+cargo run --bin cuemesh -- serve --mode local --bind 127.0.0.1:7474 --dir .\examples\cuemesh --database .\data\cuemesh.db
+```
+
+See the [frontend contract](docs/frontend-contract.md) for the local HTTP API. An `unknown` capability omits `items`; a confirmed empty capability returns an empty array.
+
+Agent manifests can declare `name`, `avatar`, `provider`, `model`, `description`,
+and `instructions`. CueMesh returns these fields from `/api/v1/agents` so a
+frontend can bind a named Claude or other upstream agent without duplicating
+provider metadata.
+
+WorkBuddy is a first-class manifest agent type. The local WorkBuddy/CodeBuddy
+runtime can be launched through its official `codebuddy --acp` stdio entrypoint.
+WorkBuddy Enterprise uses a separate endpoint overlay because its ACP URL and
+short-lived token come from the OpenAPI session flow.
+
+Set `CUEMESH_HOME` to move the CueMesh runtime root. The default is
+`~/.cuemesh`, with `manifests`, `data`, `run`, `logs`, and `upgrades` below it.
+Use `cuemesh paths` to inspect the resolved locations.
+
+CueMesh defaults to `localfs` storage. Sessions, messages, events, tasks,
+usage, approvals, channel idempotency, and local artifacts stay under
+`CUEMESH_HOME` and do not require Postgres, COS, or another external service.
+In a remote deployment, the same mode uses the remote machine's local disk or
+its mounted container volume. Multiple cloud replicas need one shared
+transactional database when they must coordinate the same task queue.
+
+CueMesh also owns the local daemon lifecycle. `daemon start` launches the
+supervisor, `daemon status` reports supervisor liveness, and `daemon stop`
+stops the complete process tree. The supervisor restarts the HTTP service and
+the SQLite database keeps sessions, messages, events, runs, usage records, and
+queued tasks across service replacement. Unix uses a process group, while
+Windows uses native process-tree termination.
+
+Remote mode requires `CUEMESH_TOKEN`.
+
+```powershell
+$env:CUEMESH_TOKEN = "local-test-token"
+cargo run --bin cuemesh -- serve --mode remote --bind 0.0.0.0:7474 --dir .\examples\cuemesh
+```
+
+## DCC-MCP Desktop integration
+
+The example CueMesh targets the local DCC-MCP gateway at `http://127.0.0.1:9765`. Set `CUEMESH_DCC_MCP_URL` when the gateway uses another address. The `dcc-mcp` adapter discovers gateway tools, loads a declared progressive skill when the gateway reports `skill-not-loaded`, retries the call, and persists the resulting run.
+
+```powershell
+cargo run --bin cuemesh -- serve --mode local --bind 127.0.0.1:7474 --dir .\examples\cuemesh --database .\data\cuemesh.db
+```
+
+The local test fixture uses the Blender agent and its declared `blender-animation` and `blender-scene` skills.
+
+Custom frontends can use the backend contract in
+`docs/frontend-contract.md`. Set `CUEMESH_CORS_ORIGINS` to a comma-separated
+origin allowlist for a frontend hosted on another origin.
+
+Python integrations can install the zero-dependency client from `python/`.
+It exposes synchronous and async calls for sessions, history, durable tasks,
+channels, usage, MCP, ACP, A2A, and AG-UI. See `python/README.md`.
+
+The real Monica, WorkBuddy, Feishu, WeCom, and DCC-MCP checks are documented
+in `docs/real-e2e.md`.
+
+## CueMesh Chat in AuroraView
+
+Start a CueMesh server with an ACP chat agent such as `examples/claude`.
+Then build and preview the chat client on the local machine.
+
+```powershell
+Set-Location web/chat
+npm ci
+$env:CUEMESH_API_URL = "http://127.0.0.1:7474"
+npm run build
+npm run preview
+```
+
+From another terminal, open the compiled frontend in AuroraView.
+
+```powershell
+auroraview-cli run --url http://127.0.0.1:7510/ --title "CueMesh Chat"
+```
+
+CueMesh persists the session and message history. The sidebar groups existing
+sessions by Agent and searches titles drawn from each first user message. The client reads prompt
+events by cursor and displays the active agent's manifest profile. Set
+`CUEMESH_API_TOKEN` on the preview process if the backend requires bearer auth.
+For a hosted frontend, serve `web/chat/dist` with `/api/v1` routed to CueMesh.
+
+## CueMesh Console and durable tasks
+
+Open the local server root at `http://127.0.0.1:7476/` to use the CueMesh
+Console. It exercises agent selection, sessions, messages, channels, scheduler
+health, and durable prompt tasks from the same API used by a frontend.
+
+Submit a turn at `POST /api/v1/sessions/{id}/runs` and subscribe to
+`GET /api/v1/runs/{id}/events`. Event streams replay from a cursor and follow
+new events. A run stream closes after the run reaches a terminal state.
+Use `POST /api/v1/sessions/import` to bring existing conversations into CueMesh.
+
+Create a durable prompt task through the backend with `POST /api/v1/tasks`.
+Tasks are stored in SQLite, claimed with a lease, retried with backoff, and
+returned to retryable state when the service starts again.
+
+Run the local supervisor when the process itself should be restarted after an
+exit.
+
+```powershell
+cuemesh supervise --mode local --bind 127.0.0.1:7476 --dir .\examples\claude --database .\data\cuemesh.db
+```
+
+For a persistent daemon with an inspectable state file, use the lifecycle
+commands instead.
+
+```powershell
+cuemesh daemon start --bind 127.0.0.1:7476 --dir .\manifests --database .\data\cuemesh.db
+cuemesh daemon status
+cuemesh daemon stop
+```
+
+The same scheduler can run in multiple CueMesh instances. Each worker claims a
+SQLite task lease with an instance owner and renews it until completion. A
+second instance leaves another worker's active lease intact. SQLite is suitable
+for same-host or shared-volume tests. Cloud replicas should point to one shared
+database backend when the Postgres adapter is added.
+
+Set `CUEMESH_AUTO_UPGRADE=apply` and `CUEMESH_NEXT_BINARY` when a locally
+verified replacement binary should be selected by the supervisor. The service
+continues task recovery through the same SQLite database.
+
+## Current boundary
+
+The DCC-MCP adapter connects to a declared endpoint or the local gateway at
+`http://127.0.0.1:9765`. It discovers gateway tools, loads skills, and calls tools.
+ACP, AG-UI, and A2A are available for protocol clients. The
+[frontend contract](docs/frontend-contract.md) describes the current
+conversation and event behavior.

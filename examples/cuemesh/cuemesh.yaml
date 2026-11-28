@@ -1,0 +1,9 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-local
+  version: "0.1.0"
+  description: Local CueMesh integration fixture
+includes:
+  - dcc-blender.cuemesh.yaml
+  - generic.cuemesh.yaml

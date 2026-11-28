@@ -1,0 +1,21 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-local
+  manifest: generic
+catalogs:
+  skills:
+    - id: repo-conventions
+      name: Repository conventions
+      source: local
+agents:
+  - id: generic-agent
+    type: generic
+    name: Generic Agent
+    skills:
+      policy: declared-only
+      items:
+        - ref: repo-conventions
+    capabilities:
+      sessions: supported
+      skills: supported

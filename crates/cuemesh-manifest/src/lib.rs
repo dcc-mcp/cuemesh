@@ -1,0 +1,995 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use thiserror::Error;
+
+pub const API_VERSION: &str = "cuemesh.dev/v1";
+pub const TEAM_KIND: &str = "Team";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Capability {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentType {
+    #[serde(rename = "dcc-mcp")]
+    DccMcp,
+    #[serde(rename = "cloud-bot")]
+    CloudBot,
+    Openbot,
+    Monica,
+    Claude,
+    #[serde(rename = "workbuddy")]
+    WorkBuddy,
+    #[default]
+    Generic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub sessions: Capability,
+    #[serde(default)]
+    pub skills: Capability,
+    #[serde(default)]
+    pub mcp: Capability,
+    #[serde(default)]
+    pub tools: Capability,
+    #[serde(default)]
+    pub channels: Capability,
+    #[serde(default)]
+    pub computers: Capability,
+    #[serde(default)]
+    pub routines: Capability,
+    #[serde(default)]
+    pub approvals: Capability,
+    #[serde(default)]
+    pub agui: Capability,
+    #[serde(default)]
+    pub a2a: Capability,
+    #[serde(default)]
+    pub acp: Capability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindingList<T> {
+    #[serde(default)]
+    pub policy: BindingPolicy,
+    #[serde(default)]
+    pub items: Vec<T>,
+}
+
+impl<T> Default for BindingList<T> {
+    fn default() -> Self {
+        Self {
+            policy: BindingPolicy::default(),
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingPolicy {
+    #[default]
+    DeclaredOnly,
+    DeclaredAndDiscover,
+    Discover,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillBinding {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct McpBinding {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Entrypoint {
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Entrypoint {
+    fn equivalent(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.endpoint == other.endpoint
+            && self.extra == other.extra
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillCatalogEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct McpCatalogEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Channel {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub channel_type: String,
+    #[serde(default)]
+    pub route: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentManifest {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub agent_type: AgentType,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub entrypoints: BTreeMap<String, Entrypoint>,
+    #[serde(default)]
+    pub skills: BindingList<SkillBinding>,
+    #[serde(rename = "mcpServers", default)]
+    pub mcp_servers: BindingList<McpBinding>,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TeamMetadata {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub manifest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TeamManifest {
+    #[serde(rename = "apiVersion")]
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: TeamMetadata,
+    #[serde(default)]
+    pub catalogs: Catalogs,
+    #[serde(default)]
+    pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub agents: Vec<AgentManifest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Catalogs {
+    #[serde(default)]
+    pub skills: Vec<SkillCatalogEntry>,
+    #[serde(rename = "mcpServers", default)]
+    pub mcp_servers: Vec<McpCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManifestRecord {
+    pub id: String,
+    pub path: String,
+    pub team: Option<String>,
+    pub order: u32,
+    pub agent_ids: Vec<String>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestSet {
+    pub team: TeamManifest,
+    pub files: Vec<ManifestRecord>,
+}
+
+impl ManifestSet {
+    pub fn load(dir: &Path) -> Result<Self, ComposeError> {
+        if !dir.is_dir() {
+            return Err(ComposeError::DirectoryMissing(dir.display().to_string()));
+        }
+
+        let mut paths = discover_paths(dir)?;
+        if paths.is_empty() {
+            return Err(ComposeError::NoManifests(dir.display().to_string()));
+        }
+
+        let mut documents = Vec::new();
+        let mut active = HashSet::new();
+        for path in paths.drain(..) {
+            collect_documents(dir, &path, 0, &mut active, &mut documents)?;
+        }
+
+        compose(dir, documents)
+    }
+
+    pub fn manifests_for(&self, agent_id: &str) -> Vec<&ManifestRecord> {
+        self.files
+            .iter()
+            .filter(|file| file.agent_ids.iter().any(|id| id == agent_id))
+            .collect()
+    }
+
+    pub fn agent(&self, id: &str) -> Option<&AgentManifest> {
+        self.team.agents.iter().find(|agent| agent.id == id)
+    }
+
+    pub fn skill_catalog(&self, id: &str) -> Option<&SkillCatalogEntry> {
+        self.team
+            .catalogs
+            .skills
+            .iter()
+            .find(|skill| skill.id == id)
+    }
+
+    pub fn mcp_catalog(&self, id: &str) -> Option<&McpCatalogEntry> {
+        self.team
+            .catalogs
+            .mcp_servers
+            .iter()
+            .find(|server| server.id == id)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ComposeError {
+    #[error("cuemesh directory does not exist: {0}")]
+    DirectoryMissing(String),
+    #[error("no CueMesh documents found in {0}")]
+    NoManifests(String),
+    #[error("failed to read {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("failed to parse {path}: {message}")]
+    Parse { path: String, message: String },
+    #[error("include path must be relative: {0}")]
+    AbsoluteInclude(String),
+    #[error("include escapes the CueMesh directory: {0}")]
+    IncludeEscapesDirectory(String),
+    #[error("include depth exceeds 8 at {0}")]
+    IncludeDepth(String),
+    #[error("cyclic CueMesh include: {0}")]
+    IncludeCycle(String),
+    #[error("duplicate CueMesh id: {0}")]
+    DuplicateCueMeshId(String),
+    #[error("invalid document {path}: {message}")]
+    InvalidDocument { path: String, message: String },
+    #[error("team metadata.name conflicts: {first} vs {second}")]
+    TeamNameConflict { first: String, second: String },
+    #[error("catalog {kind} {id} has conflicting {field}")]
+    CatalogConflict {
+        kind: String,
+        id: String,
+        field: String,
+    },
+    #[error("channel {id} has conflicting type")]
+    ChannelTypeConflict { id: String },
+    #[error("agent {id} has conflicting type")]
+    AgentTypeConflict { id: String },
+    #[error("agent {id} has conflicting entrypoint {protocol}")]
+    EntrypointConflict { id: String, protocol: String },
+    #[error("agent {id} entrypoint {protocol} cannot define both command and endpoint")]
+    EntrypointShapeConflict { id: String, protocol: String },
+    #[error("duplicate agent id: {0}")]
+    DuplicateAgentId(String),
+    #[error("duplicate catalog {kind} id: {id}")]
+    DuplicateCatalogId { kind: String, id: String },
+    #[error("duplicate channel id: {0}")]
+    DuplicateChannelId(String),
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct TeamDocument {
+    #[serde(rename = "apiVersion")]
+    api_version: Option<String>,
+    kind: Option<String>,
+    #[serde(default)]
+    metadata: TeamMetadata,
+    #[serde(default)]
+    includes: Vec<String>,
+    #[serde(default)]
+    catalogs: Catalogs,
+    #[serde(default)]
+    channels: Vec<Channel>,
+    #[serde(default)]
+    agents: Vec<AgentDocument>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct AgentDocument {
+    id: String,
+    #[serde(rename = "type")]
+    agent_type: Option<AgentType>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    avatar: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    entrypoints: Option<BTreeMap<String, Entrypoint>>,
+    #[serde(default)]
+    skills: Option<BindingList<SkillBinding>>,
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: Option<BindingList<McpBinding>>,
+    #[serde(default)]
+    capabilities: Option<CapabilityDocument>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct CapabilityDocument {
+    sessions: Option<Capability>,
+    skills: Option<Capability>,
+    mcp: Option<Capability>,
+    tools: Option<Capability>,
+    channels: Option<Capability>,
+    computers: Option<Capability>,
+    routines: Option<Capability>,
+    approvals: Option<Capability>,
+    agui: Option<Capability>,
+    a2a: Option<Capability>,
+    acp: Option<Capability>,
+}
+
+#[derive(Debug)]
+struct LoadedDocument {
+    path: PathBuf,
+    document: TeamDocument,
+    raw: Value,
+}
+
+fn discover_paths(dir: &Path) -> Result<Vec<PathBuf>, ComposeError> {
+    let index_names = ["cuemesh.yaml", "cuemesh.json"];
+    for name in index_names {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(vec![candidate]);
+        }
+    }
+
+    let mut paths = fs::read_dir(dir)
+        .map_err(|source| ComposeError::Read {
+            path: dir.display().to_string(),
+            source,
+        })?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.ends_with(".cuemesh.yaml") || name.ends_with(".cuemesh.json"))
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
+    paths.sort_by_key(|path| path.to_string_lossy().replace('\\', "/"));
+    Ok(paths)
+}
+
+fn collect_documents(
+    root: &Path,
+    path: &Path,
+    depth: usize,
+    active: &mut HashSet<PathBuf>,
+    output: &mut Vec<LoadedDocument>,
+) -> Result<(), ComposeError> {
+    if depth > 8 {
+        return Err(ComposeError::IncludeDepth(path.display().to_string()));
+    }
+    let canonical = path.canonicalize().map_err(|source| ComposeError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if !canonical.starts_with(root.canonicalize().map_err(|source| ComposeError::Read {
+        path: root.display().to_string(),
+        source,
+    })?) {
+        return Err(ComposeError::IncludeEscapesDirectory(
+            path.display().to_string(),
+        ));
+    }
+    if !active.insert(canonical.clone()) {
+        return Err(ComposeError::IncludeCycle(path.display().to_string()));
+    }
+
+    let bytes = fs::read(&canonical).map_err(|source| ComposeError::Read {
+        path: canonical.display().to_string(),
+        source,
+    })?;
+    let raw: Value = if canonical.extension().and_then(|ext| ext.to_str()) == Some("json") {
+        serde_json::from_slice(&bytes).map_err(|source| ComposeError::Parse {
+            path: canonical.display().to_string(),
+            message: source.to_string(),
+        })?
+    } else {
+        serde_yaml::from_slice(&bytes).map_err(|source| ComposeError::Parse {
+            path: canonical.display().to_string(),
+            message: source.to_string(),
+        })?
+    };
+    let document: TeamDocument =
+        serde_json::from_value(raw.clone()).map_err(|source| ComposeError::Parse {
+            path: canonical.display().to_string(),
+            message: source.to_string(),
+        })?;
+    validate_document(&canonical, &document)?;
+
+    for include in &document.includes {
+        let include_path = Path::new(include);
+        if include_path.is_absolute() {
+            return Err(ComposeError::AbsoluteInclude(include.clone()));
+        }
+        if include_path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(ComposeError::IncludeEscapesDirectory(include.clone()));
+        }
+        let resolved = canonical.parent().unwrap_or(root).join(include_path);
+        collect_documents(root, &resolved, depth + 1, active, output)?;
+    }
+
+    output.push(LoadedDocument {
+        path: canonical.clone(),
+        document,
+        raw,
+    });
+    active.remove(&canonical);
+    Ok(())
+}
+
+fn validate_document(path: &Path, document: &TeamDocument) -> Result<(), ComposeError> {
+    if let Some(api_version) = &document.api_version {
+        if api_version != API_VERSION {
+            return Err(ComposeError::InvalidDocument {
+                path: path.display().to_string(),
+                message: format!("apiVersion must be {API_VERSION}"),
+            });
+        }
+    }
+    if let Some(kind) = &document.kind {
+        if kind != TEAM_KIND {
+            return Err(ComposeError::InvalidDocument {
+                path: path.display().to_string(),
+                message: format!("kind must be {TEAM_KIND}"),
+            });
+        }
+    }
+    for agent in &document.agents {
+        for (protocol, entrypoint) in agent.entrypoints.iter().flat_map(|items| items.iter()) {
+            if entrypoint.command.is_some() && entrypoint.endpoint.is_some() {
+                return Err(ComposeError::EntrypointShapeConflict {
+                    id: agent.id.clone(),
+                    protocol: protocol.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, ComposeError> {
+    let canonical_root = root.canonicalize().map_err(|source| ComposeError::Read {
+        path: root.display().to_string(),
+        source,
+    })?;
+    let mut metadata = TeamMetadata::default();
+    let mut catalogs = Catalogs::default();
+    let mut channels = Vec::<Channel>::new();
+    let mut agents = Vec::<AgentManifest>::new();
+    let mut records = Vec::new();
+    let mut file_ids = HashSet::new();
+
+    for (order, loaded) in documents.into_iter().enumerate() {
+        let document = loaded.document;
+        if let Some(name) = document.metadata.name.clone() {
+            if let Some(existing) = &metadata.name {
+                if existing != &name {
+                    return Err(ComposeError::TeamNameConflict {
+                        first: existing.clone(),
+                        second: name,
+                    });
+                }
+            } else {
+                metadata.name = Some(name);
+            }
+        }
+        if document.metadata.version.is_some() {
+            metadata.version = document.metadata.version.clone();
+        }
+        if document.metadata.description.is_some() {
+            metadata.description = document.metadata.description.clone();
+        }
+
+        let agent_ids = document
+            .agents
+            .iter()
+            .map(|agent| agent.id.clone())
+            .collect::<Vec<_>>();
+        merge_catalogs(&mut catalogs, document.catalogs)?;
+        merge_channels(&mut channels, document.channels)?;
+        for agent in document.agents {
+            merge_agent(&mut agents, agent)?;
+        }
+
+        let relative = loaded
+            .path
+            .strip_prefix(&canonical_root)
+            .unwrap_or(&loaded.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let id = document
+            .metadata
+            .manifest
+            .clone()
+            .unwrap_or_else(|| relative.clone());
+        if !file_ids.insert(id.clone()) {
+            return Err(ComposeError::DuplicateCueMeshId(id));
+        }
+        records.push(ManifestRecord {
+            id,
+            path: relative,
+            team: document.metadata.name,
+            order: order as u32,
+            agent_ids,
+            raw: loaded.raw,
+        });
+    }
+
+    let api_version = API_VERSION.to_string();
+    let kind = TEAM_KIND.to_string();
+    Ok(ManifestSet {
+        team: TeamManifest {
+            api_version,
+            kind,
+            metadata,
+            catalogs,
+            channels,
+            agents,
+        },
+        files: records,
+    })
+}
+
+fn merge_catalogs(target: &mut Catalogs, incoming: Catalogs) -> Result<(), ComposeError> {
+    for entry in incoming.skills {
+        if let Some(existing) = target.skills.iter_mut().find(|item| item.id == entry.id) {
+            merge_optional(&mut existing.name, entry.name);
+            merge_optional(&mut existing.description, entry.description);
+            merge_optional_checked(
+                &mut existing.source,
+                entry.source,
+                "skills",
+                &entry.id,
+                "source",
+            )?;
+            merge_optional_checked(
+                &mut existing.workspace,
+                entry.workspace,
+                "skills",
+                &entry.id,
+                "workspace",
+            )?;
+        } else {
+            target.skills.push(entry);
+        }
+    }
+    for entry in incoming.mcp_servers {
+        if let Some(existing) = target
+            .mcp_servers
+            .iter_mut()
+            .find(|item| item.id == entry.id)
+        {
+            merge_optional(&mut existing.name, entry.name);
+            merge_optional(&mut existing.description, entry.description);
+            merge_optional_checked(
+                &mut existing.transport,
+                entry.transport,
+                "mcpServers",
+                &entry.id,
+                "transport",
+            )?;
+            merge_optional_checked(
+                &mut existing.source,
+                entry.source,
+                "mcpServers",
+                &entry.id,
+                "source",
+            )?;
+            merge_optional_checked(
+                &mut existing.workspace,
+                entry.workspace,
+                "mcpServers",
+                &entry.id,
+                "workspace",
+            )?;
+            for (key, value) in entry.extra {
+                existing.extra.insert(key, value);
+            }
+        } else {
+            target.mcp_servers.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn merge_channels(target: &mut Vec<Channel>, incoming: Vec<Channel>) -> Result<(), ComposeError> {
+    for channel in incoming {
+        if let Some(existing) = target.iter_mut().find(|item| item.id == channel.id) {
+            if existing.channel_type != channel.channel_type {
+                return Err(ComposeError::ChannelTypeConflict { id: channel.id });
+            }
+            for (key, value) in channel.route {
+                existing.route.insert(key, value);
+            }
+        } else {
+            target.push(channel);
+        }
+    }
+    Ok(())
+}
+
+fn merge_agent(
+    target: &mut Vec<AgentManifest>,
+    incoming: AgentDocument,
+) -> Result<(), ComposeError> {
+    if let Some(existing) = target.iter_mut().find(|agent| agent.id == incoming.id) {
+        if let Some(agent_type) = incoming.agent_type {
+            if existing.agent_type != agent_type {
+                return Err(ComposeError::AgentTypeConflict { id: incoming.id });
+            }
+        }
+        merge_optional(&mut existing.name, incoming.name);
+        merge_optional(&mut existing.avatar, incoming.avatar);
+        merge_optional(&mut existing.provider, incoming.provider);
+        merge_optional(&mut existing.model, incoming.model);
+        merge_optional(&mut existing.description, incoming.description);
+        merge_optional(&mut existing.instructions, incoming.instructions);
+        if let Some(entrypoints) = incoming.entrypoints {
+            for (protocol, entrypoint) in entrypoints {
+                if let Some(existing_entrypoint) = existing.entrypoints.get(&protocol) {
+                    if !existing_entrypoint.equivalent(&entrypoint) {
+                        return Err(ComposeError::EntrypointConflict {
+                            id: existing.id.clone(),
+                            protocol,
+                        });
+                    }
+                } else {
+                    existing.entrypoints.insert(protocol, entrypoint);
+                }
+            }
+        }
+        if let Some(skills) = incoming.skills {
+            merge_skill_bindings(&mut existing.skills, skills);
+        }
+        if let Some(mcp_servers) = incoming.mcp_servers {
+            merge_mcp_bindings(&mut existing.mcp_servers, mcp_servers);
+        }
+        if let Some(capabilities) = incoming.capabilities {
+            apply_capabilities(&mut existing.capabilities, capabilities);
+        }
+    } else {
+        target.push(AgentManifest {
+            id: incoming.id,
+            agent_type: incoming.agent_type.unwrap_or_default(),
+            name: incoming.name,
+            avatar: incoming.avatar,
+            provider: incoming.provider,
+            model: incoming.model,
+            description: incoming.description,
+            instructions: incoming.instructions,
+            entrypoints: incoming.entrypoints.unwrap_or_default(),
+            skills: incoming.skills.unwrap_or_default(),
+            mcp_servers: incoming.mcp_servers.unwrap_or_default(),
+            capabilities: incoming
+                .capabilities
+                .map_or_else(Capabilities::default, into_capabilities),
+        });
+    }
+    Ok(())
+}
+
+fn merge_skill_bindings(
+    target: &mut BindingList<SkillBinding>,
+    incoming: BindingList<SkillBinding>,
+) {
+    target.policy = incoming.policy;
+    for binding in incoming.items {
+        if let Some(existing) = target
+            .items
+            .iter_mut()
+            .find(|item| item.reference == binding.reference)
+        {
+            merge_optional(&mut existing.version, binding.version);
+            if binding.enabled.is_some() {
+                existing.enabled = binding.enabled;
+            }
+        } else {
+            target.items.push(binding);
+        }
+    }
+}
+
+fn merge_mcp_bindings(target: &mut BindingList<McpBinding>, incoming: BindingList<McpBinding>) {
+    target.policy = incoming.policy;
+    for binding in incoming.items {
+        if let Some(existing) = target
+            .items
+            .iter_mut()
+            .find(|item| item.reference == binding.reference)
+        {
+            if binding.enabled.is_some() {
+                existing.enabled = binding.enabled;
+            }
+        } else {
+            target.items.push(binding);
+        }
+    }
+}
+
+fn merge_optional<T>(target: &mut Option<T>, incoming: Option<T>) {
+    if incoming.is_some() {
+        *target = incoming;
+    }
+}
+
+fn merge_optional_checked(
+    target: &mut Option<String>,
+    incoming: Option<String>,
+    kind: &str,
+    id: &str,
+    field: &str,
+) -> Result<(), ComposeError> {
+    if let (Some(existing), Some(next)) = (target.as_ref(), incoming.as_ref()) {
+        if existing != next {
+            return Err(ComposeError::CatalogConflict {
+                kind: kind.to_string(),
+                id: id.to_string(),
+                field: field.to_string(),
+            });
+        }
+    } else if incoming.is_some() {
+        *target = incoming;
+    }
+    Ok(())
+}
+
+fn into_capabilities(document: CapabilityDocument) -> Capabilities {
+    let mut capabilities = Capabilities::default();
+    apply_capabilities(&mut capabilities, document);
+    capabilities
+}
+
+fn apply_capabilities(target: &mut Capabilities, incoming: CapabilityDocument) {
+    if let Some(value) = incoming.sessions {
+        target.sessions = value;
+    }
+    if let Some(value) = incoming.skills {
+        target.skills = value;
+    }
+    if let Some(value) = incoming.mcp {
+        target.mcp = value;
+    }
+    if let Some(value) = incoming.tools {
+        target.tools = value;
+    }
+    if let Some(value) = incoming.channels {
+        target.channels = value;
+    }
+    if let Some(value) = incoming.computers {
+        target.computers = value;
+    }
+    if let Some(value) = incoming.routines {
+        target.routines = value;
+    }
+    if let Some(value) = incoming.approvals {
+        target.approvals = value;
+    }
+    if let Some(value) = incoming.agui {
+        target.agui = value;
+    }
+    if let Some(value) = incoming.a2a {
+        target.a2a = value;
+    }
+    if let Some(value) = incoming.acp {
+        target.acp = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn composes_includes_in_declared_order_and_unions_agent_bindings() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("CueMesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio
+includes:
+  - base.cuemesh.yaml
+  - tools.cuemesh.yaml
+agents:
+  - id: maya
+    type: dcc-mcp
+    capabilities:
+      mcp: supported
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("base.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio
+  manifest: base
+agents:
+  - id: maya
+    type: dcc-mcp
+    name: Maya
+    entrypoints:
+      mcp:
+        command: [dcc-mcp]
+    skills:
+      policy: declared-only
+      items:
+        - ref: dcc-mcp
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("tools.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio
+  manifest: tools
+catalogs:
+  skills:
+    - id: dcc-mcp
+      name: DCC-MCP
+agents:
+  - id: maya
+    type: dcc-mcp
+    skills:
+      items:
+        - ref: dcc-mcp
+          version: "1"
+"#,
+        )
+        .unwrap();
+
+        let set = ManifestSet::load(dir.path()).unwrap();
+        assert_eq!(
+            set.files
+                .iter()
+                .map(|file| file.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["base", "tools", "CueMesh.yaml"]
+        );
+        let agent = set.agent("maya").unwrap();
+        assert_eq!(agent.skills.items.len(), 1);
+        assert_eq!(agent.skills.items[0].version.as_deref(), Some("1"));
+        assert_eq!(set.team.agents.len(), 1);
+    }
+
+    #[test]
+    fn rejects_conflicting_agent_types() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("a.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: studio }
+agents: [{ id: one, type: generic }]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("b.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: studio }
+agents: [{ id: one, type: monica }]
+"#,
+        )
+        .unwrap();
+
+        let error = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(matches!(error, ComposeError::AgentTypeConflict { .. }));
+    }
+
+    #[test]
+    fn preserves_unknown_capabilities() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: studio }
+agents: [{ id: one, type: generic }]
+"#,
+        )
+        .unwrap();
+
+        let set = ManifestSet::load(dir.path()).unwrap();
+        assert_eq!(
+            set.agent("one").unwrap().capabilities.skills,
+            Capability::Unknown
+        );
+    }
+}

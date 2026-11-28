@@ -1,0 +1,29 @@
+services:
+  cuemesh-a:
+    build:
+      context: .
+      dockerfile: Containerfile
+    command: ["serve", "--mode", "remote", "--bind", "0.0.0.0:7474"]
+    environment:
+      CUEMESH_TOKEN: "${CUEMESH_TOKEN:?Set CUEMESH_TOKEN before starting CueMesh}"
+      CUEMESH_DCC_MCP_URL: "${CUEMESH_DCC_MCP_URL:-http://host.containers.internal:9765}"
+    ports:
+      - "127.0.0.1:7474:7474"
+    volumes:
+      - cuemesh-runtime:/var/lib/cuemesh
+
+  cuemesh-b:
+    build:
+      context: .
+      dockerfile: Containerfile
+    command: ["serve", "--mode", "remote", "--bind", "0.0.0.0:7474"]
+    environment:
+      CUEMESH_TOKEN: "${CUEMESH_TOKEN:?Set CUEMESH_TOKEN before starting CueMesh}"
+      CUEMESH_DCC_MCP_URL: "${CUEMESH_DCC_MCP_URL:-http://host.containers.internal:9765}"
+    ports:
+      - "127.0.0.1:7475:7474"
+    volumes:
+      - cuemesh-runtime:/var/lib/cuemesh
+
+volumes:
+  cuemesh-runtime:

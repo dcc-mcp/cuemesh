@@ -1,0 +1,975 @@
+use async_trait::async_trait;
+use cuemesh_core::{McpServerView, ResourceList, SkillView, ToolView};
+use cuemesh_manifest::{AgentManifest, AgentType};
+use serde_json::{json, Value};
+use std::env;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct DccMcpAdapter {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+#[derive(Clone)]
+pub struct MonicaAdapter {
+    client: reqwest::Client,
+    default_base_url: Option<String>,
+    token: Option<String>,
+    workspace: Option<String>,
+}
+
+impl MonicaAdapter {
+    pub fn from_env() -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            default_base_url: env::var("CUEMESH_MONICA_URL")
+                .ok()
+                .map(|value| normalize_base_url(&value)),
+            token: env::var("CUEMESH_MONICA_TOKEN").ok(),
+            workspace: env::var("CUEMESH_MONICA_WORKSPACE").ok(),
+        }
+    }
+
+    fn endpoint_for(&self, agent: &AgentManifest) -> Option<String> {
+        let endpoint = agent
+            .entrypoints
+            .get("monica")
+            .and_then(|entrypoint| entrypoint.endpoint.as_deref())
+            .map(normalize_base_url)
+            .or_else(|| self.default_base_url.clone());
+        endpoint
+    }
+
+    fn agent_id(agent: &AgentManifest) -> String {
+        agent
+            .entrypoints
+            .get("monica")
+            .and_then(|entrypoint| {
+                entrypoint
+                    .extra
+                    .get("agent_id")
+                    .or_else(|| entrypoint.extra.get("agent"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or(&agent.id)
+            .to_string()
+    }
+
+    fn workspace(agent: &AgentManifest) -> Option<String> {
+        agent
+            .entrypoints
+            .get("monica")
+            .and_then(|entrypoint| entrypoint.extra.get("workspace"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    async fn request_json(
+        &self,
+        agent: &AgentManifest,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, AdapterError> {
+        let base_url = self.endpoint_for(agent).ok_or_else(|| {
+            AdapterError::Unsupported(
+                "Monica agent has no entrypoints.monica.endpoint or CUEMESH_MONICA_URL".to_string(),
+            )
+        })?;
+        let url = format!("{}{}", base_url, path);
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::USER_AGENT,
+                env::var("CUEMESH_MONICA_USER_AGENT")
+                    .unwrap_or_else(|_| "monica/0.8.0".to_string()),
+            );
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(workspace) = Self::workspace(agent).or_else(|| self.workspace.clone()) {
+            request = request.header("X-Workspace-Slug", workspace);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| AdapterError::Failed(format!("Monica request failed: {error}")))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| {
+            AdapterError::Failed(format!("Monica returned invalid JSON: {error}"))
+        })?;
+        let payload = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(&text).map_err(|error| {
+                AdapterError::Failed(format!("Monica returned invalid JSON: {error}"))
+            })?
+        };
+        if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(AdapterError::AuthorizationRequired(
+                    "Monica credentials were rejected".to_string(),
+                ));
+            }
+            if status == reqwest::StatusCode::FORBIDDEN {
+                return Err(AdapterError::AuthorizationRequired(
+                    "Monica host security policy denied this network request. Confirm the request in the host security settings and retry".to_string(),
+                ));
+            }
+            return Err(AdapterError::Failed(format!(
+                "Monica returned {status}: {payload}"
+            )));
+        }
+        Ok(payload)
+    }
+
+    async fn mcp_server_config(
+        &self,
+        agent: &AgentManifest,
+        server_id: &str,
+    ) -> Result<Value, AdapterError> {
+        let response = self
+            .request_json(
+                agent,
+                reqwest::Method::GET,
+                &format!("/api/agents/{}", Self::agent_id(agent)),
+                None,
+            )
+            .await?;
+        response
+            .get("mcp_config")
+            .and_then(|config| config.get("mcpServers"))
+            .and_then(|servers| servers.get(server_id))
+            .cloned()
+            .ok_or_else(|| {
+                AdapterError::Unsupported(format!(
+                    "Monica agent has no MCP server named {server_id}"
+                ))
+            })
+    }
+
+    async fn mcp_rpc(
+        &self,
+        server: &Value,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        notification: bool,
+    ) -> Result<(Option<Value>, Option<String>), AdapterError> {
+        let endpoint = server
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Unsupported("Monica MCP server has no URL".to_string()))?;
+        let mut request = self
+            .client
+            .post(endpoint)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::USER_AGENT,
+                env::var("CUEMESH_MONICA_USER_AGENT")
+                    .unwrap_or_else(|_| "monica/0.8.0".to_string()),
+            );
+        if let Some(headers) = server.get("headers").and_then(Value::as_object) {
+            for (name, value) in headers {
+                if let Some(value) = value.as_str() {
+                    request = request.header(name, value);
+                }
+            }
+        }
+        if let Some(session_id) = session_id {
+            request = request.header("Mcp-Session-Id", session_id);
+        }
+        let request_id = Uuid::new_v4().simple().to_string();
+        let params = params.unwrap_or_else(|| json!({}));
+        let body = if notification {
+            json!({"jsonrpc": "2.0", "method": method, "params": params})
+        } else {
+            json!({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        };
+        let response =
+            request.json(&body).send().await.map_err(|error| {
+                AdapterError::Failed(format!("Monica MCP request failed: {error}"))
+            })?;
+        let status = response.status();
+        let response_session_id = response
+            .headers()
+            .get("Mcp-Session-Id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let text = response.text().await.map_err(|error| {
+            AdapterError::Failed(format!("Monica MCP response read failed: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(AdapterError::Failed(format!(
+                "Monica MCP returned {status}: {}",
+                text.trim()
+            )));
+        }
+        if notification || text.trim().is_empty() {
+            return Ok((None, response_session_id));
+        }
+        let payload = if content_type.contains("text/event-stream") {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .rfind(|line| !line.is_empty())
+                .ok_or_else(|| {
+                    AdapterError::Failed("Monica MCP SSE response had no data event".to_string())
+                })?
+                .to_string()
+        } else {
+            text
+        };
+        let payload = serde_json::from_str::<Value>(&payload).map_err(|error| {
+            AdapterError::Failed(format!("Monica MCP returned invalid JSON-RPC: {error}"))
+        })?;
+        if let Some(error) = payload.get("error") {
+            return Err(AdapterError::Failed(format!("Monica MCP error: {error}")));
+        }
+        Ok((Some(payload), response_session_id))
+    }
+
+    async fn mcp_initialize(&self, server: &Value) -> Result<Option<String>, AdapterError> {
+        let (response, session_id) = self
+            .mcp_rpc(
+                server,
+                "initialize",
+                Some(json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "cuemesh", "version": env!("CARGO_PKG_VERSION")}
+                })),
+                None,
+                false,
+            )
+            .await?;
+        if response.is_none() {
+            return Err(AdapterError::Failed(
+                "Monica MCP initialize returned no response".to_string(),
+            ));
+        }
+        let _ = self
+            .mcp_rpc(
+                server,
+                "notifications/initialized",
+                None,
+                session_id.as_deref(),
+                true,
+            )
+            .await?;
+        Ok(session_id)
+    }
+}
+
+#[async_trait]
+impl Adapter for MonicaAdapter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Monica
+    }
+
+    async fn list_skills(
+        &self,
+        agent: &AgentManifest,
+        _declared: ResourceList<SkillView>,
+    ) -> Result<ResourceList<SkillView>, AdapterError> {
+        let response = self
+            .request_json(
+                agent,
+                reqwest::Method::GET,
+                &format!("/api/agents/{}/skills", Self::agent_id(agent)),
+                None,
+            )
+            .await?;
+        let items = response
+            .as_array()
+            .or_else(|| response.get("items").and_then(Value::as_array))
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item.get("id").or_else(|| item.get("name"))?.as_str()?;
+                        Some(SkillView {
+                            id: id.to_string(),
+                            name: item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(id)
+                                .to_string(),
+                            description: item
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            version: item
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            source: "discovered".to_string(),
+                            drift: false,
+                            invocable: true,
+                            enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(ResourceList::supported(items))
+    }
+
+    async fn list_mcp_servers(
+        &self,
+        agent: &AgentManifest,
+        _declared: ResourceList<McpServerView>,
+    ) -> Result<ResourceList<McpServerView>, AdapterError> {
+        let response = self
+            .request_json(
+                agent,
+                reqwest::Method::GET,
+                &format!("/api/agents/{}", Self::agent_id(agent)),
+                None,
+            )
+            .await?;
+        let items = response
+            .get("mcp_config")
+            .and_then(|config| config.get("mcpServers"))
+            .and_then(Value::as_object)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|(id, item)| McpServerView {
+                        id: id.to_string(),
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_string(),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        transport: item
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .or_else(|| item.get("transportType").and_then(Value::as_str))
+                            .map(str::to_string),
+                        enabled: item
+                            .get("disabled")
+                            .and_then(Value::as_bool)
+                            .map(|value| !value)
+                            .unwrap_or(true),
+                        source: "monica".to_string(),
+                        drift: false,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(ResourceList::supported(items))
+    }
+
+    async fn list_tools(
+        &self,
+        agent: &AgentManifest,
+        server_id: &str,
+    ) -> Result<ResourceList<ToolView>, AdapterError> {
+        let server = self.mcp_server_config(agent, server_id).await?;
+        let session_id = self.mcp_initialize(&server).await?;
+        let (response, _) = self
+            .mcp_rpc(
+                &server,
+                "tools/list",
+                Some(json!({})),
+                session_id.as_deref(),
+                false,
+            )
+            .await?;
+        let tools = response
+            .and_then(|response| response.get("result").cloned())
+            .and_then(|result| result.get("tools").cloned())
+            .and_then(|tools| tools.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|tool| {
+                Some(ToolView {
+                    name: tool.get("name")?.as_str()?.to_string(),
+                    description: tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(ResourceList::supported(tools))
+    }
+
+    async fn invoke_skill(
+        &self,
+        agent: &AgentManifest,
+        skill_id: &str,
+        prompt: &str,
+    ) -> Result<InvokeResult, AdapterError> {
+        let session = self
+            .request_json(
+                agent,
+                reqwest::Method::POST,
+                "/api/chat/sessions",
+                Some(json!({
+                    "agent_id": Self::agent_id(agent),
+                    "title": format!("CueMesh skill {skill_id}")
+                })),
+            )
+            .await?;
+        let session_id = session
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Failed("Monica session response has no id".to_string()))?;
+        let message = self
+            .request_json(
+                agent,
+                reqwest::Method::POST,
+                &format!("/api/chat/sessions/{session_id}/messages"),
+                Some(json!({ "content": prompt })),
+            )
+            .await?;
+        Ok(InvokeResult {
+            session_id: session_id.to_string(),
+            events_url: message
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(|task_id| {
+                    format!(
+                        "{}/api/tasks/{task_id}/messages",
+                        self.endpoint_for(agent).unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| format!("/api/chat/sessions/{session_id}/messages")),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        agent: &AgentManifest,
+        server_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<ToolCallResult, AdapterError> {
+        let server = self.mcp_server_config(agent, server_id).await?;
+        let session_id = self.mcp_initialize(&server).await?;
+        let (response, _) = self
+            .mcp_rpc(
+                &server,
+                "tools/call",
+                Some(json!({ "name": tool, "arguments": arguments })),
+                session_id.as_deref(),
+                false,
+            )
+            .await?;
+        let response = response.ok_or_else(|| {
+            AdapterError::Failed("Monica MCP tools/call returned no response".to_string())
+        })?;
+        Ok(ToolCallResult {
+            run_id: format!("monica-mcp-{}", Uuid::new_v4().simple()),
+            events_url: String::new(),
+            result: response,
+        })
+    }
+}
+
+impl DccMcpAdapter {
+    pub fn from_env() -> Result<Self, AdapterError> {
+        let base_url =
+            env::var("CUEMESH_DCC_MCP_URL").unwrap_or_else(|_| "http://127.0.0.1:9765".to_string());
+        Self::new(base_url)
+    }
+
+    pub fn new(base_url: impl Into<String>) -> Result<Self, AdapterError> {
+        let base_url = normalize_base_url(&base_url.into());
+        reqwest::Url::parse(&base_url)
+            .map_err(|error| AdapterError::Failed(format!("invalid DCC-MCP URL: {error}")))?;
+        Ok(Self {
+            client: reqwest::Client::new(),
+            base_url,
+        })
+    }
+
+    async fn gateway_json(
+        &self,
+        base_url: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, AdapterError> {
+        let url = format!("{}{}", base_url, path);
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP gateway request failed: {error}"))
+        })?;
+        let status = response.status();
+        let payload = response.json::<Value>().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP gateway returned invalid JSON: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(AdapterError::Failed(format!(
+                "DCC-MCP gateway returned {status}: {}",
+                payload
+            )));
+        }
+        Ok(payload)
+    }
+
+    fn endpoint_for(&self, agent: &AgentManifest) -> String {
+        let endpoint = agent
+            .entrypoints
+            .get("mcp")
+            .and_then(|entrypoint| entrypoint.endpoint.as_deref())
+            .and_then(|endpoint| {
+                endpoint
+                    .strip_prefix("env:")
+                    .map(|name| env::var(name).ok())
+                    .unwrap_or_else(|| Some(endpoint.to_string()))
+            })
+            .filter(|endpoint| !endpoint.trim().is_empty())
+            .map(|endpoint| normalize_base_url(&endpoint))
+            .unwrap_or_else(|| self.base_url.clone());
+        endpoint
+    }
+
+    async fn resolve_tool_slug(&self, base_url: &str, tool: &str) -> Result<String, AdapterError> {
+        if tool.split('.').count() >= 3 {
+            return Ok(tool.to_string());
+        }
+        let response = self
+            .gateway_json(
+                base_url,
+                reqwest::Method::POST,
+                "/v1/search",
+                Some(json!({
+                    "query": tool.rsplit('.').next().unwrap_or(tool),
+                    "limit": 10,
+                    "loaded_only": false,
+                    "response_format": "json"
+                })),
+            )
+            .await?;
+        response
+            .get("hits")
+            .and_then(Value::as_array)
+            .and_then(|hits| {
+                hits.iter().find_map(|hit| {
+                    hit.get("target_tool_slug")
+                        .or_else(|| hit.get("tool_slug"))
+                        .or_else(|| hit.get("slug"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .map(str::to_string)
+            .ok_or_else(|| AdapterError::Failed(format!("DCC-MCP tool was not found: {tool}")))
+    }
+
+    fn skill_load_allowed(&self, agent: &AgentManifest, skill_name: &str) -> bool {
+        let declared = agent
+            .skills
+            .items
+            .iter()
+            .any(|binding| binding.reference == skill_name && binding.enabled != Some(false));
+        match agent.skills.policy {
+            cuemesh_manifest::BindingPolicy::DeclaredOnly => declared,
+            cuemesh_manifest::BindingPolicy::DeclaredAndDiscover
+            | cuemesh_manifest::BindingPolicy::Discover => true,
+        }
+    }
+
+    async fn load_skill_for_tool(
+        &self,
+        base_url: &str,
+        agent: &AgentManifest,
+        tool_slug: &str,
+    ) -> Result<bool, AdapterError> {
+        let Some(skill_name) = skill_name_from_tool_slug(tool_slug) else {
+            return Ok(false);
+        };
+        if !self.skill_load_allowed(agent, &skill_name) {
+            return Ok(false);
+        }
+        let instance = self.instance_for_tool(base_url, tool_slug).await?;
+        let instance_id = instance
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::Failed("DCC-MCP instance metadata has no instance ID".to_string())
+            })?;
+        self.gateway_json(
+            base_url,
+            reqwest::Method::POST,
+            "/v1/load_skill",
+            Some(json!({
+                "skill_name": skill_name,
+                "dcc_type": tool_slug.split('.').next().unwrap_or_default(),
+                "instance_id": instance_id,
+                "response_format": "json"
+            })),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn call_gateway_tool(
+        &self,
+        base_url: &str,
+        tool_slug: &str,
+        arguments: &Value,
+    ) -> Result<Value, AdapterError> {
+        self.gateway_json(
+            base_url,
+            reqwest::Method::POST,
+            "/v1/call",
+            Some(json!({
+                "tool_slug": tool_slug,
+                "arguments": arguments,
+                "response_format": "json"
+            })),
+        )
+        .await
+    }
+
+    async fn direct_mcp_rpc(
+        &self,
+        endpoint: &str,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<(Value, Option<String>), AdapterError> {
+        let mut request = self
+            .client
+            .post(endpoint)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(session_id) = session_id {
+            request = request.header("Mcp-Session-Id", session_id);
+        }
+        let mut body = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        if let Some(request_id) = request_id {
+            body["id"] = json!(request_id);
+        }
+        let response = request.json(&body).send().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP direct MCP request failed: {error}"))
+        })?;
+        let status = response.status();
+        let response_session_id = response
+            .headers()
+            .get("Mcp-Session-Id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let text = response.text().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP direct MCP response read failed: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(AdapterError::Failed(format!(
+                "DCC-MCP direct MCP returned {status}: {}",
+                text.trim()
+            )));
+        }
+        if text.trim().is_empty() {
+            return Ok((Value::Null, response_session_id));
+        }
+        let payload = if content_type.contains("text/event-stream") {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .rfind(|line| !line.is_empty())
+                .ok_or_else(|| {
+                    AdapterError::Failed(
+                        "DCC-MCP direct MCP SSE response had no data event".to_string(),
+                    )
+                })?
+                .to_string()
+        } else {
+            text
+        };
+        let payload = serde_json::from_str::<Value>(&payload).map_err(|error| {
+            AdapterError::Failed(format!(
+                "DCC-MCP direct MCP returned invalid JSON-RPC: {error}"
+            ))
+        })?;
+        if let Some(error) = payload.get("error") {
+            return Err(AdapterError::Failed(format!(
+                "DCC-MCP direct MCP error: {error}"
+            )));
+        }
+        Ok((payload, response_session_id))
+    }
+
+    async fn instance_for_tool(
+        &self,
+        base_url: &str,
+        tool_slug: &str,
+    ) -> Result<Value, AdapterError> {
+        let instance_short = tool_slug.split('.').nth(1).ok_or_else(|| {
+            AdapterError::Failed(format!("DCC-MCP tool slug has no instance: {tool_slug}"))
+        })?;
+        let instances = self
+            .gateway_json(base_url, reqwest::Method::GET, "/v1/instances", None)
+            .await?;
+        instances
+            .get("instances")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find(|item| {
+                    ["instance_short", "instance_id"]
+                        .iter()
+                        .any(|key| item.get(key).and_then(Value::as_str) == Some(instance_short))
+                })
+            })
+            .cloned()
+            .ok_or_else(|| {
+                AdapterError::Failed(format!("DCC-MCP instance was not found: {instance_short}"))
+            })
+    }
+
+    async fn call_direct_instance_tool(
+        &self,
+        base_url: &str,
+        tool_slug: &str,
+        arguments: &Value,
+    ) -> Result<Value, AdapterError> {
+        let tool_name = tool_slug.rsplit('.').next().unwrap_or(tool_slug);
+        let instance = self.instance_for_tool(base_url, tool_slug).await?;
+        let endpoint = instance
+            .get("mcp_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AdapterError::Failed(format!(
+                    "DCC-MCP instance has no direct MCP URL for {tool_slug}"
+                ))
+            })?;
+        let (_, session_id) = self
+            .direct_mcp_rpc(
+                endpoint,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "cuemesh", "version": env!("CARGO_PKG_VERSION")}
+                }),
+                None,
+                Some("cuemesh-initialize"),
+            )
+            .await?;
+        let _ = self
+            .direct_mcp_rpc(
+                endpoint,
+                "notifications/initialized",
+                json!({}),
+                session_id.as_deref(),
+                None,
+            )
+            .await?;
+        let (response, _) = self
+            .direct_mcp_rpc(
+                endpoint,
+                "tools/call",
+                json!({"name": tool_name, "arguments": arguments}),
+                session_id.as_deref(),
+                Some("cuemesh-tool-call"),
+            )
+            .await?;
+        Ok(response)
+    }
+}
+
+#[async_trait]
+impl Adapter for DccMcpAdapter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::DccMcp
+    }
+
+    async fn list_tools(
+        &self,
+        agent: &AgentManifest,
+        _server_id: &str,
+    ) -> Result<ResourceList<ToolView>, AdapterError> {
+        let base_url = self.endpoint_for(agent);
+        let instances = self
+            .gateway_json(&base_url, reqwest::Method::GET, "/v1/instances", None)
+            .await?;
+        if instances.get("total").and_then(Value::as_u64).unwrap_or(0) == 0 {
+            return Ok(ResourceList::unknown(
+                "DCC-MCP gateway has no live DCC instance",
+            ));
+        }
+        let search = self
+            .gateway_json(
+                &base_url,
+                reqwest::Method::POST,
+                "/v1/search",
+                Some(json!({
+                    "query": Value::Null,
+                    "limit": 200,
+                    "loaded_only": false,
+                    "response_format": "json"
+                })),
+            )
+            .await?;
+        let tools = search
+            .get("hits")
+            .and_then(Value::as_array)
+            .map(|hits| {
+                hits.iter()
+                    .filter_map(|hit| {
+                        let name = hit
+                            .get("tool_slug")
+                            .or_else(|| hit.get("slug"))
+                            .and_then(Value::as_str)?;
+                        let description = hit
+                            .get("summary")
+                            .or_else(|| hit.get("description"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        Some(ToolView {
+                            name: name.to_string(),
+                            description,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(ResourceList::supported(tools))
+    }
+
+    async fn invoke_skill(
+        &self,
+        _agent: &AgentManifest,
+        skill_id: &str,
+        _prompt: &str,
+    ) -> Result<InvokeResult, AdapterError> {
+        Err(AdapterError::Unsupported(format!(
+            "DCC-MCP skill {skill_id} is contextual and has no direct invoke endpoint"
+        )))
+    }
+
+    async fn call_tool(
+        &self,
+        agent: &AgentManifest,
+        _server_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<ToolCallResult, AdapterError> {
+        let base_url = self.endpoint_for(agent);
+        let tool_slug = self.resolve_tool_slug(&base_url, tool).await?;
+        let result = match self
+            .call_gateway_tool(&base_url, &tool_slug, &arguments)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) if error.to_string().contains("skill-not-loaded") => {
+                if !self
+                    .load_skill_for_tool(&base_url, agent, &tool_slug)
+                    .await?
+                {
+                    return Err(error);
+                }
+                self.call_gateway_tool(&base_url, &tool_slug, &arguments)
+                    .await?
+            }
+            Err(error)
+                if error.to_string().contains("discovery-only-tool")
+                    || error.to_string().contains("gateway dispatch")
+                    || error.to_string().contains("backend call failed")
+                    || error.to_string().contains("instance-offline")
+                    || error.to_string().contains("no capability registered") =>
+            {
+                self.call_direct_instance_tool(&base_url, &tool_slug, &arguments)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
+        let run_id = result
+            .get("run_id")
+            .or_else(|| result.get("job_id"))
+            .or_else(|| result.get("request_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("run_{}", Uuid::new_v4().simple()));
+        Ok(ToolCallResult {
+            run_id,
+            events_url: String::new(),
+            result,
+        })
+    }
+}
+
+pub use cuemesh_core::{Adapter, AdapterError, GenericAdapter, InvokeResult, ToolCallResult};
+
+fn normalize_base_url(value: &str) -> String {
+    let trimmed = value.trim_end_matches('/');
+    trimmed.strip_suffix("/mcp").unwrap_or(trimmed).to_string()
+}
+
+fn skill_name_from_tool_slug(tool_slug: &str) -> Option<String> {
+    let skill_component = tool_slug.split('.').nth(2)?;
+    let skill = skill_component.split("__").next()?;
+    if skill.is_empty() {
+        return None;
+    }
+    Some(skill.replace('_', "-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_base_url, skill_name_from_tool_slug};
+
+    #[test]
+    fn normalizes_gateway_and_mcp_endpoints() {
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:9765/"),
+            "http://127.0.0.1:9765"
+        );
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:9765/mcp"),
+            "http://127.0.0.1:9765"
+        );
+    }
+
+    #[test]
+    fn extracts_skill_names_from_tool_slugs() {
+        assert_eq!(
+            skill_name_from_tool_slug("blender.9d31f63c.blender_scene__get_scene_info"),
+            Some("blender-scene".to_string())
+        );
+        assert_eq!(skill_name_from_tool_slug("invalid"), None);
+    }
+}

@@ -1,0 +1,37 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-claude
+  manifest: claude-chat
+agents:
+  - id: claude-code
+    type: claude
+    name: CueMesh Claude Code
+    avatar: "🧠"
+    provider: anthropic
+    model: claude-code
+    description: Local Claude Code chat over Web, Desktop, and WeCom.
+    instructions: |
+      Answer the current request concisely. For requests to repeat or quote a value, return that exact value.
+      The configured test code is CUEMESH_CLAUDE_OK. Return it only when the current user explicitly
+      asks what this agent's configured test code is.
+    entrypoints:
+      acp:
+        command: [claude]
+        cwd: env:CUEMESH_WORKSPACE
+        protocol: claude-cli
+        tools: ""
+    capabilities:
+      sessions: supported
+      acp: supported
+      channels: supported
+      agui: supported
+      a2a: supported
+channels:
+  - id: wecom-claude
+    type: wecom
+    route:
+      default_agent: claude-code
+      transport: websocket
+      bot_id_env: CUEMESH_WECOM_BOT_ID
+      secret_env: CUEMESH_WECOM_SECRET

@@ -1,0 +1,27 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-workbuddy
+  manifest: workbuddy
+agents:
+  - id: workbuddy
+    type: workbuddy
+    name: CueMesh WorkBuddy
+    avatar: 🧩
+    provider: workbuddy
+    model: workbuddy-runtime
+    description: WorkBuddy desktop runtime through its configured ACP endpoint
+    instructions: |
+      You are the WorkBuddy agent behind CueMesh.
+      Keep task state recoverable and report actions with concise evidence.
+    entrypoints:
+      acp:
+        # Official local WorkBuddy/CodeBuddy ACP entrypoint.
+        # Override this with an endpoint overlay for WorkBuddy Enterprise.
+        command: [codebuddy, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported
+      tools: supported
+      channels: supported

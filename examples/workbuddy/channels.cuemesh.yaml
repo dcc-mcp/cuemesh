@@ -1,0 +1,22 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-workbuddy
+  manifest: workbuddy-channels
+channels:
+  - id: feishu-workbuddy
+    type: feishu
+    route:
+      default_agent: workbuddy
+      verification_token_env: CUEMESH_FEISHU_VERIFICATION_TOKEN
+      encrypt_key_env: CUEMESH_FEISHU_ENCRYPT_KEY
+      app_id_env: CUEMESH_FEISHU_APP_ID
+      app_secret_env: CUEMESH_FEISHU_APP_SECRET
+  - id: wecom-workbuddy
+    type: wecom
+    route:
+      transport: websocket
+      default_agent: workbuddy
+      bot_id_env: CUEMESH_WECOM_BOT_ID
+      secret_env: CUEMESH_WECOM_SECRET
+      ws_endpoint: wss://openws.work.weixin.qq.com

@@ -1,0 +1,38 @@
+[workspace]
+members = [
+    "crates/cuemesh-manifest",
+    "crates/cuemesh-core",
+    "crates/cuemesh-persist",
+    "crates/cuemesh-adapters",
+    "crates/cuemesh-server",
+    "crates/cuemesh-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["loonghao <hal.long@outlook.com>"]
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+http = "1"
+hmac = "0.12"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.27", features = ["native-tls"] }
+tower-http = { version = "0.6", features = ["cors"] }
+uuid = { version = "1", features = ["v4", "serde"] }

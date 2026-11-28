@@ -1,0 +1,30 @@
+FROM rust:1.98.1-bookworm AS build
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY web/index.html web/index.html
+RUN cargo build --release --bin cuemesh
+
+FROM debian:bookworm
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends --yes ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 cuemesh \
+    && mkdir -p /app/manifests /var/lib/cuemesh/data /var/lib/cuemesh/run \
+    && chown -R cuemesh:cuemesh /app /var/lib/cuemesh
+
+COPY --from=build /src/target/release/cuemesh /usr/local/bin/cuemesh
+COPY examples/cuemesh/ /app/manifests/
+
+ENV CUEMESH_HOME=/var/lib/cuemesh \
+    CUEMESH_DIR=/app/manifests \
+    CUEMESH_DATABASE_URL=/var/lib/cuemesh/data/cuemesh.db
+
+USER cuemesh
+WORKDIR /app
+VOLUME ["/var/lib/cuemesh"]
+EXPOSE 7474
+ENTRYPOINT ["cuemesh"]
+CMD ["serve", "--mode", "remote", "--bind", "0.0.0.0:7474"]

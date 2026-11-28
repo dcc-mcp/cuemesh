@@ -1,0 +1,929 @@
+mod turns;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use cuemesh_core::{
+    ApprovalRecord, EventRecord, MessageRecord, RunRecord, SessionRecord, TaskRecord, UsageRecord,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PersistError {
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("record not found: {0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("database lock poisoned")]
+    LockPoisoned,
+}
+
+#[async_trait]
+pub trait Store: Send + Sync {
+    async fn migrate(&self) -> Result<(), PersistError>;
+    async fn upsert_session(&self, session: &SessionRecord) -> Result<(), PersistError>;
+    async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError>;
+    async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError>;
+    async fn bind_channel_session(
+        &self,
+        channel_id: &str,
+        conversation_id: &str,
+        session: &SessionRecord,
+    ) -> Result<(SessionRecord, bool), PersistError>;
+    async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError>;
+    async fn enqueue_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+    ) -> Result<(TaskRecord, bool), PersistError>;
+    async fn start_prompt_attempt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError>;
+    async fn append_prompt_delta(
+        &self,
+        task: &TaskRecord,
+        event: &EventRecord,
+    ) -> Result<bool, PersistError>;
+    async fn cancel_task(&self, id: &str, at: &str) -> Result<Option<TaskRecord>, PersistError>;
+    async fn import_session(
+        &self,
+        session: &SessionRecord,
+        messages: &[MessageRecord],
+        identity: Option<(&str, &str, &str)>,
+    ) -> Result<(SessionRecord, bool), PersistError>;
+    async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError>;
+    async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
+    async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError>;
+    async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError>;
+    async fn claim_next_task(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+    ) -> Result<Option<TaskRecord>, PersistError>;
+    async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError>;
+    async fn renew_task_lease(
+        &self,
+        task: &TaskRecord,
+        now: &str,
+        lease_until: &str,
+    ) -> Result<bool, PersistError>;
+    async fn finish_claimed_task(
+        &self,
+        task: &TaskRecord,
+        output: Option<&MessageRecord>,
+        usage: Option<&UsageRecord>,
+    ) -> Result<bool, PersistError>;
+    async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError>;
+    async fn event_page(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        after: i64,
+    ) -> Result<Vec<EventRecord>, PersistError>;
+    async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError>;
+    async fn upsert_run(&self, run: &RunRecord) -> Result<(), PersistError>;
+    async fn list_runs(&self) -> Result<Vec<RunRecord>, PersistError>;
+    async fn get_run(&self, id: &str) -> Result<Option<RunRecord>, PersistError>;
+    async fn append_event(&self, event: &EventRecord) -> Result<(), PersistError>;
+    async fn list_events(
+        &self,
+        session_id: &str,
+        after: i64,
+    ) -> Result<Vec<EventRecord>, PersistError>;
+    async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError>;
+    async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError>;
+    async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError>;
+    async fn remember_channel_event(
+        &self,
+        channel_id: &str,
+        platform_event_id: &str,
+    ) -> Result<bool, PersistError>;
+}
+
+#[derive(Clone)]
+pub struct SqliteStore {
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path) -> Result<Self, PersistError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        }
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    pub fn open_memory() -> Result<Self, PersistError> {
+        Ok(Self {
+            connection: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+        })
+    }
+
+    fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PersistError> {
+        self.connection
+            .lock()
+            .map_err(|_| PersistError::LockPoisoned)
+    }
+}
+
+fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        status: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        closed_at: row.get(5)?,
+    })
+}
+
+#[async_trait]
+impl Store for SqliteStore {
+    async fn migrate(&self) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        connection.execute_batch(
+            r#"
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                closed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                session_id TEXT REFERENCES sessions(id),
+                agent_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'api',
+                thread_id TEXT,
+                worker_id TEXT,
+                execution_dir TEXT,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL,
+                max_attempts INTEGER NOT NULL,
+                run_after TEXT NOT NULL,
+                lease_until TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS tasks_due_idx ON tasks(status, run_after, lease_until);
+            CREATE TABLE IF NOT EXISTS usage_records (
+                id TEXT PRIMARY KEY,
+                session_id TEXT REFERENCES sessions(id),
+                agent_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                source TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                input_bytes INTEGER NOT NULL,
+                output_bytes INTEGER NOT NULL,
+                cost_micros INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS usage_created_idx ON usage_records(created_at);
+            CREATE INDEX IF NOT EXISTS usage_agent_idx ON usage_records(agent_id, created_at);
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT REFERENCES sessions(id),
+                agent_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                skill_id TEXT,
+                server_id TEXT,
+                tool TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                seq INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                data_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(session_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY,
+                session_id TEXT REFERENCES sessions(id),
+                run_id TEXT REFERENCES runs(id),
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                decided_at TEXT,
+                decided_by TEXT
+            );
+            CREATE TABLE IF NOT EXISTS prompt_requests (
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id),
+                PRIMARY KEY(session_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS session_imports (
+                agent_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                PRIMARY KEY(agent_id, source, external_id)
+            );
+            CREATE INDEX IF NOT EXISTS tasks_session_status ON tasks(session_id, status);
+            CREATE TABLE IF NOT EXISTS channel_inbox (
+                channel_id TEXT NOT NULL,
+                platform_event_id TEXT NOT NULL,
+                processed_at TEXT NOT NULL,
+                PRIMARY KEY(channel_id, platform_event_id)
+            );
+            CREATE TABLE IF NOT EXISTS channel_sessions (
+                channel_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                PRIMARY KEY(channel_id, conversation_id, agent_id)
+            );
+            "#,
+        )?;
+        // Earlier local databases could contain tied message sequences.
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             WITH ranked AS (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq, created_at, id) - 1 AS next_seq
+                FROM messages
+                WHERE session_id IN (SELECT session_id FROM messages GROUP BY session_id, seq HAVING COUNT(*) > 1)
+             )
+             UPDATE messages SET seq = (SELECT next_seq FROM ranked WHERE ranked.id = messages.id)
+             WHERE id IN (SELECT id FROM ranked);
+             CREATE UNIQUE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
+             COMMIT;"
+        )?;
+        let has_lease_owner = connection
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'lease_owner' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !has_lease_owner {
+            connection.execute("ALTER TABLE tasks ADD COLUMN lease_owner TEXT", [])?;
+        }
+        for (name, definition) in [
+            ("source", "TEXT NOT NULL DEFAULT 'api'"),
+            ("thread_id", "TEXT"),
+            ("worker_id", "TEXT"),
+            ("execution_dir", "TEXT"),
+        ] {
+            let present = connection
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1 LIMIT 1",
+                    [name],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !present {
+                connection.execute(
+                    &format!("ALTER TABLE tasks ADD COLUMN {name} {definition}"),
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn upsert_session(&self, session: &SessionRecord) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        connection.execute(
+            "INSERT INTO sessions(id, agent_id, status, created_at, updated_at, closed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id, status=excluded.status, updated_at=excluded.updated_at, closed_at=excluded.closed_at",
+            params![session.id, session.agent_id, session.status, session.created_at, session.updated_at, session.closed_at],
+        )?;
+        Ok(())
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, agent_id, status, created_at, updated_at, closed_at FROM sessions ORDER BY updated_at DESC, id DESC")?;
+        let rows = statement
+            .query_map([], session_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row(
+            "SELECT id, agent_id, status, created_at, updated_at, closed_at FROM sessions WHERE id = ?1",
+            [id],
+            session_from_row,
+        ).optional()?)
+    }
+
+    async fn bind_channel_session(
+        &self,
+        channel_id: &str,
+        conversation_id: &str,
+        session: &SessionRecord,
+    ) -> Result<(SessionRecord, bool), PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT s.id, s.agent_id, s.status, s.created_at, s.updated_at, s.closed_at
+                 FROM channel_sessions AS c JOIN sessions AS s ON s.id = c.session_id
+                 WHERE c.channel_id = ?1 AND c.conversation_id = ?2 AND c.agent_id = ?3",
+                params![channel_id, conversation_id, session.agent_id],
+                session_from_row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            transaction.commit()?;
+            return Ok((existing, false));
+        }
+        transaction.execute(
+            "INSERT INTO sessions(id, agent_id, status, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session.id,
+                session.agent_id,
+                session.status,
+                session.created_at,
+                session.updated_at,
+                session.closed_at
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO channel_sessions(channel_id, conversation_id, agent_id, session_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![channel_id, conversation_id, session.agent_id, session.id],
+        )?;
+        transaction.commit()?;
+        Ok((session.clone(), true))
+    }
+
+    async fn enqueue_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+    ) -> Result<(TaskRecord, bool), PersistError> {
+        turns::enqueue(&mut *self.connection()?, task, idempotency)
+    }
+
+    async fn start_prompt_attempt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        turns::start(&mut *self.connection()?, task, message)
+    }
+
+    async fn append_prompt_delta(
+        &self,
+        task: &TaskRecord,
+        event: &EventRecord,
+    ) -> Result<bool, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if turns::active_task(&transaction, task, &event.created_at)?.as_deref() != Some("running")
+        {
+            return Ok(false);
+        }
+        turns::write_event(&transaction, event)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    async fn cancel_task(&self, id: &str, at: &str) -> Result<Option<TaskRecord>, PersistError> {
+        turns::cancel(&mut *self.connection()?, id, at)
+    }
+
+    async fn import_session(
+        &self,
+        session: &SessionRecord,
+        messages: &[MessageRecord],
+        identity: Option<(&str, &str, &str)>,
+    ) -> Result<(SessionRecord, bool), PersistError> {
+        turns::import(&mut *self.connection()?, session, messages, identity)
+    }
+
+    async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        connection.execute(
+            "INSERT INTO tasks(id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at",
+            params![
+                task.id,
+                task.session_id,
+                task.agent_id,
+                task.kind,
+                task.source,
+                task.thread_id,
+                task.worker_id,
+                task.execution_dir,
+                task.prompt,
+                task.status,
+                task.attempts,
+                task.max_attempts,
+                task.run_after,
+                task.lease_until,
+                task.lease_owner,
+                task.last_error,
+                task.created_at,
+                task.updated_at,
+                task.completed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at FROM tasks ORDER BY created_at DESC")?;
+        let rows = statement
+            .query_map([], task_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at FROM tasks WHERE id = ?1",
+                [id],
+                task_from_row,
+            )
+            .optional()?)
+    }
+
+    async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
+        write_usage(&*self.connection()?, usage)
+    }
+    async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, session_id, agent_id, provider, model, source, input_tokens, output_tokens, input_bytes, output_bytes, cost_micros, created_at FROM usage_records ORDER BY created_at DESC")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(UsageRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    provider: row.get(3)?,
+                    model: row.get(4)?,
+                    source: row.get(5)?,
+                    input_tokens: row.get(6)?,
+                    output_tokens: row.get(7)?,
+                    input_bytes: row.get(8)?,
+                    output_bytes: row.get(9)?,
+                    cost_micros: row.get(10)?,
+                    created_at: row.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn claim_next_task(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        turns::recover_expired(&transaction, now)?;
+        let task = transaction
+            .query_row(
+                "SELECT id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
+                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE blocker.session_id = ready.session_id
+                    AND (blocker.status IN ('running', 'cancel_requested') OR
+                        (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
+                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1",
+                [now],
+                task_from_row,
+            )
+            .optional()?;
+        let Some(mut task) = task else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        let attempts = task.attempts + 1;
+        transaction.execute(
+            "UPDATE tasks SET status = 'running', attempts = ?1, lease_until = ?2, lease_owner = ?3, worker_id = ?3, updated_at = ?4 WHERE id = ?5",
+            params![attempts, lease_until, lease_owner, now, task.id],
+        )?;
+        transaction.commit()?;
+        task.status = "running".to_string();
+        task.attempts = attempts;
+        task.lease_until = Some(lease_until.to_string());
+        task.lease_owner = Some(lease_owner.to_string());
+        task.worker_id = Some(lease_owner.to_string());
+        task.updated_at = now.to_string();
+        Ok(Some(task))
+    }
+
+    async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = turns::recover_expired(&transaction, now)?;
+        transaction.commit()?;
+        Ok(count)
+    }
+
+    async fn renew_task_lease(
+        &self,
+        task: &TaskRecord,
+        now: &str,
+        lease_until: &str,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.execute(
+            "UPDATE tasks SET lease_until = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'running' AND lease_owner = ?4
+             AND attempts = ?5 AND lease_until > ?2",
+            params![lease_until, now, task.id, task.lease_owner, task.attempts],
+        )? == 1)
+    }
+
+    async fn finish_claimed_task(
+        &self,
+        task: &TaskRecord,
+        output: Option<&MessageRecord>,
+        usage: Option<&UsageRecord>,
+    ) -> Result<bool, PersistError> {
+        turns::finish(&mut *self.connection()?, task, output, usage)
+    }
+
+    async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let in_progress = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE session_id = ?1
+                AND status IN ('running', 'cancel_requested', 'retry_wait'))",
+            [&message.session_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if in_progress {
+            return Err(PersistError::Conflict(
+                "cannot append a message while a run is active",
+            ));
+        }
+        let message = turns::write_message(&transaction, message, None)?;
+        transaction.commit()?;
+        Ok(message)
+    }
+    async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, session_id, role, content, seq, created_at FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
+        let rows = statement
+            .query_map([session_id], |row| {
+                Ok(MessageRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    seq: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn upsert_run(&self, run: &RunRecord) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        connection.execute("INSERT INTO runs(id, session_id, agent_id, kind, status, skill_id, server_id, tool, created_at, updated_at, finished_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, finished_at=excluded.finished_at", params![run.id, run.session_id, run.agent_id, run.kind, run.status, run.skill_id, run.server_id, run.tool, run.created_at, run.updated_at, run.finished_at])?;
+        Ok(())
+    }
+
+    async fn list_runs(&self) -> Result<Vec<RunRecord>, PersistError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, session_id, agent_id, kind, status, skill_id, server_id, tool, created_at, updated_at, finished_at FROM runs ORDER BY created_at DESC")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(RunRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    kind: row.get(3)?,
+                    status: row.get(4)?,
+                    skill_id: row.get(5)?,
+                    server_id: row.get(6)?,
+                    tool: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                    finished_at: row.get(10)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn get_run(&self, id: &str) -> Result<Option<RunRecord>, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row("SELECT id, session_id, agent_id, kind, status, skill_id, server_id, tool, created_at, updated_at, finished_at FROM runs WHERE id = ?1", [id], |row| {
+            Ok(RunRecord {
+                id: row.get(0)?, session_id: row.get(1)?, agent_id: row.get(2)?, kind: row.get(3)?, status: row.get(4)?, skill_id: row.get(5)?, server_id: row.get(6)?, tool: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?, finished_at: row.get(10)?,
+            })
+        }).optional()?)
+    }
+
+    async fn append_event(&self, event: &EventRecord) -> Result<(), PersistError> {
+        turns::write_event(&*self.connection()?, event)
+    }
+
+    async fn event_page(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        after: i64,
+    ) -> Result<Vec<EventRecord>, PersistError> {
+        let connection = self.connection()?;
+        read_events(&connection, session_id, run_id, after, 128)
+    }
+    async fn list_events(
+        &self,
+        session_id: &str,
+        after: i64,
+    ) -> Result<Vec<EventRecord>, PersistError> {
+        let connection = self.connection()?;
+        read_events(&connection, session_id, None, after, i64::MAX)
+    }
+
+    async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        connection.execute("INSERT INTO approvals(id, session_id, run_id, status, summary, created_at, decided_at, decided_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET status=excluded.status, decided_at=excluded.decided_at, decided_by=excluded.decided_by", params![approval.id, approval.session_id, approval.run_id, approval.status, approval.summary, approval.created_at, approval.decided_at, approval.decided_by])?;
+        Ok(())
+    }
+
+    async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, session_id, run_id, status, summary, created_at, decided_at, decided_by FROM approvals ORDER BY created_at DESC")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ApprovalRecord {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    run_id: row.get(2)?,
+                    status: row.get(3)?,
+                    summary: row.get(4)?,
+                    created_at: row.get(5)?,
+                    decided_at: row.get(6)?,
+                    decided_by: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row("SELECT id, session_id, run_id, status, summary, created_at, decided_at, decided_by FROM approvals WHERE id = ?1", [id], |row| {
+            Ok(ApprovalRecord { id: row.get(0)?, session_id: row.get(1)?, run_id: row.get(2)?, status: row.get(3)?, summary: row.get(4)?, created_at: row.get(5)?, decided_at: row.get(6)?, decided_by: row.get(7)? })
+        }).optional()?)
+    }
+
+    async fn remember_channel_event(
+        &self,
+        channel_id: &str,
+        platform_event_id: &str,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let changed = connection.execute("INSERT OR IGNORE INTO channel_inbox(channel_id, platform_event_id, processed_at) VALUES (?1, ?2, ?3)", params![channel_id, platform_event_id, Utc::now().to_rfc3339()])?;
+        Ok(changed == 1)
+    }
+}
+
+fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+    Ok(TaskRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        kind: row.get(3)?,
+        source: row.get(4)?,
+        thread_id: row.get(5)?,
+        worker_id: row.get(6)?,
+        execution_dir: row.get(7)?,
+        prompt: row.get(8)?,
+        status: row.get(9)?,
+        attempts: row.get(10)?,
+        max_attempts: row.get(11)?,
+        run_after: row.get(12)?,
+        lease_until: row.get(13)?,
+        lease_owner: row.get(14)?,
+        last_error: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+        completed_at: row.get(18)?,
+    })
+}
+
+pub fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn write_usage(connection: &Connection, usage: &UsageRecord) -> Result<(), PersistError> {
+    connection.execute(
+            "INSERT INTO usage_records(id, session_id, agent_id, provider, model, source, input_tokens, output_tokens, input_bytes, output_bytes, cost_micros, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                usage.id,
+                usage.session_id,
+                usage.agent_id,
+                usage.provider,
+                usage.model,
+                usage.source,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.input_bytes,
+                usage.output_bytes,
+                usage.cost_micros,
+                usage.created_at,
+            ],
+        )?;
+    Ok(())
+}
+
+fn read_events(
+    connection: &Connection,
+    session_id: &str,
+    run_id: Option<&str>,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<EventRecord>, PersistError> {
+    let mut statement = connection.prepare("SELECT id, session_id, seq, event_type, data_json, created_at FROM events WHERE session_id = ?1 AND seq > ?2 AND (?3 IS NULL OR json_extract(data_json, '$.run_id') = ?3) ORDER BY seq ASC LIMIT ?4")?;
+    let rows = statement
+        .query_map(params![session_id, after, run_id, limit], |row| {
+            let data_json: String = row.get(4)?;
+            let data = serde_json::from_str(&data_json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(EventRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                seq: row.get(2)?,
+                event_type: row.get(3)?,
+                data,
+                created_at: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn migrates_and_remembers_channel_events_idempotently() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("data.db")).unwrap();
+        store.migrate().await.unwrap();
+        assert!(store
+            .remember_channel_event("feishu", "evt-1")
+            .await
+            .unwrap());
+        assert!(!store
+            .remember_channel_event("feishu", "evt-1")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn reuses_channel_session_from_a_new_store_connection() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("channels.db");
+        let store = SqliteStore::open(&path).unwrap();
+        store.migrate().await.unwrap();
+        let session = SessionRecord {
+            id: "original".to_owned(),
+            agent_id: "claude".to_owned(),
+            status: "open".to_owned(),
+            created_at: now(),
+            updated_at: now(),
+            closed_at: None,
+        };
+        assert!(
+            store
+                .bind_channel_session("wecom", "chat", &session)
+                .await
+                .unwrap()
+                .1
+        );
+        drop(store);
+        let restarted = SqliteStore::open(&path).unwrap();
+        restarted.migrate().await.unwrap();
+        let new_session = SessionRecord {
+            id: "new".to_owned(),
+            ..session
+        };
+        let (found, created) = restarted
+            .bind_channel_session("wecom", "chat", &new_session)
+            .await
+            .unwrap();
+        assert!(!created);
+        assert_eq!(found.id, "original");
+        assert!(restarted.get_session("new").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn active_task_lease_survives_second_instance_recovery() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let first = SqliteStore::open(&path).unwrap();
+        let second = SqliteStore::open(&path).unwrap();
+        first.migrate().await.unwrap();
+        second.migrate().await.unwrap();
+
+        first
+            .upsert_task(&TaskRecord {
+                id: "task-shared".to_string(),
+                session_id: None,
+                agent_id: "agent".to_string(),
+                kind: "prompt".to_string(),
+                source: "api".to_string(),
+                thread_id: Some("thread".to_string()),
+                worker_id: None,
+                execution_dir: None,
+                prompt: "hello".to_string(),
+                status: "queued".to_string(),
+                attempts: 0,
+                max_attempts: 3,
+                run_after: "2026-01-01T00:00:00Z".to_string(),
+                lease_until: None,
+                lease_owner: None,
+                last_error: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+                completed_at: None,
+            })
+            .await
+            .unwrap();
+
+        let claimed = first
+            .claim_next_task("2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", "instance-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.lease_owner.as_deref(), Some("instance-a"));
+        assert_eq!(
+            second
+                .recover_running_tasks("2026-01-01T00:00:30Z")
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(second
+            .claim_next_task("2026-01-01T00:00:30Z", "2026-01-01T00:01:30Z", "instance-b",)
+            .await
+            .unwrap()
+            .is_none());
+
+        let reclaimed = second
+            .claim_next_task("2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z", "instance-b")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reclaimed.lease_owner.as_deref(), Some("instance-b"));
+        assert!(!first
+            .renew_task_lease(&claimed, "2026-01-01T00:02:01Z", "2026-01-01T00:03:10Z")
+            .await
+            .unwrap());
+    }
+}

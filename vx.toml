@@ -1,0 +1,9 @@
+[tools]
+uv = "latest"
+python = "3.12"
+rust = "1.98"
+
+[scripts]
+test-python = "uv run --project python --python 3.12 python -m unittest discover -s python/tests -v"
+build-python = "uv build python"
+test = "cargo test --workspace && uv run --project python --python 3.12 python -m unittest discover -s python/tests -v"
