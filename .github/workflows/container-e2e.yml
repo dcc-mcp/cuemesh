@@ -1,0 +1,66 @@
+name: Container E2E
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/container-e2e.yml'
+      - 'Containerfile'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'tests/e2e/**'
+      - 'web/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: cuemesh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: cuemesh
+          persist-credentials: false
+      # Keep aligned with the pinned shared UI used by Desktop.
+      - uses: actions/checkout@v4
+        with:
+          repository: try-auroraview/auroraview
+          ref: 394816bd5352b9108ea99331665e65d28fd4e05f
+          path: auroraview
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+      - name: Build the shared UI from the pinned revision
+        working-directory: auroraview/packages/auroraview-agent-ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Install the Web Chat and isolated test dependencies
+        run: |
+          npm ci --prefix web/chat --install-links --ignore-scripts
+          npm ci --prefix tests/e2e --ignore-scripts
+          ./tests/e2e/node_modules/.bin/playwright install --with-deps chromium
+      - name: Run the three-container fixture and save its receipt
+        env:
+          CUEMESH_E2E_EVIDENCE: e2e-receipt.json
+        run: node tests/e2e/run.mjs
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: container-e2e-receipt
+          path: cuemesh/e2e-receipt.json
+          if-no-files-found: error
+      - name: Audit production dependencies
+        if: always()
+        run: npm audit --prefix web/chat --omit=dev --audit-level=high

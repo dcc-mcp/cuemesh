@@ -1,0 +1,25 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: container-e2e
+catalogs:
+  mcpServers:
+    - id: fixture-app
+      name: CueMesh fixture
+      transport: streamable-http
+      endpoint: http://apps:8090/mcp
+agents:
+  - id: fixture-studio
+    type: claude
+    entrypoints:
+      acp:
+        command: [/bin/sh, /tmp/fixtures/agent.sh]
+        protocol: claude-cli
+        studio_dcc_agent: fixture-dcc
+    mcpServers:
+      items: [{ref: fixture-app, enabled: false}]
+  - id: fixture-dcc
+    type: dcc-mcp
+    entrypoints:
+      mcp:
+        endpoint: env:CUEMESH_DCC_MCP_URL
