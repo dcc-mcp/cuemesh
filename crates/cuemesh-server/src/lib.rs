@@ -281,6 +281,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/dcc/instances", get(dcc_context::instances))
         .route("/api/v1/dcc/context", get(dcc_context::capture))
         .route(
+            "/api/v1/dcc/instances/{id}/canvas",
+            get(dcc_context::canvas),
+        )
+        .route(
             "/api/v1/dcc/instances/{id}/skills",
             get(dcc_context::skills).post(dcc_context::load_skill),
         )

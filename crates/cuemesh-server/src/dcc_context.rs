@@ -108,6 +108,48 @@ impl Selector<'_> {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum CanvasView {
+    Idle { canvas: () },
+    Live { canvas: CanvasTopology },
+}
+
+#[derive(Deserialize, Serialize)]
+struct CanvasTopology {
+    nodes: Vec<CanvasNode>,
+    links: Vec<CanvasLink>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CanvasNode {
+    id: String,
+    title: String,
+    position: [f64; 2],
+    size: [f64; 2],
+}
+
+#[derive(Deserialize, Serialize)]
+struct CanvasLink {
+    source: String,
+    target: String,
+}
+
+pub(super) async fn canvas(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ServerError> {
+    let context = state.dcc_mcp_adapter.instance_canvas(&id).await?;
+    let view: CanvasView = serde_json::from_value(context)
+        .map_err(|_| AdapterError::Failed("DCC-MCP returned an invalid canvas snapshot".into()))?;
+    if let CanvasView::Live { canvas } = &view {
+        if canvas.nodes.len() > 400 || canvas.links.len() > 800 {
+            return Err(AdapterError::Failed("Canvas snapshot exceeds its limits".into()).into());
+        }
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response())
+}
+
 pub(super) async fn skills(
     State(state): State<AppState>,
     Path(id): Path<String>,
