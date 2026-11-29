@@ -11,7 +11,7 @@ vx uv pip install .\python
 ```
 
 The repository pins the development line in `vx.toml`. Run the SDK tests with
-`vx run test-python`. `vx` supplies the selected Python and `uv` creates or
+`vx just test-python` from the repository root. `vx` supplies the selected Python and `uv` creates or
 reuses the environment without depending on the system Python shim.
 
 ## Basic usage

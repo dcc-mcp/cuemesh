@@ -1,0 +1,51 @@
+set windows-shell := ["cmd.exe", "/d", "/c"]
+
+shared_ui := "../auroraview/packages/auroraview-agent-ui"
+
+default:
+    @vx just --list
+
+build:
+    vx cargo build --release --locked
+
+build-python:
+    vx uv build python --python "{{`vx python -c "import sys; print(sys.executable)"`}}"
+
+test: test-rust test-python
+
+test-rust:
+    vx cargo test --workspace --locked
+
+test-python:
+    vx uv run --project python --locked --python "{{`vx python -c "import sys; print(sys.executable)"`}}" python -m unittest discover -s python/tests -v
+
+check-manifests:
+    vx cargo run --locked --bin cuemesh -- check --dir examples/cuemesh
+
+dev:
+    vx cargo run --locked --bin cuemesh -- serve --mode local --bind 127.0.0.1:7474 --dir examples/cuemesh --database data/cuemesh.db
+
+install-web:
+    vx npm ci --prefix "{{shared_ui}}" --ignore-scripts
+    vx node "{{shared_ui}}/node_modules/typescript/bin/tsc" --project "{{shared_ui}}/tsconfig.json"
+    vx npm ci --prefix web/chat --install-links --ignore-scripts
+
+[working-directory: "web/chat"]
+build-web:
+    vx node --run build
+
+[working-directory: "web/chat"]
+preview-web:
+    vx node --run preview
+
+install-e2e:
+    vx npm ci --prefix tests/e2e --ignore-scripts
+
+install-chromium *options:
+    vx node tests/e2e/node_modules/playwright/cli.js install {{options}} chromium
+
+test-container:
+    vx node tests/e2e/run.mjs
+
+audit-web:
+    vx npm audit --prefix web/chat --omit=dev --audit-level=high

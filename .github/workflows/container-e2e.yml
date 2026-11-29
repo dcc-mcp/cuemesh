@@ -7,6 +7,10 @@ on:
       - '.github/workflows/container-e2e.yml'
       - 'Containerfile'
       - 'Cargo.*'
+      - 'justfile'
+      - 'rust-toolchain.toml'
+      - 'vx.toml'
+      - 'vx.lock'
       - 'crates/**'
       - 'tests/e2e/**'
       - 'web/**'
@@ -38,23 +42,20 @@ jobs:
           ref: 394816bd5352b9108ea99331665e65d28fd4e05f
           path: auroraview
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: vx-org/vx@2589de6521c6bc07cd174b2a4089dd63f4df0fc1 # v0.9.37
         with:
-          node-version: '22.22.3'
-      - name: Build the shared UI from the pinned revision
-        working-directory: auroraview/packages/auroraview-agent-ui
-        run: |
-          npm ci --ignore-scripts
-          npm run build
+          version: '0.9.37'
+          github-token: ''
+          cache: 'false'
       - name: Install the Web Chat and isolated test dependencies
         run: |
-          npm ci --prefix web/chat --install-links --ignore-scripts
-          npm ci --prefix tests/e2e --ignore-scripts
-          ./tests/e2e/node_modules/.bin/playwright install --with-deps chromium
+          vx lock --check
+          vx just install-web install-e2e build-web
+          vx just install-chromium --with-deps
       - name: Run the three-container fixture and save its receipt
         env:
           CUEMESH_E2E_EVIDENCE: e2e-receipt.json
-        run: node tests/e2e/run.mjs
+        run: vx just test-container
       - uses: actions/upload-artifact@v4
         if: success()
         with:
@@ -63,4 +64,4 @@ jobs:
           if-no-files-found: error
       - name: Audit production dependencies
         if: always()
-        run: npm audit --prefix web/chat --omit=dev --audit-level=high
+        run: vx just audit-web

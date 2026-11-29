@@ -12,20 +12,24 @@ covers per-agent MCP plugins, marketplace discovery and custom channel bridges.
 See the [extension API](docs/extensions.md) for the catalog and the Python
 SuperAgent workflow.
 
-## Local build
+## Local development
 
-```powershell
-cargo test --workspace
-cargo build --release
+Install [vx](https://github.com/vx-org/vx). The repository declares tool
+versions in `vx.toml` and `rust-toolchain.toml`. List recipes with
+`vx just --list`.
+
+```sh
+vx sync
+vx just test
+vx just build
 ```
 
-## Run locally
-
 Create a directory with one or more `*.cuemesh.yaml` files. An optional `cuemesh.yaml` controls include order.
+To validate the example manifests and start the local server:
 
-```powershell
-cargo run --bin cuemesh -- check --dir .\examples\cuemesh
-cargo run --bin cuemesh -- serve --mode local --bind 127.0.0.1:7474 --dir .\examples\cuemesh --database .\data\cuemesh.db
+```sh
+vx just check-manifests
+vx just dev
 ```
 
 See the [frontend contract](docs/frontend-contract.md) for the local HTTP API. An `unknown` capability omits `items`; a confirmed empty capability returns an empty array.
@@ -62,7 +66,7 @@ Remote mode requires `CUEMESH_TOKEN`.
 
 ```powershell
 $env:CUEMESH_TOKEN = "local-test-token"
-cargo run --bin cuemesh -- serve --mode remote --bind 0.0.0.0:7474 --dir .\examples\cuemesh
+vx cargo run --locked --bin cuemesh -- serve --mode remote --bind 0.0.0.0:7474 --dir .\examples\cuemesh
 ```
 
 ## DCC-MCP Desktop integration
@@ -70,7 +74,7 @@ cargo run --bin cuemesh -- serve --mode remote --bind 0.0.0.0:7474 --dir .\examp
 The example CueMesh targets the local DCC-MCP gateway at `http://127.0.0.1:9765`. Set `CUEMESH_DCC_MCP_URL` when the gateway uses another address. The `dcc-mcp` adapter discovers gateway tools, loads a declared progressive skill when the gateway reports `skill-not-loaded`, retries the call, and persists the resulting run.
 
 ```powershell
-cargo run --bin cuemesh -- serve --mode local --bind 127.0.0.1:7474 --dir .\examples\cuemesh --database .\data\cuemesh.db
+vx just dev
 ```
 
 The local test fixture uses the Blender agent and its declared `blender-animation` and `blender-scene` skills.
@@ -89,25 +93,16 @@ in `docs/real-e2e.md`.
 ## CueMesh Chat in AuroraView
 
 Start a CueMesh server with an ACP chat agent such as `examples/claude`.
-Use Node 22.12 or newer. Check out the shared component in a sibling
-`auroraview` directory and build it first. The verified source is
+Check out the shared component in a sibling `auroraview` directory. The verified source is
 [AuroraView revision `394816bd`](https://github.com/try-auroraview/auroraview/tree/394816bd5352b9108ea99331665e65d28fd4e05f/packages/auroraview-agent-ui).
 
-```powershell
-Push-Location ../auroraview/packages/auroraview-agent-ui
-npm ci --ignore-scripts
-npm run build
-Pop-Location
-```
-
-Then build and preview the chat client on the local machine.
+Install, build and preview Web Chat from the repository root.
 
 ```powershell
-Set-Location web/chat
-npm ci --install-links
+vx just install-web
 $env:CUEMESH_API_URL = "http://127.0.0.1:7474"
-npm run build
-npm run preview
+vx just build-web
+vx just preview-web
 ```
 
 From another terminal, open the compiled frontend in AuroraView.
