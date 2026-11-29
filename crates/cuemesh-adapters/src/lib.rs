@@ -668,19 +668,23 @@ impl DccMcpAdapter {
     pub async fn instance_canvas(&self, id: &str) -> Result<Value, AdapterError> {
         let instances = self.live_instances().await?;
         let app = live_instance_app(&instances, id)?;
-        if app != "comfyui" {
-            return Err(AdapterError::Unsupported(
-                "This instance has no live canvas adapter".into(),
-            ));
-        }
+        let (skill, action) = match app {
+            "comfyui" => ("comfyui-catalog", "comfyui_catalog__get_live_canvas"),
+            "unreal" => ("unreal-canvas", "unreal_canvas__get_live_canvas"),
+            _ => {
+                return Err(AdapterError::Unsupported(
+                    "This instance has no live canvas adapter".into(),
+                ))
+            }
+        };
         let (_, short) = scoped_dcc_instance(&instances, app, id)?;
-        let slug = format!("{app}.{short}.comfyui_catalog__get_live_canvas");
+        let slug = format!("{app}.{short}.{action}");
         let result = match self
             .call_gateway_tool(&self.base_url, &slug, &json!({}))
             .await
         {
             Err(error) if error.to_string().contains("skill-not-loaded") => {
-                self.load_gateway_skill(&self.base_url, id, app, "comfyui-catalog")
+                self.load_gateway_skill(&self.base_url, id, app, skill)
                     .await?;
                 self.call_gateway_tool(&self.base_url, &slug, &json!({}))
                     .await?

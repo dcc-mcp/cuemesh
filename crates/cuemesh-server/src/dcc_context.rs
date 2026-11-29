@@ -117,6 +117,8 @@ enum CanvasView {
 
 #[derive(Deserialize, Serialize)]
 struct CanvasTopology {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    document_id: Option<String>,
     nodes: Vec<CanvasNode>,
     links: Vec<CanvasLink>,
 }
