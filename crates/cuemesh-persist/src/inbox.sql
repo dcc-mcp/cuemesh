@@ -104,6 +104,19 @@ BEGIN
     )
     ON CONFLICT(id) DO NOTHING;
 END;
+CREATE TRIGGER IF NOT EXISTS inbox_team_outcome AFTER UPDATE OF status ON tasks
+WHEN NEW.kind = 'team' AND NEW.status IN ('completed', 'failed') AND OLD.status <> NEW.status
+BEGIN
+    INSERT INTO inbox_items
+        (id, kind, agent_id, source, title, preview, updated_at, target, activity_revision, revision, pending)
+    SELECT 'run_outcome:' || NEW.id, 'run_outcome', NEW.agent_id, NEW.source,
+        CASE NEW.status WHEN 'completed' THEN 'Team run completed' ELSE 'Team run failed' END,
+        substr(COALESCE(NEW.last_error, NEW.prompt), 1, 240), NEW.updated_at,
+        json_object('team_run_id', NEW.id, 'instance_id', json_extract(NEW.context_json, '$.instance_id')),
+        n, n, 0
+    FROM inbox_next_revision WHERE true
+    ON CONFLICT(id) DO NOTHING;
+END;
 CREATE TRIGGER IF NOT EXISTS inbox_approval_insert AFTER INSERT ON approvals BEGIN
     INSERT INTO inbox_items
         (id, kind, agent_id, source, title, preview, updated_at, target, activity_revision, revision, pending)

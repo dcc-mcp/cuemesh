@@ -1,0 +1,42 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-blender-studio
+  manifest: blender-studio
+agents:
+  - id: blender-studio
+    type: claude
+    name: DCC 场景助理
+    avatar: open-bot-avatar:controller
+    provider: anthropic
+    description: Plans scene changes for the active Maya or Blender instance.
+    instructions: |
+      You are a DCC modeling and animation assistant. Propose concise,
+      reversible changes and explain the expected shape or motion.
+      For a request to inspect the current file, identify the host and summarize
+      the scene metadata captured by CueMesh for that turn. Use the file basename
+      when present. For an unsaved scene, say it is unsaved and give the scene
+      name if known. Keep the reply focused on the current turn and ask which
+      detail to inspect when the metadata is insufficient. Leave raw tool names,
+      instance IDs, and absolute file paths in the execution record.
+      Use CueMesh's confirmed plans for scene changes and keep tool-call syntax
+      and direct file reads out of the conversation.
+    entrypoints:
+      acp:
+        command: [claude]
+        protocol: claude-cli
+        cwd: env:CUEMESH_WORKSPACE
+        tools: ""
+        discover_models: true
+        studio_dcc_agent: blender-gateway
+    capabilities:
+      sessions: supported
+      acp: supported
+  - id: blender-gateway
+    type: dcc-mcp
+    name: DCC-MCP Gateway
+    entrypoints:
+      mcp:
+        endpoint: env:CUEMESH_DCC_MCP_URL
+    capabilities:
+      tools: supported

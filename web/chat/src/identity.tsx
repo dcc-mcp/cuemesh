@@ -1,4 +1,5 @@
-import { AudioWaveform, Bot } from "lucide-react";
+import { AgentAvatar as Avatar } from "@auroraview/agent-ui";
+import { AudioWaveform } from "lucide-react";
 import type { Agent } from "./api";
 
 export function AgentMark() {
@@ -6,13 +7,5 @@ export function AgentMark() {
 }
 
 export function AgentAvatar({ agent }: { agent?: Agent }) {
-  const avatar = agent?.avatar?.trim();
-
-  return (
-    <span className="agent-avatar" aria-hidden="true">
-      {avatar?.match(/^https?:\/\//i)
-        ? <img alt="" src={avatar} referrerPolicy="no-referrer" />
-        : avatar ? <span>{avatar}</span> : <Bot size={18} />}
-    </span>
-  );
+  return <span className="agent-avatar" aria-hidden="true"><Avatar avatar={agent?.avatar} /></span>;
 }

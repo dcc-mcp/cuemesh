@@ -1,0 +1,27 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-local
+  manifest: dcc-unreal
+catalogs:
+  mcpServers:
+    - id: dcc-unreal
+      name: DCC Unreal MCP
+      transport: http
+agents:
+  - id: unreal-dcc
+    type: dcc-mcp
+    name: Unreal DCC Agent
+    avatar: open-bot-avatar:lightbulb
+    entrypoints:
+      mcp:
+        endpoint: env:CUEMESH_DCC_MCP_URL
+        dcc_type: unreal
+    mcpServers:
+      policy: declared-only
+      items:
+        - ref: dcc-unreal
+    capabilities:
+      sessions: supported
+      mcp: supported
+      tools: supported

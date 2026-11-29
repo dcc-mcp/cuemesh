@@ -1,3 +1,7 @@
+mod control;
+mod endpoint;
+mod upgrade;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cuemesh_core::Directory;
 use cuemesh_manifest::ManifestSet;
@@ -11,16 +15,50 @@ use tokio::net::TcpListener;
 #[derive(Parser)]
 #[command(name = "cuemesh", version, about = "CueMesh unified API facade")]
 struct Cli {
+    #[arg(
+        long,
+        global = true,
+        env = "CUEMESH_API_URL",
+        help = "Service URL for management commands"
+    )]
+    url: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        default_value = "json",
+        help = "Output format for management commands"
+    )]
+    output: control::Output,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    Agents {
+        #[command(subcommand)]
+        command: control::Agents,
+    },
+    Sessions {
+        #[command(subcommand)]
+        command: control::Sessions,
+    },
+    Tasks {
+        #[command(subcommand)]
+        command: control::Tasks,
+    },
+    Runs {
+        #[command(subcommand)]
+        command: control::Runs,
+    },
     Paths,
     Backup {
         #[command(subcommand)]
         command: BackupCommand,
+    },
+    Update {
+        #[command(subcommand)]
+        command: upgrade::Command,
     },
     Serve {
         #[arg(long, value_enum, default_value_t = RunMode::Local)]
@@ -123,7 +161,7 @@ struct DaemonState {
     started_at: String,
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 enum RunMode {
     Local,
     Remote,
@@ -161,10 +199,39 @@ fn default_state_file() -> PathBuf {
     cuemesh_home().join("run").join("cuemesh.daemon.json")
 }
 
+fn endpoint_file() -> PathBuf {
+    cuemesh_home().join("run").join("cuemesh.endpoint.json")
+}
+
+fn supervised_endpoint(pid: u32) -> Option<endpoint::Endpoint> {
+    let ready = published_endpoint()?;
+    (ready.product == "CueMesh"
+        && ready.supervisor_pid == Some(pid)
+        && process_is_running(ready.pid))
+    .then_some(ready)
+}
+
+fn published_endpoint() -> Option<endpoint::Endpoint> {
+    serde_json::from_slice(&std::fs::read(endpoint_file()).ok()?).ok()
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Agents { command } => {
+            control::execute(command.operation()?, cli.url, cli.output).await?;
+        }
+        Command::Sessions { command } => {
+            control::execute(command.operation()?, cli.url, cli.output).await?;
+        }
+        Command::Tasks { command } => {
+            control::execute(command.operation(), cli.url, cli.output).await?;
+        }
+        Command::Runs { command } => {
+            control::execute(command.operation(), cli.url, cli.output).await?;
+        }
+        Command::Update { command } => upgrade::run(command, &cuemesh_home().join("upgrades"))?,
         Command::Backup {
             command: BackupCommand::Restore { from, home },
         } => {
@@ -179,6 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "manifests": default_manifest_dir(),
                     "database": default_database_arg(),
                     "daemon_state": default_state_file(),
+                    "endpoint": endpoint_file(),
                     "logs": cuemesh_home().join("logs"),
                     "upgrades": cuemesh_home().join("upgrades"),
                     "backups": cuemesh_home().join("backups")
@@ -211,10 +279,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let store = Arc::new(SqliteStore::open(&store_path)?);
             store.migrate().await?;
             let directory = Directory::new(set);
-            let state = AppState::new(directory, store, mode_name, bind, token)?
-                .with_backup_directory(cuemesh_home().join("backups"));
+            let listener = TcpListener::bind(address).await?;
+            let address = listener.local_addr()?;
+            let token = token.filter(|value| !value.trim().is_empty());
+            let authenticated = token.is_some();
+            let state = AppState::new(directory, store, mode_name, address.to_string(), token)?
+                .with_backup_directory(cuemesh_home().join("backups"))
+                .with_manifest_directory(std::fs::canonicalize(dir)?);
+            endpoint::publish(&endpoint_file(), address, mode_name, authenticated)?;
             println!("CueMesh listening on http://{address}");
-            serve(TcpListener::bind(address).await?, state).await?;
+            serve(listener, state).await?;
         }
         Command::Daemon { command } => match command {
             DaemonCommand::Start(options) => daemon_start(options).await?,
@@ -248,6 +322,7 @@ async fn daemon_start(options: DaemonStart) -> Result<(), Box<dyn std::error::Er
     }
     let current_executable = std::env::current_exe()?;
     let mode_name = run_mode_name(options.mode);
+    validate_bind(mode_name, &options.bind, options.token.as_deref())?;
     let mut command = std::process::Command::new(&current_executable);
     command.args([
         "supervise",
@@ -290,24 +365,31 @@ async fn daemon_start(options: DaemonStart) -> Result<(), Box<dyn std::error::Er
         binary: current_executable,
         started_at: chrono::Utc::now().to_rfc3339(),
     };
-    if let Err(error) = write_state_file(&options.state_file, &state) {
+    if let Err(error) = endpoint::write_private_json(&options.state_file, &state) {
         let _ = child.kill();
         return Err(error.into());
     }
     println!("CueMesh daemon started: pid {}", state.pid);
     println!("State: {}", options.state_file.display());
+    for _ in 0..20 {
+        if let Some(ready) = supervised_endpoint(state.pid) {
+            println!("CueMesh listening on http://{}", ready.bind);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("CueMesh supervisor has started and is waiting for the listener");
     Ok(())
 }
 
 fn daemon_status(options: DaemonStateOptions) -> Result<(), Box<dyn std::error::Error>> {
     let state: DaemonState = serde_json::from_slice(&std::fs::read(&options.state_file)?)?;
     let mut status = serde_json::to_value(&state)?;
-    status["status"] = serde_json::json!(if process_is_running(state.pid) {
-        "running"
-    } else {
-        "stopped"
-    });
-    status["running"] = serde_json::json!(process_is_running(state.pid));
+    let running = process_is_running(state.pid);
+    status["status"] = serde_json::json!(if running { "running" } else { "stopped" });
+    status["running"] = serde_json::json!(running);
+    status["endpoint"] =
+        serde_json::to_value(running.then(|| supervised_endpoint(state.pid)).flatten())?;
     println!("{}", serde_json::to_string_pretty(&status)?);
     Ok(())
 }
@@ -345,15 +427,6 @@ async fn daemon_stop(options: DaemonStateOptions) -> Result<(), Box<dyn std::err
     std::fs::remove_file(options.state_file)?;
     println!("CueMesh daemon stopped: pid {}", state.pid);
     Ok(())
-}
-
-fn write_state_file(path: &std::path::Path, state: &DaemonState) -> Result<(), std::io::Error> {
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(
-        &temporary,
-        serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?,
-    )?;
-    std::fs::rename(temporary, path)
 }
 
 fn process_is_running(pid: u32) -> bool {
@@ -396,9 +469,16 @@ async fn supervise_command(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let current_executable = std::env::current_exe()?;
     let mode_name = run_mode_name(mode);
-    loop {
-        let executable = upgrade_candidate(&current_executable);
+    let address = validate_bind(mode_name, &bind, token.as_deref())?;
+    let supervisor = std::process::id();
+    let apply_staged = matches!(mode, RunMode::Local)
+        && address.ip().is_loopback()
+        && std::env::var("CUEMESH_AUTO_UPGRADE").as_deref() == Ok("apply");
+    let directory = cuemesh_home().join("upgrades");
+    let mut rejected = None;
+    let spawn = |executable: &std::path::Path| {
         let mut command = std::process::Command::new(executable);
+        command.env("CUEMESH_SUPERVISOR_PID", supervisor.to_string());
         command.args([
             "serve",
             "--mode",
@@ -413,7 +493,38 @@ async fn supervise_command(
         if let Some(token) = &token {
             command.env("CUEMESH_TOKEN", token);
         }
-        let status = command.spawn()?.wait()?;
+        command.spawn()
+    };
+    loop {
+        let mut candidate = if apply_staged {
+            match upgrade::staged_candidate(&directory) {
+                Ok(path) => path.filter(|path| Some(path) != rejected.as_ref()),
+                Err(error) => {
+                    eprintln!("Ignoring staged CueMesh upgrade: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut child = match candidate.as_deref().map(&spawn) {
+            Some(Ok(child)) => child,
+            Some(Err(error)) => {
+                eprintln!("CueMesh upgrade failed to launch: {error}");
+                rejected = candidate.take();
+                spawn(&current_executable)?
+            }
+            None => spawn(&current_executable)?,
+        };
+        let status = child.wait()?;
+        if candidate.is_some()
+            && !published_endpoint().is_some_and(|ready| {
+                ready.pid == child.id() && ready.supervisor_pid == Some(supervisor)
+            })
+        {
+            eprintln!("CueMesh upgrade exited before publishing a ready endpoint");
+            rejected = candidate;
+        }
         eprintln!("CueMesh serve exited with {status}, restarting after {restart_delay_ms}ms");
         tokio::time::sleep(Duration::from_millis(restart_delay_ms)).await;
     }
@@ -442,17 +553,4 @@ fn sqlite_path(database: &str) -> Result<PathBuf, String> {
         return Err("database path must not be empty".to_string());
     }
     Ok(PathBuf::from(database))
-}
-
-fn upgrade_candidate(current: &std::path::Path) -> PathBuf {
-    let policy = std::env::var("CUEMESH_AUTO_UPGRADE").unwrap_or_else(|_| "off".to_string());
-    let Some(candidate) = std::env::var_os("CUEMESH_NEXT_BINARY") else {
-        return current.to_path_buf();
-    };
-    let candidate = PathBuf::from(candidate);
-    if policy == "apply" && candidate.is_file() {
-        candidate
-    } else {
-        current.to_path_buf()
-    }
 }

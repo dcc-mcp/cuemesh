@@ -165,6 +165,8 @@ pub struct AgentManifest {
     pub id: String,
     #[serde(rename = "type")]
     pub agent_type: AgentType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -211,6 +213,46 @@ pub struct TeamManifest {
     pub channels: Vec<Channel>,
     #[serde(default)]
     pub agents: Vec<AgentManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<TeamWorkflow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamWorkflow {
+    pub id: String,
+    pub name: String,
+    pub app: String,
+    pub max_steps: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub example_input: BTreeMap<String, Value>,
+    pub steps: Vec<TeamStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamStep {
+    pub id: String,
+    pub agent_id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub action: TeamAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TeamAction {
+    Tool {
+        server_id: String,
+        tool: String,
+        arguments: Value,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        expect: BTreeMap<String, Value>,
+    },
+    Prompt {
+        instruction: String,
+        #[serde(default)]
+        context: Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -239,6 +281,19 @@ pub struct ManifestSet {
 
 impl ManifestSet {
     pub fn load(dir: &Path) -> Result<Self, ComposeError> {
+        Self::load_inner(dir, None)
+    }
+
+    /// Compose the same includes with one declared file's prospective contents.
+    pub fn load_with_replacement(
+        dir: &Path,
+        path: &Path,
+        value: &Value,
+    ) -> Result<Self, ComposeError> {
+        Self::load_inner(dir, Some((path, value)))
+    }
+
+    fn load_inner(dir: &Path, replacement: Option<(&Path, &Value)>) -> Result<Self, ComposeError> {
         if !dir.is_dir() {
             return Err(ComposeError::DirectoryMissing(dir.display().to_string()));
         }
@@ -251,7 +306,7 @@ impl ManifestSet {
         let mut documents = Vec::new();
         let mut active = HashSet::new();
         for path in paths.drain(..) {
-            collect_documents(dir, &path, 0, &mut active, &mut documents)?;
+            collect_documents(dir, &path, 0, &mut active, &mut documents, replacement)?;
         }
 
         compose(dir, documents)
@@ -349,6 +404,8 @@ struct TeamDocument {
     channels: Vec<Channel>,
     #[serde(default)]
     agents: Vec<AgentDocument>,
+    #[serde(default)]
+    workflows: Vec<TeamWorkflow>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -356,6 +413,7 @@ struct AgentDocument {
     id: String,
     #[serde(rename = "type")]
     agent_type: Option<AgentType>,
+    enabled: Option<bool>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -434,6 +492,7 @@ fn collect_documents(
     depth: usize,
     active: &mut HashSet<PathBuf>,
     output: &mut Vec<LoadedDocument>,
+    replacement: Option<(&Path, &Value)>,
 ) -> Result<(), ComposeError> {
     if depth > 8 {
         return Err(ComposeError::IncludeDepth(path.display().to_string()));
@@ -454,20 +513,24 @@ fn collect_documents(
         return Err(ComposeError::IncludeCycle(path.display().to_string()));
     }
 
-    let bytes = fs::read(&canonical).map_err(|source| ComposeError::Read {
-        path: canonical.display().to_string(),
-        source,
-    })?;
-    let raw: Value = if canonical.extension().and_then(|ext| ext.to_str()) == Some("json") {
-        serde_json::from_slice(&bytes).map_err(|source| ComposeError::Parse {
-            path: canonical.display().to_string(),
-            message: source.to_string(),
-        })?
+    let raw = if let Some((_, value)) = replacement.filter(|(path, _)| *path == canonical) {
+        value.clone()
     } else {
-        serde_yaml::from_slice(&bytes).map_err(|source| ComposeError::Parse {
+        let bytes = fs::read(&canonical).map_err(|source| ComposeError::Read {
             path: canonical.display().to_string(),
-            message: source.to_string(),
-        })?
+            source,
+        })?;
+        if canonical.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            serde_json::from_slice(&bytes).map_err(|source| ComposeError::Parse {
+                path: canonical.display().to_string(),
+                message: source.to_string(),
+            })?
+        } else {
+            serde_yaml::from_slice(&bytes).map_err(|source| ComposeError::Parse {
+                path: canonical.display().to_string(),
+                message: source.to_string(),
+            })?
+        }
     };
     let document: TeamDocument =
         serde_json::from_value(raw.clone()).map_err(|source| ComposeError::Parse {
@@ -488,7 +551,7 @@ fn collect_documents(
             return Err(ComposeError::IncludeEscapesDirectory(include.clone()));
         }
         let resolved = canonical.parent().unwrap_or(root).join(include_path);
-        collect_documents(root, &resolved, depth + 1, active, output)?;
+        collect_documents(root, &resolved, depth + 1, active, output, replacement)?;
     }
 
     output.push(LoadedDocument {
@@ -539,6 +602,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
     let mut catalogs = Catalogs::default();
     let mut channels = Vec::<Channel>::new();
     let mut agents = Vec::<AgentManifest>::new();
+    let mut workflows = Vec::<TeamWorkflow>::new();
     let mut records = Vec::new();
     let mut file_ids = HashSet::new();
 
@@ -573,6 +637,15 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
         for agent in document.agents {
             merge_agent(&mut agents, agent)?;
         }
+        for workflow in document.workflows {
+            if workflows.iter().any(|item| item.id == workflow.id) {
+                return Err(ComposeError::DuplicateCatalogId {
+                    kind: "workflow".into(),
+                    id: workflow.id,
+                });
+            }
+            workflows.push(workflow);
+        }
 
         let relative = loaded
             .path
@@ -600,6 +673,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
 
     let api_version = API_VERSION.to_string();
     let kind = TEAM_KIND.to_string();
+    agents.retain(|agent| agent.enabled != Some(false));
     Ok(ManifestSet {
         team: TeamManifest {
             api_version,
@@ -608,6 +682,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
             catalogs,
             channels,
             agents,
+            workflows,
         },
         files: records,
     })
@@ -702,6 +777,7 @@ fn merge_agent(
             }
         }
         merge_optional(&mut existing.name, incoming.name);
+        merge_optional(&mut existing.enabled, incoming.enabled);
         merge_optional(&mut existing.avatar, incoming.avatar);
         merge_optional(&mut existing.provider, incoming.provider);
         merge_optional(&mut existing.model, incoming.model);
@@ -734,6 +810,7 @@ fn merge_agent(
         target.push(AgentManifest {
             id: incoming.id,
             agent_type: incoming.agent_type.unwrap_or_default(),
+            enabled: incoming.enabled,
             name: incoming.name,
             avatar: incoming.avatar,
             provider: incoming.provider,

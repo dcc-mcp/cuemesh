@@ -10,7 +10,7 @@ frontends and workers that use the same workspace database.
 | --- | --- | --- |
 | `conversation` | Inbound WeCom, Feishu or bridge turns and completed agent replies | Session with a message sequence and optional run ID |
 | `approval` | An approval request or status change | Approval and its linked session or run |
-| `run_outcome` | Background completion or failed prompt run | Run and session |
+| `run_outcome` | Background completion, failed prompt run, or terminal team result | Prompt run and session, or team run and its exact DCC instance |
 | `delivery_issue` | A Feishu transport delivery failure | Run, session and channel |
 
 Each conversation uses one item. Imported transcripts and earlier history
@@ -32,6 +32,16 @@ excludes archived items. `counts.pending_approvals` includes all pending
 decisions and is independent of read status. New conversation activity reopens
 an archived conversation. Use the approval and run APIs for decisions and
 cancellation.
+
+If an item has `target.team_run_id`, open
+`GET /team-runs/{team_run_id}` on the CueMesh instance that supplied the
+inbox item. The target also includes the bound DCC `instance_id`. Fetch the
+run by ID even when it has fallen out of the recent-runs list.
+
+DCC-MCP Desktop uses the inbox's approval projection together with the team
+run list to render its personal work report. Routine chat messages stay in
+their existing sessions. The report shows recent deliveries and items that
+need a decision, and it opens the selected team's execution receipts.
 
 ```json
 {

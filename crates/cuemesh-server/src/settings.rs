@@ -3,7 +3,16 @@ use cuemesh_core::AgentView;
 use cuemesh_manifest::AgentManifest;
 
 async fn profile(state: &AppState, id: &str) -> Result<(i64, AgentView), ServerError> {
-    let mut agent = state.directory.agent_view(id)?;
+    let directory = custom_agents::for_agent(state, id).await?;
+    profile_in_directory(state, &directory, id).await
+}
+
+async fn profile_in_directory(
+    state: &AppState,
+    directory: &Directory,
+    id: &str,
+) -> Result<(i64, AgentView), ServerError> {
+    let mut agent = directory.agent_view(id)?;
     let (revision, settings) = state.store.settings(&format!("agent:{id}")).await?;
     for (key, target) in [
         ("name", &mut agent.name),
@@ -28,8 +37,9 @@ pub(super) async fn get_agent(
 
 pub(super) async fn agent_views(state: &AppState) -> Result<Vec<AgentView>, ServerError> {
     let mut agents = Vec::new();
-    for agent in &state.directory.team().agents {
-        agents.push(profile(state, &agent.id).await?.1);
+    let directory = custom_agents::directory(state).await?;
+    for agent in &directory.team().agents {
+        agents.push(profile_in_directory(state, &directory, &agent.id).await?.1);
     }
     Ok(agents)
 }
@@ -64,19 +74,13 @@ pub(super) async fn patch_agent(
     headers: HeaderMap,
     Json(patch): Json<AgentPatch>,
 ) -> Result<Response, ServerError> {
-    state.directory.agent(&id)?;
-    for (value, limit) in [
-        (patch.name.as_ref(), 240),
-        (patch.avatar.as_ref(), 4096),
-        (patch.description.as_ref(), 4096),
-        (patch.instructions.as_ref(), 64 * 1024),
-    ] {
-        if value.is_some_and(|value| value.len() > limit || value.contains('\0')) {
-            return Err(ServerError::InvalidRequest(
-                "agent profile field is too long or contains NUL".into(),
-            ));
-        }
-    }
+    custom_agents::for_agent(&state, &id).await?.agent(&id)?;
+    validate_profile([
+        patch.name.as_ref(),
+        patch.avatar.as_ref(),
+        patch.description.as_ref(),
+        patch.instructions.as_ref(),
+    ])?;
     let revision = inbox::revision_header(&headers)?;
     let patch = serde_json::to_value(patch)?;
     if patch.as_object().is_some_and(serde_json::Map::is_empty) {
@@ -89,6 +93,17 @@ pub(super) async fn patch_agent(
         .merge_settings(&format!("agent:{id}"), revision, patch)
         .await?;
     get_agent(State(state), Path(id)).await
+}
+
+pub(super) fn validate_profile(fields: [Option<&String>; 4]) -> Result<(), ServerError> {
+    for (value, limit) in fields.into_iter().zip([240, 4096, 4096, 64 * 1024]) {
+        if value.is_some_and(|value| value.len() > limit || value.contains('\0')) {
+            return Err(ServerError::InvalidRequest(
+                "agent profile field is too long or contains NUL".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 const PROBE_SOURCE: &str = "provider-check";
@@ -173,7 +188,8 @@ pub(super) async fn list_providers(
 ) -> Result<Json<Value>, ServerError> {
     let tasks = state.store.list_tasks().await?;
     let mut providers = Vec::new();
-    for agent in &state.directory.team().agents {
+    let directory = custom_agents::directory(&state).await?;
+    for agent in &directory.team().agents {
         if agent.entrypoints.contains_key("acp") {
             providers.push(provider(&state, agent, &tasks).await?);
         }
@@ -187,7 +203,8 @@ pub(super) async fn get_provider(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
-    let agent = state.directory.agent(&id)?;
+    let directory = custom_agents::for_agent(&state, &id).await?;
+    let agent = directory.agent(&id)?;
     Ok(Json(
         provider(&state, agent, &state.store.list_tasks().await?).await?,
     ))
@@ -197,7 +214,8 @@ pub(super) async fn check_provider(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    let entrypoint = launched_provider(state.directory.agent(&id)?)?;
+    let directory = custom_agents::for_agent(&state, &id).await?;
+    let entrypoint = launched_provider(directory.agent(&id)?)?;
     if command_installed(entrypoint).map_or_else(
         || entrypoint_endpoint(entrypoint).is_none(),
         |installed| !installed,
@@ -304,8 +322,9 @@ async fn connection(
     agent_id: &str,
     plugin_id: &str,
 ) -> Result<Value, ServerError> {
-    plugins::require_binding(state, agent_id, plugin_id)?;
-    let mut binding = state.directory.mcp_server(agent_id, plugin_id)?;
+    let directory = custom_agents::for_agent(state, agent_id).await?;
+    plugins::require_binding(&directory, agent_id, plugin_id)?;
+    let mut binding = directory.mcp_server(agent_id, plugin_id)?;
     if let Some(enabled) = state.store.plugin_overrides(agent_id).await?.get(plugin_id) {
         binding.enabled = *enabled;
     }
@@ -320,9 +339,10 @@ pub(super) async fn list_connections(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ServerError> {
     let mut connections = Vec::new();
-    for agent in &state.directory.team().agents {
+    let directory = custom_agents::directory(&state).await?;
+    for agent in &directory.team().agents {
         for binding in &agent.mcp_servers.items {
-            if plugins::require_binding(&state, &agent.id, &binding.reference).is_ok() {
+            if plugins::require_binding(&directory, &agent.id, &binding.reference).is_ok() {
                 connections.push(connection(&state, &agent.id, &binding.reference).await?);
             }
         }
@@ -345,7 +365,8 @@ pub(super) async fn connect(
     State(state): State<AppState>,
     Json(input): Json<ConnectionInput>,
 ) -> Result<Json<Value>, ServerError> {
-    plugins::require_binding(&state, &input.agent_id, &input.plugin_id)?;
+    let directory = custom_agents::for_agent(&state, &input.agent_id).await?;
+    plugins::require_binding(&directory, &input.agent_id, &input.plugin_id)?;
     state
         .store
         .set_plugin_enabled(&input.agent_id, &input.plugin_id, true)
@@ -360,7 +381,8 @@ pub(super) async fn disconnect(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ServerError> {
     let (agent_id, plugin_id) = decode_connection(&id)?;
-    plugins::require_binding(&state, &agent_id, &plugin_id)?;
+    let directory = custom_agents::for_agent(&state, &agent_id).await?;
+    plugins::require_binding(&directory, &agent_id, &plugin_id)?;
     state
         .store
         .set_plugin_enabled(&agent_id, &plugin_id, false)

@@ -22,10 +22,12 @@ agents:
   - id: blender-dcc
     type: dcc-mcp
     name: Blender DCC Agent
+    avatar: open-bot-avatar:sprout
     description: Local Blender DCC-MCP agent connected through the Desktop gateway
     entrypoints:
       mcp:
         endpoint: env:CUEMESH_DCC_MCP_URL
+        dcc_type: blender
     skills:
       policy: declared-and-discover
       items:

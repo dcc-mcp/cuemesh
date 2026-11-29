@@ -3,6 +3,9 @@ use super::*;
 #[derive(Deserialize)]
 pub(super) struct CreateRunRequest {
     content: String,
+    context: Option<Value>,
+    #[serde(default)]
+    options: run_options::RunOptions,
 }
 
 pub(super) async fn create_session_run(
@@ -12,25 +15,37 @@ pub(super) async fn create_session_run(
     Json(request): Json<CreateRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let session = ensure_session(&state, &id).await?;
-    let task = enqueue_prompt(
+    let task = enqueue_turn(
         &state,
         &session,
-        &request.content,
-        "web",
-        request_key(&headers)?,
+        TurnRequest {
+            content: &request.content,
+            context: request.context,
+            source: "web",
+            key: request_key(&headers)?,
+            options: request.options,
+            thread_id: None,
+            max_attempts: 1,
+            run_after: None,
+        },
     )
     .await?;
     Ok((StatusCode::ACCEPTED, Json(prompt_run(&task))))
 }
 
 pub(super) fn prompt_run(task: &TaskRecord) -> Value {
-    json!({
+    let mut run = json!({
         "id": task.id, "session_id": task.session_id, "agent_id": task.agent_id,
         "kind": "prompt", "source": task.source, "status": task.status,
         "attempts": task.attempts, "max_attempts": task.max_attempts,
         "created_at": task.created_at, "updated_at": task.updated_at,
-        "completed_at": task.completed_at, "error": task.last_error
-    })
+        "completed_at": task.completed_at, "error": task.last_error,
+        "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
+    });
+    if let Some(context) = &task.context {
+        run["context"] = context.clone();
+    }
+    run
 }
 
 pub(super) fn request_key(headers: &HeaderMap) -> Result<Option<&str>, ServerError> {
@@ -64,6 +79,75 @@ pub(super) fn identifier(value: &str, field: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
+pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerError> {
+    let Some(context) = context else {
+        return Ok(());
+    };
+    let invalid = |message: &str| ServerError::InvalidRequest(format!("context {message}"));
+    if context.to_string().len() > 16 * 1024 {
+        return Err(invalid("must be at most 16384 bytes"));
+    }
+    let object = context
+        .as_object()
+        .ok_or_else(|| invalid("must be an object"))?;
+    if !matches!(
+        object.get("kind").and_then(Value::as_str),
+        Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "other")
+    ) {
+        return Err(invalid(
+            "kind is required and must be a supported source type",
+        ));
+    }
+    identifier(
+        object
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("app is required"))?,
+        "context.app",
+    )?;
+    if let Some(host) = object.get("host") {
+        identifier(
+            host.as_str()
+                .ok_or_else(|| invalid("host must be a string"))?,
+            "context.host",
+        )?;
+    }
+    if let Some(time) = object.get("captured_at") {
+        utc_timestamp(
+            time.as_str()
+                .ok_or_else(|| invalid("captured_at must be RFC3339"))?,
+        )?;
+    }
+    if let Some(attrs) = object.get("attrs") {
+        let attrs = attrs
+            .as_object()
+            .ok_or_else(|| invalid("attrs must be an object"))?;
+        if object["kind"] == "dcc" {
+            if let Some(target) = attrs.get("gateway_session") {
+                identifier(
+                    target
+                        .as_str()
+                        .ok_or_else(|| invalid("gateway_session must be a string"))?,
+                    "context.attrs.gateway_session",
+                )?;
+            }
+            for field in ["file", "scene"] {
+                if attrs.get(field).is_some_and(|value| !value.is_string()) {
+                    return Err(invalid("dcc file and scene must be strings"));
+                }
+            }
+            if attrs.get("selection").is_some_and(|selection| {
+                selection
+                    .as_array()
+                    .is_none_or(|items| items.iter().any(|item| !item.is_string()))
+            }) {
+                return Err(invalid("dcc selection must be an array of strings"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn enqueue_prompt(
     state: &AppState,
     session: &SessionRecord,
@@ -76,6 +160,8 @@ pub(super) async fn enqueue_prompt(
         session,
         TurnRequest {
             content,
+            context: None,
+            options: Default::default(),
             source,
             key,
             thread_id: None,
@@ -88,6 +174,8 @@ pub(super) async fn enqueue_prompt(
 
 pub(super) struct TurnRequest<'a> {
     pub content: &'a str,
+    pub context: Option<Value>,
+    pub options: run_options::RunOptions,
     pub source: &'a str,
     pub key: Option<&'a str>,
     pub thread_id: Option<String>,
@@ -101,29 +189,40 @@ pub(super) async fn enqueue_turn(
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
     validate_prompt(request.content)?;
+    validate_context(request.context.as_ref())?;
+    images::validate_reference(state, &session.id, request.context.as_ref()).await?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
         ));
     }
-    let agent = state.directory.agent(&session.agent_id)?;
+    let directory = custom_agents::for_agent(state, &session.agent_id).await?;
+    let agent = directory.agent(&session.agent_id)?;
     let entrypoint = agent
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
+    let options_json = request.options.encode(entrypoint)?;
     let timestamp = now();
     let scheduled = request
         .run_after
         .map(|value| utc_timestamp(&value))
         .transpose()?;
     let thread_id = request.thread_id.unwrap_or_else(|| session.id.clone());
-    let fingerprint = digest(&json!([
-        request.content,
-        request.source,
-        thread_id,
-        request.max_attempts,
-        scheduled
-    ]));
+    let mut input = vec![
+        json!(request.content),
+        json!(request.source),
+        json!(thread_id),
+        json!(request.max_attempts),
+        json!(scheduled),
+    ];
+    if let Some(options) = &options_json {
+        input.push(json!(options));
+    }
+    if let Some(context) = &request.context {
+        input.push(json!({ "context": context }));
+    }
+    let fingerprint = digest(&json!(input));
     let task = TaskRecord {
         id: format!("run_{}", Uuid::new_v4().simple()),
         session_id: Some(session.id.clone()),
@@ -134,6 +233,8 @@ pub(super) async fn enqueue_turn(
         worker_id: None,
         execution_dir: entrypoint_cwd(entrypoint),
         prompt: redact_secrets(request.content),
+        options_json,
+        context: request.context,
         status: "queued".into(),
         attempts: 0,
         max_attempts: request.max_attempts,
@@ -169,6 +270,8 @@ struct ImportMessage {
     role: String,
     content: String,
     created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -183,13 +286,21 @@ pub(super) async fn import_session(
     State(state): State<AppState>,
     Json(request): Json<ImportSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    state.directory.agent(&request.agent_id)?;
+    custom_agents::for_agent(&state, &request.agent_id)
+        .await?
+        .agent(&request.agent_id)?;
     if request.messages.is_empty()
         || request.messages.len() > 1000
         || request
             .messages
             .iter()
-            .map(|message| message.content.len())
+            .map(|message| {
+                message.content.len()
+                    + message
+                        .context
+                        .as_ref()
+                        .map_or(0, |context| context.to_string().len())
+            })
             .sum::<usize>()
             > 1024 * 1024
     {
@@ -220,6 +331,8 @@ pub(super) async fn import_session(
             ));
         }
         let mut message = message_record(&session.id, &input.role, &input.content);
+        validate_context(input.context.as_ref())?;
+        message.context = input.context;
         message.created_at = input
             .created_at
             .map(|value| utc_timestamp(&value))
@@ -250,6 +363,7 @@ pub(super) fn message_record(session_id: &str, role: &str, content: &str) -> Mes
         session_id: session_id.into(),
         role: role.into(),
         content: redact_secrets(content),
+        context: None,
         seq: 0,
         created_at: now(),
     }
@@ -274,7 +388,7 @@ pub(super) fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
 
-fn assistant_id(task: &TaskRecord) -> String {
+pub(super) fn assistant_id(task: &TaskRecord) -> String {
     format!("msg_{}_assistant", task.id)
 }
 
@@ -314,6 +428,9 @@ pub(super) async fn await_output(
 }
 
 pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
+    if task.kind == "team" {
+        return workflows::execute(state, task).await;
+    }
     let outcome = work_attempt(state, &task).await;
     let timestamp = now();
     task.updated_at = timestamp.clone();
@@ -384,6 +501,7 @@ async fn work_attempt(
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     let mut user = message_record(session_id, "user", &task.prompt);
+    user.context = task.context.clone();
     user.id = format!("msg_{}_user", task.id);
     if !state.store.start_prompt_attempt(task, &user).await? {
         return Err(ServerError::InvalidRequest(
@@ -410,7 +528,8 @@ async fn work_attempt(
             }
         }
     };
-    let agent = state.directory.agent(&task.agent_id)?;
+    let directory = custom_agents::for_agent(state, &task.agent_id).await?;
+    let agent = directory.agent(&task.agent_id)?;
     let usage = prompt_usage(
         session_id,
         agent,
@@ -421,6 +540,7 @@ async fn work_attempt(
     let message = output.map(|text| {
         let mut message = message_record(session_id, "assistant", &text);
         message.id = assistant_id(task);
+        message.context = task.context.clone();
         message
     });
     Ok((message, usage))

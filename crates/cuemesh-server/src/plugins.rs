@@ -116,7 +116,8 @@ pub(super) async fn set_agent_plugin(
     Path((id, plugin_id)): Path<(String, String)>,
     Json(request): Json<PluginPreference>,
 ) -> Result<Json<Value>, ServerError> {
-    require_binding(&state, &id, &plugin_id)?;
+    let directory = custom_agents::for_agent(&state, &id).await?;
+    require_binding(&directory, &id, &plugin_id)?;
     state
         .store
         .set_plugin_enabled(&id, &plugin_id, request.enabled)
@@ -127,15 +128,14 @@ pub(super) async fn set_agent_plugin(
 }
 
 pub(super) fn require_binding(
-    state: &AppState,
+    directory: &Directory,
     id: &str,
     plugin_id: &str,
 ) -> Result<(), ServerError> {
-    let agent = state.directory.agent(id)?;
-    state.directory.mcp_server(id, plugin_id)?;
+    let agent = directory.agent(id)?;
+    directory.mcp_server(id, plugin_id)?;
     let supported = agent.entrypoints.get("acp").is_some_and(is_claude_cli)
-        && state
-            .directory
+        && directory
             .set()
             .mcp_catalog(plugin_id)
             .is_some_and(|entry| entry.transport.as_deref() == Some(REMOTE_TRANSPORT));

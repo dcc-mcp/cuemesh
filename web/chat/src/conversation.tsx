@@ -1,219 +1,164 @@
-import { createContext, lazy, Suspense, useContext, useMemo } from "react";
-import {
-  ActionBarPrimitive,
-  AssistantRuntimeProvider,
-  ComposerPrimitive,
-  MessagePrimitive,
-  ThreadPrimitive,
-  useAuiState,
-  useExternalStoreRuntime,
-  type AppendMessage,
-  type ThreadMessageLike,
-} from "@assistant-ui/react";
-import { ArrowDown, ArrowUp, Check, Copy, LoaderCircle } from "lucide-react";
-import type { Agent, Message } from "./api";
+import { useEffect, useMemo, useState } from "react";
+import { AgentThread } from "@auroraview/agent-ui";
+import { api, embeddedDccHost, type Agent, type DccInstance, type Message, type RunOptions, type RunOptionsCatalog, type SourceContext } from "./api";
 import type { PendingTurn } from "./use-workspace";
-import { AgentAvatar, AgentMark } from "./identity";
-
-const Streamdown = lazy(() => import("@lobehub/streamdown").then((module) => ({ default: module.Streamdown })));
+import { AgentAvatar } from "./identity";
+import { StudioPlan } from "./studio-plan";
+import { DccTools } from "./dcc-tools";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" });
-const ConversationAgent = createContext<Agent | undefined>(undefined);
+const labels = {
+  history: "对话记录", input: "消息", placeholder: "输入消息…", send: "发送",
+  stop: "停止", waiting: "等待首段回复", copy: "复制回复", latest: "跳到最新消息",
+};
+const effortLabels: Record<string, string> = { low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
+const tierLabels: Record<string, string> = { standard: "标准", fast: "快速" };
+const instanceLabels = { gui: "GUI", standalone: "Standalone" };
 
-function modelMessage(message: Message): ThreadMessageLike[] {
-  if (message.role !== "user" && message.role !== "assistant") return [];
-  return [{
-    id: message.id,
-    role: message.role,
-    content: [{ type: "text", text: message.content }],
-    createdAt: new Date(message.created_at),
-  }];
-}
-
-function includePending(history: Message[], pending?: PendingTurn): ThreadMessageLike[] {
-  const messages = history.flatMap(modelMessage);
-  if (pending) {
-    messages.push({
-      id: `${pending.id}-user`,
-      role: "user",
-      content: [{ type: "text", text: pending.content }],
-      createdAt: pending.createdAt,
-    }, {
-      id: `${pending.id}-assistant`,
-      role: "assistant",
-      content: [{ type: "text", text: pending.reply }],
-      status: { type: "running" },
-      createdAt: pending.createdAt,
-    });
-  }
-  return messages;
-}
-
-function MessageTime() {
-  const created = useAuiState((state) => state.message.createdAt);
-  if (!created || Number.isNaN(created.getTime())) return null;
-  return <time dateTime={created.toISOString()}>{timeFormat.format(created)}</time>;
-}
-
-function UserMessage() {
-  return (
-    <MessagePrimitive.Root className="message user-message">
-      <div className="message-label">你 <MessageTime /></div>
-      <div className="user-text"><MessagePrimitive.Parts /></div>
-    </MessagePrimitive.Root>
-  );
-}
-
-function AssistantText({ text }: { text: string }) {
-  if (!text) return null;
-  return (
-    <div className="markdown">
-      <Suspense fallback={<p className="plain-reply">{text}</p>}>
-        <Streamdown content={text} />
-      </Suspense>
-    </div>
-  );
-}
-
-function AssistantMessage() {
-  const agent = useContext(ConversationAgent);
-  const running = useAuiState((state) => state.message.status?.type === "running");
-  const hasText = useAuiState((state) => state.message.content.some(
-    (part) => part.type === "text" && part.text.length > 0,
-  ));
-  const copied = useAuiState((state) => state.message.isCopied);
-
-  return (
-    <MessagePrimitive.Root className="message assistant-message">
-      <div className="assistant-avatar"><AgentAvatar agent={agent} /></div>
-      <div className="assistant-main">
-        <div className="message-label">
-          <strong>{agent?.name ?? "Agent"}</strong>
-          <MessageTime />
-        </div>
-        {running && !hasText && (
-          <p className="generation-wait" role="status">
-            <LoaderCircle size={15} aria-hidden="true" /> 等待首段回复
-          </p>
-        )}
-        <MessagePrimitive.Parts components={{ Text: AssistantText }} />
-        {!running && (
-          <ActionBarPrimitive.Root className="message-actions" hideWhenRunning>
-            <ActionBarPrimitive.Copy asChild>
-              <button type="button" className="icon-button" title="复制回复" aria-label="复制回复">
-                {copied ? <Check size={15} /> : <Copy size={15} />}
-              </button>
-            </ActionBarPrimitive.Copy>
-          </ActionBarPrimitive.Root>
-        )}
-      </div>
-    </MessagePrimitive.Root>
-  );
+function sourceLabel(context?: SourceContext) {
+  const displayId = context?.attrs?.display_id;
+  return context?.kind === "dcc" && typeof displayId === "string" ? displayId : context?.app;
 }
 
 interface ConversationProps {
   agent: Agent;
+  sessionId?: string;
   messages: Message[];
   pending?: PendingTurn;
   loading: boolean;
   blocked: boolean;
   readOnly: boolean;
   error?: string;
-  onNew: (content: string) => Promise<void>;
+  onNew: (content: string, options?: RunOptions, instanceId?: string) => Promise<void>;
   onRetry: () => void;
+  onViewportTarget: (target: DccInstance | undefined, explicit: boolean) => void;
 }
 
-const messageComponents = { UserMessage, AssistantMessage };
-const identityMessage = (message: ThreadMessageLike) => message;
+export function Conversation({ agent, sessionId, messages, pending, loading, blocked, readOnly,
+  error, onNew, onRetry, onViewportTarget }: ConversationProps) {
+  const [catalog, setCatalog] = useState<RunOptionsCatalog>();
+  const [options, setOptions] = useState<RunOptions>({});
+  const [optionsUnavailable, setOptionsUnavailable] = useState(false);
+  const [instances, setInstances] = useState<DccInstance[]>([]);
+  const [instanceId, setInstanceId] = useState("");
+  const [planRunning, setPlanRunning] = useState(false);
+  const host = embeddedDccHost();
+  const native = host && instances.filter((item) => item.app === host.app && item.host_pid === Number(host.pid));
+  const target = instanceId ? instances.find((item) => item.id === instanceId) : native?.length === 1 ? native[0] : undefined;
+  const appNames: Record<string, string> = { maya: "Maya", blender: "Blender", "3dsmax": "3ds Max", unreal: "Unreal" };
+  const scope = target ? `${instanceId ? "已选" : "当前"} ${appNames[target.app] ?? target.app}`
+    : instanceId ? "所选实例离线" : host?.app ? `${appNames[host.app] ?? host.app} · 等待 MCP` : "全局上下文";
 
-export function Conversation({
-  agent, messages, pending, loading, blocked, readOnly, error, onNew, onRetry,
-}: ConversationProps) {
-  const viewMessages = useMemo(() => includePending(messages, pending), [messages, pending]);
-  const runtime = useExternalStoreRuntime({
-    messages: viewMessages,
-    convertMessage: identityMessage,
-    isLoading: loading,
-    isRunning: Boolean(pending),
-    onNew: async (message: AppendMessage) => {
-      const content = message.content
-        .flatMap((part) => part.type === "text" ? [part.text] : [])
-        .join("\n")
-        .trim();
-      if (content && !blocked) await onNew(content);
-    },
-  });
+  useEffect(() => setInstanceId(""), [sessionId, agent.id]);
+  useEffect(() => onViewportTarget(target, Boolean(instanceId)), [target, instanceId, onViewportTarget]);
 
-  return (
-    <ConversationAgent.Provider value={agent}>
-      <AssistantRuntimeProvider runtime={runtime}>
-        <ThreadPrimitive.Root className="thread">
-          <ThreadPrimitive.Viewport className="viewport" autoScroll>
-            <div className="transcript">
-              {loading && viewMessages.length === 0 ? (
-                <div className="thread-loading" role="status">正在读取对话…</div>
-              ) : (
-                <ThreadPrimitive.Empty>
-                  {!error && (
-                    <div className="empty-thread">
-                      <AgentMark />
-                      <h1>{readOnly ? "暂无对话消息" : "开始一段对话"}</h1>
-                      {!readOnly && <p>向 {agent.name ?? agent.id} 提问。</p>}
-                    </div>
-                  )}
-                </ThreadPrimitive.Empty>
-              )}
-              <ThreadPrimitive.Messages components={messageComponents} />
-              {error && (
-                <div className="thread-error" role="alert">
-                  <p>{error}</p>
-                  <button type="button" className="text-button" onClick={onRetry}>重新读取对话</button>
-                </div>
-              )}
-            </div>
-          </ThreadPrimitive.Viewport>
-          <div className="composer-dock">
-            <ThreadPrimitive.ScrollToBottom asChild>
-              <button type="button" className="jump-bottom" title="跳到最新消息" aria-label="跳到最新消息">
-                <ArrowDown size={16} aria-hidden="true" />
-              </button>
-            </ThreadPrimitive.ScrollToBottom>
-            <ComposerPrimitive.Root className="composer">
-              <ComposerPrimitive.Input
-                id="chat-input"
-                className="composer-input"
-                aria-label="消息"
-                placeholder={readOnly ? "当前 Agent 仅可查看历史" : blocked && !pending ? "等待当前操作完成…" : "输入消息…"}
-                autoComplete="off"
-                addAttachmentOnPaste={false}
-                rows={1}
-                disabled={blocked && !pending}
-              />
-              <div className="composer-tools">
-                <span className="composer-agent"><AgentAvatar agent={agent} />{agent.name ?? agent.id}</span>
-                <ComposerPrimitive.Send
-                  id="chat-send"
-                  className="send-button"
-                  aria-label="发送"
-                  title="发送"
-                  disabled={blocked}
-                >
-                  {pending
-                    ? <LoaderCircle size={18} aria-hidden="true" />
-                    : <ArrowUp size={20} aria-hidden="true" />}
-                </ComposerPrimitive.Send>
-              </div>
-            </ComposerPrimitive.Root>
-            <div className="composer-note" aria-live="polite">
-              {pending
-                ? pending.connected
-                  ? pending.reply ? "正在接收回复" : "消息已提交，等待 Agent 回复"
-                  : "正在重新连接消息事件"
-                : readOnly ? "配置 ACP 入口后可继续对话" : "Enter 发送 · Shift + Enter 换行"}
-            </div>
-          </div>
-        </ThreadPrimitive.Root>
-      </AssistantRuntimeProvider>
-    </ConversationAgent.Provider>
-  );
+  useEffect(() => {
+    if (readOnly) return;
+    const abort = new AbortController();
+    api.runOptions(agent.id, abort.signal)
+      .then((data) => {
+        if (!abort.signal.aborted) setCatalog(data);
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setOptionsUnavailable(true);
+      });
+    const refreshInstances = () => {
+      void api.dccInstances(abort.signal)
+        .then(({ instances: live }) => {
+          if (!abort.signal.aborted) setInstances(live);
+        })
+        .catch(() => {
+          if (!abort.signal.aborted) setInstances([]);
+        });
+    };
+    refreshInstances();
+    window.addEventListener("focus", refreshInstances);
+    return () => {
+      window.removeEventListener("focus", refreshInstances);
+      abort.abort();
+    };
+  }, [agent.id, readOnly]);
+
+  const history = useMemo(() => messages.map((message) => ({
+    ...message,
+    content: message.role === "assistant" ? message.content.split("\x60\x60\x60dcc-plan\n", 1)[0].trimEnd() : message.content,
+    createdAt: new Date(message.created_at),
+    source: sourceLabel(message.context),
+  })), [messages]);
+  const current = pending && {
+    key: pending.id, input: pending.content, text: pending.reply, createdAt: pending.createdAt,
+    source: sourceLabel(pending.context),
+  };
+  const identity = <span className="composer-agent"><AgentAvatar agent={agent} />{agent.name ?? agent.id}</span>;
+  const last = messages.at(-1);
+  const showPlan = sessionId && last?.role === "assistant" && last.content.includes("\x60\x60\x60dcc-plan\n");
+  const settings = catalog && [
+    { key: "model", label: "模型", values: catalog.models, names: catalog.model_labels },
+    { key: "tier", label: "档位", values: catalog.tiers.filter((tier) =>
+      tier !== "fast" || (!!options.model && catalog.fast_models?.includes(options.model))), names: tierLabels },
+    { key: "effort", label: "思考强度", values: catalog.efforts, names: effortLabels },
+  ] as const;
+  function setOption(key: keyof RunOptions, value: string) {
+    setOptions((current) => {
+      const next = { ...current, [key]: value || undefined };
+      if (key === "model" && current.tier === "fast" && !catalog?.fast_models?.includes(value)) {
+        next.tier = undefined;
+      }
+      return next;
+    });
+  }
+
+  return <AgentThread
+    messages={history}
+    pending={current}
+    enabled={!blocked && !planRunning}
+    onSend={(content) => onNew(content, options, instanceId || undefined)}
+    formatTime={timeFormat.format}
+    inputId="chat-input"
+    sendId="chat-send"
+    labels={{ ...labels, placeholder: readOnly ? "当前 Agent 仅可查看历史" : host ? "描述当前场景的任务…" : "描述任务，或用 @ 选择实例…" }}
+    assistantIdentity={identity}
+    targets={readOnly ? undefined : {
+      items: instances.map(({ id, app, label, version, files, instance_type }) => ({
+        id, label,
+        badge: instance_type ? instanceLabels[instance_type] : "未确认",
+        detail: [version && !label.includes(version) ? version : undefined, ...(files ?? [])].filter(Boolean).join(" · "),
+        keywords: [app, version ?? ""],
+      })),
+      selectedId: instanceId || undefined,
+      onSelect: (id) => setInstanceId(id ?? ""),
+      label: "选择 DCC 实例",
+      clearLabel: "清除 DCC 实例",
+      emptyLabel: "没有匹配的在线 DCC 实例",
+      unavailableLabel: "所选 DCC 实例已离线",
+    }}
+    controls={<div className="composer-options">
+      {!readOnly && <DccTools key={target?.id ?? scope} target={target} label={scope} />}
+      {settings && <details className="dcc-tools"><summary>运行设置</summary><div className="dcc-tools-panel">
+        {settings.filter((setting) => setting.values.length > 0).map(({ key, label, values, names }) => (
+        <label key={key}>
+          {label}
+          <select aria-label={label} value={options[key] ?? ""} disabled={blocked}
+            onChange={(event) => setOption(key, event.target.value)}>
+            <option value="">默认</option>
+            {values.map((value) => <option key={value} value={value}>{names?.[value] ?? value}</option>)}
+          </select>
+        </label>
+        ))}</div></details>}
+      {optionsUnavailable && <span role="status">模型设置暂时不可用</span>}
+      {pending && !pending.connected && <span role="status">正在重新连接</span>}
+    </div>}
+    emptyState={loading ? <div className="thread-loading" role="status">正在读取对话…</div>
+      : error ? undefined : <div className="empty-thread">
+        <AgentAvatar agent={agent} />
+        <h1>{readOnly ? "暂无对话消息" : "开始一段对话"}</h1>
+      </div>}
+    renderAssistantExtension={(messageId) => showPlan && messageId === last.id &&
+      <StudioPlan key={last.id} sessionId={sessionId} messageId={last.id}
+        busy={blocked || !!pending} onRunning={setPlanRunning} />}
+    status={error && <div className="thread-error" role="alert">
+      <p>{error}</p>
+      <button type="button" className="text-button" onClick={onRetry}>重新读取对话</button>
+    </div>}
+  />;
 }

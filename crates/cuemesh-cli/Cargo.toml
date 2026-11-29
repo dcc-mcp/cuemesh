@@ -12,10 +12,18 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 chrono.workspace = true
+hex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
 cuemesh-core = { path = "../cuemesh-core" }
 cuemesh-manifest = { path = "../cuemesh-manifest" }
 cuemesh-persist = { path = "../cuemesh-persist" }
 cuemesh-server = { path = "../cuemesh-server" }
 tokio.workspace = true
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization"] }

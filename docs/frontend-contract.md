@@ -36,6 +36,15 @@ For a remote deployment, send `Authorization: Bearer <CUEMESH_TOKEN>` or
 Set `CUEMESH_CORS_ORIGINS` to a comma-separated origin allowlist for
 cross-origin frontends.
 
+Native local clients locate the service via `CUEMESH_HOME/run/cuemesh.endpoint.json`
+and fall back to `http://127.0.0.1:7474`. `cuemesh paths` prints the path as
+`endpoint`. The service publishes `product`, `pid`, `mode`, the actual `bind`,
+and `token_required` after binding. The record contains no credentials.
+Confirm a loopback candidate with `GET /api/v1/runtime` and, when a record is
+present, compare its PID with `GET /api/v1/daemon/status`. A protected candidate
+requires a credential before it can be confirmed. Use an explicit HTTPS URL for
+a remote deployment.
+
 ## Agent workspace
 
 Use `GET /api/v1/agents/{id}` for the identity card. The response includes the
@@ -43,6 +52,18 @@ name, avatar, provider, model, description, instructions, declared capabilities,
 and manifest sources. Use the capability status before rendering a feature.
 `supported` with an empty `items` array means confirmed empty. `unknown` means
 the frontend should show an unconfirmed state and wait for discovery.
+
+`GET /api/v1/agents` also returns `templates`, the IDs of registered agents that
+can serve as a runtime template. `POST /api/v1/agents` accepts `template_id`,
+`name`, and optional `avatar`, `description`, and `instructions`. It returns a
+new agent with its own ID, profile and sessions. Runtime and tool bindings come
+from the template. Existing profiles can be edited with `PATCH /api/v1/agents/{id}`
+and the `If-Match` revision supplied by the profile endpoint.
+
+Desktop and Web Chat render `avatar` values of the form `open-bot-avatar:<id>`
+and validated Open Bot Avatar v1 definitions stored as JSON strings. An empty
+value selects the default avatar. The same profile value can travel through the
+manifest or profile API. Clients render the bundled avatars locally.
 
 The feature panels map to these routes.
 
@@ -72,16 +93,79 @@ POST /api/v1/runs/{run_id}/cancel
 POST /api/v1/sessions/import
 ```
 
+Messages, prompt runs, and individual imported messages accept an optional
+`context` object. Its required fields are `kind` and `app`. Supported kinds
+are `dcc`, `channel`, `runtime`, `browser`, `shell`, and `other`. Optional
+fields include `host`, RFC3339 `captured_at`, and an `attrs` object. A context
+is limited to 16 KiB. Message history, run details, and lifecycle events
+preserve its original JSON values. Text deltas keep their compact payload.
+Reusing a run idempotency key with a different context returns a conflict.
+
+For an embedded local DCC client, request
+`GET /api/v1/dcc/context?app=blender&pid=<host-pid>` when sending a message.
+CueMesh resolves the native host PID to exactly one available DCC-MCP instance
+on the local gateway. A target picker can list available instances with
+`GET /api/v1/dcc/instances` and request a fresh context using
+`GET /api/v1/dcc/context?instance_id=<id>`. The list provides instance IDs,
+app names, display labels, reported versions, document basenames, and the
+reported `instance_type` (`gui`, `standalone`, or `null`) for
+target pickers and `@` menus. The captured context includes the full
+instance ID in `attrs.gateway_session`, the label in `attrs.display_id`,
+the known mode in `attrs.instance_type`, and a
+file value when the gateway reports exactly one document. If the registration
+has no documents, Maya and Blender also support a read-only scene query on the
+selected instance at send time. An explicitly unsaved scene has
+`attrs.file_state: "unsaved"`. Context-bound runs
+check that exact instance with a
+read-only gateway diagnostic before prompting the agent. The
+`dcc.context.resolved` event records its gateway receipt. An unavailable
+or mismatched instance fails the run. Approval of a Blender Studio proposal
+or Maya Studio proposal requires the instance captured on its original prompt.
+
+An embedded chat defaults to its current host and remembers the selected
+conversation per host process. Users can explicitly open a shared history item
+or select a different instance with `@`. Desktop starts a new conversation in
+global context. A scene request without a target asks for an online instance
+before generating an executable plan. Local inventory items include `host_pid`
+so clients can display the native host binding.
+
+`GET /api/v1/dcc/instances/{id}/skills` returns Skill names, loaded state, and
+tool counts for that exact instance. `POST` to the same route with a `name`
+loads a Skill offered by the gateway for the instance. For a bound Claude
+Studio turn, CueMesh also connects a local, per-run MCP server with read-only
+instance and Skill discovery tools, plus scene inspection on Maya and Blender.
+Scene writes go through the plan endpoint. One approval starts the entire
+batch. Repeating that decision returns the saved execution status.
+
+Set `attrs.file`, `attrs.scene`, and `attrs.selection` when the host can
+capture actual values. Prompt context also recognizes `conversation_id` and
+`thread_id` for channels, `workspace` and `item` for runtimes, `url` for
+browsers, and `cwd` for shells. Extra fields are preserved for clients.
+
 Run submission returns HTTP 202 and a durable run ID. Send an
 `Idempotency-Key` to safely repeat a submission within the same session.
 Reusing a key with a different request returns HTTP 409. Runs are executed
 one at a time per session, including across workers sharing the database.
+
+`GET /api/v1/agents/{id}/run-options` provides the available `models`, `tiers`,
+`efforts`, optional `model_labels`, and the `fast_models` allowlist. A Claude
+entrypoint can declare `models` or set `discover_models: true` to use the local
+Claude Code model picker. To override defaults, send an
+`options` object with `model`, `effort`, or `tier` on run creation. The run record
+retains the submitted options. Fast tier requires an explicitly eligible model.
 
 Both SSE endpoints replay stored events and then follow new events. Start with
 `after=-1` or omit the cursor. Reconnect with `Last-Event-ID` or
 `?after=<seq>` to resume after the last processed event. Run streams close
 after completion, failure, or cancellation. Session streams stay open. The
 JSON event endpoint returns one batch and a `next_after` cursor.
+
+The message history includes an `event_cursor` for the selected session.
+Use that cursor to start a session stream or read from `events.json`.
+On `message.created` or `session.imported`, reload durable messages. The
+history may already include a message reported by a replayed event, so
+replace the displayed history by snapshot or reconcile by message ID.
+Keep the run stream for the sending client's token deltas.
 
 A running cancellation enters `cancel_requested` until the worker stops
 publishing that run and releases its lease. Local processes are stopped when
@@ -92,6 +176,56 @@ message has `role` (`user` or `assistant`), `content`, and an optional RFC3339
 `created_at`. Supply `source` with `external_id` to deduplicate an external
 transcript. A conflicting import returns HTTP 409. Imported messages are
 stored as history and can be used by the next run.
+
+## Reference images
+
+Upload one PNG, JPEG, or WebP image up to 1 MiB to
+`POST /api/v1/sessions/{session_id}/images`. The JSON body contains
+`name`, `mime_type`, and base64 `data`. The response contains the image ID
+and metadata. The session image route returns the original bytes as base64.
+
+Set `context.attrs.reference_image_id` on a chat run to attach the original
+image to the agent's prompt. CueMesh checks that the image belongs to the
+session and passes it as an image content block. Claude Code receives it via
+stream JSON. Subsequent turns without a new reference reuse the most recent
+reference for the same session and exact DCC instance. Keep sending the
+selected instance context on follow-ups. CueMesh stores the upload with the
+local workspace data.
+
+## DCC Studio
+
+For a Studio-enabled agent, `GET /api/v1/agents/{id}/studio/instances` lists
+available Maya and Blender targets. Read scene objects with
+`GET .../studio/instances/{instance_id}/scene`.
+
+Request a frame with
+`POST /api/v1/agents/{id}/studio/instances/{instance_id}/preview`.
+Send `Accept: image/png` to receive binary PNG bytes for an object URL.
+Clients using the JSON response receive `image` as a PNG data URL.
+The response uses `Cache-Control: no-store`. Keep each request scoped to the
+selected GUI instance and release the previous object URL when it changes.
+
+The gateway dispatches `maya_render__capture_viewport_frame` or
+`blender_render__capture_viewport_frame` on that instance. Both tools accept
+maximum width and height and return a bounded PNG in `context.image` with
+its actual dimensions. CueMesh requests a frame within 640 × 360 pixels.
+The clients capture on demand and preserve the source aspect ratio.
+
+`GET /api/v1/sessions/{id}/dcc-plan` returns the latest actionable proposal from
+a completed CueMesh run. Confirm it with `POST` to the same route and supply the
+proposal's `message_id` and the chosen `instance_id`. The response represents
+the accepted execution. Poll `GET` for step receipts and the final result.
+The same proposal accepts a single confirmation. Imported messages remain
+available as conversation context.
+
+The confirmation action uses the target from
+`context.attrs.gateway_session`. The inspector can show a different target
+selected through the instance picker. This leaves the approval bound to the
+instance captured with the proposal.
+
+The Web chat attaches a sandboxed MCP Apps view to the assistant's proposal.
+The app loads when the user expands the preview and receives the proposed
+primitive operations. The confirmation button uses the host's proposal API.
 
 ## Durable work
 
@@ -113,6 +247,67 @@ current lease and is cleared when the task leaves the running state.
 Tasks are claimed through an atomic lease. Multiple CueMesh instances can use
 one shared database. The task response exposes `lease_owner` while work is
 running, and the scheduler leaves another instance's active lease intact.
+
+## Team workflows
+
+```text
+GET  /api/v1/team-workflows
+POST /api/v1/team-workflows/{id}/runs
+GET  /api/v1/team-runs
+GET  /api/v1/team-runs/{id}
+POST /api/v1/team-runs/{id}/cancel
+```
+
+The Cuefile declares `workflows`, their application, the step limit, and
+ordered steps. Each step selects an `agent_id`. A `tool` step names a bound MCP
+server and a DCC tool. A `prompt` step uses an ACP agent and gets its own child
+session and run, linked to the team run by `thread_id`.
+
+Start requests take `instance_id` and an `input` JSON object. Send an
+`Idempotency-Key` when a client might repeat submission. The response is
+HTTP 202 and includes the run ID and step states. Poll that ID for progress,
+tool receipts, and child run IDs. The client can offer `example_input` from
+the workflow as editable input.
+
+Argument values and prompt context support `{"$ref":"/input/key"}` and
+`{"$ref":"/steps/step-id/output/context/key"}`. References keep the original
+JSON type. A `tool` step can declare `expect`, a map from JSON Pointer to an
+expected value within the tool output. The next role receives the recorded
+values after the current step succeeds. A failed assertion stops the run and
+keeps the receipt available for inspection.
+
+Team runs share the task scheduler and store their step checkpoints in SQLite.
+Runs against the same DCC instance serialize within a shared database.
+Recovery continues after a recorded step. An interrupted DCC call with no
+saved receipt is left for inspection, since the external scene may already
+have changed. The Desktop example is declared in
+[`blender-team.cuemesh.yaml`](../examples/cuemesh/blender-team.cuemesh.yaml).
+
+## Cuefile agent changes
+
+Use `POST /api/v1/manifests/agents/changes` on a loopback local service
+launched with a manifest directory. It uses the service's existing Bearer
+authentication. Local administration owns writes to executable entrypoints.
+
+| Action | Request fields |
+| --- | --- |
+| `create` | `definition` and optional `manifest` |
+| `update` | `id`, `definition`, and optional `manifest` |
+| `delete` | `id` and optional `manifest` |
+| `disable` | `id` |
+
+`definition` takes an agent mapping or a single-agent Cuefile document.
+An update applies the supplied top-level fields to the selected declaration.
+If an agent spans multiple files, specify the manifest ID for an update or
+declaration removal. The response lists any remaining declarations.
+Disabling writes `enabled: false` to the highest-precedence declaration.
+
+CueMesh validates the candidate against the full composition and atomically
+replaces the selected file. The writer reserializes the selected YAML or JSON
+document. YAML formatting and comments may be lost. The result includes
+`source: "cuefile"`, `restart_required: true`, and `enabled_after_restart`.
+Restart the service to load the new declarations. Workspace profile fields
+configured through `PATCH /api/v1/agents/{id}` keep their runtime precedence.
 
 ## Approvals and channels
 
@@ -166,3 +361,29 @@ same run. The response emits a state snapshot with both IDs.
 Set `entrypoints.acp.endpoint` to an HTTP JSON-RPC runtime on another host.
 For bearer authentication set `entrypoints.acp.token_env` to the name of an
 environment variable on the CueMesh host.
+## Bots and schedules
+
+```text
+GET  /api/v1/bots
+GET  /api/v1/bots/{id}
+PUT  /api/v1/bots/{id}
+POST /api/v1/bots/{id}/runs
+GET  /api/v1/bots/{id}/schedules
+PUT  /api/v1/bots/{id}/schedules/{schedule_id}
+```
+
+Save a Bot with `{"revision":0,"config":{...}}`. Its config includes
+`name`, `agent_id`, `workflow_id`, `instance_id`, `input`, and `enabled`.
+The Agent supplies its profile and the Cuefile supplies the roles, tools, and
+steps. The instance ID pins the DCC target. Use the returned revision for
+updates. Manual runs accept an `Idempotency-Key` and can test a paused Bot.
+
+Schedule updates use the same revision envelope, with
+`start_at_unix` in UTC epoch seconds, `interval_seconds` (5 to 31536000), and
+`enabled`. Both the Bot and its schedule must be enabled for dispatch. Data
+includes `next_run_at_unix`, `last_run_id`, and the last scheduling error.
+SQLite advances the schedule and queues the execution in one transaction.
+On recovery, elapsed intervals coalesce into one occurrence and an active
+previous run prevents overlap. All schedule and manual runs return the same
+team receipts. Terminal results enter the inbox with `target.team_run_id`
+and `target.instance_id`.

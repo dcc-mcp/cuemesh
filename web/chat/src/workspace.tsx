@@ -1,4 +1,6 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useCallback, useState } from "react";
+import { AgentWorkspace } from "@auroraview/agent-ui";
+import "@auroraview/agent-ui/styles.css";
 import { Button } from "@lobehub/ui";
 import {
   ChevronRight,
@@ -14,9 +16,10 @@ import {
   RefreshCw,
   Search,
 } from "lucide-react";
-import type { Agent, Session } from "./api";
+import { embeddedDccHost, type Agent, type Session } from "./api";
 import { AgentAvatar, AgentMark } from "./identity";
 import { messageTitle, useWorkspace } from "./use-workspace";
+import { ViewportPreview, type ViewportTarget } from "./viewport-preview";
 
 const Conversation = lazy(() => import("./conversation").then((module) => ({ default: module.Conversation })));
 
@@ -28,9 +31,9 @@ function timestamp(value: string, format: Intl.DateTimeFormat) {
   return Number.isNaN(date.getTime()) ? "—" : format.format(date);
 }
 
-function ContextPanel({
-  agent, session, onClose,
-}: { agent: Agent; session?: Session; onClose: () => void }) {
+function ContextPanel({ agent, session, target, onClose }: {
+  agent: Agent; session?: Session; target?: ViewportTarget; onClose: () => void;
+}) {
   return (
     <aside className="context-panel" aria-label="Agent 详情">
       <div className="panel-header">
@@ -45,6 +48,7 @@ function ContextPanel({
           <PanelRight size={17} aria-hidden="true" />
         </button>
       </div>
+      <ViewportPreview key={`${agent.id}:${target?.id ?? ""}`} agentId={agent.id} target={target} />
       <section className="agent-card">
         <AgentAvatar agent={agent} />
         <h3>{agent.name ?? agent.id}</h3>
@@ -72,6 +76,7 @@ function ContextPanel({
 }
 
 export function Workspace() {
+  const host = embeddedDccHost()?.app;
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const query = search.trim().toLocaleLowerCase();
@@ -80,8 +85,24 @@ export function Workspace() {
     agent, agents, session, sessions, thread, threads, titles, indexingHistory,
     loading, creating, bootstrapError, workspaceError,
   } = workspace;
-  const [showContext, setShowContext] = useState(false);
+  const [showContext, setShowContext] = useState(!host);
   const [showSidebar, setShowSidebar] = useState(true);
+  const [activePanel, setActivePanel] = useState<"history" | "conversation" | "preview">("conversation");
+  const [viewport, setViewport] = useState<{ scope: string; target?: ViewportTarget; explicit: boolean }>();
+  const scope = session?.id ?? agent?.id ?? "";
+  const setTarget = useCallback((target: ViewportTarget | undefined, explicit: boolean) => {
+    setViewport({ scope, target, explicit });
+  }, [scope]);
+  const selection = viewport?.scope === scope ? viewport : undefined;
+  const context = thread.messages.at(-1)?.context;
+  const contextId = context?.attrs?.gateway_session;
+  const displayId = context?.attrs?.display_id;
+  const instanceType = context?.attrs?.instance_type;
+  const historyTarget = !host && !selection?.explicit && context?.kind === "dcc"
+    && typeof contextId === "string" && typeof displayId === "string"
+    ? { id: contextId, app: context.app, label: displayId,
+      instance_type: instanceType === "gui" || instanceType === "standalone" ? instanceType : null } as const
+    : undefined;
   const title = messageTitle(thread.messages) || thread.pending?.content || "新会话";
 
   const groups = agents.map((item) => {
@@ -93,7 +114,7 @@ export function Workspace() {
       return {
         session: chat,
         running: Boolean(pending),
-        title: known || pending?.content || (known === null ? "新会话" : `会话 ${chat.id.slice(-6)}`),
+        title: known || pending?.content || chat.title || (known === null ? "新会话" : `会话 ${chat.id.slice(-6)}`),
       };
     }).filter((chat) => !query || groupMatches || (
       chat.title.toLocaleLowerCase().includes(query) || chat.session.id.includes(query)
@@ -106,8 +127,16 @@ export function Workspace() {
     || (workspace.running && !thread.pending) || Boolean(session && !thread.loaded);
 
   return (
-    <div className={`workspace${showSidebar ? "" : " sidebar-hidden"}`}>
-      {showSidebar && (
+    <AgentWorkspace className="workspace" preset={host ? "dcc" : "desktop"}
+      layoutKey={host ? `cuemesh.web.${host}` : "cuemesh.web"}
+      layout={{ historyPercent: 24, previewPercent: 24 }}
+      labels={{ history: "会话", conversation: "对话", preview: "详情" }}
+      resizeLabels={{ history: "调整会话侧栏宽度", preview: "调整详情宽度" }}
+      selectedPanel={activePanel} onPanelChange={setActivePanel}
+      previewVisible={showContext}
+      preview={agent && <ContextPanel agent={agent} session={session} target={selection?.target ?? historyTarget}
+        onClose={() => setShowContext(false)} />}
+      history={showSidebar && (
         <aside className="sidebar" aria-label="会话侧栏">
           <div className="brand">
             <AgentMark />
@@ -128,7 +157,7 @@ export function Workspace() {
             type="primary"
             icon={<Plus size={18} aria-hidden="true" />}
             disabled={!canPrompt || loading || creating}
-            onClick={() => void workspace.createSession()}
+            onClick={() => { setActivePanel("conversation"); void workspace.createSession(); }}
           >
             新建会话
           </Button>
@@ -172,7 +201,7 @@ export function Workspace() {
                           className={`session-item${chat.session.id === session?.id ? " active" : ""}`}
                           aria-current={chat.session.id === session?.id ? "page" : undefined}
                           title={chat.title}
-                          onClick={() => workspace.openSession(chat.session)}
+                          onClick={() => { workspace.openSession(chat.session); setActivePanel("conversation"); }}
                         >
                           <MessageSquare size={13} aria-hidden="true" />
                           <span className="session-name">{chat.title}</span>
@@ -209,7 +238,7 @@ export function Workspace() {
             </div>
           </div>
         </aside>
-      )}
+      ) || undefined}>
 
       <div className="work-area">
         <header className="workbar">
@@ -238,7 +267,10 @@ export function Workspace() {
               id="chat-agent-settings"
               type="default"
               aria-pressed={showContext}
-              onClick={() => setShowContext((value) => !value)}
+              onClick={() => {
+                setActivePanel(showContext ? "conversation" : "preview");
+                setShowContext(!showContext);
+              }}
               icon={<PanelRight size={16} aria-hidden="true" />}
             >
               Agent 详情
@@ -261,6 +293,7 @@ export function Workspace() {
                 <Conversation
                   key={session?.id ?? agent.id}
                   agent={agent}
+                  sessionId={session?.id}
                   messages={thread.messages}
                   pending={thread.pending}
                   loading={hydrating}
@@ -269,6 +302,7 @@ export function Workspace() {
                   error={thread.error}
                   onNew={workspace.send}
                   onRetry={workspace.retry}
+                  onViewportTarget={setTarget}
                 />
               </Suspense>
             ) : (
@@ -279,9 +313,8 @@ export function Workspace() {
               </div>
             )}
           </main>
-          {showContext && agent && <ContextPanel agent={agent} session={session} onClose={() => setShowContext(false)} />}
         </div>
       </div>
-    </div>
+    </AgentWorkspace>
   );
 }

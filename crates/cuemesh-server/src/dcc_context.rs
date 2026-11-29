@@ -1,0 +1,197 @@
+use super::*;
+
+#[derive(Serialize)]
+struct InstanceView<'a> {
+    id: &'a str,
+    app: &'a str,
+    label: &'a str,
+    version: Option<&'a str>,
+    instance_type: Option<&'a str>,
+    host_pid: Option<u64>,
+    files: Vec<&'a str>,
+}
+
+impl<'a> InstanceView<'a> {
+    fn from_gateway(instance: &'a Value) -> Option<Self> {
+        let id = instance["instance_id"].as_str()?;
+        let app = instance["dcc_type"].as_str()?;
+        let label = instance["display_id"].as_str().unwrap_or(id);
+        let version = instance["version"]
+            .as_str()
+            .filter(|value| !value.is_empty());
+        let instance_type = instance
+            .pointer("/lifecycle/instance_type")
+            .and_then(Value::as_str)
+            .filter(|kind| matches!(*kind, "gui" | "standalone"));
+        let files = instance["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|path| path.rsplit(['/', '\\']).next())
+            .filter(|name| !name.is_empty())
+            .collect();
+        Some(Self {
+            id,
+            app,
+            label,
+            version,
+            instance_type,
+            host_pid: local_host_pid(instance),
+            files,
+        })
+    }
+}
+
+fn local_host_pid(instance: &Value) -> Option<u64> {
+    let host = instance["host"].as_str()?;
+    if host != "localhost" && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        return None;
+    }
+    instance["host_pid"]
+        .as_u64()
+        .or_else(|| {
+            instance
+                .pointer("/lifecycle/host_pid")
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| instance["pid"].as_u64())
+}
+
+pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    let instances = state.dcc_mcp_adapter.live_instances().await?;
+    let mut views = instances
+        .iter()
+        .filter_map(InstanceView::from_gateway)
+        .collect::<Vec<_>>();
+    views.sort_unstable_by_key(|instance| (instance.app, instance.label, instance.id));
+    Ok(Json(json!({ "instances": views })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CaptureQuery {
+    app: Option<String>,
+    pid: Option<u32>,
+    instance_id: Option<String>,
+}
+
+enum Selector<'a> {
+    Instance(&'a str),
+    Host { app: &'a str, pid: u32 },
+}
+
+impl Selector<'_> {
+    fn matches(&self, instance: &Value) -> bool {
+        match self {
+            Self::Instance(id) => instance["instance_id"] == *id,
+            Self::Host { app, pid } => {
+                instance["dcc_type"] == *app && local_host_pid(instance) == Some((*pid).into())
+            }
+        }
+    }
+}
+
+pub(super) async fn skills(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let skills = state.dcc_mcp_adapter.instance_skills(&id).await?;
+    Ok(Json(json!({"instance_id":id,"skills":skills})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SkillRequest {
+    name: String,
+}
+
+pub(super) async fn load_skill(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(skill): Json<SkillRequest>,
+) -> Result<Json<Value>, ServerError> {
+    state
+        .dcc_mcp_adapter
+        .activate_instance_skill(&id, &skill.name)
+        .await?;
+    Ok(Json(
+        json!({"instance_id":id,"name":skill.name,"loaded":true}),
+    ))
+}
+
+pub(super) async fn capture(
+    State(state): State<AppState>,
+    Query(query): Query<CaptureQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let selector = match (
+        query.instance_id.as_deref(),
+        query.app.as_deref(),
+        query.pid,
+    ) {
+        (Some(id), None, None) if !id.is_empty() => Selector::Instance(id),
+        (None, Some(app), Some(pid))
+            if matches!(app, "maya" | "blender" | "3dsmax" | "unreal") && pid != 0 =>
+        {
+            Selector::Host { app, pid }
+        }
+        _ => {
+            return Err(ServerError::InvalidRequest(
+                "Provide an instance_id or a valid DCC app and PID".into(),
+            ));
+        }
+    };
+    let live = state.dcc_mcp_adapter.live_instances().await?;
+    let mut matches = live.iter().filter(|item| selector.matches(item));
+    let target = matches
+        .next()
+        .ok_or_else(|| ServerError::NotFound("DCC host is not registered".into()))?;
+    if matches.next().is_some() {
+        return Err(ServerError::InvalidRequest(
+            "DCC host registration is ambiguous".into(),
+        ));
+    }
+    let instance = InstanceView::from_gateway(target).ok_or_else(|| {
+        ServerError::BadGateway("DCC-MCP response has no instance identity".into())
+    })?;
+    let mut attrs = json!({ "gateway_session": instance.id, "display_id": instance.label });
+    if let Some(version) = instance.version {
+        attrs["version"] = json!(version);
+    }
+    if let Some(instance_type) = instance.instance_type {
+        attrs["instance_type"] = json!(instance_type);
+    }
+    if let Some(scene) = target["scene"].as_str().filter(|value| !value.is_empty()) {
+        attrs["scene"] = json!(scene);
+    }
+    let file = target["documents"]
+        .as_array()
+        .and_then(|documents| match documents.as_slice() {
+            [document] => document.as_str(),
+            _ => None,
+        })
+        .filter(|value| !value.is_empty());
+    if let Some(file) = file {
+        attrs["file"] = json!(file);
+    } else if target["documents"].as_array().is_none_or(Vec::is_empty) {
+        if let Ok(Some(scene)) = state
+            .dcc_mcp_adapter
+            .capture_scene_context(&live, instance.app, instance.id)
+            .await
+        {
+            if let Some(file) = scene.file {
+                attrs["file"] = json!(file);
+            } else if scene.unsaved {
+                attrs["file_state"] = json!("unsaved");
+            }
+            if let Some(name) = scene.scene {
+                attrs["scene"] = json!(name);
+            }
+            if let Some(version) = scene.version {
+                attrs["version"] = json!(version);
+            }
+        }
+    }
+    Ok(Json(json!({
+        "kind": "dcc", "app": instance.app, "captured_at": now(), "attrs": attrs,
+    })))
+}

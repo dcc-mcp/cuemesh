@@ -1,14 +1,15 @@
 use super::*;
 
-const TASK_COLUMNS: &str = "id, session_id, agent_id, kind, source, thread_id, worker_id,
+pub(super) const TASK_COLUMNS: &str =
+    "id, session_id, agent_id, kind, source, thread_id, worker_id,
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
-    last_error, created_at, updated_at, completed_at";
+    last_error, created_at, updated_at, completed_at, options_json, context_json";
 
 pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> rusqlite::Result<()> {
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
         ),
         params![
             task.id,
@@ -29,7 +30,9 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> rusqlit
             task.last_error,
             task.created_at,
             task.updated_at,
-            task.completed_at
+            task.completed_at,
+            task.options_json,
+            task.context
         ],
     )?;
     Ok(())
@@ -74,6 +77,13 @@ fn task_event(
     at: &str,
 ) -> Result<(), PersistError> {
     if let Some(session_id) = &task.session_id {
+        let mut data = serde_json::json!({
+            "run_id": task.id, "attempt": task.attempts,
+            "agent_id": task.agent_id, "status": task.status, "error": task.last_error
+        });
+        if let Some(context) = &task.context {
+            data["context"] = context.clone();
+        }
         write_event(
             connection,
             &EventRecord {
@@ -81,10 +91,7 @@ fn task_event(
                 session_id: session_id.clone(),
                 seq: 0,
                 event_type: kind.to_string(),
-                data: serde_json::json!({
-                    "run_id": task.id, "attempt": task.attempts,
-                    "agent_id": task.agent_id, "status": task.status, "error": task.last_error
-                }),
+                data,
                 created_at: at.to_string(),
             },
         )?;
@@ -99,8 +106,8 @@ pub(super) fn write_message(
 ) -> Result<MessageRecord, PersistError> {
     let seq = connection
         .query_row(
-            "INSERT INTO messages(id, session_id, role, content, seq, created_at)
-         SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(seq) + 1, 0), ?5
+            "INSERT INTO messages(id, session_id, role, content, seq, created_at, context_json)
+         SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(seq) + 1, 0), ?5, ?6
          FROM messages WHERE session_id = ?2
          ON CONFLICT(id) DO NOTHING RETURNING seq",
             params![
@@ -108,7 +115,8 @@ pub(super) fn write_message(
                 message.session_id,
                 message.role,
                 message.content,
-                message.created_at
+                message.created_at,
+                message.context
             ],
             |row| row.get::<_, i64>(0),
         )
@@ -121,6 +129,9 @@ pub(super) fn write_message(
             params![message.created_at, message.session_id],
         )?;
         let mut data = serde_json::json!({ "message_id": message.id, "role": message.role });
+        if let Some(context) = &message.context {
+            data["context"] = context.clone();
+        }
         if let Some(run) = run {
             data["run_id"] = serde_json::json!(run.id);
             data["attempt"] = serde_json::json!(run.attempts);
