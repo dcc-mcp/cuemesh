@@ -121,7 +121,9 @@ export function Conversation({ agent, sessionId, messages, pending, loading, blo
     targets={readOnly ? undefined : {
       items: instances.map(({ id, app, label, version, files, instance_type }) => ({
         id, label,
-        badge: instance_type ? instanceLabels[instance_type] : "未确认",
+        badge: instance_type === "gui" || instance_type === "standalone"
+          ? instanceLabels[instance_type]
+          : instance_type ?? "未确认",
         detail: [version && !label.includes(version) ? version : undefined, ...(files ?? [])].filter(Boolean).join(" · "),
         keywords: [app, version ?? ""],
       })),

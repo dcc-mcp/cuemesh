@@ -40,7 +40,7 @@ export interface DccInstance {
   app: string;
   label: string;
   version?: string | null;
-  instance_type?: "gui" | "standalone" | null;
+  instance_type?: string | null;
   files?: string[];
   host_pid?: number | null;
 }

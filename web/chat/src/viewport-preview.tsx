@@ -5,7 +5,7 @@ export interface ViewportTarget {
   id: string;
   app: string;
   label: string;
-  instance_type?: "gui" | "standalone" | null;
+  instance_type?: string | null;
 }
 
 export function ViewportPreview({ agentId, target }: { agentId: string; target?: ViewportTarget }) {
@@ -42,7 +42,7 @@ export function ViewportPreview({ agentId, target }: { agentId: string; target?:
 
   return <section className="viewport-preview" aria-label="DCC 视口">
     <h3>DCC 视口</h3>
-    {target && target.instance_type !== "standalone" && (target.app === "blender" || target.app === "maya") ? <>
+    {target?.instance_type === "gui" && (target.app === "blender" || target.app === "maya") ? <>
       <small>{target.label}</small>
       {image && <img src={image} decoding="async" alt={`${target.label} 视口`} />}
       <button type="button" className="text-button" onClick={() => void capture()} disabled={loading}>

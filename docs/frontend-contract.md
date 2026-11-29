@@ -108,10 +108,14 @@ on the local gateway. A target picker can list available instances with
 `GET /api/v1/dcc/instances` and request a fresh context using
 `GET /api/v1/dcc/context?instance_id=<id>`. The list provides instance IDs,
 app names, display labels, reported versions, document basenames, and the
-reported `instance_type` (`gui`, `standalone`, or `null`) for
-target pickers and `@` menus. The captured context includes the full
+reported `instance_type` for target pickers and `@` menus. CueMesh copies the
+DCC-MCP Core gateway's `lifecycle.instance_type` string verbatim. Core currently
+defines `gui` and `standalone`. Missing metadata is `null` in the list.
+Web Chat offers viewport capture for confirmed GUI instances on supported
+hosts. Service health, dispatch readiness, and gateway startup policy belong
+to Core and are independent of the instance type. The captured context includes the full
 instance ID in `attrs.gateway_session`, the label in `attrs.display_id`,
-the known mode in `attrs.instance_type`, and a
+the reported mode in `attrs.instance_type`, and a
 file value when the gateway reports exactly one document. If the registration
 has no documents, Maya and Blender also support a read-only scene query on the
 selected instance at send time. An explicitly unsaved scene has

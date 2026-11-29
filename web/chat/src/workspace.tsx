@@ -101,7 +101,7 @@ export function Workspace() {
   const historyTarget = !host && !selection?.explicit && context?.kind === "dcc"
     && typeof contextId === "string" && typeof displayId === "string"
     ? { id: contextId, app: context.app, label: displayId,
-      instance_type: instanceType === "gui" || instanceType === "standalone" ? instanceType : null } as const
+      instance_type: typeof instanceType === "string" ? instanceType : null } as const
     : undefined;
   const title = messageTitle(thread.messages) || thread.pending?.content || "新会话";
 

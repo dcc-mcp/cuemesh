@@ -21,8 +21,7 @@ impl<'a> InstanceView<'a> {
             .filter(|value| !value.is_empty());
         let instance_type = instance
             .pointer("/lifecycle/instance_type")
-            .and_then(Value::as_str)
-            .filter(|kind| matches!(*kind, "gui" | "standalone"));
+            .and_then(Value::as_str);
         let files = instance["documents"]
             .as_array()
             .into_iter()
@@ -40,6 +39,24 @@ impl<'a> InstanceView<'a> {
             host_pid: local_host_pid(instance),
             files,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_the_gateway_instance_type() {
+        for instance_type in [Some("gui"), Some("standalone"), Some("new-mode"), None] {
+            let entry = json!({
+                "instance_id": "test-instance",
+                "dcc_type": "blender",
+                "lifecycle": { "instance_type": instance_type },
+            });
+            let view = InstanceView::from_gateway(&entry).unwrap();
+            assert_eq!(view.instance_type, instance_type);
+        }
     }
 }
 
