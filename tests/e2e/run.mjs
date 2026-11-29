@@ -178,7 +178,9 @@ try {
   const {instances} = await api("/dcc/instances");
   assert.equal(instances.length, 1);
   const instance = instances[0].id;
+  assert.equal(instances[0].instance_type, "gui");
   const context = await api(`/dcc/context?instance_id=${instance}`);
+  assert.equal(context.attrs.instance_type, instances[0].instance_type);
   const run = (content, sourceContext) => api(`${path}/runs`, {
     method: "POST", body: {content, context: sourceContext},
     headers: {...headers, "Idempotency-Key": content}, status: 202,
