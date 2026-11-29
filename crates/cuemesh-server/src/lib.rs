@@ -8,6 +8,7 @@ mod feishu;
 mod images;
 mod inbox;
 mod manifest_changes;
+mod mcp_apps;
 mod plugins;
 mod run_options;
 mod runtime_discovery;
@@ -68,6 +69,7 @@ pub struct AppState {
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
     registry_client: reqwest::Client,
+    mcp_apps: Arc<mcp_apps::Apps>,
     acp_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AcpProcess>>>>>,
     acp_cuemesh_sessions: Arc<Mutex<HashMap<String, String>>>,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
@@ -156,6 +158,7 @@ impl AppState {
             backup_dir: None,
             manifest_dir: None,
             registry_client: reqwest::Client::new(),
+            mcp_apps: Arc::new(mcp_apps::Apps::default()),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             acp_cuemesh_sessions: Arc::new(Mutex::new(HashMap::new())),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
@@ -283,6 +286,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/sessions/{id}/runs", post(create_session_run))
         .route("/api/v1/sessions/{id}", get(get_session))
+        .merge(mcp_apps::routes(state.clone()))
         .route("/api/v1/sessions/{id}/images", post(images::upload))
         .route("/api/v1/sessions/{id}/images/{image_id}", get(images::get))
         .route(
