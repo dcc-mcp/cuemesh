@@ -366,7 +366,7 @@ impl Tool {
             .filter(|name| !name.is_empty() && name.len() <= 128)?;
         let visibility = value.pointer("/_meta/ui/visibility");
         let visible = |scope: &str| {
-            visibility.map_or(true, |scopes| {
+            visibility.is_none_or(|scopes| {
                 scopes
                     .as_array()
                     .is_some_and(|scopes| scopes.iter().any(|item| item.as_str() == Some(scope)))

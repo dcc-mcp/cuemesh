@@ -539,3 +539,23 @@ frame evaluations returned `(0, 0, 0)` at frame 1 and `(3, 2, 1)` at
 frame 24. The unsaved `(8, 8, 8)` change was discarded. The scene hash
 was unchanged after reopen and readback. The local receipt contains the
 gateway request IDs and saved-file digest.
+
+## Workspace and artifact review
+
+The three-container suite also checks signed work intake, manual dispatch,
+workspace-scoped grants, revocation, saved artifact bytes, approval isolation
+by version, and an IANA-timezone calendar occurrence. It restarts CueMesh
+and checks the same work item, credential, review, and delivery receipt
+against the persisted database. The DCC service in this suite is a counter
+fixture. Run it with the existing `vx just test-container` recipe.
+
+On PC8, a signed event dispatched an animation Bot to a disposable Blender
+5.1.1 GUI via the real local DCC-MCP gateway. Two identical signed deliveries
+returned the same run. All ten workflow steps completed. After writing
+frames 1 and 24 and saving the scene, a temporary unsaved position was
+replaced by reopening the saved file. Separate DCC reads confirmed six
+location keys and frame 24 at `[2, 3, 1]`. The two saved scene files were
+uploaded as successive versions and their downloads matched their original
+bytes. A paired reviewer requested changes to version 1. CueMesh rejected
+the reviewer's credential after revocation.
+A separate Asia/Shanghai calendar occurrence dispatched the same ten-step workflow in the real Blender GUI and stored the next local-day occurrence.

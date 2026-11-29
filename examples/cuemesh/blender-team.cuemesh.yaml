@@ -55,6 +55,13 @@ workflows:
           object_name: &object {$ref: /steps/model/output/context/object_name}
           frame: 1
           data_paths: [location]
+      - id: prepare-last-frame
+        agent_id: blender-animator
+        label: 切到第 24 帧准备调整位置
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_animation__set_current_frame
+        arguments: {frame: 24}
       - id: move
         agent_id: blender-animator
         label: 移动物体
@@ -68,7 +75,7 @@ workflows:
         kind: tool
         server_id: dcc-blender
         tool: blender_animation__set_keyframe
-        arguments: {object_name: *object, frame: 24, data_paths: [location]}
+        arguments: {object_name: *object, data_paths: [location]}
       - id: seek-first
         agent_id: blender-reviewer
         label: 切到第 1 帧

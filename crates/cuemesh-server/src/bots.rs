@@ -26,7 +26,7 @@ fn validate_id(id: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
-fn workflow_request(config: &BotConfig) -> workflows::StartRequest {
+pub(super) fn workflow_request(config: &BotConfig) -> workflows::StartRequest {
     workflows::StartRequest {
         instance_id: config.instance_id.clone(),
         input: config.input.clone(),
@@ -103,20 +103,16 @@ pub(super) async fn save_schedule(
 ) -> Result<Json<BotSchedule>, ServerError> {
     validate_id(&id)?;
     let config = body.config;
-    if !(5..=31_536_000).contains(&config.interval_seconds)
-        || !(1..=253_402_300_799).contains(&config.start_at_unix)
-    {
-        return Err(invalid(
-            "Schedule requires a Unix timestamp and an interval of 5 to 31536000 seconds",
-        ));
-    }
+    let next_run_at_unix = config.first_run(chrono::Utc::now().timestamp()).ok_or_else(|| {
+        invalid("Use a Unix start and interval of 5 to 31536000 seconds, or a calendar with an IANA timezone, local time and ISO weekdays 1 to 7")
+    })?;
     let schedule = state
         .store
         .save_bot_schedule(&BotSchedule {
             id,
             bot_id,
             revision: body.revision,
-            next_run_at_unix: config.start_at_unix,
+            next_run_at_unix,
             config,
             last_run_id: None,
             last_error: None,
@@ -128,8 +124,10 @@ pub(super) async fn save_schedule(
 
 pub(super) async fn dispatch_due(state: &AppState, at: i64) -> Result<(), ServerError> {
     for (bot, schedule) in state.store.due_bot_schedules(at).await? {
-        let interval = schedule.config.interval_seconds;
-        let next = at - (at - schedule.next_run_at_unix) % interval + interval;
+        let next = schedule
+            .config
+            .next_run_after(at, schedule.next_run_at_unix)
+            .ok_or_else(|| invalid("Saved schedule has no next occurrence"))?;
         let task = match workflows::find(state, &bot.config.workflow_id) {
             Ok(workflow) => Ok(workflows::make_task(
                 format!("team_{}", Uuid::new_v4().simple()),
