@@ -1,0 +1,464 @@
+use clap::{Args, Subcommand, ValueEnum};
+use reqwest::{redirect::Policy, Client, Method, Response, Url};
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf, time::Duration};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Output {
+    Json,
+    Table,
+}
+
+#[derive(Subcommand)]
+pub enum Agents {
+    List,
+    Get {
+        id: String,
+    },
+    Create {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        manifest: Option<String>,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long, help = "Explicitly select Cuefile writeback, the default")]
+        write_manifest: bool,
+    },
+    Delete {
+        id: String,
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long, help = "Explicitly select Cuefile writeback, the default")]
+        write_manifest: bool,
+    },
+    Disable {
+        id: String,
+        #[arg(long, help = "Explicitly select Cuefile writeback, the default")]
+        write_manifest: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Sessions {
+    List,
+    Get {
+        id: String,
+    },
+    Create {
+        agent_id: String,
+    },
+    Messages {
+        id: String,
+    },
+    Send {
+        id: String,
+        #[command(flatten)]
+        message: Message,
+    },
+    Run {
+        id: String,
+        #[command(flatten)]
+        message: Message,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct Message {
+    #[arg(long, required_unless_present = "content_file")]
+    content: Option<String>,
+    #[arg(long, conflicts_with = "content")]
+    content_file: Option<PathBuf>,
+    #[arg(long, conflicts_with = "context_file")]
+    context: Option<String>,
+    #[arg(long)]
+    context_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub enum Tasks {
+    List,
+    Get { id: String },
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum Runs {
+    List,
+    Get {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Events {
+        id: String,
+        #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
+        after: i64,
+        #[arg(long, default_value_t = 240)]
+        timeout_secs: u64,
+    },
+}
+
+pub struct Operation {
+    method: Method,
+    path: Vec<String>,
+    body: Option<Value>,
+    key: Option<String>,
+    events: Option<(i64, u64)>,
+}
+
+impl Operation {
+    fn new(method: Method, path: &[&str]) -> Self {
+        Self {
+            method,
+            path: path.iter().map(|segment| (*segment).to_owned()).collect(),
+            body: None,
+            key: None,
+            events: None,
+        }
+    }
+
+    fn get(path: &[&str]) -> Self {
+        Self::new(Method::GET, path)
+    }
+
+    fn post(path: &[&str], body: Value) -> Self {
+        let mut operation = Self::new(Method::POST, path);
+        operation.body = Some(body);
+        operation
+    }
+}
+
+impl Agents {
+    pub fn operation(self) -> Result<Operation> {
+        let change = match self {
+            Self::List => return Ok(Operation::get(&["agents"])),
+            Self::Get { id } => return Ok(Operation::get(&["agents", &id])),
+            Self::Create { file, manifest } => {
+                json!({"action": "create", "manifest": manifest, "definition": definition(file)?})
+            }
+            Self::Update {
+                id, file, manifest, ..
+            } => {
+                json!({"action": "update", "id": id, "manifest": manifest, "definition": definition(file)?})
+            }
+            Self::Delete { id, manifest, .. } => {
+                json!({"action": "delete", "id": id, "manifest": manifest})
+            }
+            Self::Disable { id, .. } => json!({"action": "disable", "id": id}),
+        };
+        Ok(Operation::post(&["manifests", "agents", "changes"], change))
+    }
+}
+
+fn definition(file: PathBuf) -> Result<Value> {
+    Ok(serde_yaml::from_slice(&fs::read(file)?)?)
+}
+
+impl Message {
+    fn body(self) -> Result<Value> {
+        let content = match (self.content, self.content_file) {
+            (Some(content), _) => content,
+            (_, Some(file)) => fs::read_to_string(file)?,
+            _ => return Err("message content is required".into()),
+        };
+        let context = match (self.context, self.context_file) {
+            (Some(context), _) => Some(serde_json::from_str::<Value>(&context)?),
+            (_, Some(file)) => Some(serde_json::from_slice(&fs::read(file)?)?),
+            _ => None,
+        };
+        Ok(json!({"content": content, "context": context}))
+    }
+}
+
+impl Sessions {
+    pub fn operation(self) -> Result<Operation> {
+        Ok(match self {
+            Self::List => Operation::get(&["sessions"]),
+            Self::Get { id } => Operation::get(&["sessions", &id]),
+            Self::Create { agent_id } => {
+                Operation::post(&["sessions"], json!({"agent_id": agent_id}))
+            }
+            Self::Messages { id } => Operation::get(&["sessions", &id, "messages"]),
+            Self::Send { id, message } => {
+                Operation::post(&["sessions", &id, "messages"], message.body()?)
+            }
+            Self::Run {
+                id,
+                message,
+                idempotency_key,
+            } => {
+                let mut operation = Operation::post(&["sessions", &id, "runs"], message.body()?);
+                operation.key = idempotency_key;
+                operation
+            }
+        })
+    }
+}
+
+impl Tasks {
+    pub fn operation(self) -> Operation {
+        match self {
+            Self::List => Operation::get(&["tasks"]),
+            Self::Get { id } => Operation::get(&["tasks", &id]),
+            Self::Cancel { id } => Operation::new(Method::POST, &["tasks", &id, "cancel"]),
+        }
+    }
+}
+
+impl Runs {
+    pub fn operation(self) -> Operation {
+        match self {
+            Self::List => Operation::get(&["runs"]),
+            Self::Get { id } => Operation::get(&["runs", &id]),
+            Self::Cancel { id } => Operation::new(Method::POST, &["runs", &id, "cancel"]),
+            Self::Events {
+                id,
+                after,
+                timeout_secs,
+            } => {
+                let mut operation = Operation::get(&["runs", &id, "events"]);
+                operation.events = Some((after, timeout_secs));
+                operation
+            }
+        }
+    }
+}
+
+struct Service {
+    client: Client,
+    base: Url,
+    token: Option<String>,
+}
+
+impl Service {
+    async fn connect(explicit: Option<String>) -> Result<Self> {
+        let endpoint = explicit
+            .is_none()
+            .then(crate::published_endpoint)
+            .flatten()
+            .filter(|entry| {
+                entry.product == "CueMesh" && entry.pid != 0 && entry.bind.ip().is_loopback()
+            });
+        let address = explicit
+            .or_else(|| {
+                endpoint
+                    .as_ref()
+                    .map(|entry| format!("http://{}", entry.bind))
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:7474".to_owned());
+        let base = Url::parse(&address).map_err(|_| "invalid CueMesh service URL")?;
+        if !matches!(base.scheme(), "http" | "https")
+            || base.host().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            return Err(
+                "use an HTTP(S) CueMesh URL without credentials, query, or fragment".into(),
+            );
+        }
+        let host = base.host_str().unwrap_or_default();
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let token = std::env::var("CUEMESH_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if token.is_some() && base.scheme() == "http" && !loopback {
+            return Err("an authenticated remote CueMesh URL must use HTTPS".into());
+        }
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30));
+        let service = Self {
+            client: if loopback {
+                client.no_proxy().build()?
+            } else {
+                client.build()?
+            },
+            base,
+            token,
+        };
+        let runtime = service.request(Operation::get(&["runtime"])).await?;
+        if runtime["product"] != "CueMesh" || runtime["api_version"] != "v1" {
+            return Err("the endpoint does not identify itself as CueMesh API v1".into());
+        }
+        if let Some(endpoint) = endpoint {
+            let status = service
+                .request(Operation::get(&["daemon", "status"]))
+                .await?;
+            if status["pid"].as_u64() != Some(u64::from(endpoint.pid)) {
+                return Err(
+                    "CueMesh endpoint PID changed; check daemon status or use --url".into(),
+                );
+            }
+        }
+        Ok(service)
+    }
+
+    async fn request(&self, operation: Operation) -> Result<Value> {
+        if operation
+            .path
+            .iter()
+            .any(|segment| matches!(segment.as_str(), "" | "." | ".."))
+        {
+            return Err("a CueMesh resource ID is required".into());
+        }
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| "invalid CueMesh service URL")?
+            .pop_if_empty()
+            .extend(["api", "v1"])
+            .extend(operation.path);
+        if let Some((after, _)) = operation.events {
+            url.query_pairs_mut()
+                .append_pair("after", &after.to_string());
+        }
+        let mut request = self.client.request(operation.method, url).header(
+            "Accept",
+            if operation.events.is_some() {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        );
+        if let Some((_, seconds)) = operation.events {
+            request = request.timeout(Duration::from_secs(seconds));
+        }
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(key) = operation.key {
+            request = request.header("Idempotency-Key", key);
+        }
+        if let Some(body) = operation.body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        let bytes = read_body(response).await?;
+        if !status.is_success() {
+            let payload = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            let detail = payload["error"].as_str().unwrap_or("request rejected");
+            return Err(format!("CueMesh HTTP {status}: {detail}").into());
+        }
+        if let Some((after, _)) = operation.events {
+            return parse_events(&bytes, after);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+async fn read_body(mut response: Response) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        if body.len() + chunk.len() > 64 * 1024 * 1024 {
+            return Err("CueMesh response exceeds 64 MiB".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn parse_events(bytes: &[u8], mut after: i64) -> Result<Value> {
+    let lines = std::str::from_utf8(bytes)?.replace("\r\n", "\n");
+    let mut events = Vec::new();
+    for block in lines.split("\n\n") {
+        let mut id = None;
+        let mut kind = None;
+        let mut data = Vec::new();
+        for line in block.lines() {
+            if let Some(value) = line.strip_prefix("id:") {
+                id = Some(value.trim().parse::<i64>()?);
+            } else if let Some(value) = line.strip_prefix("event:") {
+                kind = Some(value.trim());
+            } else if let Some(value) = line.strip_prefix("data:") {
+                data.push(value.strip_prefix(' ').unwrap_or(value));
+            }
+        }
+        if let (Some(id), Some(kind)) = (id, kind) {
+            let data = serde_json::from_str::<Value>(&data.join("\n"))?;
+            after = after.max(id);
+            events.push(json!({"seq": id, "event_type": kind, "data": data}));
+        }
+    }
+    Ok(json!({"events": events, "next_after": after}))
+}
+
+pub async fn execute(operation: Operation, url: Option<String>, output: Output) -> Result<()> {
+    let result = Service::connect(url).await?.request(operation).await?;
+    match output {
+        Output::Json => println!("{}", serde_json::to_string_pretty(&result)?),
+        Output::Table => print_table(&result),
+    }
+    Ok(())
+}
+
+fn print_table(value: &Value) {
+    let collection = ["agents", "sessions", "messages", "tasks", "runs", "events"]
+        .into_iter()
+        .find_map(|key| value[key].as_array());
+    if let Some(rows) = collection {
+        let columns = [
+            "id",
+            "seq",
+            "name",
+            "agent_id",
+            "type",
+            "role",
+            "status",
+            "event_type",
+            "title",
+            "content",
+        ];
+        let headers: Vec<_> = columns
+            .into_iter()
+            .filter(|key| rows.iter().any(|row| row.get(key).is_some()))
+            .collect();
+        if !headers.is_empty() {
+            println!("{}", headers.join("\t"));
+            for row in rows {
+                println!(
+                    "{}",
+                    headers
+                        .iter()
+                        .map(|key| cell(&row[*key]))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                );
+            }
+        }
+    } else if let Some(fields) = value.as_object() {
+        for (key, value) in fields {
+            println!("{key}\t{}", cell(value));
+        }
+    }
+}
+
+fn cell(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}

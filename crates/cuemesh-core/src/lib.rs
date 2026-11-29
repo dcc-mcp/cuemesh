@@ -415,6 +415,8 @@ pub struct MessageRecord {
     pub session_id: String,
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
     pub seq: i64,
     pub created_at: String,
 }
@@ -445,6 +447,10 @@ pub struct TaskRecord {
     pub worker_id: Option<String>,
     pub execution_dir: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
     pub status: String,
     pub attempts: i64,
     pub max_attempts: i64,

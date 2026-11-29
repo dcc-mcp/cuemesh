@@ -1,6 +1,8 @@
 pub mod backup;
+mod bots;
 mod inbox;
 mod turns;
+pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use inbox::{InboxEdit, InboxFilter};
 
 use async_trait::async_trait;
@@ -8,13 +10,14 @@ use chrono::Utc;
 use cuemesh_core::{
     ApprovalRecord, EventRecord, MessageRecord, RunRecord, SessionRecord, TaskRecord, UsageRecord,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
+use turns::TASK_COLUMNS;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
@@ -37,6 +40,19 @@ pub enum PersistError {
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn migrate(&self) -> Result<(), PersistError>;
+    async fn bots(&self) -> Result<Vec<Bot>, PersistError>;
+    async fn bot(&self, id: &str) -> Result<Bot, PersistError>;
+    async fn save_bot(&self, bot: &Bot) -> Result<Bot, PersistError>;
+    async fn bot_schedules(&self, bot_id: &str) -> Result<Vec<BotSchedule>, PersistError>;
+    async fn save_bot_schedule(&self, schedule: &BotSchedule) -> Result<BotSchedule, PersistError>;
+    async fn due_bot_schedules(&self, at: i64) -> Result<Vec<(Bot, BotSchedule)>, PersistError>;
+    async fn dispatch_bot_schedule(
+        &self,
+        bot: &Bot,
+        schedule: &BotSchedule,
+        next_run: i64,
+        task: Result<&TaskRecord, &str>,
+    ) -> Result<(), PersistError>;
     async fn inbox_page(&self, filter: InboxFilter) -> Result<Value, PersistError>;
     async fn inbox_item(&self, id: &str) -> Result<Value, PersistError>;
     async fn edit_inbox(&self, id: &str, edit: InboxEdit) -> Result<Value, PersistError>;
@@ -61,6 +77,7 @@ pub trait Store: Send + Sync {
     ) -> Result<(), PersistError>;
     async fn upsert_session(&self, session: &SessionRecord) -> Result<(), PersistError>;
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError>;
+    async fn session_titles(&self) -> Result<BTreeMap<String, String>, PersistError>;
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError>;
     async fn bind_channel_session(
         &self,
@@ -108,6 +125,19 @@ pub trait Store: Send + Sync {
         now: &str,
         lease_until: &str,
     ) -> Result<bool, PersistError>;
+    async fn checkpoint_team_task(
+        &self,
+        task: &TaskRecord,
+        at: &str,
+        revision: i64,
+        checkpoint: Value,
+    ) -> Result<i64, PersistError>;
+    async fn defer_team_task(
+        &self,
+        task: &TaskRecord,
+        at: &str,
+        until: &str,
+    ) -> Result<bool, PersistError>;
     async fn finish_claimed_task(
         &self,
         task: &TaskRecord,
@@ -121,6 +151,7 @@ pub trait Store: Send + Sync {
         run_id: Option<&str>,
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError>;
+    async fn event_cursor(&self, session_id: &str) -> Result<i64, PersistError>;
     async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError>;
     async fn message_content(
         &self,
@@ -205,6 +236,40 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> 
 
 #[async_trait]
 impl Store for SqliteStore {
+    async fn bots(&self) -> Result<Vec<Bot>, PersistError> {
+        bots::list(&*self.connection()?)
+    }
+
+    async fn bot(&self, id: &str) -> Result<Bot, PersistError> {
+        bots::get(&*self.connection()?, id)
+    }
+
+    async fn save_bot(&self, bot: &Bot) -> Result<Bot, PersistError> {
+        bots::save(&mut *self.connection()?, bot)
+    }
+
+    async fn bot_schedules(&self, bot_id: &str) -> Result<Vec<BotSchedule>, PersistError> {
+        bots::schedules(&*self.connection()?, bot_id)
+    }
+
+    async fn save_bot_schedule(&self, schedule: &BotSchedule) -> Result<BotSchedule, PersistError> {
+        bots::save_schedule(&mut *self.connection()?, schedule)
+    }
+
+    async fn due_bot_schedules(&self, at: i64) -> Result<Vec<(Bot, BotSchedule)>, PersistError> {
+        bots::due(&*self.connection()?, at)
+    }
+
+    async fn dispatch_bot_schedule(
+        &self,
+        bot: &Bot,
+        schedule: &BotSchedule,
+        next_run: i64,
+        task: Result<&TaskRecord, &str>,
+    ) -> Result<(), PersistError> {
+        bots::dispatch(&mut *self.connection()?, bot, schedule, next_run, task)
+    }
+
     async fn inbox_page(&self, filter: InboxFilter) -> Result<Value, PersistError> {
         inbox::page(&mut *self.connection()?, filter)
     }
@@ -392,7 +457,6 @@ impl Store for SqliteStore {
             );
             "#,
         )?;
-        inbox::migrate(&connection)?;
         // Earlier local databases could contain tied message sequences.
         connection.execute_batch(
             "BEGIN IMMEDIATE;
@@ -406,38 +470,35 @@ impl Store for SqliteStore {
              CREATE UNIQUE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
              COMMIT;"
         )?;
-        let has_lease_owner = connection
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'lease_owner' LIMIT 1",
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !has_lease_owner {
-            connection.execute("ALTER TABLE tasks ADD COLUMN lease_owner TEXT", [])?;
-        }
-        for (name, definition) in [
-            ("source", "TEXT NOT NULL DEFAULT 'api'"),
-            ("thread_id", "TEXT"),
-            ("worker_id", "TEXT"),
-            ("execution_dir", "TEXT"),
+        let migration = Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)?;
+        for (table, name, definition) in [
+            ("tasks", "lease_owner", "TEXT"),
+            ("tasks", "source", "TEXT NOT NULL DEFAULT 'api'"),
+            ("tasks", "thread_id", "TEXT"),
+            ("tasks", "worker_id", "TEXT"),
+            ("tasks", "execution_dir", "TEXT"),
+            ("tasks", "options_json", "TEXT"),
+            ("tasks", "context_json", "TEXT"),
+            ("messages", "context_json", "TEXT"),
         ] {
-            let present = connection
+            let present = migration
                 .query_row(
-                    "SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1 LIMIT 1",
-                    [name],
+                    "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1",
+                    [table, name],
                     |_| Ok(()),
                 )
                 .optional()?
                 .is_some();
             if !present {
-                connection.execute(
-                    &format!("ALTER TABLE tasks ADD COLUMN {name} {definition}"),
+                migration.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
                     [],
                 )?;
             }
         }
+        inbox::migrate(&migration)?;
+        bots::migrate(&migration)?;
+        migration.commit()?;
         Ok(())
     }
 
@@ -484,6 +545,24 @@ impl Store for SqliteStore {
             .query_map([], session_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    async fn session_titles(&self) -> Result<BTreeMap<String, String>, PersistError> {
+        let connection = self.connection()?;
+        let mut query = connection.prepare(
+            "SELECT s.id, (SELECT substr(m.content, 1, 120) FROM messages m
+                          WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq LIMIT 1)
+             FROM sessions s",
+        )?;
+        let titles = query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(titles
+            .into_iter()
+            .filter_map(|(id, title)| title.map(|title| (id, title)))
+            .collect())
     }
 
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError> {
@@ -585,7 +664,7 @@ impl Store for SqliteStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute(
-            "INSERT INTO tasks(id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at",
+            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json"),
             params![
                 task.id,
                 task.session_id,
@@ -606,6 +685,8 @@ impl Store for SqliteStore {
                 task.created_at,
                 task.updated_at,
                 task.completed_at,
+                task.options_json,
+                task.context,
             ],
         )?;
         Ok(())
@@ -613,7 +694,9 @@ impl Store for SqliteStore {
 
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at FROM tasks ORDER BY created_at DESC")?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks ORDER BY created_at DESC"
+        ))?;
         let rows = statement
             .query_map([], task_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -621,14 +704,7 @@ impl Store for SqliteStore {
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
-        let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at FROM tasks WHERE id = ?1",
-                [id],
-                task_from_row,
-            )
-            .optional()?)
+        Ok(turns::task_by_id(&*self.connection()?, id)?)
     }
 
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
@@ -669,11 +745,15 @@ impl Store for SqliteStore {
         turns::recover_expired(&transaction, now)?;
         let task = transaction
             .query_row(
-                "SELECT id, session_id, agent_id, kind, source, thread_id, worker_id, execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner, last_error, created_at, updated_at, completed_at FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
+                &format!("SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
                 AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE blocker.session_id = ready.session_id
                     AND (blocker.status IN ('running', 'cancel_requested') OR
                         (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
-                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1",
+                AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
+                    AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
+                    AND (owner.status IN ('running', 'cancel_requested') OR
+                        (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))
+                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"),
                 [now],
                 task_from_row,
             )
@@ -720,6 +800,49 @@ impl Store for SqliteStore {
         )? == 1)
     }
 
+    async fn checkpoint_team_task(
+        &self,
+        task: &TaskRecord,
+        at: &str,
+        revision: i64,
+        checkpoint: Value,
+    ) -> Result<i64, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if task.kind != "team"
+            || turns::active_task(&transaction, task, at)?.as_deref() != Some("running")
+        {
+            return Err(PersistError::Conflict("team run is no longer active"));
+        }
+        let key = format!("team-run:{}", task.id);
+        if read_settings(&transaction, &key)?.0 != revision {
+            return Err(PersistError::StaleRevision);
+        }
+        transaction.execute(
+            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+             ON CONFLICT(key) DO UPDATE SET revision = revision + 1, value = excluded.value",
+            params![key, checkpoint.to_string()],
+        )?;
+        transaction.commit()?;
+        Ok(revision + 1)
+    }
+
+    async fn defer_team_task(
+        &self,
+        task: &TaskRecord,
+        at: &str,
+        until: &str,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.execute(
+            "UPDATE tasks SET status = 'queued', attempts = attempts - 1, run_after = ?1,
+             updated_at = ?2, lease_until = NULL, lease_owner = NULL WHERE id = ?3
+             AND kind = 'team' AND status = 'running' AND lease_owner = ?4
+             AND attempts = ?5 AND lease_until > ?2",
+            params![until, at, task.id, task.lease_owner, task.attempts],
+        )? == 1)
+    }
+
     async fn finish_claimed_task(
         &self,
         task: &TaskRecord,
@@ -749,7 +872,7 @@ impl Store for SqliteStore {
     }
     async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT id, session_id, role, content, seq, created_at FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
+        let mut statement = connection.prepare("SELECT id, session_id, role, content, seq, created_at, context_json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
         let rows = statement
             .query_map([session_id], |row| {
                 Ok(MessageRecord {
@@ -759,6 +882,7 @@ impl Store for SqliteStore {
                     content: row.get(3)?,
                     seq: row.get(4)?,
                     created_at: row.get(5)?,
+                    context: row.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -831,6 +955,16 @@ impl Store for SqliteStore {
         let connection = self.connection()?;
         read_events(&connection, session_id, run_id, after, 128)
     }
+
+    async fn event_cursor(&self, session_id: &str) -> Result<i64, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row(
+            "SELECT COALESCE(MAX(seq), -1) FROM events WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
     async fn list_events(
         &self,
         session_id: &str,
@@ -905,6 +1039,8 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         created_at: row.get(16)?,
         updated_at: row.get(17)?,
         completed_at: row.get(18)?,
+        options_json: row.get(19)?,
+        context: row.get(20)?,
     })
 }
 
@@ -1040,6 +1176,8 @@ mod tests {
                 thread_id: Some("thread".to_string()),
                 worker_id: None,
                 execution_dir: None,
+                options_json: None,
+                context: None,
                 prompt: "hello".to_string(),
                 status: "queued".to_string(),
                 attempts: 0,
@@ -1084,5 +1222,89 @@ mod tests {
             .renew_task_lease(&claimed, "2026-01-01T00:02:01Z", "2026-01-01T00:03:10Z")
             .await
             .unwrap());
+    }
+    #[tokio::test]
+    async fn deferred_team_keeps_its_target_and_stale_worker_cannot_checkpoint() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("teams.db");
+        let worker = SqliteStore::open(&path).unwrap();
+        let peer = SqliteStore::open(&path).unwrap();
+        worker.migrate().await.unwrap();
+        let start = "2026-01-01T00:00:00Z";
+        let waiting = "2026-01-01T00:00:02Z";
+        let expires = "2026-01-01T00:01:00Z";
+        let record = TaskRecord {
+            id: "team_a".into(),
+            session_id: None,
+            agent_id: "modeler".into(),
+            kind: "team".into(),
+            source: "team-workflow".into(),
+            thread_id: None,
+            worker_id: None,
+            execution_dir: None,
+            prompt: "Workflow".into(),
+            options_json: None,
+            context: Some(serde_json::json!({"instance_id":"blender-a"})),
+            status: "queued".into(),
+            attempts: 0,
+            max_attempts: 3,
+            run_after: start.into(),
+            lease_until: None,
+            lease_owner: None,
+            last_error: None,
+            created_at: start.into(),
+            updated_at: start.into(),
+            completed_at: None,
+        };
+        worker.enqueue_task(&record, None).await.unwrap();
+        worker
+            .enqueue_task(
+                &TaskRecord {
+                    id: "team_b".into(),
+                    ..record
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let claimed = worker
+            .claim_next_task(start, expires, "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, "team_a");
+        assert_eq!(
+            worker
+                .checkpoint_team_task(&claimed, start, 0, serde_json::json!({"active":true}))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(worker
+            .defer_team_task(&claimed, start, waiting)
+            .await
+            .unwrap());
+        assert!(peer
+            .claim_next_task(start, expires, "peer")
+            .await
+            .unwrap()
+            .is_none());
+        let resumed = peer
+            .claim_next_task(waiting, expires, "peer")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, claimed.id);
+        assert_eq!(resumed.attempts, claimed.attempts);
+        assert!(matches!(
+            worker
+                .checkpoint_team_task(&claimed, waiting, 1, serde_json::json!({}))
+                .await,
+            Err(PersistError::Conflict(_))
+        ));
+        assert_eq!(
+            peer.settings("team-run:team_a").await.unwrap().1["active"],
+            true
+        );
     }
 }

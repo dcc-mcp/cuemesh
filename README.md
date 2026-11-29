@@ -89,11 +89,22 @@ in `docs/real-e2e.md`.
 ## CueMesh Chat in AuroraView
 
 Start a CueMesh server with an ACP chat agent such as `examples/claude`.
+Use Node 22.12 or newer. Check out the shared component in a sibling
+`auroraview` directory and build it first. The verified source is
+[AuroraView revision `394816bd`](https://github.com/try-auroraview/auroraview/tree/394816bd5352b9108ea99331665e65d28fd4e05f/packages/auroraview-agent-ui).
+
+```powershell
+Push-Location ../auroraview/packages/auroraview-agent-ui
+npm ci --ignore-scripts
+npm run build
+Pop-Location
+```
+
 Then build and preview the chat client on the local machine.
 
 ```powershell
 Set-Location web/chat
-npm ci
+npm ci --install-links
 $env:CUEMESH_API_URL = "http://127.0.0.1:7474"
 npm run build
 npm run preview
@@ -148,9 +159,53 @@ second instance leaves another worker's active lease intact. SQLite is suitable
 for same-host or shared-volume tests. Cloud replicas should point to one shared
 database backend when the Postgres adapter is added.
 
-Set `CUEMESH_AUTO_UPGRADE=apply` and `CUEMESH_NEXT_BINARY` when a locally
-verified replacement binary should be selected by the supervisor. The service
-continues task recovery through the same SQLite database.
+Use `cuemesh update check --manifest release.json` to check a local release
+manifest. Its `binary` path resolves relative to the manifest and its `sha256`
+comes from the trusted release source. Use `cuemesh update apply --manifest
+release.json` to verify and stage the binary under `CUEMESH_HOME/upgrades`.
+Start a loopback-only local supervisor with `CUEMESH_AUTO_UPGRADE=apply` to
+select the verified candidate at the next worker launch. The supervisor
+verifies the staged file again and falls back to the current binary if the
+candidate cannot start. Worker restarts continue through the same SQLite database.
+
+## Manage agents and conversations
+
+Management commands discover the local service through `CUEMESH_HOME`.
+Use `--url` or `CUEMESH_API_URL` for an explicit service. Set `CUEMESH_TOKEN`
+in the environment for a protected listener. Commands return JSON by
+default and also accept `--output table`.
+
+```sh
+cuemesh agents list
+cuemesh agents get blender-studio
+cuemesh sessions create blender-studio
+cuemesh sessions list
+cuemesh sessions get <session-id>
+cuemesh sessions send <session-id> --content "The review notes are ready."
+cuemesh sessions run <session-id> --content "Summarize the review notes."
+cuemesh sessions messages <session-id>
+cuemesh runs get <run-id>
+cuemesh runs events <run-id>
+cuemesh tasks list
+cuemesh tasks get <task-id>
+cuemesh tasks cancel <task-id>
+```
+
+`sessions send` appends a message. `sessions run` queues an agent turn.
+Both take optional `--context` JSON or `--context-file`. Supply
+`--idempotency-key` when resubmitting the same run request.
+
+```sh
+cuemesh agents create --file ./agent.yaml
+cuemesh agents update my-agent --file ./changes.yaml
+cuemesh agents disable my-agent
+cuemesh agents delete my-agent --manifest studio
+```
+
+Cuefile writes use the local loopback service. The result identifies the
+file and whether the agent will be active after a restart. See the
+[Cuefile API contract](docs/frontend-contract.md#cuefile-agent-changes)
+for source selection and serialization behavior.
 
 ## Current boundary
 

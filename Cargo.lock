@@ -360,9 +360,15 @@ dependencies = [
  "cuemesh-manifest",
  "cuemesh-persist",
  "cuemesh-server",
+ "hex",
+ "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
  "tokio",
+ "windows-sys",
 ]
 
 [[package]]
@@ -395,6 +401,7 @@ dependencies = [
  "chrono",
  "cuemesh-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -421,6 +428,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "subtle",
  "tempfile",
@@ -431,6 +439,7 @@ dependencies = [
  "tower",
  "tower-http",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1267,6 +1276,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
+ "serde_json",
  "smallvec",
 ]
 

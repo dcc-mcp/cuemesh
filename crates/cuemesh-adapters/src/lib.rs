@@ -11,6 +11,13 @@ pub struct DccMcpAdapter {
     base_url: String,
 }
 
+pub struct DccSceneContext {
+    pub file: Option<String>,
+    pub unsaved: bool,
+    pub scene: Option<String>,
+    pub version: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct MonicaAdapter {
     client: reqwest::Client,
@@ -501,7 +508,14 @@ impl DccMcpAdapter {
         reqwest::Url::parse(&base_url)
             .map_err(|error| AdapterError::Failed(format!("invalid DCC-MCP URL: {error}")))?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|error| {
+                    AdapterError::Failed(format!("DCC-MCP client initialization failed: {error}"))
+                })?,
             base_url,
         })
     }
@@ -554,8 +568,188 @@ impl DccMcpAdapter {
         endpoint
     }
 
-    async fn resolve_tool_slug(&self, base_url: &str, tool: &str) -> Result<String, AdapterError> {
+    pub async fn live_instances(&self) -> Result<Vec<Value>, AdapterError> {
+        self.live_instances_at(&self.base_url).await
+    }
+
+    async fn live_instances_at(&self, base_url: &str) -> Result<Vec<Value>, AdapterError> {
+        let payload = self
+            .gateway_json(base_url, reqwest::Method::GET, "/v1/instances", None)
+            .await?;
+        let instances = payload["instances"]
+            .as_array()
+            .ok_or_else(|| AdapterError::Failed("DCC-MCP response has no instance list".into()))?;
+        Ok(instances
+            .iter()
+            .filter(|instance| {
+                instance["stale"].as_bool() == Some(false) && instance["status"] == "available"
+            })
+            .cloned()
+            .collect())
+    }
+
+    pub async fn call_team_tool(
+        &self,
+        agent: &AgentManifest,
+        app: &str,
+        instance_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, AdapterError> {
+        let base_url = self.endpoint_for(agent);
+        let instances = self.live_instances_at(&base_url).await?;
+        let (_, short) = scoped_dcc_instance(&instances, app, instance_id)?;
+        let slug = format!("{app}.{short}.{tool}");
+        let skill = skill_name_from_tool_slug(&slug)
+            .filter(|name| self.skill_load_allowed(agent, name))
+            .ok_or_else(|| {
+                AdapterError::Unsupported("Tool skill is outside this agent's bindings".into())
+            })?;
+        self.load_gateway_skill(&base_url, instance_id, app, &skill)
+            .await?;
+        let result = self.call_gateway_tool(&base_url, &slug, &arguments).await?;
+        verify_dcc_receipt(&result, instance_id)?;
+        Ok(result)
+    }
+
+    pub async fn inspect_instance(&self, app: &str, id: &str) -> Result<Value, AdapterError> {
+        let instances = self.live_instances().await?;
+        let (instance, short) = scoped_dcc_instance(&instances, app, id)?;
+        let mut tool = format!("{app}.{short}.dcc_diagnostics__get_instance_info");
+        let mut result = self
+            .call_gateway_tool(&self.base_url, &tool, &json!({}))
+            .await?;
+        if !dcc_receipt_matches(&result, id) {
+            return Err(AdapterError::Failed(
+                "DCC-MCP did not confirm the selected instance".into(),
+            ));
+        }
+        let fallback = match (app, result["error"].as_str()) {
+            ("3dsmax", Some("unknown-action")) => Some("3dsmax_scene__get_scene_info"),
+            ("maya" | "blender", Some("no-source-file" | "unknown-action")) => {
+                scene_session_action(app)
+            }
+            _ => None,
+        };
+        if let Some(action) = fallback {
+            tool = format!("{app}.{short}.{action}");
+            result = self.call_scoped_scene_tool(app, id, &tool).await?;
+        }
+        verify_dcc_receipt(&result, id)?;
+        let scene_context = scene_session_context(&result);
+        Ok(json!({
+            "app": app,
+            "gateway_session": id,
+            "tool": tool,
+            "request_id": result["request_id"],
+            "display_id": instance["display_id"],
+            "version": result["output"]["dcc_version"].as_str()
+                .or(scene_context.version.as_deref()).or_else(|| instance["version"].as_str()),
+            "scene": instance["scene"].as_str().or_else(|| result["scene_name"].as_str())
+        }))
+    }
+
+    pub async fn capture_scene_context(
+        &self,
+        instances: &[Value],
+        app: &str,
+        id: &str,
+    ) -> Result<Option<DccSceneContext>, AdapterError> {
+        let Some(action) = scene_session_action(app) else {
+            return Ok(None);
+        };
+        let (_, short) = scoped_dcc_instance(instances, app, id)?;
+        let tool = format!("{app}.{short}.{action}");
+        let result = self.call_scoped_scene_tool(app, id, &tool).await?;
+        verify_dcc_receipt(&result, id)?;
+        Ok(Some(scene_session_context(&result)))
+    }
+
+    pub async fn instance_skills(&self, id: &str) -> Result<Vec<Value>, AdapterError> {
+        let instances = self.live_instances().await?;
+        let app = live_instance_app(&instances, id)?;
+        let (_, short) = scoped_dcc_instance(&instances, app, id)?;
+        let prefix = format!("{app}.{short}.");
+        let catalog = self
+            .gateway_json(&self.base_url, reqwest::Method::GET, "/v1/skills", None)
+            .await?;
+        let actions = catalog["skills"]
+            .as_array()
+            .ok_or_else(|| AdapterError::Failed("DCC-MCP response has no skill list".into()))?;
+        let mut skills = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+        for action in actions.iter().filter(|item| {
+            item["slug"]
+                .as_str()
+                .is_some_and(|slug| slug.starts_with(&prefix))
+        }) {
+            if let Some(name) = action["skill"].as_str() {
+                let counts = skills.entry(name).or_default();
+                counts.0 += 1;
+                counts.1 += usize::from(action["loaded"] == true);
+            }
+        }
+        Ok(skills.into_iter().map(|(name, (tool_count, loaded))| {
+            json!({"name":name,"loaded":loaded == tool_count,"tool_count":tool_count})
+        }).collect())
+    }
+
+    pub async fn activate_instance_skill(&self, id: &str, name: &str) -> Result<(), AdapterError> {
+        if !self
+            .instance_skills(id)
+            .await?
+            .iter()
+            .any(|skill| skill["name"] == name)
+        {
+            return Err(AdapterError::Unsupported(
+                "Skill is unavailable on the selected DCC instance".into(),
+            ));
+        }
+        let instances = self.live_instances().await?;
+        let app = live_instance_app(&instances, id)?;
+        self.load_gateway_skill(&self.base_url, id, app, name).await
+    }
+
+    async fn call_scoped_scene_tool(
+        &self,
+        app: &str,
+        id: &str,
+        tool: &str,
+    ) -> Result<Value, AdapterError> {
+        match self
+            .call_gateway_tool(&self.base_url, tool, &json!({}))
+            .await
+        {
+            Err(error) if error.to_string().contains("skill-not-loaded") => {
+                self.load_gateway_skill(&self.base_url, id, app, &format!("{app}-scene"))
+                    .await?;
+                self.call_gateway_tool(&self.base_url, tool, &json!({}))
+                    .await
+            }
+            response => response,
+        }
+    }
+
+    fn dcc_type(agent: &AgentManifest) -> Option<&str> {
+        agent
+            .entrypoints
+            .get("mcp")?
+            .extra
+            .get("dcc_type")?
+            .as_str()
+    }
+
+    async fn resolve_tool_slug(
+        &self,
+        base_url: &str,
+        agent: &AgentManifest,
+        tool: &str,
+    ) -> Result<String, AdapterError> {
         if tool.split('.').count() >= 3 {
+            if Self::dcc_type(agent).is_some_and(|dcc| tool.split('.').next() != Some(dcc)) {
+                return Err(AdapterError::Unsupported(
+                    "Tool is outside this agent's DCC scope".into(),
+                ));
+            }
             return Ok(tool.to_string());
         }
         let response = self
@@ -565,6 +759,7 @@ impl DccMcpAdapter {
                 "/v1/search",
                 Some(json!({
                     "query": tool.rsplit('.').next().unwrap_or(tool),
+                    "dcc_type": Self::dcc_type(agent),
                     "limit": 10,
                     "loaded_only": false,
                     "response_format": "json"
@@ -580,6 +775,10 @@ impl DccMcpAdapter {
                         .or_else(|| hit.get("tool_slug"))
                         .or_else(|| hit.get("slug"))
                         .and_then(Value::as_str)
+                        .filter(|slug| {
+                            Self::dcc_type(agent)
+                                .is_none_or(|dcc| slug.split('.').next() == Some(dcc))
+                        })
                 })
             })
             .map(str::to_string)
@@ -618,19 +817,42 @@ impl DccMcpAdapter {
             .ok_or_else(|| {
                 AdapterError::Failed("DCC-MCP instance metadata has no instance ID".to_string())
             })?;
-        self.gateway_json(
+        self.load_gateway_skill(
             base_url,
-            reqwest::Method::POST,
-            "/v1/load_skill",
-            Some(json!({
-                "skill_name": skill_name,
-                "dcc_type": tool_slug.split('.').next().unwrap_or_default(),
-                "instance_id": instance_id,
-                "response_format": "json"
-            })),
+            instance_id,
+            tool_slug.split('.').next().unwrap_or_default(),
+            &skill_name,
         )
         .await?;
         Ok(true)
+    }
+
+    async fn load_gateway_skill(
+        &self,
+        base_url: &str,
+        id: &str,
+        app: &str,
+        skill: &str,
+    ) -> Result<(), AdapterError> {
+        let receipt = self
+            .gateway_json(
+                base_url,
+                reqwest::Method::POST,
+                "/v1/load_skill",
+                Some(json!({
+                    "skill_name": skill,
+                    "dcc_type": app,
+                    "instance_id": id,
+                    "response_format": "json"
+                })),
+            )
+            .await?;
+        if receipt["loaded"].as_bool() == Some(false) {
+            return Err(AdapterError::Failed(format!(
+                "DCC-MCP could not load {skill} on the selected instance"
+            )));
+        }
+        Ok(())
     }
 
     async fn call_gateway_tool(
@@ -650,87 +872,6 @@ impl DccMcpAdapter {
             })),
         )
         .await
-    }
-
-    async fn direct_mcp_rpc(
-        &self,
-        endpoint: &str,
-        method: &str,
-        params: Value,
-        session_id: Option<&str>,
-        request_id: Option<&str>,
-    ) -> Result<(Value, Option<String>), AdapterError> {
-        let mut request = self
-            .client
-            .post(endpoint)
-            .header(
-                reqwest::header::ACCEPT,
-                "application/json, text/event-stream",
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if let Some(session_id) = session_id {
-            request = request.header("Mcp-Session-Id", session_id);
-        }
-        let mut body = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params
-        });
-        if let Some(request_id) = request_id {
-            body["id"] = json!(request_id);
-        }
-        let response = request.json(&body).send().await.map_err(|error| {
-            AdapterError::Failed(format!("DCC-MCP direct MCP request failed: {error}"))
-        })?;
-        let status = response.status();
-        let response_session_id = response
-            .headers()
-            .get("Mcp-Session-Id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let text = response.text().await.map_err(|error| {
-            AdapterError::Failed(format!("DCC-MCP direct MCP response read failed: {error}"))
-        })?;
-        if !status.is_success() {
-            return Err(AdapterError::Failed(format!(
-                "DCC-MCP direct MCP returned {status}: {}",
-                text.trim()
-            )));
-        }
-        if text.trim().is_empty() {
-            return Ok((Value::Null, response_session_id));
-        }
-        let payload = if content_type.contains("text/event-stream") {
-            text.lines()
-                .filter_map(|line| line.strip_prefix("data:"))
-                .map(str::trim)
-                .rfind(|line| !line.is_empty())
-                .ok_or_else(|| {
-                    AdapterError::Failed(
-                        "DCC-MCP direct MCP SSE response had no data event".to_string(),
-                    )
-                })?
-                .to_string()
-        } else {
-            text
-        };
-        let payload = serde_json::from_str::<Value>(&payload).map_err(|error| {
-            AdapterError::Failed(format!(
-                "DCC-MCP direct MCP returned invalid JSON-RPC: {error}"
-            ))
-        })?;
-        if let Some(error) = payload.get("error") {
-            return Err(AdapterError::Failed(format!(
-                "DCC-MCP direct MCP error: {error}"
-            )));
-        }
-        Ok((payload, response_session_id))
     }
 
     async fn instance_for_tool(
@@ -758,56 +899,6 @@ impl DccMcpAdapter {
             .ok_or_else(|| {
                 AdapterError::Failed(format!("DCC-MCP instance was not found: {instance_short}"))
             })
-    }
-
-    async fn call_direct_instance_tool(
-        &self,
-        base_url: &str,
-        tool_slug: &str,
-        arguments: &Value,
-    ) -> Result<Value, AdapterError> {
-        let tool_name = tool_slug.rsplit('.').next().unwrap_or(tool_slug);
-        let instance = self.instance_for_tool(base_url, tool_slug).await?;
-        let endpoint = instance
-            .get("mcp_url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                AdapterError::Failed(format!(
-                    "DCC-MCP instance has no direct MCP URL for {tool_slug}"
-                ))
-            })?;
-        let (_, session_id) = self
-            .direct_mcp_rpc(
-                endpoint,
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "cuemesh", "version": env!("CARGO_PKG_VERSION")}
-                }),
-                None,
-                Some("cuemesh-initialize"),
-            )
-            .await?;
-        let _ = self
-            .direct_mcp_rpc(
-                endpoint,
-                "notifications/initialized",
-                json!({}),
-                session_id.as_deref(),
-                None,
-            )
-            .await?;
-        let (response, _) = self
-            .direct_mcp_rpc(
-                endpoint,
-                "tools/call",
-                json!({"name": tool_name, "arguments": arguments}),
-                session_id.as_deref(),
-                Some("cuemesh-tool-call"),
-            )
-            .await?;
-        Ok(response)
     }
 }
 
@@ -837,7 +928,8 @@ impl Adapter for DccMcpAdapter {
                 reqwest::Method::POST,
                 "/v1/search",
                 Some(json!({
-                    "query": Value::Null,
+                    "query": "",
+                    "dcc_type": Self::dcc_type(agent),
                     "limit": 200,
                     "loaded_only": false,
                     "response_format": "json"
@@ -854,6 +946,11 @@ impl Adapter for DccMcpAdapter {
                             .get("tool_slug")
                             .or_else(|| hit.get("slug"))
                             .and_then(Value::as_str)?;
+                        if Self::dcc_type(agent)
+                            .is_some_and(|dcc| name.split('.').next() != Some(dcc))
+                        {
+                            return None;
+                        }
                         let description = hit
                             .get("summary")
                             .or_else(|| hit.get("description"))
@@ -889,7 +986,7 @@ impl Adapter for DccMcpAdapter {
         arguments: Value,
     ) -> Result<ToolCallResult, AdapterError> {
         let base_url = self.endpoint_for(agent);
-        let tool_slug = self.resolve_tool_slug(&base_url, tool).await?;
+        let tool_slug = self.resolve_tool_slug(&base_url, agent, tool).await?;
         let result = match self
             .call_gateway_tool(&base_url, &tool_slug, &arguments)
             .await
@@ -905,18 +1002,17 @@ impl Adapter for DccMcpAdapter {
                 self.call_gateway_tool(&base_url, &tool_slug, &arguments)
                     .await?
             }
-            Err(error)
-                if error.to_string().contains("discovery-only-tool")
-                    || error.to_string().contains("gateway dispatch")
-                    || error.to_string().contains("backend call failed")
-                    || error.to_string().contains("instance-offline")
-                    || error.to_string().contains("no capability registered") =>
-            {
-                self.call_direct_instance_tool(&base_url, &tool_slug, &arguments)
-                    .await?
-            }
             Err(error) => return Err(error),
         };
+        if result.pointer("/output/success").and_then(Value::as_bool) == Some(false) {
+            return Err(AdapterError::Failed(
+                result
+                    .pointer("/output/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("DCC-MCP tool reported a failure")
+                    .to_owned(),
+            ));
+        }
         let run_id = result
             .get("run_id")
             .or_else(|| result.get("job_id"))
@@ -934,6 +1030,92 @@ impl Adapter for DccMcpAdapter {
 
 pub use cuemesh_core::{Adapter, AdapterError, GenericAdapter, InvokeResult, ToolCallResult};
 
+fn live_instance_app<'a>(instances: &'a [Value], id: &str) -> Result<&'a str, AdapterError> {
+    instances
+        .iter()
+        .find(|instance| instance["instance_id"] == id)
+        .and_then(|instance| instance["dcc_type"].as_str())
+        .ok_or_else(|| AdapterError::Failed("The selected DCC instance is unavailable".into()))
+}
+
+fn scoped_dcc_instance<'a>(
+    instances: &'a [Value],
+    app: &str,
+    id: &str,
+) -> Result<(&'a Value, &'a str), AdapterError> {
+    let instance = instances
+        .iter()
+        .find(|item| item["instance_id"] == id && item["dcc_type"] == app)
+        .ok_or_else(|| {
+            AdapterError::Failed("The DCC instance captured for this turn is unavailable".into())
+        })?;
+    let short = instance["instance_short"]
+        .as_str()
+        .ok_or_else(|| AdapterError::Failed("DCC-MCP instance has no routing prefix".into()))?;
+    if instances
+        .iter()
+        .filter(|item| item["dcc_type"] == app && item["instance_short"] == short)
+        .count()
+        != 1
+    {
+        return Err(AdapterError::Failed(
+            "DCC-MCP routing prefix is ambiguous".into(),
+        ));
+    }
+    Ok((instance, short))
+}
+
+fn dcc_receipt_matches(receipt: &Value, id: &str) -> bool {
+    receipt
+        .pointer("/_meta/dcc/instance_id")
+        .and_then(Value::as_str)
+        == Some(id)
+}
+
+fn verify_dcc_receipt(receipt: &Value, id: &str) -> Result<(), AdapterError> {
+    if !dcc_receipt_matches(receipt, id) || failed_gateway_receipt(receipt) {
+        return Err(AdapterError::Failed(
+            "DCC-MCP did not confirm the selected instance".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn scene_session_action(app: &str) -> Option<&'static str> {
+    match app {
+        "maya" => Some("maya_scene__get_session_info"),
+        "blender" => Some("blender_scene__get_session_info"),
+        _ => None,
+    }
+}
+
+fn scene_session_context(receipt: &Value) -> DccSceneContext {
+    let context = receipt
+        .pointer("/output/context")
+        .unwrap_or(&receipt["context"]);
+    let file = context["scene_file"]
+        .as_str()
+        .filter(|file| !file.is_empty());
+    DccSceneContext {
+        file: file.filter(|file| *file != "<unsaved>").map(str::to_owned),
+        unsaved: file == Some("<unsaved>"),
+        scene: context["scene_name"]
+            .as_str()
+            .filter(|scene| !scene.is_empty())
+            .map(str::to_owned),
+        version: context["maya_version"]
+            .as_str()
+            .or_else(|| context["blender_version"].as_str())
+            .map(str::to_owned),
+    }
+}
+
+fn failed_gateway_receipt(receipt: &Value) -> bool {
+    receipt["success"] == false
+        || receipt["isError"] == true
+        || receipt.pointer("/output/success").and_then(Value::as_bool) == Some(false)
+}
+
 fn normalize_base_url(value: &str) -> String {
     let trimmed = value.trim_end_matches('/');
     trimmed.strip_suffix("/mcp").unwrap_or(trimmed).to_string()
@@ -950,7 +1132,48 @@ fn skill_name_from_tool_slug(tool_slug: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_base_url, skill_name_from_tool_slug};
+    use super::{
+        failed_gateway_receipt, normalize_base_url, scene_session_context,
+        skill_name_from_tool_slug, verify_dcc_receipt,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn rejects_failed_sidecar_and_wrapped_diagnostic_receipts() {
+        assert!(failed_gateway_receipt(
+            &json!({"success": false, "error": "unknown-action"})
+        ));
+        assert!(failed_gateway_receipt(
+            &json!({"output": {"success": false}})
+        ));
+        assert!(failed_gateway_receipt(&json!({"isError": true})));
+        assert!(!failed_gateway_receipt(&json!({"success": true})));
+    }
+
+    #[test]
+    fn reads_scene_metadata_from_scoped_sidecar_and_in_process_receipts() {
+        let maya = json!({
+            "success": true,
+            "context": {"maya_version": "2026", "scene_file": "C:/test/scene.ma"},
+            "_meta": {"dcc": {"instance_id": "maya-a"}}
+        });
+        assert!(verify_dcc_receipt(&maya, "maya-b").is_err());
+        verify_dcc_receipt(&maya, "maya-a").unwrap();
+        let maya = scene_session_context(&maya);
+        assert_eq!(maya.file.as_deref(), Some("C:/test/scene.ma"));
+        assert_eq!(maya.version.as_deref(), Some("2026"));
+        assert!(!maya.unsaved);
+
+        let blender = scene_session_context(&json!({
+            "output": {"success": true, "context": {
+                "blender_version": "5.1.1", "scene_name": "Scene", "scene_file": "<unsaved>"
+            }}
+        }));
+        assert_eq!(blender.scene.as_deref(), Some("Scene"));
+        assert_eq!(blender.version.as_deref(), Some("5.1.1"));
+        assert!(blender.unsaved);
+        assert!(blender.file.is_none());
+    }
 
     #[test]
     fn normalizes_gateway_and_mcp_endpoints() {

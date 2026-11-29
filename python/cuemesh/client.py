@@ -9,18 +9,42 @@ state separate from CueMesh runtime state.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import math
+import os
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 
 JsonObject = dict[str, Any]
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _discovery_records(home: Path) -> Iterator[tuple[str, int | None]]:
+    try:
+        with (home / "run" / "cuemesh.endpoint.json").open("rb") as stream:
+            record = json.loads(stream.read(8192))
+        bind = record["bind"]
+        host, port = bind.rsplit(":", 1)
+        ip = ipaddress.ip_address(host.strip("[]"))
+        pid = record["pid"]
+        if record["product"] == "CueMesh" and type(pid) is int and pid > 0 and ip.is_loopback and 0 < int(port) <= 65535:
+            authority = f"[{ip}]:{int(port)}" if ip.version == 6 else f"{ip}:{int(port)}"
+            yield f"http://{authority}", pid
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    yield "http://127.0.0.1:7474", None
 
 
 class CueMeshError(RuntimeError):
@@ -48,6 +72,39 @@ class CueMeshClient:
         self.base_url = base_url.rstrip("/") + "/"
         self.token = token
         self.timeout = timeout
+
+    @classmethod
+    def discover(cls, *, home: Path | None = None, token: str | None = None, timeout: float = 30.0) -> CueMeshClient:
+        """Verify the local listener recorded by CueMesh, then probe the default port."""
+        root = home or Path(os.environ.get("CUEMESH_HOME") or (Path.home() / ".cuemesh"))
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        def probe(base: str, route: str) -> JsonObject:
+            request = Request(f"{base}/api/v1/{route}", headers=headers)
+            with opener.open(request, timeout=min(timeout, 2.0)) as response:
+                result = json.loads(response.read(16384))
+                return result if isinstance(result, dict) else {}
+
+        auth_error = False
+        for base, pid in _discovery_records(root):
+            try:
+                runtime = probe(base, "runtime")
+                if runtime.get("product") != "CueMesh" or runtime.get("api_version") != "v1":
+                    continue
+                if pid is not None and probe(base, "daemon/status").get("pid") != pid:
+                    continue
+                return cls(base, token=token, timeout=timeout)
+            except HTTPError as error:
+                auth_error = auth_error or error.code == 401
+                error.close()
+            except (OSError, ValueError):
+                continue
+        if auth_error:
+            raise CueMeshError("Local CueMesh endpoint requires a valid token", status=401)
+        raise CueMeshError("No local CueMesh endpoint passed discovery")
 
     def request(
         self,

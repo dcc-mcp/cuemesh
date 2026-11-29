@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
@@ -79,6 +80,50 @@ pub(super) fn find_claude_command(program: &str) -> Option<PathBuf> {
         return Some(shim);
     }
     find_command(program)
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeSettings {
+    #[serde(rename = "modelPicker")]
+    model_picker: ClaudeModelPicker,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeModelPicker {
+    options: Vec<ClaudeModel>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct ClaudeModel {
+    pub model: String,
+    pub label: Option<String>,
+}
+
+pub(super) fn claude_models() -> Vec<ClaudeModel> {
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            env::var_os(home).map(|path| PathBuf::from(path).join(".claude"))
+        });
+    let Some(file) = config.and_then(|path| std::fs::File::open(path.join("settings.json")).ok())
+    else {
+        return Vec::new();
+    };
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    if file
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_BYTES
+    {
+        return Vec::new();
+    }
+    serde_json::from_slice::<ClaudeSettings>(&bytes)
+        .map(|settings| settings.model_picker.options)
+        .unwrap_or_default()
 }
 
 fn executable(path: &Path) -> bool {

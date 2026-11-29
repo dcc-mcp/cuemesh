@@ -18,6 +18,13 @@ WITH candidates AS MATERIALIZED (
         a.status='pending'
     FROM approvals a LEFT JOIN sessions s ON s.id=a.session_id
     WHERE NOT EXISTS (SELECT 1 FROM inbox_items WHERE id='approval:' || a.id)
+    UNION ALL
+    SELECT 'run_outcome:' || t.id, 'run_outcome', t.agent_id, t.source,
+        CASE t.status WHEN 'completed' THEN 'Team run completed' ELSE 'Team run failed' END,
+        substr(COALESCE(t.last_error,t.prompt),1,240), t.updated_at,
+        json_object('team_run_id',t.id,'instance_id',json_extract(t.context_json,'$.instance_id')), 0
+    FROM tasks t WHERE t.kind='team' AND t.status IN ('completed','failed')
+      AND NOT EXISTS (SELECT 1 FROM inbox_items WHERE id='run_outcome:' || t.id)
 ), numbered AS MATERIALIZED (
     SELECT *, (SELECT n - 1 FROM inbox_next_revision) + ROW_NUMBER() OVER (ORDER BY updated_at, id) AS rev
     FROM candidates

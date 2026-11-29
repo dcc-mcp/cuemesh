@@ -6,4 +6,6 @@ metadata:
   description: Local CueMesh integration fixture
 includes:
   - dcc-blender.cuemesh.yaml
+  - dcc-unreal.cuemesh.yaml
   - generic.cuemesh.yaml
+  - blender-team.cuemesh.yaml

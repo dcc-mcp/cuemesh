@@ -16,6 +16,7 @@ export interface Session {
   status: string;
   created_at: string;
   updated_at: string;
+  title?: string | null;
 }
 
 export interface Message {
@@ -23,6 +24,31 @@ export interface Message {
   role: string;
   content: string;
   created_at: string;
+  context?: SourceContext;
+}
+
+export interface SourceContext {
+  kind: "dcc" | "channel" | "runtime" | "browser" | "shell" | "other";
+  app: string;
+  host?: string;
+  captured_at?: string;
+  attrs?: Record<string, unknown>;
+}
+
+export interface DccInstance {
+  id: string;
+  app: string;
+  label: string;
+  version?: string | null;
+  instance_type?: "gui" | "standalone" | null;
+  files?: string[];
+  host_pid?: number | null;
+}
+
+export interface DccSkill {
+  name: string;
+  loaded: boolean;
+  tool_count: number;
 }
 
 export interface Run {
@@ -32,14 +58,58 @@ export interface Run {
   error?: string;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export interface RunOptions {
+  model?: string;
+  tier?: string;
+  effort?: string;
+}
+
+export interface RunOptionsCatalog {
+  models: string[];
+  model_labels?: Record<string, string>;
+  tiers: string[];
+  efforts: string[];
+  fast_models?: string[];
+}
+
+export interface DccExecution {
+  status: "running" | "completed" | "failed";
+  completed_steps: number;
+  error?: string;
+}
+
+export interface DccPlanStep {
+  action: string;
+  name?: string;
+  shape?: string;
+  size?: number;
+  location?: number[];
+  scale?: number[];
+  frame?: number;
+  channel?: string;
+  width?: number;
+  segments?: number;
+}
+
+export interface DccProposal {
+  message_id?: string;
+  plan: { summary: string; steps: DccPlanStep[] } | null;
+  context?: SourceContext;
+  execution?: DccExecution | null;
+}
+
+async function fetchApi(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(`/api/v1${path}`, init);
   if (!response.ok) {
     const body: { error?: unknown; message?: unknown } | null = await response.json().catch(() => null);
     const detail = body?.message ?? body?.error;
     throw new Error(typeof detail === "string" ? detail : `CueMesh 请求失败（HTTP ${response.status}）`);
   }
-  return response.json() as Promise<T>;
+  return response;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await fetchApi(path, init)).json() as Promise<T>;
 }
 
 function post<T>(path: string, body: object, idempotencyKey?: string): Promise<T> {
@@ -56,17 +126,61 @@ const sessionPath = (id: string) => `/sessions/${encodeURIComponent(id)}`;
 
 export const api = {
   agents: (signal: AbortSignal) => request<{ agents: Agent[] }>("/agents", { signal }),
-  sessions: (signal: AbortSignal) => request<{ sessions: Session[] }>("/sessions", { signal }),
+  sessions: (signal: AbortSignal) => request<{ sessions: Session[] }>("/sessions", { signal, cache: "no-store" }),
   createSession: (agentId: string) => post<Session>("/sessions", { agent_id: agentId }),
   messages: (id: string, signal?: AbortSignal) =>
-    request<{ messages: Message[] }>(`${sessionPath(id)}/messages`, { signal }),
+    request<{ messages: Message[]; event_cursor: number }>(`${sessionPath(id)}/messages`, { signal, cache: "no-store" }),
   session: (id: string) => request<Session>(sessionPath(id)),
-  createRun: (id: string, content: string, key: string) =>
-    post<Run>(`${sessionPath(id)}/runs`, { content }, key),
+  runOptions: (agentId: string, signal: AbortSignal) =>
+    request<RunOptionsCatalog>(`/agents/${encodeURIComponent(agentId)}/run-options`, { signal }),
+  dccInstances: (signal: AbortSignal) =>
+    request<{ instances: DccInstance[] }>("/dcc/instances", { signal }),
+  dccContext: (selector: { app: string; pid: string } | { instance_id: string }) =>
+    request<SourceContext>(`/dcc/context?${new URLSearchParams(selector)}`),
+  dccSkills: (instanceId: string, signal?: AbortSignal) =>
+    request<{ skills: DccSkill[] }>(`/dcc/instances/${encodeURIComponent(instanceId)}/skills`, { signal }),
+  loadDccSkill: (instanceId: string, name: string) =>
+    post(`/dcc/instances/${encodeURIComponent(instanceId)}/skills`, { name }),
+  dccPlan: (sessionId: string, signal: AbortSignal) =>
+    request<DccProposal>(`${sessionPath(sessionId)}/dcc-plan`, { signal }),
+  viewport: async (agentId: string, instanceId: string, signal: AbortSignal) => {
+    const response = await fetchApi(
+      `/agents/${encodeURIComponent(agentId)}/studio/instances/${encodeURIComponent(instanceId)}/preview`,
+      { method: "POST", signal, headers: { Accept: "image/png" } },
+    );
+    if (response.headers.get("content-type") !== "image/png") throw new Error("视口返回了不支持的图像格式");
+    return response.blob();
+  },
+  approveDccPlan: (sessionId: string, messageId: string, instanceId: string) =>
+    post<DccExecution>(`${sessionPath(sessionId)}/dcc-plan`, { message_id: messageId, instance_id: instanceId }),
+  createRun: (id: string, content: string, key: string, options?: RunOptions, context?: SourceContext) =>
+    post<Run>(`${sessionPath(id)}/runs`, { content, options, context }, key),
 };
+
+export function embeddedDccHost() {
+  const query = new URLSearchParams(window.location.search);
+  const app = query.get("dcc_app");
+  const pid = query.get("dcc_pid");
+  return app || pid ? { app, pid } : undefined;
+}
+
+export async function captureContext(instanceId?: string): Promise<SourceContext | undefined> {
+  if (instanceId) return api.dccContext({ instance_id: instanceId });
+  const host = embeddedDccHost();
+  if (!host) return;
+  if (!host.app || !host.pid) throw new Error("宿主身份不完整");
+  return api.dccContext({ app: host.app, pid: host.pid });
+}
 
 export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "CueMesh 请求失败";
+}
+
+export function watchSession(id: string, after: number, onChange: () => void) {
+  const stream = new EventSource(`/api/v1${sessionPath(id)}/events?after=${after}`);
+  stream.addEventListener("message.created", onChange);
+  stream.addEventListener("session.imported", onChange);
+  return () => stream.close();
 }
 
 export function watchRun(

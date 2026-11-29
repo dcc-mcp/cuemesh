@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    :root { overflow: hidden; color-scheme: dark; font: 13px system-ui; color: #e0e6e5; }
+    body { margin: 0; }
+    canvas { display: block; width: 100%; height: 164px; background: #131814; border-radius: 8px; }
+    label { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+    input { flex: 1; accent-color: #d6eea5; }
+  </style>
+</head>
+<body>
+  <canvas width="620" height="164" aria-label="计划对象的三维示意图"></canvas>
+  <label>旋转视图 <input type="range" min="0" max="360" value="35"></label>
+  <script>
+    const canvas = document.querySelector("canvas");
+    const context = canvas.getContext("2d");
+    const rotation = document.querySelector("input");
+    const cube = [[-1,-1,-1], [1,-1,-1], [1,1,-1], [-1,1,-1], [-1,-1,1], [1,-1,1], [1,1,1], [-1,1,1]];
+    const faces = [[0,1,2,3], [4,5,6,7], [0,1,5,4], [2,3,7,6], [1,2,6,5], [0,3,7,4]];
+    let objects = [];
+    const notify = (method, params = {}) => window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+
+    function draw() {
+      const w = canvas.width;
+      const h = canvas.height;
+      const angle = Number(rotation.value) * Math.PI / 180;
+      const project = ([x, y, z]) => {
+        const depth = x * Math.sin(angle) + y * Math.cos(angle);
+        return [x * Math.cos(angle) - y * Math.sin(angle), -z + depth * .38, depth];
+      };
+      const items = objects.map(({ location, size, shape, scale }) => {
+        const center = project(location);
+        const mesh = cube.map((vertex) => project(vertex.map((value, axis) =>
+          location[axis] + value * size * scale[axis] / 2)));
+        return { center, mesh, size, shape, scale };
+      }).sort((a, b) => a.center[2] - b.center[2]);
+      const extent = Math.max(1, ...items.flatMap(({ mesh }) => mesh.map(([x, y]) => Math.max(Math.abs(x), Math.abs(y)))));
+      const zoom = Math.min(46, h / (2.5 * extent));
+      const point = ([x, y]) => [w / 2 + x * zoom, h / 2 + y * zoom];
+      context.clearRect(0, 0, w, h);
+      context.strokeStyle = "#485745";
+      for (let i = -4; i <= 4; i++) {
+        for (const line of [[[i,-4,0], [i,4,0]], [[-4,i,0], [4,i,0]]]) {
+          context.beginPath();
+          context.moveTo(...point(project(line[0])));
+          context.lineTo(...point(project(line[1])));
+          context.stroke();
+        }
+      }
+      for (const { center, mesh, size, shape, scale } of items) {
+        if (shape === "sphere") {
+          context.beginPath();
+          context.ellipse(...point(center), size * scale[0] * zoom / 2, size * scale[2] * zoom / 2, 0, 0, 2 * Math.PI);
+          context.fillStyle = "#a1bd79";
+          context.fill();
+          continue;
+        }
+        const depth = (face) => face.reduce((sum, i) => sum + mesh[i][2], 0);
+        for (const face of [...faces].sort((a, b) => depth(b) - depth(a))) {
+          context.beginPath();
+          context.moveTo(...point(mesh[face[0]]));
+          face.slice(1).forEach((i) => context.lineTo(...point(mesh[i])));
+          context.closePath();
+          context.fillStyle = face.includes(4) ? "#a1bd79" : "#6e8d5a";
+          context.fill();
+          context.stroke();
+        }
+      }
+    }
+
+    function readSteps(steps) {
+      const byName = new Map();
+      for (const step of steps.slice(0, 24)) {
+        if (step.action === "create" && ["cube", "sphere"].includes(step.shape)) {
+          byName.set(step.name, { shape: step.shape, size: step.size ?? 1, location: step.location ?? [0,0,0], scale: [1,1,1] });
+        }
+        const object = byName.get(step.name);
+        if (object && step.action === "move" && step.location) object.location = step.location;
+        if (object && step.action === "scale" && step.scale) object.scale = step.scale.map(Math.abs);
+      }
+      return [...byName.values()];
+    }
+
+    rotation.addEventListener("input", draw);
+    window.addEventListener("message", ({ source, data }) => {
+      if (source !== window.parent || data?.jsonrpc !== "2.0") return;
+      if (data.id === "initialize" && data.result) {
+        notify("ui/notifications/initialized");
+        notify("ui/notifications/size-changed", { height: Math.ceil(document.body.getBoundingClientRect().height) + 2 });
+      }
+      if (data.method === "ui/notifications/tool-result") {
+        const steps = data.params?.structuredContent?.steps;
+        if (Array.isArray(steps)) { objects = readSteps(steps); draw(); }
+      }
+      if (data.method === "ui/resource-teardown" && data.id !== undefined) {
+        window.parent.postMessage({ jsonrpc: "2.0", id: data.id, result: {} }, "*");
+      }
+    });
+    window.parent.postMessage({
+      jsonrpc: "2.0", id: "initialize", method: "ui/initialize",
+      params: { protocolVersion: "2026-01-26", appInfo: { name: "CueMesh Plan Preview", version: "1.0.0" }, appCapabilities: {} },
+    }, "*");
+  </script>
+</body>
+</html>

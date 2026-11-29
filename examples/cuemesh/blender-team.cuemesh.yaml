@@ -1,0 +1,109 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-local
+  manifest: blender-team
+agents:
+  - id: blender-animator
+    type: dcc-mcp
+    name: Blender 动画师
+    entrypoints: &gateway
+      mcp:
+        endpoint: env:CUEMESH_DCC_MCP_URL
+        dcc_type: blender
+    mcpServers: &servers
+      items: [{ref: dcc-blender}]
+    skills:
+      items: [{ref: blender-animation}, {ref: blender-objects}]
+  - id: blender-reviewer
+    type: dcc-mcp
+    name: Blender 检查员
+    entrypoints: *gateway
+    mcpServers: *servers
+    skills:
+      items: [{ref: blender-animation}, {ref: blender-objects}]
+catalogs:
+  skills:
+    - id: blender-objects
+      name: Blender objects
+      source: dcc-mcp
+workflows:
+  - id: blender-model-animate
+    name: Blender 建模、动画与检查
+    app: blender
+    max_steps: 10
+    example_input: {object_name: CueMeshTeamCube}
+    steps:
+      - id: model
+        agent_id: blender-dcc
+        label: 创建立方体
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_objects__create_object
+        arguments:
+          object_type: cube
+          name: {$ref: /input/object_name}
+          location: [0, 0, 0]
+          size: 1
+      - id: first-key
+        agent_id: blender-animator
+        label: 写入第 1 帧
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_animation__set_keyframe
+        arguments:
+          object_name: &object {$ref: /steps/model/output/context/object_name}
+          frame: 1
+          data_paths: [location]
+      - id: move
+        agent_id: blender-animator
+        label: 移动物体
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_objects__move_object
+        arguments: {name: *object, location: [2, 3, 1]}
+      - id: last-key
+        agent_id: blender-animator
+        label: 写入第 24 帧
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_animation__set_keyframe
+        arguments: {object_name: *object, frame: 24, data_paths: [location]}
+      - id: seek-first
+        agent_id: blender-reviewer
+        label: 切到第 1 帧
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_animation__set_current_frame
+        arguments: {frame: 1}
+      - id: check-first
+        agent_id: blender-reviewer
+        label: 核对起始位置
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_objects__get_object_info
+        arguments: {name: *object}
+        expect: {/context/location: [0.0, 0.0, 0.0], /context/vertex_count: 8}
+      - id: seek-last
+        agent_id: blender-reviewer
+        label: 切到第 24 帧
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_animation__set_current_frame
+        arguments: {frame: 24}
+      - id: check-last
+        agent_id: blender-reviewer
+        label: 核对结束位置
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_objects__get_object_info
+        arguments: {name: *object}
+        expect: {/context/location: [2.0, 3.0, 1.0]}
+      - id: check-keys
+        agent_id: blender-reviewer
+        label: 核对三个通道的六个位置关键帧
+        kind: tool
+        server_id: dcc-blender
+        tool: blender_animation__get_keyframes
+        arguments: {object_name: *object, data_path: location}
+        expect: {/context/keyframe_count: 6}
