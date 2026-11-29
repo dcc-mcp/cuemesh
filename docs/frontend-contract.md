@@ -391,3 +391,68 @@ On recovery, elapsed intervals coalesce into one occurrence and an active
 previous run prevents overlap. All schedule and manual runs return the same
 team receipts. Terminal results enter the inbox with `target.team_run_id`
 and `target.instance_id`.
+
+## Workspaces, work items, and reviews
+
+All routes are relative to `/api/v1`. Workspace data lives in the existing
+CueMesh SQLite database and is available to Desktop and Web clients.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /workspaces`, `PUT /workspaces/{workspace}` | List visible workspaces or save a name |
+| `GET,POST /workspaces/{workspace}/work-items` | List by cursor or create a triage item |
+| `GET,PATCH .../work-items/{item}` | Read or change status and assignee using the current `revision` |
+| `GET .../work-items/{item}/events?after={seq}` | Read ordered activity with `next_after` |
+| `GET .../work-items/{item}/session` | Read the linked conversation |
+| `GET,POST .../work-items/{item}/runs` | Read execution history or dispatch a saved Bot with `Idempotency-Key` |
+| `GET,POST .../work-items/{item}/artifacts` | List versions or upload the first version |
+| `POST .../artifacts/{artifact}/versions` | Append with `expected_version` |
+| `GET .../artifacts/{artifact}/versions/{version}` | Download an exact version |
+| `PUT .../artifacts/{artifact}/versions/{version}/review` | Record `approved` or `changes_requested` and an optional note |
+| `GET,POST /workspaces/{workspace}/grants` | List or issue a device or plugin grant |
+| `DELETE /workspaces/{workspace}/grants/{grant}` | Revoke the invitation and credential |
+| `POST /work/pair`, `GET /work/me` | Exchange a one-time code or resolve the authenticated actor |
+| `GET,POST /workspaces/{workspace}/triggers` | List or add signed webhook triggers |
+| `DELETE .../triggers/{trigger}`, `GET .../triggers/{trigger}/deliveries` | Stop intake or page through accepted deliveries |
+
+The instance owner configures workspace access, triggers, and Bot dispatch.
+Viewer grants read their workspace. Operator grants also create, assign, and
+transition items and upload artifacts. Reviewer device grants record
+decisions using the authenticated grant ID. Plugin grants can be viewers or
+operators. The owner can link an existing session when creating an item.
+Scoped credentials use `Authorization: Bearer <token>` on work routes.
+Remote Desktop pairing requires HTTPS. An invitation can be exchanged only
+once before its expiry, and revocation applies to subsequent requests.
+
+Work items move through `triage`, `ready`, `in_progress`, `in_review`, and
+`done`. An item can also be closed and reopened. A stale item revision or
+artifact append returns HTTP 412. A transition to `done` checks that the
+latest version of each uploaded artifact is approved. Each version stores
+up to 16 MiB of decoded bytes and a server-calculated SHA-256. Upload and
+download bodies use base64 in their `data` field. A repeated identical review
+returns the same decision. A conflicting decision returns HTTP 409.
+Uploading another version starts a new review.
+
+Send the raw JSON body to `POST /work/ingress/{trigger}` with
+`X-CueMesh-Timestamp` as integer Unix seconds and `X-CueMesh-Signature` as
+`sha256=<hex>`. Compute HMAC SHA-256 over the timestamp, a period, and the
+exact body bytes. The trigger references a `CUEMESH_WEBHOOK_*` environment
+variable. The server accepts timestamps within five minutes of its clock.
+Include `event_id`, `event_type`, `external_id`, and `title`. The event-type
+filter selects the trigger. A trigger without a Bot routes an item to triage.
+A trigger with an enabled Bot dispatches its saved inputs and exact DCC
+target for eligible work items. Replaying the same event returns its
+original delivery receipt. Reusing its ID with a different body returns
+HTTP 409.
+
+### Calendar schedules
+
+`PUT /bots/{bot}/schedules/{schedule}` accepts `revision` and `config`.
+Fixed intervals take `interval_seconds`, `start_at_unix`, and `enabled`.
+Calendar configuration takes `enabled` and
+`calendar: {timezone, local_time, weekdays}`. Use an IANA timezone such as
+`Asia/Tokyo`, an `HH:MM:SS` wall clock time, and ISO weekday numbers from
+1 (Monday) to 7 (Sunday). The scheduler skips nonexistent daylight-saving
+times and uses the earlier instant for a repeated local time. It persists
+the next occurrence, coalesces missed occurrences, and skips dispatch when
+the preceding run for that schedule is active.

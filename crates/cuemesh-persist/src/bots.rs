@@ -1,5 +1,8 @@
 use super::*;
+use chrono::{Datelike, NaiveTime, TimeZone};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,10 +27,67 @@ pub struct Bot {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
-    pub interval_seconds: i64,
-    pub start_at_unix: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_at_unix: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarSchedule>,
     #[serde(default)]
     pub enabled: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalendarSchedule {
+    timezone: Tz,
+    local_time: NaiveTime,
+    weekdays: BTreeSet<u32>,
+}
+
+impl CalendarSchedule {
+    fn next(&self, after: i64) -> Option<i64> {
+        if self.weekdays.is_empty() || self.weekdays.iter().any(|day| !(1..=7).contains(day)) {
+            return None;
+        }
+        let date = self.timezone.timestamp_opt(after, 0).single()?.date_naive();
+        // A weekly occurrence can be skipped when its local time does not exist.
+        (0..=14).find_map(|offset| {
+            let date = date.checked_add_days(chrono::Days::new(offset))?;
+            if !self.weekdays.contains(&date.weekday().number_from_monday()) {
+                return None;
+            }
+            let next = self
+                .timezone
+                .from_local_datetime(&date.and_time(self.local_time))
+                .earliest()?
+                .timestamp();
+            (next > after).then_some(next)
+        })
+    }
+}
+
+impl ScheduleConfig {
+    pub fn first_run(&self, now: i64) -> Option<i64> {
+        match (&self.calendar, self.interval_seconds, self.start_at_unix) {
+            (Some(calendar), None, None) => calendar.next(now),
+            (None, Some(interval), Some(start))
+                if (5..=31_536_000).contains(&interval)
+                    && (1..=253_402_300_799).contains(&start) =>
+            {
+                Some(start)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn next_run_after(&self, at: i64, due: i64) -> Option<i64> {
+        if let Some(calendar) = &self.calendar {
+            return calendar.next(at);
+        }
+        let interval = self.interval_seconds.filter(|interval| *interval > 0)?;
+        Some(at - (at - due) % interval + interval)
+    }
 }
 
 #[derive(Serialize)]
@@ -42,7 +102,7 @@ pub struct BotSchedule {
 }
 
 const SCHEDULE_COLUMNS: &str = "id, bot_id, revision, interval_seconds, start_at, enabled,
-    next_run_at, last_run_id, last_error";
+    next_run_at, last_run_id, last_error, calendar_json";
 
 pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
@@ -52,10 +112,23 @@ pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS bot_schedules (
             id TEXT NOT NULL, bot_id TEXT NOT NULL REFERENCES bots(id), revision INTEGER NOT NULL,
             interval_seconds INTEGER NOT NULL, start_at INTEGER NOT NULL, enabled INTEGER NOT NULL,
-            next_run_at INTEGER NOT NULL, last_run_id TEXT, last_error TEXT, PRIMARY KEY (bot_id, id)
+            next_run_at INTEGER NOT NULL, last_run_id TEXT, last_error TEXT, calendar_json TEXT,
+            PRIMARY KEY (bot_id, id)
         );
         CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled, next_run_at);",
-    )
+    )?;
+    let has_calendar = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_schedules') WHERE name='calendar_json')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_calendar {
+        connection.execute(
+            "ALTER TABLE bot_schedules ADD COLUMN calendar_json TEXT",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn bot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
@@ -116,13 +189,33 @@ pub(super) fn save(connection: &mut Connection, bot: &Bot) -> Result<Bot, Persis
 }
 
 fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotSchedule> {
+    let calendar: Option<Value> = row.get(9)?;
+    let calendar = calendar
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                9,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
     Ok(BotSchedule {
         id: row.get(0)?,
         bot_id: row.get(1)?,
         revision: row.get(2)?,
         config: ScheduleConfig {
-            interval_seconds: row.get(3)?,
-            start_at_unix: row.get(4)?,
+            interval_seconds: if calendar.is_none() {
+                Some(row.get(3)?)
+            } else {
+                None
+            },
+            start_at_unix: if calendar.is_none() {
+                Some(row.get(4)?)
+            } else {
+                None
+            },
+            calendar,
             enabled: row.get(5)?,
         },
         next_run_at_unix: row.get(6)?,
@@ -152,23 +245,26 @@ pub(super) fn save_schedule(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     get(&transaction, &schedule.bot_id)?;
     let config = &schedule.config;
+    let calendar = config
+        .calendar
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let interval = config.interval_seconds.unwrap_or_default();
+    let start = config.start_at_unix.unwrap_or_default();
     let changed = if schedule.revision == 0 {
-        transaction.execute("INSERT INTO bot_schedules(id, bot_id, revision, interval_seconds, start_at, enabled, next_run_at)
-            VALUES (?1, ?2, 1, ?3, ?4, ?5, ?4) ON CONFLICT(bot_id, id) DO NOTHING",
-            params![schedule.id, schedule.bot_id, config.interval_seconds, config.start_at_unix, config.enabled])?
+        transaction.execute(
+            "INSERT INTO bot_schedules(id, bot_id, revision, interval_seconds, start_at, enabled, next_run_at, calendar_json)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(bot_id, id) DO NOTHING",
+            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar],
+        )?
     } else {
         transaction.execute(
             "UPDATE bot_schedules SET revision=revision+1,
-            next_run_at=CASE WHEN interval_seconds=?3 AND start_at=?4 THEN next_run_at ELSE ?4 END,
-            interval_seconds=?3, start_at=?4, enabled=?5 WHERE id=?1 AND bot_id=?2 AND revision=?6",
-            params![
-                schedule.id,
-                schedule.bot_id,
-                config.interval_seconds,
-                config.start_at_unix,
-                config.enabled,
-                schedule.revision
-            ],
+             next_run_at=CASE WHEN interval_seconds=?3 AND start_at=?4 AND calendar_json IS ?7 THEN next_run_at ELSE ?6 END,
+             interval_seconds=?3, start_at=?4, enabled=?5, calendar_json=?7
+             WHERE id=?1 AND bot_id=?2 AND revision=?8",
+            params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, schedule.revision],
         )?
     };
     if changed == 0 {
@@ -233,4 +329,39 @@ pub(super) fn dispatch(
     }
     transaction.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unix(value: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .timestamp()
+    }
+
+    fn new_york_sunday(time: &str) -> ScheduleConfig {
+        serde_json::from_value(serde_json::json!({
+            "calendar": {"timezone":"America/New_York", "local_time":time, "weekdays":[7]},
+            "enabled":true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn skips_nonexistent_local_time_and_uses_the_earlier_repeated_time() {
+        let spring = new_york_sunday("02:30:00");
+        assert_eq!(
+            spring.first_run(unix("2026-03-08T00:00:00Z")),
+            Some(unix("2026-03-15T06:30:00Z"))
+        );
+        let autumn = new_york_sunday("01:30:00");
+        let first = unix("2026-11-01T05:30:00Z");
+        assert_eq!(autumn.first_run(first - 1), Some(first));
+        assert_eq!(
+            autumn.next_run_after(first, first),
+            Some(unix("2026-11-08T06:30:00Z"))
+        );
+    }
 }

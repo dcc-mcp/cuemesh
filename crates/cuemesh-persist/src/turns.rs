@@ -323,7 +323,7 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
     Ok(expired.len())
 }
 
-fn update_finished(connection: &Connection, task: &TaskRecord) -> rusqlite::Result<()> {
+fn update_finished(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL WHERE id = ?6",
@@ -336,6 +336,9 @@ fn update_finished(connection: &Connection, task: &TaskRecord) -> rusqlite::Resu
             task.id
         ],
     )?;
+    if task.completed_at.is_some() {
+        work::finish_run(connection, task)?;
+    }
     Ok(())
 }
 

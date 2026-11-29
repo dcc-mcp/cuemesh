@@ -2,6 +2,7 @@ pub mod backup;
 mod bots;
 mod inbox;
 mod turns;
+pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use inbox::{InboxEdit, InboxFilter};
 
@@ -38,7 +39,7 @@ pub enum PersistError {
 }
 
 #[async_trait]
-pub trait Store: Send + Sync {
+pub trait Store: work::WorkStore + Send + Sync {
     async fn migrate(&self) -> Result<(), PersistError>;
     async fn bots(&self) -> Result<Vec<Bot>, PersistError>;
     async fn bot(&self, id: &str) -> Result<Bot, PersistError>;
@@ -498,6 +499,7 @@ impl Store for SqliteStore {
         }
         inbox::migrate(&migration)?;
         bots::migrate(&migration)?;
+        migration.execute_batch(include_str!("work.sql"))?;
         migration.commit()?;
         Ok(())
     }

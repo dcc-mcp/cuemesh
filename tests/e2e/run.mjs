@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { workFlow } from "./work-flow.mjs";
 
 const here = fileURLToPath(new URL("./", import.meta.url));
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -16,13 +17,20 @@ const project = `cuemesh-e2e-${randomBytes(6).toString("hex")}`;
 const fixtureImage = `${project}-fixture`;
 const serverImage = process.env.CUEMESH_E2E_IMAGE ?? `${project}-server`;
 const token = randomBytes(32).toString("hex");
+const workSecret = randomBytes(32).toString("hex");
 const containers = [];
 const common = ["--network", project, "--cap-drop", "ALL", "--security-opt", "no-new-privileges"];
 
 function cli(args, options) {
-  return (execFileSync(engine, args, {
-    cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...options,
-  }) ?? "").trim();
+  try {
+    return (execFileSync(engine, args, {
+      cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...options,
+    }) ?? "").trim();
+  } catch (error) {
+    const details = String(error.stderr || error.code || "unknown failure")
+      .replaceAll(token, "[redacted]").replaceAll(workSecret, "[redacted]").trim();
+    throw new Error(engine + " " + args[0] + " failed (" + error.status + "): " + details);
+  }
 }
 
 function cleanup(args) {
@@ -57,7 +65,7 @@ async function json(base, path, {method = "GET", body, headers, status} = {}) {
     method, headers: {"Content-Type": "application/json", ...headers}, signal: AbortSignal.timeout(10000),
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await response.json();
+  const data = response.status === 204 ? null : await response.json();
   assert(status === undefined ? response.ok : response.status === status,
     `${method} ${path}: HTTP ${response.status} ${JSON.stringify(data)}`);
   return data;
@@ -122,11 +130,11 @@ try {
   const apps = await ready(create("apps", 8090, [fixtureImage, "apps"]), 8090, "/health");
   const dcc = await ready(create("dcc", 8090, [fixtureImage, "dcc"]), 8090, "/health");
   const headers = {Authorization: `Bearer ${token}`};
-  const server = create("cuemesh", 7474, ["-e", `CUEMESH_TOKEN=${token}`,
+  const server = create("cuemesh", 7474, ["-e", `CUEMESH_TOKEN=${token}`, "-e", `CUEMESH_WEBHOOK_E2E=${workSecret}`,
     "-e", "CUEMESH_DCC_MCP_URL=http://dcc:8090", serverImage,
     "serve", "--mode", "remote", "--bind", "0.0.0.0:7474", "--dir", "/tmp/fixtures"]);
   cli(["cp", join(here, "fixtures"), `${server}:/tmp/`]);
-  const base = await ready(server, 7474, "/api/v1/runtime", headers);
+  let base = await ready(server, 7474, "/api/v1/runtime", headers);
   const api = (path, options) => json(base, `/api/v1${path}`, {headers, ...options});
   const getMessages = (path) => api(`${path}/messages`);
 
@@ -221,11 +229,18 @@ try {
   assert.equal((await getMessages(path)).messages.at(-1).content, "fixture-history-restored");
   assert.equal((await json(dcc, "/counts")).writes, 1);
   console.log("PASS sidebar submit → Desktop API approval → one simulated DCC write → cursor replay → same-session continuation");
+  const work = await workFlow({
+    api, waitFor, instance, secret:workSecret, ownerHeaders:headers, counts:()=>json(dcc,"/counts"),
+    restart: async () => {
+      cli(["stop", server]);
+      base = await ready(server, 7474, "/api/v1/runtime", headers);
+    },
+  });
   const evidence = {
     fixture: {id: lock.id, version: lock.version, catalogSha256: lock.sha256["catalog.json"]},
     sandboxToolCalls: 1, simulatedDccWrites: 1, approvalReceipts: 1,
     replayFrom: disconnected, replayThrough: replay.next_after,
-    replayedEvents: expectedReplay.length, sameSessionContinuation: true,
+    replayedEvents: expectedReplay.length, sameSessionContinuation: true, work,
   };
   console.log(JSON.stringify(evidence));
   if (process.env.CUEMESH_E2E_EVIDENCE) {

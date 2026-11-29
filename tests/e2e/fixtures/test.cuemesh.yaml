@@ -3,7 +3,15 @@ kind: Team
 metadata:
   name: container-e2e
 catalogs:
+  skills:
+    - id: blender-objects
+      name: Blender objects
+      source: dcc-mcp
   mcpServers:
+    - id: fixture-gateway
+      name: Fixture DCC gateway
+      transport: streamable-http
+      endpoint: env:CUEMESH_DCC_MCP_URL
     - id: fixture-app
       name: CueMesh fixture
       transport: streamable-http
@@ -23,3 +31,20 @@ agents:
     entrypoints:
       mcp:
         endpoint: env:CUEMESH_DCC_MCP_URL
+    mcpServers:
+      items: [{ref: fixture-gateway}]
+    skills:
+      items: [{ref: blender-objects}]
+workflows:
+  - id: fixture-model
+    name: Fixture model
+    app: blender
+    max_steps: 1
+    steps:
+      - id: create
+        agent_id: fixture-dcc
+        label: Create cube
+        kind: tool
+        server_id: fixture-gateway
+        tool: blender_objects__create_object
+        arguments: {name: FixtureCube, object_type: cube, size: 1}

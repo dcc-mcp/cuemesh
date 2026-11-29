@@ -15,6 +15,7 @@ mod runtime_discovery;
 mod settings;
 mod studio;
 mod studio_mcp;
+mod work;
 mod workflows;
 
 use axum::body::Bytes;
@@ -339,6 +340,7 @@ pub fn router(state: AppState) -> Router {
         .route("/agui", post(agui_run))
         .route("/.well-known/agent-card.json", get(agent_card))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+        .merge(work::router())
         .layer(cors_layer())
         .with_state(state)
 }
@@ -450,6 +452,10 @@ pub enum ServerError {
     Serialization(#[from] serde_json::Error),
     #[error("If-Match is required")]
     PreconditionRequired,
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("forbidden")]
+    Forbidden,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("{0}")]
@@ -465,6 +471,8 @@ impl IntoResponse for ServerError {
                 StatusCode::NOT_FOUND
             }
             Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Persist(PersistError::StaleRevision) => StatusCode::PRECONDITION_FAILED,
             Self::Adapter(AdapterError::NotImplemented(_))
             | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
