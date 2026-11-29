@@ -293,8 +293,9 @@ The manifest contains the agent's avatar, display name, and custom instructions.
 
 ### AuroraView on Windows
 
-For the shared React workspace, build `packages/auroraview-agent-ui` in a
-sibling `auroraview` checkout before installing the Web Chat dependencies.
+Check out the [standalone Agent UI](https://github.com/try-auroraview/auroraview-agent-ui)
+in a sibling `auroraview-agent-ui` directory. The `install-web` recipe builds
+the component and installs the Web Chat dependencies.
 The local workspace uses the same chat and avatar components as Desktop.
 
 Cross-host check with the local DCC-MCP Desktop gateway and a real Claude Code
@@ -499,7 +500,7 @@ the replay against the durable event page before sending a follow-up in
 the original conversation. These API callers exercise the two client
 roles. Native client windows are outside this CI job.
 
-Check out the pinned sibling AuroraView revision shown in the workflow.
+Check out the pinned sibling Agent UI revision shown in the workflow.
 On PC8, use the same `justfile` recipes as GitHub Actions with Podman:
 
 ```powershell

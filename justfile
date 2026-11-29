@@ -1,6 +1,6 @@
 set windows-shell := ["cmd.exe", "/d", "/c"]
 
-shared_ui := "../auroraview/packages/auroraview-agent-ui"
+shared_ui := "../auroraview-agent-ui"
 
 default:
     @vx just --list

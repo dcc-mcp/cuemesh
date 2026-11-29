@@ -93,8 +93,12 @@ in `docs/real-e2e.md`.
 ## CueMesh Chat in AuroraView
 
 Start a CueMesh server with an ACP chat agent such as `examples/claude`.
-Check out the shared component in a sibling `auroraview` directory. The verified source is
-[AuroraView revision `394816bd`](https://github.com/try-auroraview/auroraview/tree/394816bd5352b9108ea99331665e65d28fd4e05f/packages/auroraview-agent-ui).
+Check out the standalone Agent UI in a sibling directory at the same revision as CI.
+
+```powershell
+vx git clone https://github.com/try-auroraview/auroraview-agent-ui.git ../auroraview-agent-ui
+vx git -C ../auroraview-agent-ui checkout --detach 2f6736f04660c964a6202485ec94bc3f47ac022a
+```
 
 Install, build and preview Web Chat from the repository root.
 
