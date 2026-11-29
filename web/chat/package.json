@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@assistant-ui/react": "0.15.38",
-    "@auroraview/agent-ui": "file:../../../auroraview/packages/auroraview-agent-ui",
+    "@auroraview/agent-ui": "file:../../../auroraview-agent-ui",
     "@fontsource-variable/dm-sans": "5.3.0",
     "@lobehub/streamdown": "1.4.7",
     "@lobehub/ui": "6.26.1",

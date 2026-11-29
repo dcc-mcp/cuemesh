@@ -38,9 +38,9 @@ jobs:
       # Keep aligned with the pinned shared UI used by Desktop.
       - uses: actions/checkout@v4
         with:
-          repository: try-auroraview/auroraview
-          ref: 394816bd5352b9108ea99331665e65d28fd4e05f
-          path: auroraview
+          repository: try-auroraview/auroraview-agent-ui
+          ref: 2f6736f04660c964a6202485ec94bc3f47ac022a
+          path: auroraview-agent-ui
           persist-credentials: false
       - uses: vx-org/vx@2589de6521c6bc07cd174b2a4089dd63f4df0fc1 # v0.9.37
         with:
