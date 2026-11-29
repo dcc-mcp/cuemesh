@@ -146,8 +146,9 @@ DCC-specific `DCC_MCP_<DCC>_INSTANCE_TYPE=standalone` setting.
 Use `examples/blender-studio` with a disposable Blender scene. In a Maya
 AuroraView dock, select the Blender instance with `@` and ask the Claude Code
 agent to create a mesh and key its location. Check the scene through the
-gateway while the plan is waiting for confirmation. Click confirm in the dock
-and verify the resulting object and keys through the gateway.
+gateway while the plan is waiting for confirmation. Click **确认并执行** in
+the dock. Read the execution via `GET /api/v1/sessions/{id}/dcc-plan` and
+verify the resulting object and keys separately through DCC-MCP.
 
 Open that conversation in Desktop, target the same instance, and request a
 modifier and one more key. Confirm the second plan and verify that the original
@@ -155,7 +156,8 @@ keys are still present. Both clients use the same CueMesh plan API and show the
 completed steps persisted in that conversation.
 
 The 2026-11-29 local run used Maya 2026 and Blender 5.1.1 Standalone.
-The sidebar completed six steps and added location keys at frames 1 and 24.
+The object was absent before approval. The sidebar completed six steps,
+placed the object at `(2, 3, 0)`, and added location keys at frames 1 and 24.
 Desktop completed four more steps on the same mesh. Blender reported a
 three-segment bevel with width 0.1 and location keys at frames 1, 24, and 48 on
 all three axes. The object was at `(4, 3, 0)` on frame 48.
@@ -216,23 +218,6 @@ conversation without reloading, and the database gained one user/reply pair.
 The Unreal gateway tool run passed separately. The optional native panel
 check was skipped because the registered editor process did not expose a
 native window handle for the AuroraView dock test.
-
-### Execute a Blender Studio plan from the sidebar
-
-Run the `examples/blender-studio` manifest against a disposable Blender scene.
-Open CueMesh in a native AuroraView sidebar, choose the scene via `@`, and ask
-the Studio agent to propose a limited change. Verify the scene before clicking
-**确认并执行**. Read the run's execution through `GET .../dcc-plan` and verify
-the destination separately with DCC-MCP scene and animation tools.
-
-In the Maya 2026 sidebar, Claude Code proposed six Blender operations. The
-object was absent before approval. After the click, Blender 5.1.1 reported the
-new mesh at `(2, 3, 0)` and location keys on all three axes at frames 1 and 24.
-
-Desktop opened that session and its recorded execution, then proposed a
-refinement on the same object and instance. After a separate approval, all four
-steps completed. DCC-MCP read back a bevel of width 0.1 with three segments, the
-object at `(4, 3, 0)`, and location keys at frames 1, 24, and 48 on all three axes.
 
 ### Confirm a native Maya plan once
 
@@ -493,3 +478,65 @@ The Desktop report opened the actual scheduled Blender run. Two round trips
 through the DCC inventory preserved the selected run. Workspace settings
 opened the connector controls, and the DCC inventory opened a live Blender
 Standalone instance as the exact CueMesh conversation target.
+
+## Three-container MCP Apps CI
+
+The [workflow](../.github/workflows/container-e2e.yml) starts CueMesh, an
+MCP Apps fixture, and a counted DCC simulator on a per-run network. The
+[fixture lock](../tests/e2e/fixture-lock.json) pins the catalog version and
+content. The headless test host uses the shared AuroraView renderer and the
+Web Chat sandbox. It follows the catalog entry, reads the tool's
+`_meta.ui.resourceUri`, fetches `resources/read`, and clicks the rendered
+app. The host calls the declared tool and records its result in the same
+CueMesh conversation. The fixture uses a generated test token and a
+deterministic agent process.
+
+The public API then submits a sidebar-style run and approves it from a
+separate Desktop-style API call. The run rejects a wrong instance and
+deduplicates submission and concurrent approval against the selected
+instance. After disconnecting, the runner uses `Last-Event-ID` and checks
+the replay against the durable event page before sending a follow-up in
+the original conversation. These API callers exercise the two client
+roles. Native client windows are outside this CI job.
+
+Build the pinned sibling AuroraView checkout as shown in the workflow.
+On PC8, run the same fixture with Podman:
+
+```powershell
+npm ci --prefix web/chat --install-links --ignore-scripts
+npm ci --prefix tests/e2e --ignore-scripts
+npm exec --prefix tests/e2e -- playwright install chromium
+$env:CONTAINER_ENGINE = 'podman'
+$env:CUEMESH_E2E_EVIDENCE = Join-Path $env:TEMP 'cuemesh-phase2-container-receipt.json'
+node tests/e2e/run.mjs
+npm audit --prefix web/chat --omit=dev --audit-level=high
+```
+
+The PC8 run recorded one resource read, one sandbox tool call, one approval
+receipt, one simulated DCC write, and six ordered replayed events. The
+follow-up found the persisted tool result and plan history. The standalone
+production dependency audit returned exit 1 with five low and three high
+package entries. The same audit is a required workflow step.
+
+## PC8 disposable Blender GUI save and reopen
+
+On 2026-11-29, Lightbox launched a task-owned Blender 5.1.1 GUI with adapter
+0.2.4, temporary profile directories, and a separate loopback DCC-MCP
+gateway (0.20.22). DCC-CUA 1.22.0 obtained a read-only exact-window grant
+and captured the window on the same PID and HWND before and after opening
+the saved file. Scene changes ran through typed DCC-MCP calls scoped to the
+disposable instance.
+
+Load `blender-objects`, `blender-animation`, and `blender-scene` on the
+disposable instance. Use `/v1/call` with its exact qualified tool slug and
+`response_format: json`. Create a unique cube, set the current frame to 1,
+and key its location. Set the current frame to 24, move the same cube to
+`(3, 2, 1)`, and key its location there. Save to a temporary `.blend`
+file, move the object without saving, then open the saved file in the same
+instance and query its keys and transforms independently.
+
+The reopened scene contained six location keys, two per axis. Separate
+frame evaluations returned `(0, 0, 0)` at frame 1 and `(3, 2, 1)` at
+frame 24. The unsaved `(8, 8, 8)` change was discarded. The scene hash
+was unchanged after reopen and readback. The local receipt contains the
+gateway request IDs and saved-file digest.

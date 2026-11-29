@@ -1,0 +1,13 @@
+{
+  "servers": [{
+    "server": {
+      "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+      "name": "io.github.dcc-mcp/cuemesh-test-app",
+      "title": "CueMesh fixture",
+      "description": "A fixed test-only MCP App",
+      "version": "1.0.0",
+      "remotes": [{ "type": "streamable-http", "url": "http://apps:8090/mcp" }]
+    },
+    "_meta": { "io.modelcontextprotocol.registry/official": { "status": "active" } }
+  }]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "io.github.dcc-mcp/cuemesh-test-app",
+  "version": "1.0.0",
+  "sha256": {
+    "catalog.json": "88defb5fac5900a57c6ade95bc00f5a6074ab4b5c143e8588dfa7bcd2f0f0ead",
+    "app.html": "e5a6935a16445bbbbd498bd39fffd2a0032b8b0cd138fa77eeb5ae3621afdc31",
+    "test.cuemesh.yaml": "4db0d4523f34a87f24d9c6edda327b4cb2431c7b9cbd48628eecadb5d6844aab",
+    "services.mjs": "e4f3b658ad484e6bd8f278c157858c821834677f833510de23a71f1627f4551a",
+    "agent.sh": "31edf80d2dc5eadd9dd6fc00aaf096dd03db93309b171f0698c189a4dcf7e635"
+  }
+}

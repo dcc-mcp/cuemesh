@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>CueMesh fixture app</title>
+<button type="button" disabled>Call fixture tool</button>
+<output role="status">Connecting</output>
+<script>
+  const button = document.querySelector("button");
+  const output = document.querySelector("output");
+  function send(method, params, id) {
+    window.parent.postMessage({ jsonrpc: "2.0", method, params, id }, "*");
+  }
+  window.addEventListener("message", ({ source, data }) => {
+    if (source !== window.parent || data?.jsonrpc !== "2.0") return;
+    if (data.id === "init" && data.result) {
+      send("ui/notifications/initialized", {});
+      send("ui/notifications/size-changed", {height: 80});
+      let isolated = false;
+      try { void window.parent.document.body; } catch { isolated = true; }
+      if (!isolated) throw new Error("Fixture app can access the host DOM");
+      output.textContent = "Ready in sandbox";
+      button.disabled = false;
+    }
+    if (data.id === "call") {
+      output.textContent = data.result?.structuredContent?.message ?? "Tool failed";
+    }
+    if (data.method === "ui/resource-teardown" && data.id !== undefined) {
+      window.parent.postMessage({jsonrpc: "2.0", id: data.id, result: {}}, "*");
+    }
+  });
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    send("tools/call", {name: "fixture_echo", arguments: {value: "clicked"}}, "call");
+  });
+  send("ui/initialize", {
+    protocolVersion: "2026-01-26", appInfo: {name: "CueMesh fixture", version: "1.0.0"},
+    appCapabilities: {},
+  }, "init");
+</script>
+</html>
