@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: try-auroraview/auroraview-agent-ui
-          ref: 2f6736f04660c964a6202485ec94bc3f47ac022a
+          ref: 790a5a92b4b3e2a8d5606395859a6beb15e0cb5e
           path: auroraview-agent-ui
           persist-credentials: false
       - uses: vx-org/vx@2589de6521c6bc07cd174b2a4089dd63f4df0fc1 # v0.9.37
