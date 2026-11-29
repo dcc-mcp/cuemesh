@@ -499,17 +499,15 @@ the replay against the durable event page before sending a follow-up in
 the original conversation. These API callers exercise the two client
 roles. Native client windows are outside this CI job.
 
-Build the pinned sibling AuroraView checkout as shown in the workflow.
-On PC8, run the same fixture with Podman:
+Check out the pinned sibling AuroraView revision shown in the workflow.
+On PC8, use the same `justfile` recipes as GitHub Actions with Podman:
 
 ```powershell
-npm ci --prefix web/chat --install-links --ignore-scripts
-npm ci --prefix tests/e2e --ignore-scripts
-npm exec --prefix tests/e2e -- playwright install chromium
+vx just install-web install-e2e install-chromium
 $env:CONTAINER_ENGINE = 'podman'
 $env:CUEMESH_E2E_EVIDENCE = Join-Path $env:TEMP 'cuemesh-phase2-container-receipt.json'
-node tests/e2e/run.mjs
-npm audit --prefix web/chat --omit=dev --audit-level=high
+vx just test-container
+vx just audit-web
 ```
 
 The PC8 run recorded one resource read, one sandbox tool call, one approval

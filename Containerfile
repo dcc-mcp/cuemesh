@@ -4,7 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY web/index.html web/index.html
-RUN cargo build --release --bin cuemesh
+RUN cargo build --locked --release --bin cuemesh
 
 FROM debian:bookworm
 
