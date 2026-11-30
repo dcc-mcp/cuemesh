@@ -19,6 +19,109 @@ covers per-agent MCP plugins, marketplace discovery and custom channel bridges.
 See the [extension API](docs/extensions.md) for the catalog and the Python
 SuperAgent workflow.
 
+## Download a build
+
+[Distribution runs on main](https://github.com/dcc-mcp/cuemesh/actions/workflows/distribution.yml?query=branch%3Amain)
+contain native packages for Windows x86-64, Linux x86-64 and macOS Apple
+Silicon. The artifact name includes the source commit. Download the matching
+archive and its SHA-256 sidecar, verify the sidecar, and extract the archive.
+These are CI builds, distinct from [versioned releases](https://github.com/dcc-mcp/cuemesh/releases).
+
+Run the executable from the extracted directory (use `.cuemesh.exe` in
+PowerShell):
+
+```sh
+./cuemesh --version
+./cuemesh update check --manifest release.json
+./cuemesh check --dir examples
+./cuemesh serve --mode local --bind 127.0.0.1:7474 --dir examples
+```
+
+Open `http://127.0.0.1:7474/` for the built-in console. The distribution
+contains the CLI, embedded console, example manifests and license. The separate
+Web Chat build, DCC applications, agent executables, and remote services are
+not bundled. The native Linux build uses the OS OpenSSL 3 runtime
+(`libssl3` on Ubuntu 22.04); the container includes it.
+
+## Run with Docker or Podman
+
+The same `Containerfile` builds with either engine. Run from the repository
+root, export a unique `CUEMESH_TOKEN` using your secret store, and use a
+named volume for SQLite and runtime state:
+
+```sh
+docker build -f Containerfile -t cuemesh:local .
+docker volume create cuemesh-runtime
+docker run --rm -p 127.0.0.1:7474:7474 -e CUEMESH_TOKEN \
+  -v cuemesh-runtime:/var/lib/cuemesh cuemesh:local
+```
+
+Replace `docker` with `podman` for the equivalent commands, or use
+`podman compose -f podman-compose.yaml up --build` with Compose installed.
+A CI image artifact can be loaded with `docker load -i cuemesh-linux-amd64-image.tar.gz`
+and run by its `cuemesh-ci:<commit>` tag; for a versioned deployment use the
+registry digest from the Release's `cuemesh-image-digest.txt`, when published.
+Do not expose port 7474 unauthenticated. To reach it from another machine,
+terminate TLS at a trusted reverse proxy and keep the CueMesh token required.
+Do not share one SQLite volume between concurrently running replicas.
+
+The built-in console and the API run in the image; upstream agent services and
+DCC gateways do not. `127.0.0.1` inside the container is the container itself.
+Provide `CUEMESH_DCC_MCP_URL` as an address reachable from the engine, or use
+the documented engine host gateway. Keep the DCC gateway private. For
+self-hosted integrations, mount a directory of your own manifests at
+`/app/manifests` and inject upstream credentials at runtime, not at image build.
+See the [real environment checks](docs/real-e2e.md) for the local Desktop
+handshake and provider-specific checks.
+
+### Connect an existing Monica service
+
+Keep Monica behind its existing HTTPS and authorization boundary. Add a
+`*.cuemesh.yaml` file alongside your other CueMesh manifests:
+
+```yaml
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: local-monica-example
+agents:
+  - id: monica-agent
+    type: monica
+    name: Monica
+    entrypoints:
+      monica:
+        agent_id: your-authorized-agent-id
+```
+
+Provide `CUEMESH_MONICA_URL` (your approved Monica API origin),
+`CUEMESH_MONICA_WORKSPACE` (the workspace slug) and `CUEMESH_MONICA_TOKEN`
+(a token scoped by Monica) to the CueMesh server process. Pass those same
+environment variables into Docker or Podman and mount the manifests at
+`/app/manifests`. Never bake the token into an image or declare it in YAML.
+The CueMesh listener token and Monica token are different credentials.
+
+Check the configuration with `cuemesh check --dir <manifest-directory>`,
+then read `GET /api/v1/agents/monica-agent/skills` through your CueMesh endpoint
+to verify a real Monica read. Check the HTTP error if authorization fails;
+do not bypass it. This example binds one existing agent. It does not import
+all Monica agents or bundle Monica itself. See [Monica checks](docs/real-e2e.md#monica).
+
+### Maintainer release gate
+
+The distribution workflow always builds release-mode binaries and smoke-tests
+the extracted archives and Linux container on PRs and pushes to `main`. For
+formal publishing, an administrator must configure the existing organization
+Release Please identity as `PERSONAL_ACCESS_TOKEN` and set
+`CUEMESH_RELEASE_READY=true`. Release Please then updates its release PR.
+Merging that release PR is the release decision: the workflow matches its
+immutable tag and SHA to the same run's artifacts, uploads verified assets,
+pushes and re-pulls the versioned image by digest, then makes the draft visible.
+The first run requires the repository's GHCR package access and public
+visibility to be configured where an anonymous pull is expected. No
+unqualified `latest` image is published by CI. Use the run artifacts when the
+release gate is off.
+
+
 ## Local development
 
 Install [vx](https://github.com/vx-org/vx). The repository declares tool
