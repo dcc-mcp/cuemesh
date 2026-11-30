@@ -4,7 +4,7 @@
 version = 2
 
 [metadata]
-generated_at = "2026-11-30T10:17:22Z"
+generated_at = "2026-11-30T10:32:52Z"
 vx_version = "0.9.37"
 platform = "x86_64-pc-windows-msvc"
 
@@ -42,18 +42,18 @@ windows-x64 = "https://nodejs.org/dist/v22.22.3/node-v22.22.3-win-x64.zip"
 lts = "true"
 
 [tools.python]
-version = "3.12.16"
+version = "3.12.12"
 source = "python"
-resolved_from = "3.12"
+resolved_from = "3.12.12"
 ecosystem = "python"
-download_url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+download_url = "https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 
 [tools.python.platform_urls]
-darwin-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-aarch64-apple-darwin-install_only_stripped.tar.gz"
-darwin-x64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-x86_64-apple-darwin-install_only_stripped.tar.gz"
-linux-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
-linux-x64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
-windows-x64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+darwin-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-aarch64-apple-darwin-install_only_stripped.tar.gz"
+darwin-x64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-x86_64-apple-darwin-install_only_stripped.tar.gz"
+linux-arm64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
+linux-x64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+windows-x64 = "https://github.com/astral-sh/python-build-standalone/releases/download/20260211/cpython-3.12.12+20260211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 
 [tools.python.metadata]
 lts = "true"
