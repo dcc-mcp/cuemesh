@@ -64,7 +64,7 @@ jobs:
   release-please:
     needs: [cli, container]
     if: >-
-      github.event_name == 'push' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       vars.CUEMESH_RELEASE_READY == 'true'
     concurrency:
