@@ -15,6 +15,20 @@ on:
       - 'tests/e2e/**'
       - 'web/**'
       - 'docs/brand/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/container-e2e.yml'
+      - 'Containerfile'
+      - 'Cargo.*'
+      - 'justfile'
+      - 'rust-toolchain.toml'
+      - 'vx.toml'
+      - 'vx.lock'
+      - 'crates/**'
+      - 'tests/e2e/**'
+      - 'web/**'
+      - 'docs/brand/**'
   workflow_dispatch:
 
 permissions:

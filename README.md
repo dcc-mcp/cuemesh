@@ -112,7 +112,10 @@ The distribution workflow always builds release-mode binaries and smoke-tests
 the extracted archives and Linux container on PRs and pushes to `main`. For
 formal publishing, an administrator must configure the existing organization
 Release Please identity as `PERSONAL_ACCESS_TOKEN` and set
-`CUEMESH_RELEASE_READY=true`. Release Please then updates its release PR.
+`CUEMESH_RELEASE_READY=true` as a repository Actions variable. Until both are
+configured, the distribution build runs but the release jobs are skipped;
+no release PR or published artifact is created. Release Please then updates
+its release PR.
 Merging that release PR is the release decision: the workflow matches its
 immutable tag and SHA to the same run's artifacts, uploads verified assets,
 pushes and re-pulls the versioned image by digest, then makes the draft visible.
