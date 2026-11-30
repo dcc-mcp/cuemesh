@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link id="console-icon" rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkN1ZU1lc2giPgo8dGl0bGU+Q3VlTWVzaDwvdGl0bGU+CjxyZWN0IHg9IjAiIHk9IjAiIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgcng9IjMuNTM2IiBmaWxsPSIjRUI1QjM4Ii8+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMS4yMDUgMC44KSBzY2FsZSgwLjkpIj48cGF0aCBmaWxsPSIjMzUyMTJBIiBkPSJNMTQgMiAxMiA0SDhDNSA0IDMgNiAzIDhzMS42IDQgNC41IDRIMTJsLTIgMkg3LjVDMy41IDE0IDEgMTEuNSAxIDhzMy02IDctNloiLz48cGF0aCBmaWxsPSIjRkZGMERGIiBkPSJNMTIuNSA1IDEwLjUgN0g4Yy0xLjEgMC0yIC4zNS0yIDFzLjkgMSAyIDFoNS41bC0yIDJIOGMtMi40IDAtNC0xLjI1LTQtM3MxLjY1LTMgNC0zWiIvPjwvZz4KPC9zdmc+Cg==" />
     <title>CueMesh Console</title>
     <style>
       :root {
@@ -26,7 +27,7 @@
       button:disabled { cursor: wait; opacity: .55; }
       header { display: flex; justify-content: space-between; align-items: end; padding: 28px 32px 22px; border-bottom: 1px solid var(--line); }
       .brand { display: flex; align-items: center; gap: 13px; }
-      .mark { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid rgba(119,224,183,.45); border-radius: 11px; color: var(--mint); font-size: 19px; }
+      .mark { width: 34px; height: 34px; }
       h1, h2, p { margin: 0; }
       h1 { font-size: 22px; letter-spacing: -.03em; }
       .eyebrow { color: var(--mint); font: 11px ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .16em; text-transform: uppercase; }
@@ -87,7 +88,7 @@
   </head>
   <body>
     <header>
-      <div class="brand"><div class="mark">⌁</div><div><div class="eyebrow">CueMesh Console</div><h1>Agent workbench</h1><p class="subtitle">对话、频道与可恢复任务的本地验证台</p></div></div>
+      <div class="brand"><img id="console-mark" class="mark" alt="" /><div><div class="eyebrow">CueMesh Console</div><h1>Agent workbench</h1><p class="subtitle">对话、频道与可恢复任务的本地验证台</p></div></div>
       <div class="header-actions"><span id="runtime-status" class="status">连接中</span><button id="refresh" class="secondary">刷新状态</button></div>
     </header>
     <div class="layout">
@@ -111,6 +112,7 @@
     </div>
     <script>
       const $ = (id) => document.getElementById(id);
+      $("console-mark").src = $("console-icon").href;
       let agents = [], sessions = [], currentAgent = null, currentSession = null;
       let currentMessages = [], liveReply = null, sending = false;
       async function api(path, options) { const response = await fetch(path, options); if (!response.ok) throw new Error(await response.text()); return response.json(); }

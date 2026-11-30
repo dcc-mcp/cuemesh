@@ -1,9 +1,8 @@
 import { AgentAvatar as Avatar } from "@auroraview/agent-ui";
-import { AudioWaveform } from "lucide-react";
 import type { Agent } from "./api";
 
 export function AgentMark() {
-  return <span className="mesh-mark" aria-hidden="true"><AudioWaveform size={20} strokeWidth={2.4} /></span>;
+  return <img className="mesh-mark" src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" />;
 }
 
 export function AgentAvatar({ agent }: { agent?: Agent }) {
