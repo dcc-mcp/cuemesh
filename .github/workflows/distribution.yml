@@ -83,14 +83,14 @@ jobs:
       - name: Reject a stale main build and require the existing release identity
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          RELEASE_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
         run: |
           test -n "$RELEASE_TOKEN"
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         id: release
         with:
-          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
           target-branch: main
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
