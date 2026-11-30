@@ -1,0 +1,152 @@
+name: CueMesh distribution
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, target: windows-x86_64 }
+          - { runner: ubuntu-22.04, target: linux-x86_64 }
+          - { runner: macos-15, target: macos-aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: vx-org/vx@2589de6521c6bc07cd174b2a4089dd63f4df0fc1 # v0.9.37
+        with:
+          version: '0.9.37'
+          github-token: ''
+          cache: 'false'
+      - run: vx lock --check
+      - run: vx cargo build --locked --release --bin cuemesh --target-dir target/distribution
+      - run: vx python scripts/package_distribution.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cuemesh-${{ matrix.target }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: docker build -f Containerfile --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t cuemesh-ci:${{ github.sha }} .
+      - run: bash scripts/smoke_container.sh docker cuemesh-ci:${{ github.sha }}
+      - name: Save verified container for preview and release
+        run: |
+          set -euo pipefail
+          docker save cuemesh-ci:${{ github.sha }} | gzip > cuemesh-linux-amd64-image.tar.gz
+          sha256sum cuemesh-linux-amd64-image.tar.gz > cuemesh-linux-amd64-image.tar.gz.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cuemesh-container-${{ github.sha }}
+          path: cuemesh-linux-amd64-image.tar.gz*
+          if-no-files-found: error
+          retention-days: 14
+
+  release-please:
+    needs: [cli, container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CUEMESH_RELEASE_READY == 'true'
+    concurrency:
+      group: cuemesh-release
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - name: Reject a stale main build and require the existing release identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          test -n "$RELEASE_TOKEN"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+        id: release
+        with:
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  release-assets:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.release-please.outputs.tag }}
+      RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: cuemesh-*-${{ github.sha }}
+          path: release-assets
+          merge-multiple: true
+      - name: Verify the draft, exact commit and downloads
+        run: |
+          set -euo pipefail
+          test "$RELEASE_SHA" = "$GITHUB_SHA"
+          test "$TAG" = "v$(jq -er '.["."]' .release-please-manifest.json)"
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
+          test "$tag_sha" = "$GITHUB_SHA"
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          cd release-assets
+          for target in windows-x86_64 linux-x86_64 macos-aarch64; do
+            extension=tar.gz
+            if [ "$target" = windows-x86_64 ]; then extension=zip; fi
+            test -f "cuemesh-$TAG-$target.$extension"
+            sha256sum -c "cuemesh-$TAG-$target.$extension.sha256"
+          done
+          sha256sum -c cuemesh-linux-amd64-image.tar.gz.sha256
+      - name: Push and verify the release image by digest
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          gzip -dc release-assets/cuemesh-linux-amd64-image.tar.gz | docker load
+          docker tag "cuemesh-ci:$GITHUB_SHA" "$image:$TAG"
+          docker push "$image:$TAG"
+          digest="$(docker image inspect "$image:$TAG" --format '{{index .RepoDigests 0}}')"
+          [[ "$digest" == "$image@sha256:"* ]]
+          docker pull "$digest"
+          bash scripts/smoke_container.sh docker "$digest"
+          printf '%s\n' "$digest" > release-assets/cuemesh-image-digest.txt
+      - name: Attach verified assets before making the release visible
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" release-assets/*
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/uploaded-names"
+          (cd release-assets && printf '%s\n' * | sort) > "$RUNNER_TEMP/expected-names"
+          diff -u "$RUNNER_TEMP/expected-names" "$RUNNER_TEMP/uploaded-names"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
