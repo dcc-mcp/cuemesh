@@ -4,7 +4,7 @@
 version = 2
 
 [metadata]
-generated_at = "2026-11-29T10:59:56Z"
+generated_at = "2026-11-30T10:17:22Z"
 vx_version = "0.9.37"
 platform = "x86_64-pc-windows-msvc"
 
@@ -44,7 +44,7 @@ lts = "true"
 [tools.python]
 version = "3.12.16"
 source = "python"
-resolved_from = "3.12.16"
+resolved_from = "3.12"
 ecosystem = "python"
 download_url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16+20261124-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 
