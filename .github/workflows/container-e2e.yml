@@ -14,6 +14,7 @@ on:
       - 'crates/**'
       - 'tests/e2e/**'
       - 'web/**'
+      - 'docs/brand/**'
   workflow_dispatch:
 
 permissions:
@@ -52,6 +53,12 @@ jobs:
           vx lock --check
           vx just install-web install-e2e build-web
           vx just install-chromium --with-deps
+      - name: Upload the CueMesh brand kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuemesh-brand-kit
+          path: cuemesh/docs/brand/cuemesh-brand-kit.zip
+          if-no-files-found: error
       - name: Run the three-container fixture and save its receipt
         env:
           CUEMESH_E2E_EVIDENCE: e2e-receipt.json

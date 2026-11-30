@@ -1,8 +1,15 @@
 # CueMesh
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lockup-dark.svg">
+  <img src="docs/brand/lockup-light.svg" width="260" alt="CueMesh">
+</picture>
+
 CueMesh is a lightweight, local-first backend for building apps around existing
 agents. One HTTP API connects agent runtimes and MCP tools, keeps conversation
 history, and runs durable tasks. Start with a single process and SQLite.
+
+[Download the CueMesh brand kit](docs/brand/cuemesh-brand-kit.zip?raw=true) for desktop, web, mobile, and social media.
 
 ## Build a team
 

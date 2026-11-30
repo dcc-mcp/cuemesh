@@ -80,12 +80,8 @@ h1, h2, h3, p { margin: 0; }
 .mesh-mark {
   width: 31px;
   height: 31px;
-  background: var(--accent);
-  border-radius: 9px 9px 9px 3px;
-  color: var(--accent-ink);
   flex: 0 0 auto;
-  display: inline-grid;
-  place-items: center;
+  display: block;
 }
 
 .icon-button {
@@ -355,7 +351,7 @@ button.settings-button:hover, button.settings-button[aria-pressed="true"] {
 
 .empty-thread { padding-bottom: 14px; }
 
-.empty-thread .mesh-mark, .connection-error .mesh-mark { width: 44px; height: 44px; margin-bottom: 8px; border-radius: 13px 13px 13px 4px; }
+.empty-thread .mesh-mark, .connection-error .mesh-mark { width: 44px; height: 44px; margin-bottom: 8px; }
 .empty-thread h1, .connection-error h1 { font-size: clamp(20px, 3.2vw, 31px); letter-spacing: -.05em; color: var(--ink); }
 
 .connection-error { padding: 20px; }

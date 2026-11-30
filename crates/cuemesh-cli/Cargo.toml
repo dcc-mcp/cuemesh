@@ -27,3 +27,6 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization"] }
+
+[build-dependencies]
+embed-resource = "3.0"
