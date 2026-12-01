@@ -3,13 +3,13 @@ use super::*;
 pub(super) const TASK_COLUMNS: &str =
     "id, session_id, agent_id, kind, source, thread_id, worker_id,
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
-    last_error, created_at, updated_at, completed_at, options_json, context_json";
+    last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation";
 
 pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> db::Result<()> {
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0)"
         ),
         params![
             task.id,
@@ -162,8 +162,15 @@ pub(super) fn active_task(
     connection
         .query_row(
             "SELECT status FROM tasks WHERE id = ?1 AND lease_owner = ?2
-         AND attempts = ?3 AND lease_until > ?4 AND status IN ('running', 'cancel_requested')",
-            params![task.id, task.lease_owner, task.attempts, at],
+         AND attempts = ?3 AND lease_until > ?4 AND lease_generation = ?5
+         AND status IN ('running', 'cancel_requested')",
+            params![
+                task.id,
+                task.lease_owner,
+                task.attempts,
+                at,
+                task.lease_generation
+            ],
             |row| row.get(0),
         )
         .optional()

@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN lease_generation BIGINT NOT NULL DEFAULT 0;

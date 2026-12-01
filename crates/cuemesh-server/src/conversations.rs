@@ -241,6 +241,7 @@ pub(super) async fn enqueue_turn(
         run_after: scheduled.unwrap_or_else(|| timestamp.clone()),
         lease_until: None,
         lease_owner: None,
+        lease_generation: 0,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,
@@ -517,7 +518,8 @@ async fn work_attempt(
             result = &mut execution => break result?,
             _ = tick.tick() => {
                 let current = state.store.get_task(&task.id).await?;
-                if current.is_none_or(|run| run.status != "running" || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
+                if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
+                    || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
                     return Err(ServerError::InvalidRequest("run stopped".into()));
                 }
             }
