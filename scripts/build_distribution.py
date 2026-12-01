@@ -2,7 +2,9 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 
 def distribution_environment():
@@ -21,6 +23,8 @@ def distribution_environment():
     for source, target in sorted(roots.items(), key=lambda item: len(str(item[0]))):
         for spelling in dict.fromkeys((str(source), source.as_posix())):
             flags.append(f"--remap-path-prefix={spelling}={target}")
+    if sys.platform == "win32":
+        flags.extend(["-C", "target-feature=+crt-static"])
     env.pop("RUSTFLAGS", None)
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     return env
@@ -32,10 +36,19 @@ def main():
                         help="Cargo command prefix, for example rustup run TOOLCHAIN cargo")
     parser.add_argument("--target-dir", default="target/distribution")
     args = parser.parse_args()
-    subprocess.run(args.cargo + [
+    target = "x86_64-pc-windows-msvc" if sys.platform == "win32" else None
+    command = args.cargo + [
         "build", "--locked", "--release", "--bin", "cuemesh", "--features", "web-chat",
         "--target-dir", args.target_dir,
-    ], env=distribution_environment(), check=True)
+    ]
+    if target:
+        # An explicit target keeps host build tools separate from CRT selection.
+        command.extend(["--target", target])
+    subprocess.run(command, env=distribution_environment(), check=True)
+    if target:
+        output = Path(args.target_dir) / "release"
+        output.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(args.target_dir) / target / "release" / "cuemesh.exe", output / "cuemesh.exe")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -36,6 +37,33 @@ def verify_build_paths(binary):
             for encoding in ("utf-8", "utf-16-le"):
                 if spelling.lower().encode(encoding) in contents:
                     raise SystemExit("The executable contains a build-machine path; use the distribution build recipe")
+
+
+def verify_windows_crt(binary):
+    data = binary.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3c)[0]
+    optional = pe + 24
+    if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", data, optional)[0] != 0x20b:
+        raise SystemExit("The Windows distribution requires a PE32+ executable")
+    count = struct.unpack_from("<H", data, pe + 6)[0]
+    size = struct.unpack_from("<H", data, pe + 20)[0]
+    sections = [struct.unpack_from("<IIII", data, optional + size + 40 * index + 8)
+                for index in range(count)]
+
+    def offset(rva):
+        for virtual_size, address, raw_size, raw in sections:
+            if address <= rva < address + max(virtual_size, raw_size):
+                return raw + rva - address
+        raise SystemExit("The Windows executable has an invalid import table")
+
+    cursor = offset(struct.unpack_from("<I", data, optional + 112 + 8)[0])
+    imports = []
+    while any(data[cursor:cursor + 20]):
+        name = offset(struct.unpack_from("<I", data, cursor + 12)[0])
+        imports.append(data[name:data.index(0, name)].decode("ascii").lower())
+        cursor += 20
+    if any(name.startswith(("vcruntime", "msvcp", "concrt")) for name in imports):
+        raise SystemExit("The Windows executable requires a separate Visual C++ runtime; use the distribution build recipe")
 
 
 @contextmanager
@@ -132,6 +160,8 @@ def main():
     binary_name = "cuemesh.exe" if system == "windows" else "cuemesh"
     source = args.binary or Path("target/distribution/release") / binary_name
     verify_build_paths(source)
+    if system == "windows":
+        verify_windows_crt(source)
     output = Path("dist")
     output.mkdir(exist_ok=True)
     stem = f"cuemesh-v{version}-{args.target}"
