@@ -494,6 +494,7 @@ impl IntoResponse for ServerError {
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
+            Self::Persist(PersistError::BackupBackend) => StatusCode::NOT_IMPLEMENTED,
             Self::Persist(_) | Self::Adapter(_) | Self::Serialization(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -590,7 +591,7 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
         mode: state.mode,
         bind: state.bind,
         api_version: "v1",
-        database: "sqlite",
+        database: state.store.database_backend(),
         storage: "localfs",
         storage_mode: "local-first",
         scheduler: "durable",
@@ -2018,6 +2019,7 @@ async fn spawn_agent_process(
     };
     let program = program.unwrap_or_else(|| command[0].clone().into());
     let mut process = Command::new(program);
+    process.env_remove("CUEMESH_DATABASE_URL");
     process.args(&command[1..]);
     if let Some(config) = mcp_config {
         process.args(["--strict-mcp-config", "--mcp-config", config]);

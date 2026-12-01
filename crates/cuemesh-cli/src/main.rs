@@ -5,7 +5,7 @@ mod upgrade;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cuemesh_core::Directory;
 use cuemesh_manifest::ManifestSet;
-use cuemesh_persist::{SqliteStore, Store};
+use cuemesh_persist::{PostgresStore, SqliteStore, Store};
 use cuemesh_server::{serve, validate_bind, AppState};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,6 +70,7 @@ enum Command {
         #[arg(
             long,
             env = "CUEMESH_DATABASE_URL",
+            hide_env_values = true,
             default_value_t = default_database_arg()
         )]
         database: String,
@@ -90,6 +91,7 @@ enum Command {
         #[arg(
             long,
             env = "CUEMESH_DATABASE_URL",
+            hide_env_values = true,
             default_value_t = default_database_arg()
         )]
         database: String,
@@ -132,6 +134,7 @@ struct DaemonStart {
     #[arg(
         long,
         env = "CUEMESH_DATABASE_URL",
+        hide_env_values = true,
         default_value_t = default_database_arg()
     )]
     database: String,
@@ -275,9 +278,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let address = validate_bind(mode_name, &bind, token.as_deref())?;
             let set = ManifestSet::load(&dir)?;
-            let store_path = sqlite_path(&database)?;
-            let store = Arc::new(SqliteStore::open(&store_path)?);
-            store.migrate().await?;
+            let store = open_store(&database).await?;
+            store.migrate().await.map_err(|error| error.to_string())?;
             let directory = Directory::new(set);
             let listener = TcpListener::bind(address).await?;
             let address = listener.local_addr()?;
@@ -323,6 +325,12 @@ async fn daemon_start(options: DaemonStart) -> Result<(), Box<dyn std::error::Er
     let current_executable = std::env::current_exe()?;
     let mode_name = run_mode_name(options.mode);
     validate_bind(mode_name, &options.bind, options.token.as_deref())?;
+    let database_label = if is_postgres(&options.database) {
+        "postgresql".to_owned()
+    } else {
+        sqlite_path(&options.database)?;
+        options.database.clone()
+    };
     let mut command = std::process::Command::new(&current_executable);
     command.args([
         "supervise",
@@ -332,11 +340,10 @@ async fn daemon_start(options: DaemonStart) -> Result<(), Box<dyn std::error::Er
         &options.bind,
         "--dir",
         options.dir.to_string_lossy().as_ref(),
-        "--database",
-        &options.database,
         "--restart-delay-ms",
         &options.restart_delay_ms.to_string(),
     ]);
+    command.env("CUEMESH_DATABASE_URL", &options.database);
     if let Some(token) = &options.token {
         command.env("CUEMESH_TOKEN", token);
     }
@@ -361,7 +368,7 @@ async fn daemon_start(options: DaemonStart) -> Result<(), Box<dyn std::error::Er
         mode: mode_name.to_string(),
         bind: options.bind,
         dir: options.dir,
-        database: options.database,
+        database: database_label,
         binary: current_executable,
         started_at: chrono::Utc::now().to_rfc3339(),
     };
@@ -487,9 +494,8 @@ async fn supervise_command(
             &bind,
             "--dir",
             dir.to_string_lossy().as_ref(),
-            "--database",
-            &database,
         ]);
+        command.env("CUEMESH_DATABASE_URL", &database);
         if let Some(token) = &token {
             command.env("CUEMESH_TOKEN", token);
         }
@@ -537,6 +543,32 @@ fn run_mode_name(mode: RunMode) -> &'static str {
     }
 }
 
+async fn open_store(database: &str) -> Result<Arc<dyn Store>, Box<dyn std::error::Error>> {
+    if is_postgres(database) {
+        let pool_size = match std::env::var("CUEMESH_POSTGRES_POOL_SIZE") {
+            Ok(value) => value
+                .parse()
+                .map_err(|_| "CUEMESH_POSTGRES_POOL_SIZE must be a positive integer")?,
+            Err(std::env::VarError::NotPresent) => PostgresStore::DEFAULT_POOL_SIZE,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("CUEMESH_POSTGRES_POOL_SIZE must be a positive integer".into());
+            }
+        };
+        let store = PostgresStore::open_with_pool_size(database, pool_size)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(store))
+    } else {
+        Ok(Arc::new(SqliteStore::open(&sqlite_path(database)?)?))
+    }
+}
+
+fn is_postgres(database: &str) -> bool {
+    database.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")
+    })
+}
+
 fn sqlite_path(database: &str) -> Result<PathBuf, String> {
     if let Some(path) = database.strip_prefix("sqlite://") {
         if path.trim().is_empty() {
@@ -545,9 +577,7 @@ fn sqlite_path(database: &str) -> Result<PathBuf, String> {
         return Ok(PathBuf::from(path));
     }
     if database.contains("://") {
-        return Err(format!(
-            "unsupported database URL scheme in {database}; only sqlite:// is available in localfs mode"
-        ));
+        return Err("unsupported database URL scheme; use sqlite:// or postgresql://".into());
     }
     if database.trim().is_empty() {
         return Err("database path must not be empty".to_string());

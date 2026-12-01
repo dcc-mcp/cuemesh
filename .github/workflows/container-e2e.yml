@@ -83,9 +83,12 @@ jobs:
           name: cuemesh-brand-kit
           path: cuemesh/docs/brand/cuemesh-brand-kit.zip
           if-no-files-found: error
+      - name: Build the CueMesh image
+        run: docker build -f Containerfile -t cuemesh-container-e2e .
       - name: Run the three-container fixture and save its receipt
         env:
           CUEMESH_E2E_EVIDENCE: e2e-receipt.json
+          CUEMESH_E2E_IMAGE: cuemesh-container-e2e
         run: vx just test-container
       - uses: actions/upload-artifact@v4
         if: success()
@@ -93,6 +96,10 @@ jobs:
           name: container-e2e-receipt
           path: cuemesh/e2e-receipt.json
           if-no-files-found: error
+      - name: Verify PostgreSQL persistence and dispatch
+        env:
+          CUEMESH_E2E_IMAGE: cuemesh-container-e2e
+        run: vx node tests/e2e/postgres.mjs
       - name: Audit production dependencies
         if: always()
         run: vx just audit-web

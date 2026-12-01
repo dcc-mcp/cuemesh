@@ -5,6 +5,9 @@ use tokio::io::AsyncReadExt;
 const EXTENSION: &str = ".cuemesh.sqlite";
 
 fn root(state: &AppState) -> Result<&FsPath, ServerError> {
+    if !state.store.supports_local_backups() {
+        return Err(PersistError::BackupBackend.into());
+    }
     state
         .backup_dir
         .as_deref()
@@ -21,8 +24,9 @@ fn validate_id(id: &str) -> Result<(), ServerError> {
 }
 
 fn backup_path(state: &AppState, id: &str) -> Result<PathBuf, ServerError> {
+    let directory = root(state)?;
     validate_id(id)?;
-    let path = root(state)?.join(format!("{id}{EXTENSION}"));
+    let path = directory.join(format!("{id}{EXTENSION}"));
     let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             ServerError::NotFound(id.into())

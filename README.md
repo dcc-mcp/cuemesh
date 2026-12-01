@@ -64,6 +64,7 @@ Use the same commands with Podman. Sign in to Web Chat using the CueMesh
 token. For a remote host, tunnel the loopback port over SSH or terminate TLS
 at a trusted reverse proxy. Keep the token required and turn off buffering
 for event streams. Run one process per SQLite volume.
+For a separate or managed database, see [PostgreSQL persistence](docs/postgresql.md).
 
 Web Chat, the Console, and the API run in the base image. The
 [runtime walkthrough](skills/cuemesh-quickstart/references/first-run.md#start-with-docker-on-a-linux-host)
@@ -193,7 +194,7 @@ transactional database when they must coordinate the same task queue.
 CueMesh also owns the local daemon lifecycle. `daemon start` launches the
 supervisor, `daemon status` reports supervisor liveness, and `daemon stop`
 stops the complete process tree. The supervisor restarts the HTTP service and
-the SQLite database keeps sessions, messages, events, runs, usage records, and
+the configured database keeps sessions, messages, events, runs, usage records, and
 queued tasks across service replacement. Unix uses a process group, while
 Windows uses native process-tree termination.
 
@@ -268,7 +269,7 @@ new events. A run stream closes after the run reaches a terminal state.
 Use `POST /api/v1/sessions/import` to bring existing conversations into CueMesh.
 
 Create a durable prompt task through the backend with `POST /api/v1/tasks`.
-Tasks are stored in SQLite, claimed with a lease, retried with backoff, and
+Tasks are stored in the configured database, claimed with a lease, retried with backoff, and
 returned to retryable state when the service starts again.
 
 Run the local supervisor when the process itself should be restarted after an
@@ -287,11 +288,9 @@ cuemesh daemon status
 cuemesh daemon stop
 ```
 
-The same scheduler can run in multiple CueMesh instances. Each worker claims a
-SQLite task lease with an instance owner and renews it until completion. A
-second instance leaves another worker's active lease intact. SQLite is suitable
-for same-host or shared-volume tests. Cloud replicas should point to one shared
-database backend when the Postgres adapter is added.
+CueMesh workers claim tasks with an instance-owned lease and renew it until
+completion. Services coordinating the same queue across hosts can share one
+[PostgreSQL database and schema](docs/postgresql.md).
 
 Use `cuemesh update check --manifest release.json` to check a local release
 manifest. Its `binary` path resolves relative to the manifest and its `sha256`
@@ -300,7 +299,7 @@ release.json` to verify and stage the binary under `CUEMESH_HOME/upgrades`.
 Start a loopback-only local supervisor with `CUEMESH_AUTO_UPGRADE=apply` to
 select the verified candidate at the next worker launch. The supervisor
 verifies the staged file again and falls back to the current binary if the
-candidate cannot start. Worker restarts continue through the same SQLite database.
+candidate cannot start. Worker restarts continue through the same database.
 
 ## Manage agents and conversations
 

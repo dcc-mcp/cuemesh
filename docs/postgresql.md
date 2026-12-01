@@ -1,0 +1,107 @@
+# PostgreSQL persistence
+
+CueMesh uses SQLite in its configured home by default. Set `CUEMESH_DATABASE_URL`
+(or pass `--database`) to a `postgresql://` or `postgres://` URI to use a
+separate PostgreSQL database. A PostgreSQL startup verifies the connection and
+applies versioned migrations before binding the HTTP listener.
+
+Set the URI through the deployment's secret environment, especially for
+`daemon start` or `supervise`. Use a database and schema dedicated to CueMesh.
+Set the role's database search path to the CueMesh schema and use the same
+schema in every instance of the service.
+The service's role needs to create and update schema objects for migrations and
+read and write CueMesh tables afterwards. For example, configure
+`postgresql://cuemesh:ENCODED_PASSWORD@db.example.com:5432/cuemesh?sslmode=verify-full`
+and then launch the service with its normal command.
+
+```sh
+cuemesh serve --mode remote --bind 0.0.0.0:7474 --dir ./manifests
+```
+
+Use `CUEMESH_TOKEN` for remote access, as with SQLite. The normal CueMesh image
+can connect to a separate container, an on-prem server, or a managed instance.
+For Docker, inject the configured environment and keep your CueMesh files on
+a separate volume.
+
+```sh
+docker run --rm -p 127.0.0.1:7474:7474 \
+  -e CUEMESH_TOKEN -e CUEMESH_DATABASE_URL \
+  -e CUEMESH_POSTGRES_POOL_SIZE=4 \
+  -v cuemesh-runtime:/var/lib/cuemesh \
+  "$CUEMESH_IMAGE"
+```
+
+## Connection budget
+
+`CUEMESH_POSTGRES_POOL_SIZE` accepts an integer from 1 through 32 and defaults
+to 4 per CueMesh service process. SQLite continues to use its local connection.
+PostgreSQL opens the configured pool during startup and applies migrations
+before listening. Each connection can run one operation at a time. A shared
+queue holds up to 64 pending operations, and further callers wait for space.
+Allocate enough database client slots for the pool size multiplied by the
+number of CueMesh service processes, with capacity left for migrations and
+administration. Start with the default and measure query and lock wait times
+before raising it.
+
+## TLS and failures
+
+The default PostgreSQL mode requires TLS and checks the server certificate and
+hostname using the platform trust store. Explicit `sslmode=require` and
+`sslmode=verify-full` use the same checks. Add `sslrootcert=/mounted/ca.pem`
+for a private CA. Explicit `sslmode=prefer` permits a plaintext connection
+when the server does not offer TLS. Use `sslmode=disable` only for an
+isolated development or test database.
+
+CueMesh reports a redacted PostgreSQL failure and exits when the selected
+backend cannot connect or migrate. The daemon state identifies the backend
+without writing the connection URI. The supervisor passes it through the
+service environment, and CueMesh removes it from spawned agent processes.
+Workers reconnect closed database sessions for subsequent operations. An
+operation interrupted by a disconnect can return an error and is never replayed
+by the pool. Use the normal request idempotency key when retrying supported
+operations after an uncertain outcome.
+
+## Storage and recovery
+
+The PostgreSQL schema stores sessions, messages, events, run/task history,
+settings, Inbox, Bot schedules, Work and Work artifact versions. Write
+transactions take one transaction-level CueMesh advisory lock per schema,
+across every pool and service instance. That serializes migrations, single
+statement writes, event and Inbox cursor allocation, revisioned updates,
+deduplication, and queue and schedule admission. Claiming a task also recovers
+expired leases, which can write events, and checks blockers across tasks sharing
+a session or team instance. Row locking on the selected task alone would let
+two claimers select different queued rows for the same session before either
+running state is visible. Reads use independent connections. A burst of
+writers can occupy the whole pool waiting on the schema lock, so larger pools
+can improve read overlap while write throughput remains bounded by lock hold
+time. Task leases and fencing provide recovery after expiry. Engine or provider
+side effects still need their own idempotency where a worker can fail after
+acting. Keep service clocks synchronized for schedules and lease expirations.
+
+Per-instance runtime files and Cuefiles stay on disk. Coordinate those files
+and upstream integrations separately if you run several instances. The queue
+and schedule checks cover database dispatch, while process-local resources
+such as live ACP worker connections remain tied to their originating service.
+Keep the same manifests and authorization configuration when restarting a
+service against the same database.
+
+The CueMesh snapshot/restore API uses the SQLite file format. For PostgreSQL,
+use your database backup tooling, such as `pg_dump` or managed snapshots,
+along with separate backups of the Cuefiles and any required local files.
+Existing SQLite files retain their own data. Selecting a PostgreSQL URI starts
+with the records in that database.
+
+## Integration check
+
+Build the normal CueMesh image, then run the same integration recipe used by CI.
+
+```sh
+docker build -f Containerfile -t cuemesh-pg-check .
+CUEMESH_E2E_IMAGE=cuemesh-pg-check node tests/e2e/postgres.mjs
+```
+
+Set `CONTAINER_ENGINE=podman` to run the same recipe with Podman. It starts the
+app image and a pinned PostgreSQL 16 image on an isolated network with disposable
+storage and credentials. It verifies the configured and default connection
+counts, overlapping reads, queue dispatch, and recovery.
