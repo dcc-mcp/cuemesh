@@ -7,7 +7,10 @@ use std::thread;
 use tokio::sync::{mpsc, oneshot};
 
 type Operation = Box<dyn FnOnce(Result<&RelationalStore, PersistError>) + Send>;
-const MIGRATIONS: &[&str] = &[include_str!("postgres/001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("postgres/001_initial.sql"),
+    include_str!("postgres/002_task_lease_generation.sql"),
+];
 const MAX_POOL_SIZE: usize = 32;
 
 /// Runs relational operations on bounded workers, each owning a PostgreSQL connection.

@@ -373,6 +373,7 @@ pub(super) fn make_task(
         run_after: timestamp.clone(),
         lease_until: None,
         lease_owner: None,
+        lease_generation: 0,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,

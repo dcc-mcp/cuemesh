@@ -105,3 +105,13 @@ Set `CONTAINER_ENGINE=podman` to run the same recipe with Podman. It starts the
 app image and a pinned PostgreSQL 16 image on an isolated network with disposable
 storage and credentials. It verifies the configured and default connection
 counts, overlapping reads, queue dispatch, and recovery.
+
+
+### Upgrading task workers
+
+Stop existing CueMesh processes for the database before enabling the lease
+generation migration. Start the new version against the same database. Each
+claim gets a new generation, including a deferred task reclaimed by the same
+worker. Only the current claim can renew, checkpoint or finish the task. Existing
+tasks keep their IDs, status and retry counts. Upgrading any database does not
+replay an external action whose outcome was already unknown.
