@@ -101,7 +101,9 @@ uses the configured `PERSONAL_ACCESS_TOKEN` or the workflow token with its
 existing repository permissions.
 For a local native distribution build, prepare the Web Chat bundle and client
 wheel, then run `vx just build-distribution`. This remaps compiler source paths
-before `scripts/package_distribution.py` verifies and archives the executable.
+and statically links the Windows C runtime before `scripts/package_distribution.py`
+verifies and archives the executable. The Windows check rejects a separate
+Visual C++ runtime dependency.
 A release requires a draft whose versioned tag matches the tested main commit.
 A fresh dispatch on that same main commit can resume a partial draft. CI
 pushes the tested image with `GITHUB_TOKEN`, pulls and verifies it by digest,
