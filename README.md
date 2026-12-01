@@ -32,12 +32,17 @@ Run the executable from the extracted directory in PowerShell.
 ```powershell
 .\cuemesh.exe --version
 .\cuemesh.exe update check --manifest release.json
-$env:CUEMESH_WORKSPACE = (Get-Location).Path
-.\cuemesh.exe serve --dir .\examples\integrations\claude-code
+.\cuemesh.exe serve
 ```
 
 Open `http://127.0.0.1:7474/` for the embedded Web Chat and `/console` for
-the lightweight Console. Use `./cuemesh` on Linux or macOS. The packaged
+the lightweight Console. When the default local manifest directory is empty,
+CueMesh checks runtimes on the service host and recommends the first ready
+one in this order: Claude Code, Codex, WorkBuddy. Install and authenticate a
+runtime first; settings show missing or pending runtimes without starting a
+login. Existing manifests, explicit choices and saved sessions are preserved.
+Default sessions use a workspace under `CUEMESH_HOME`.
+Use `./cuemesh` on Linux or macOS. The packaged
 [first-run walkthrough](skills/cuemesh-quickstart/references/first-run.md)
 covers Claude Code, Codex, WorkBuddy, and recovering a conversation after
 restart. The archive includes [channel overlays](skills/cuemesh-quickstart/references/channels.md)
@@ -77,37 +82,14 @@ self-hosted integrations, mount a directory of your own manifests at
 See the [real environment checks](docs/real-e2e.md) for the local Desktop
 handshake and provider-specific checks.
 
-### Connect an existing Monica service
+### External task services
 
-Keep Monica behind its existing HTTPS and authorization boundary. Add a
-`*.cuemesh.yaml` file alongside your other CueMesh manifests:
-
-```yaml
-apiVersion: cuemesh.dev/v1
-kind: Team
-metadata:
-  name: local-monica-example
-agents:
-  - id: monica-agent
-    type: monica
-    name: Monica
-    entrypoints:
-      monica:
-        agent_id: your-authorized-agent-id
-```
-
-Provide `CUEMESH_MONICA_URL` (your approved Monica API origin),
-`CUEMESH_MONICA_WORKSPACE` (the workspace slug) and `CUEMESH_MONICA_TOKEN`
-(a token scoped by Monica) to the CueMesh server process. Pass those same
-environment variables into Docker or Podman and mount the manifests at
-`/app/manifests`. Never bake the token into an image or declare it in YAML.
-The CueMesh listener token and Monica token are different credentials.
-
-Check the configuration with `cuemesh check --dir <manifest-directory>`,
-then read `GET /api/v1/agents/monica-agent/skills` through your CueMesh endpoint
-to verify a real Monica read. Check the HTTP error if authorization fails;
-do not bypass it. This example binds one existing agent. It does not import
-all Monica agents or bundle Monica itself. See [Monica checks](docs/real-e2e.md#monica).
+[Multica](https://github.com/multica-ai/multica) is an optional upstream task
+service to assess separately. Its public API is versioned independently of
+CueMesh. A compatible adapter must verify workspace authorization, task
+assignment, idempotency, progress and recovery against the selected upstream
+version before sending work. The packaged Claude Code, Codex and WorkBuddy
+examples do not require an external task service.
 
 ### Maintainer release gate
 
@@ -223,7 +205,7 @@ Python integrations can install the zero-dependency client from `python/`.
 It exposes synchronous and async calls for sessions, history, durable tasks,
 channels, usage, MCP, ACP, A2A, and AG-UI. See `python/README.md`.
 
-The real Monica, WorkBuddy, Feishu, WeCom, and DCC-MCP checks are documented
+The real WorkBuddy, Feishu, WeCom, and DCC-MCP checks are documented
 in `docs/real-e2e.md`.
 
 ## CueMesh Chat in AuroraView
