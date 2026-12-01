@@ -10,8 +10,54 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: cuemesh-distribution-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cuemesh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: cuemesh
+          persist-credentials: false
+      # Match the shared UI pin in Container E2E.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: try-auroraview/auroraview-agent-ui
+          ref: 790a5a92b4b3e2a8d5606395859a6beb15e0cb5e
+          path: auroraview-agent-ui
+          persist-credentials: false
+      - uses: vx-org/vx@d5ebd674ac95464372c1860d1655f30116dfb790 # v0.9.38
+        with:
+          version: '0.9.38'
+          github-token: ''
+          cache: 'false'
+      - run: vx lock --check
+      - run: vx just install-web build-web build-python-wheel
+      - run: vx python scripts/package_web.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-inputs-${{ github.sha }}
+          path: |
+            cuemesh/web/chat/dist/
+            cuemesh/python/dist/*.whl
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cuemesh-web-chat-${{ github.sha }}
+          path: cuemesh/dist/
+          if-no-files-found: error
+          retention-days: 14
+
   cli:
+    needs: bundle
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +77,10 @@ jobs:
           github-token: ''
           cache: 'false'
       - run: vx lock --check
-      - run: vx cargo build --locked --release --bin cuemesh --target-dir target/distribution
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: build-inputs-${{ github.sha }}
+      - run: vx cargo build --locked --release --bin cuemesh --features web-chat --target-dir target/distribution
       - run: vx python scripts/package_distribution.py ${{ matrix.target }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -41,12 +90,16 @@ jobs:
           retention-days: 14
 
   container:
+    needs: bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: build-inputs-${{ github.sha }}
       - run: docker build -f Containerfile --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t cuemesh-ci:${{ github.sha }} .
       - run: bash scripts/smoke_container.sh docker cuemesh-ci:${{ github.sha }}
       - name: Save verified container for preview and release
@@ -67,28 +120,26 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       vars.CUEMESH_RELEASE_READY == 'true'
-    concurrency:
-      group: cuemesh-release
-      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
     outputs:
-      created: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
-      sha: ${{ steps.release.outputs.sha }}
+      tag: ${{ steps.draft.outputs.tag || (steps.release.outputs.release_created == 'true' && steps.release.outputs.tag_name) || '' }}
+      sha: ${{ steps.draft.outputs.sha || (steps.release.outputs.release_created == 'true' && steps.release.outputs.sha) || '' }}
     steps:
-      - name: Reject a stale main build and require the existing release identity
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Find a matching draft at the current main commit
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
-        run: |
-          test -n "$RELEASE_TOKEN"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+        run: bash scripts/release_assets.sh find
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         id: release
+        if: steps.draft.outputs.tag == ''
         with:
           token: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
           target-branch: main
@@ -97,7 +148,7 @@ jobs:
 
   release-assets:
     needs: release-please
-    if: needs.release-please.outputs.created == 'true'
+    if: needs.release-please.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -113,43 +164,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          name: build-inputs-${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
           pattern: cuemesh-*-${{ github.sha }}
           path: release-assets
           merge-multiple: true
-      - name: Verify the draft, exact commit and downloads
-        run: |
-          set -euo pipefail
-          test "$RELEASE_SHA" = "$GITHUB_SHA"
-          test "$TAG" = "v$(jq -er '.["."]' .release-please-manifest.json)"
-          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
-          test "$tag_sha" = "$GITHUB_SHA"
-          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
-          cd release-assets
-          for target in windows-x86_64 linux-x86_64 macos-aarch64; do
-            extension=tar.gz
-            if [ "$target" = windows-x86_64 ]; then extension=zip; fi
-            test -f "cuemesh-$TAG-$target.$extension"
-            sha256sum -c "cuemesh-$TAG-$target.$extension.sha256"
-          done
-          sha256sum -c cuemesh-linux-amd64-image.tar.gz.sha256
-      - name: Push and verify the release image by digest
-        run: |
-          set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          gzip -dc release-assets/cuemesh-linux-amd64-image.tar.gz | docker load
-          docker tag "cuemesh-ci:$GITHUB_SHA" "$image:$TAG"
-          docker push "$image:$TAG"
-          digest="$(docker image inspect "$image:$TAG" --format '{{index .RepoDigests 0}}')"
-          [[ "$digest" == "$image@sha256:"* ]]
-          docker pull "$digest"
-          bash scripts/smoke_container.sh docker "$digest"
-          printf '%s\n' "$digest" > release-assets/cuemesh-image-digest.txt
-      - name: Attach verified assets before making the release visible
-        run: |
-          set -euo pipefail
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" release-assets/*
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/uploaded-names"
-          (cd release-assets && printf '%s\n' * | sort) > "$RUNNER_TEMP/expected-names"
-          diff -u "$RUNNER_TEMP/expected-names" "$RUNNER_TEMP/uploaded-names"
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+      - name: Verify the draft, publish the digest and reconcile release assets
+        run: bash scripts/release_assets.sh publish

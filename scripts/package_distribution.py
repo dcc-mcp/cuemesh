@@ -1,10 +1,12 @@
 """Package and smoke-test the shipped CueMesh executable, not the build tree."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
@@ -14,10 +16,84 @@ import time
 import tomllib
 import zipfile
 
+from verify_distribution_web import browser_sign_in, request, verify_web
+
 
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_checksum(archive):
+    sidecar = archive.with_name(archive.name + ".sha256")
+    sidecar.write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii", newline="\n")
+
+
+@contextmanager
+def run_service(exe, unpacked, env, directory, token=None):
+    endpoint = Path(env["CUEMESH_HOME"]) / "run" / "cuemesh.endpoint.json"
+    endpoint.unlink(missing_ok=True)
+    config = env | ({"CUEMESH_TOKEN": token} if token else {})
+    with subprocess.Popen(
+        [exe, "serve", "--mode", "local", "--dir", directory, "--bind", "127.0.0.1:0"],
+        cwd=unpacked, env=config, stdin=subprocess.DEVNULL,
+    ) as service:
+        try:
+            deadline = time.monotonic() + 30
+            while not endpoint.is_file() and service.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not endpoint.is_file():
+                raise SystemExit("The extracted package did not start a fresh listener")
+            yield "http://" + json.loads(endpoint.read_text(encoding="utf-8"))["bind"]
+        finally:
+            if service.poll() is None:
+                service.terminate()
+            service.wait(timeout=10)
+
+
+def check_conversation(exe, unpacked, env, cli):
+    fixture = unpacked / "fixture"
+    fixture.mkdir()
+    shutil.copy2("tests/fixtures/distribution_acp.py", fixture / "worker.py")
+    # JSON is a supported manifest format and preserves paths with spaces and backslashes.
+    (fixture / "cuemesh.json").write_text(json.dumps({
+        "apiVersion": "cuemesh.dev/v1", "kind": "Team", "metadata": {"name": "release-smoke"},
+        "agents": [{
+            "id": "smoke", "type": "generic",
+            "entrypoints": {"acp": {
+                "command": [sys.executable, str(fixture / "worker.py")],
+                "cwd": str(fixture),
+            }},
+        }],
+    }), encoding="utf-8")
+    token = secrets.token_urlsafe(24)
+    with run_service(exe, unpacked, env, fixture, token) as base:
+        headers = browser_sign_in(base, token)
+        headers["Content-Type"] = "application/json"
+        with request(base, "/api/v1/sessions", method="POST", headers=headers,
+                     data=b'{"agent_id":"smoke"}') as response:
+            session = json.load(response)["id"]
+        with request(base, f"/api/v1/sessions/{session}/runs", method="POST", headers=headers,
+                     data=b'{"content":"CueMesh distribution smoke"}') as response:
+            run = json.load(response)["id"]
+        with request(base, f"/api/v1/runs/{run}/events", headers=headers) as response:
+            assert response.headers.get_content_type() == "text/event-stream"
+            for line in response:
+                if line.strip() == b"event: prompt.completed":
+                    break
+                assert line.strip() not in (b"event: prompt.failed", b"event: prompt.cancelled"), line
+            else:
+                raise AssertionError("Run stream ended without completion")
+        with request(base, "/api/v1/web-auth", method="DELETE", headers=headers) as response:
+            assert "Max-Age=0" in response.headers["Set-Cookie"]
+    with run_service(exe, unpacked, env, fixture) as base:
+        recovered = json.loads(cli("--url", base, "runs", "get", run))
+        assert recovered["status"] == "completed", recovered
+        assert recovered["session_id"] == session, recovered
+        messages = json.loads(cli("--url", base, "sessions", "messages", session))["messages"]
+        assert [(message["role"], message["content"]) for message in messages] == [
+            ("user", "CueMesh distribution smoke"), ("assistant", "distribution-fixture-reply"),
+        ], messages
 
 
 def main():
@@ -57,7 +133,17 @@ def main():
         staged.mkdir()
         shutil.copy2(source, staged / binary_name)
         shutil.copy2("LICENSE", staged / "LICENSE")
+        shutil.copy2("START-HERE.md", staged / "START-HERE.md")
         shutil.copytree("examples/cuemesh", staged / "examples")
+        for kind in ("integrations", "channels"):
+            shutil.copytree(Path("examples") / kind, staged / "examples" / kind)
+        for skill in ("cuemesh-quickstart", "cuemesh-teams", "cuemesh-extensions"):
+            shutil.copytree(Path("skills") / skill, staged / "skills" / skill)
+        wheels = list(Path("python/dist").glob("cuemesh_client-*.whl"))
+        if len(wheels) != 1:
+            raise SystemExit("Build one CueMesh client wheel (vx just build-python-wheel)")
+        (staged / "python").mkdir()
+        shutil.copy2(wheels[0], staged / "python")
         (staged / "release.json").write_text(json.dumps({
             "binary": binary_name, "sha256": digest(staged / binary_name),
         }) + "\n", encoding="utf-8")
@@ -81,33 +167,39 @@ def main():
 
         def cli(*argv):
             return subprocess.check_output([exe, *argv], cwd=unpacked, env=env,
-                                           text=True, timeout=30).strip()
+                                           encoding="utf-8", timeout=30).strip()
 
         if cli("--version") != f"cuemesh {version}":
             raise SystemExit("The shipped binary does not match the release version")
         cli("check", "--dir", "examples")
         if json.loads(cli("update", "check", "--manifest", "release.json"))["verified"] is not True:
             raise SystemExit("The shipped binary failed its release manifest check")
-        endpoint = Path(env["CUEMESH_HOME"]) / "run" / "cuemesh.endpoint.json"
-        with subprocess.Popen(
-            [exe, "serve", "--mode", "local", "--dir", "examples", "--bind", "127.0.0.1:0"],
-            cwd=unpacked, env=env, stdin=subprocess.DEVNULL,
-        ) as service:
-            try:
-                deadline = time.monotonic() + 15
-                while not endpoint.is_file() and service.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                if not endpoint.is_file():
-                    raise SystemExit("The extracted package did not start a fresh local listener")
-                agents = json.loads(cli("agents", "list"))
-                if not agents.get("agents"):
-                    raise SystemExit("The extracted package did not list local example agents")
-            finally:
-                if service.poll() is None:
-                    service.terminate()
-                service.wait(timeout=10)
-    sidecar = archive.with_name(archive.name + ".sha256")
-    sidecar.write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii", newline="\n")
+        for runtime in ("claude-code", "codex", "workbuddy"):
+            cli("check", "--dir", f"examples/integrations/{runtime}")
+        overlay_test = unpacked / "overlay-fixture"
+        shutil.copytree(unpacked / "examples/integrations/claude-code", overlay_test)
+        channels = ("wecom", "wechat", "feishu")
+        for channel in channels:
+            filename = f"{channel}.cuemesh.yaml"
+            shutil.copy2(unpacked / "examples/channels" / filename, overlay_test)
+        with (overlay_test / "cuemesh.yaml").open("a", encoding="utf-8") as index:
+            index.write("\nincludes:\n" + "".join(f"  - {channel}.cuemesh.yaml\n" for channel in channels))
+        cli("check", "--dir", str(overlay_test))
+        with run_service(exe, unpacked, env, overlay_test) as base:
+            with request(base, "/api/v1/channels") as response:
+                configured = {item["id"]: item for item in json.load(response)["channels"]}
+            assert set(configured) == set(channels)
+            assert all(item["route"]["default_agent"] == "claude-code" for item in configured.values())
+            assert configured["wecom"]["status"]["transport"] == "websocket"
+            assert configured["wechat"]["status"]["configured"]
+            assert configured["feishu"]["type"] == "feishu"
+        with zipfile.ZipFile(unpacked / "python" / wheels[0].name) as wheel:
+            assert {"cuemesh/wechat.py", "cuemesh/_ilink.py"} <= set(wheel.namelist())
+        with run_service(exe, unpacked, env, "examples") as base:
+            assert json.loads(cli("agents", "list"))["agents"]
+            verify_web(base, Path("web/chat/dist"))
+        check_conversation(exe, unpacked, env, cli)
+    write_checksum(archive)
     print(archive)
 
 

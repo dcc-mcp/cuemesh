@@ -1,0 +1,14 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: postgres-fixture
+agents:
+  - id: fixture
+    type: claude
+    name: PostgreSQL smoke fixture
+    entrypoints:
+      acp:
+        command: [/bin/sh, /tmp/postgres-fixture/agent.sh]
+        protocol: claude-cli
+    capabilities:
+      acp: supported

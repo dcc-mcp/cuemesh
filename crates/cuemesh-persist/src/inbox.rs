@@ -20,13 +20,13 @@ pub enum InboxEdit {
     },
 }
 
-pub(super) fn migrate(connection: &Connection) -> Result<(), PersistError> {
+pub(super) fn migrate(connection: &rusqlite::Connection) -> Result<(), PersistError> {
     connection.execute_batch(include_str!("inbox.sql"))?;
     connection.execute_batch(include_str!("inbox_seed.sql"))?;
     Ok(())
 }
 
-fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+fn decode(row: &db::Row<'_, '_>) -> rusqlite::Result<String> {
     row.get(0)
 }
 
@@ -40,10 +40,10 @@ pub(super) fn page(
         .map_or((None, None), |(p, rev)| (Some(p), Some(rev)));
     let mut query = transaction.prepare(
         "SELECT payload FROM inbox_payload
-         WHERE archived = (?1 = 'archived')
+         WHERE archived = CASE WHEN ?1 = 'archived' THEN 1 ELSE 0 END
            AND (?1 <> 'unread' OR read_through < activity_revision)
-           AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR agent_id = ?3)
-           AND (?4 IS NULL OR (pinned, activity_revision) < (?4, ?5))
+           AND (CAST(?2 AS TEXT) IS NULL OR kind = ?2) AND (CAST(?3 AS TEXT) IS NULL OR agent_id = ?3)
+           AND (CAST(?4 AS BIGINT) IS NULL OR (pinned, activity_revision) < (?4, ?5))
          ORDER BY pinned DESC, activity_revision DESC LIMIT ?6",
     )?;
     let records = query.query_map(
@@ -73,9 +73,9 @@ pub(super) fn page(
     } else {
         None
     };
-    let counts = transaction.query_row("SELECT payload FROM inbox_counts", [], decode)?;
+    let counts = transaction.query_row("SELECT payload FROM inbox_counts", params![], decode)?;
     let revision: i64 =
-        transaction.query_row("SELECT n - 1 FROM inbox_next_revision", [], |row| {
+        transaction.query_row("SELECT n - 1 FROM inbox_next_revision", params![], |row| {
             row.get(0)
         })?;
     Ok(json!({

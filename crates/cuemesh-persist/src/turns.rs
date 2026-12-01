@@ -5,7 +5,7 @@ pub(super) const TASK_COLUMNS: &str =
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
     last_error, created_at, updated_at, completed_at, options_json, context_json";
 
-pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> rusqlite::Result<()> {
+pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> db::Result<()> {
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
@@ -38,10 +38,7 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> rusqlit
     Ok(())
 }
 
-pub(super) fn task_by_id(
-    connection: &Connection,
-    id: &str,
-) -> rusqlite::Result<Option<TaskRecord>> {
+pub(super) fn task_by_id(connection: &Connection, id: &str) -> db::Result<Option<TaskRecord>> {
     connection
         .query_row(
             &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
@@ -118,14 +115,14 @@ pub(super) fn write_message(
                 message.created_at,
                 message.context
             ],
-            |row| row.get::<_, i64>(0),
+            |row| row.get::<i64>(0),
         )
         .optional()?;
     let mut result = message.clone();
     if let Some(seq) = seq {
         result.seq = seq;
         connection.execute(
-            "UPDATE sessions SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+            "UPDATE sessions SET updated_at = CASE WHEN updated_at >= ?1 THEN updated_at ELSE ?1 END WHERE id = ?2",
             params![message.created_at, message.session_id],
         )?;
         let mut data = serde_json::json!({ "message_id": message.id, "role": message.role });
@@ -161,7 +158,7 @@ pub(super) fn active_task(
     connection: &Connection,
     task: &TaskRecord,
     at: &str,
-) -> rusqlite::Result<Option<String>> {
+) -> db::Result<Option<String>> {
     connection
         .query_row(
             "SELECT status FROM tasks WHERE id = ?1 AND lease_owner = ?2
@@ -182,7 +179,7 @@ pub(super) fn enqueue(
         let existing = transaction.query_row(
             "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id = ?1 AND key = ?2",
             params![task.session_id, key],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::< String>(0)?, row.get::< String>(1)?)),
         ).optional()?;
         if let Some((id, previous)) = existing {
             if previous != fingerprint {
@@ -362,7 +359,7 @@ pub(super) fn import(
         let existing = transaction.query_row(
             "SELECT session_id, digest FROM session_imports WHERE agent_id = ?1 AND source = ?2 AND external_id = ?3",
             params![session.agent_id, source, external_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::< String>(0)?, row.get::< String>(1)?)),
         ).optional()?;
         if let Some((id, stored_digest)) = existing {
             if stored_digest != digest {

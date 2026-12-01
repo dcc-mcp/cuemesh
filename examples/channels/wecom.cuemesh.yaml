@@ -1,0 +1,13 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  manifest: wecom-overlay
+channels:
+  - id: wecom
+    type: wecom
+    route:
+      default_agent: claude-code
+      transport: websocket
+      bot_id_env: CUEMESH_WECOM_BOT_ID
+      secret_env: CUEMESH_WECOM_SECRET
+      ws_endpoint: wss://openws.work.weixin.qq.com

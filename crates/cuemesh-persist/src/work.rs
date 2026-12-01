@@ -1,7 +1,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Workspace {
     pub id: String,
     pub name: String,
@@ -72,7 +72,7 @@ pub struct NewItem {
     pub external: Option<(String, String)>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Trigger {
     pub id: String,
     pub workspace_id: String,
@@ -230,8 +230,8 @@ const DELIVERY: &str = "event_id,item_id,run_id,received_at";
 fn query_rows<T>(
     db: &Connection,
     sql: &str,
-    parameters: impl rusqlite::Params,
-    row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    parameters: impl db::Params,
+    row: impl FnMut(&db::Row<'_, '_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, PersistError> {
     Ok(db
         .prepare(sql)?
@@ -239,19 +239,19 @@ fn query_rows<T>(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Grant> {
+fn grant_row(r: &db::Row<'_, '_>) -> rusqlite::Result<Grant> {
     Ok(Grant {
         id: r.get(0)?,
         workspace_id: r.get(1)?,
         label: r.get(2)?,
-        role: Role::from_sql(&r.get::<_, String>(3)?)?,
+        role: Role::from_sql(&r.get::<String>(3)?)?,
         kind: r.get(4)?,
         paired: r.get(5)?,
         revoked: r.get(6)?,
     })
 }
 
-fn item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
+fn item_row(r: &db::Row<'_, '_>) -> rusqlite::Result<WorkItem> {
     Ok(WorkItem {
         id: r.get(0)?,
         workspace_id: r.get(1)?,
@@ -268,7 +268,7 @@ fn item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
     })
 }
 
-fn trigger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Trigger> {
+fn trigger_row(r: &db::Row<'_, '_>) -> rusqlite::Result<Trigger> {
     Ok(Trigger {
         id: r.get(0)?,
         workspace_id: r.get(1)?,
@@ -280,7 +280,7 @@ fn trigger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Trigger> {
     })
 }
 
-fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
+fn delivery_row(r: &db::Row<'_, '_>) -> rusqlite::Result<Delivery> {
     Ok(Delivery {
         event_id: r.get(0)?,
         item_id: r.get(1)?,
@@ -289,8 +289,8 @@ fn delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     })
 }
 
-fn version_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactVersion> {
-    let review = match r.get::<_, Option<String>>(7)? {
+fn version_row(r: &db::Row<'_, '_>) -> rusqlite::Result<ArtifactVersion> {
+    let review = match r.get::<Option<String>>(7)? {
         Some(actor_id) => Some(Review {
             actor_id,
             decision: r.get(8)?,
@@ -413,7 +413,7 @@ fn find_delivery(
                 "SELECT {DELIVERY},digest FROM work_deliveries WHERE trigger_id=?1 AND event_id=?2"
             ),
             params![trigger, event],
-            |r| Ok((delivery_row(r)?, r.get::<_, String>(4)?)),
+            |r| Ok((delivery_row(r)?, r.get::<String>(4)?)),
         )
         .optional()?;
     match entry {
@@ -449,7 +449,7 @@ fn enqueue(
         .query_row(
             "SELECT run_id,bot_id FROM work_runs WHERE item_id=?1 AND request_key=?2",
             params![item.id, key],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
         )
         .optional()?;
     if let Some((id, bot_id)) = existing {
@@ -530,7 +530,7 @@ impl WorkStore for SqliteStore {
         query_rows(
             &*self.connection()?,
             "SELECT id,name FROM workspaces ORDER BY id",
-            [],
+            params![],
             |r| {
                 Ok(Workspace {
                     id: r.get(0)?,
@@ -640,10 +640,10 @@ impl WorkStore for SqliteStore {
                    LEFT JOIN work_reviews r ON r.artifact_id=v.artifact_id AND r.version=v.version
                    WHERE a.item_id=?1
                      AND v.version=(SELECT MAX(version) FROM work_artifact_versions WHERE artifact_id=a.id)
-                     AND r.decision IS NOT 'approved'
+                     AND r.decision IS DISTINCT FROM 'approved'
                  )",
                 [id],
-                |row| row.get::<_, bool>(0),
+                |row| row.get::< bool>(0),
             )?;
             if pending {
                 return Err(PersistError::Conflict(
@@ -675,8 +675,8 @@ impl WorkStore for SqliteStore {
         let db = self.connection()?;
         item_at(&db, workspace, id)?;
         query_rows(&db,"SELECT seq,kind,actor_id,data,created_at FROM work_timeline WHERE item_id=?1 AND seq>?2 ORDER BY seq LIMIT 100",
-            params![id,after],|r| Ok(serde_json::json!({"seq":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,
-                "actor_id":r.get::<_,String>(2)?,"data":r.get::<_,Value>(3)?,"created_at":r.get::<_,String>(4)?})))
+            params![id,after],|r| Ok(serde_json::json!({"seq":r.get::<i64>(0)?,"kind":r.get::<String>(1)?,
+                "actor_id":r.get::<String>(2)?,"data":r.get::<Value>(3)?,"created_at":r.get::<String>(4)?})))
     }
 
     async fn runs_for_item(&self, workspace: &str, id: &str) -> Result<Vec<String>, PersistError> {

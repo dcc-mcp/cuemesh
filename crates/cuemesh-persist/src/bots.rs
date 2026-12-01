@@ -17,7 +17,7 @@ pub struct BotConfig {
     pub enabled: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Bot {
     pub id: String,
     pub revision: i64,
@@ -90,7 +90,7 @@ impl ScheduleConfig {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct BotSchedule {
     pub id: String,
     pub bot_id: String,
@@ -104,7 +104,7 @@ pub struct BotSchedule {
 const SCHEDULE_COLUMNS: &str = "id, bot_id, revision, interval_seconds, start_at, enabled,
     next_run_at, last_run_id, last_error, calendar_json";
 
-pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
+pub(super) fn migrate(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS bots (
             id TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL
@@ -119,19 +119,19 @@ pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     )?;
     let has_calendar = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bot_schedules') WHERE name='calendar_json')",
-        [],
+        params![],
         |row| row.get::<_, bool>(0),
     )?;
     if !has_calendar {
         connection.execute(
             "ALTER TABLE bot_schedules ADD COLUMN calendar_json TEXT",
-            [],
+            params![],
         )?;
     }
     Ok(())
 }
 
-fn bot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
+fn bot_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<Bot> {
     let config: Value = row.get(2)?;
     Ok(Bot {
         id: row.get(0)?,
@@ -149,7 +149,7 @@ fn bot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
 pub(super) fn list(connection: &Connection) -> Result<Vec<Bot>, PersistError> {
     let mut statement = connection.prepare("SELECT id, revision, config FROM bots ORDER BY id")?;
     let rows = statement
-        .query_map([], bot_from_row)?
+        .query_map(params![], bot_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -188,7 +188,7 @@ pub(super) fn save(connection: &mut Connection, bot: &Bot) -> Result<Bot, Persis
     Ok(saved)
 }
 
-fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotSchedule> {
+fn schedule_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<BotSchedule> {
     let calendar: Option<Value> = row.get(9)?;
     let calendar = calendar
         .map(serde_json::from_value)
@@ -261,7 +261,7 @@ pub(super) fn save_schedule(
     } else {
         transaction.execute(
             "UPDATE bot_schedules SET revision=revision+1,
-             next_run_at=CASE WHEN interval_seconds=?3 AND start_at=?4 AND calendar_json IS ?7 THEN next_run_at ELSE ?6 END,
+             next_run_at=CASE WHEN interval_seconds=?3 AND start_at=?4 AND calendar_json IS NOT DISTINCT FROM ?7 THEN next_run_at ELSE ?6 END,
              interval_seconds=?3, start_at=?4, enabled=?5, calendar_json=?7
              WHERE id=?1 AND bot_id=?2 AND revision=?8",
             params![schedule.id, schedule.bot_id, interval, start, config.enabled, schedule.next_run_at_unix, calendar, schedule.revision],
@@ -286,7 +286,7 @@ pub(super) fn due(
     let mut statement = connection.prepare(&format!(
         "SELECT {SCHEDULE_COLUMNS} FROM bot_schedules
         WHERE enabled=1 AND next_run_at<=?1 AND bot_id IN (
-          SELECT id FROM bots WHERE json_extract(config, '$.enabled')=1)
+          SELECT id FROM bots WHERE CAST(json_extract(config, '$.enabled') AS TEXT) IN ('1', 'true'))
         ORDER BY next_run_at, bot_id, id LIMIT 20"
     ))?;
     let schedules = statement
@@ -309,7 +309,7 @@ pub(super) fn dispatch(
     let changed = transaction.execute(
         "UPDATE bot_schedules SET next_run_at=?1, last_error=?2
          WHERE bot_id=?3 AND id=?4 AND revision=?5 AND next_run_at=?6 AND enabled=1
-           AND EXISTS(SELECT 1 FROM bots WHERE id=?3 AND revision=?7 AND json_extract(config,'$.enabled')=1)",
+           AND EXISTS(SELECT 1 FROM bots WHERE id=?3 AND revision=?7 AND CAST(json_extract(config,'$.enabled') AS TEXT) IN ('1', 'true'))",
         params![next_run, task.as_ref().err(), bot.id, schedule.id, schedule.revision, schedule.next_run_at_unix,
             bot.revision],
     )?;
@@ -317,7 +317,7 @@ pub(super) fn dispatch(
         let busy = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM bot_schedules s JOIN tasks t ON t.id=s.last_run_id
              WHERE s.bot_id=?1 AND s.id=?2 AND t.status IN ('queued','running','retry_wait','cancel_requested'))",
-            params![bot.id, schedule.id], |row| row.get::<_, bool>(0),
+            params![bot.id, schedule.id], |row| row.get::<bool>(0),
         )?;
         if !busy {
             turns::insert_task(&transaction, task)?;

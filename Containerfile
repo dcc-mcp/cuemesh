@@ -1,12 +1,13 @@
-FROM rust:1.98.1-bookworm AS build
+FROM docker.io/library/rust:1.98.1-bookworm AS build
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY web/index.html web/index.html
-RUN cargo build --locked --release --bin cuemesh
+COPY web/chat/dist/ web/chat/dist/
+RUN cargo build --locked --release --bin cuemesh --features web-chat
 
-FROM debian:bookworm
+FROM docker.io/library/debian:bookworm
 
 RUN apt-get update \
     && apt-get install --no-install-recommends --yes ca-certificates libssl3 \
@@ -17,6 +18,12 @@ RUN apt-get update \
 
 COPY --from=build /src/target/release/cuemesh /usr/local/bin/cuemesh
 COPY examples/cuemesh/ /app/manifests/
+COPY examples/integrations/ /app/examples/integrations/
+COPY examples/channels/ /app/examples/channels/
+COPY skills/ /app/skills/
+COPY python/dist/*.whl /app/python/
+COPY START-HERE.md /app/START-HERE.md
+COPY LICENSE /app/LICENSE
 
 ENV CUEMESH_HOME=/var/lib/cuemesh \
     CUEMESH_DIR=/app/manifests \

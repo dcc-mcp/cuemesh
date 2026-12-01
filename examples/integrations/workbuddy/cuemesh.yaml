@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-workbuddy
+agents:
+  - id: workbuddy
+    type: workbuddy
+    name: WorkBuddy
+    provider: workbuddy
+    model: workbuddy-runtime
+    entrypoints:
+      acp:
+        command: [codebuddy, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

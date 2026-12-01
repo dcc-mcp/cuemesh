@@ -1,17 +1,23 @@
 pub mod backup;
 mod bots;
+mod db;
+
+use rusqlite::OptionalExtension as _;
 mod inbox;
+mod postgres_store;
 mod turns;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use inbox::{InboxEdit, InboxFilter};
+pub use postgres_store::PostgresStore;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use cuemesh_core::{
     ApprovalRecord, EventRecord, MessageRecord, RunRecord, SessionRecord, TaskRecord, UsageRecord,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use db::{Connection, OptionalExtension};
+use rusqlite::{params, TransactionBehavior};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,6 +34,14 @@ pub enum PersistError {
     Io(#[from] std::io::Error),
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Relational(#[from] db::Error),
+    #[error("CueMesh snapshots are supported for SQLite only. Use PostgreSQL backup tools for PostgreSQL.")]
+    BackupBackend,
+    #[error("PostgreSQL persistence worker unavailable")]
+    PostgresWorker,
+    #[error("PostgreSQL pool size must be between 1 and {max}")]
+    PostgresPoolSize { max: usize },
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("record not found: {0}")]
@@ -40,6 +54,14 @@ pub enum PersistError {
 
 #[async_trait]
 pub trait Store: work::WorkStore + Send + Sync {
+    fn database_backend(&self) -> &'static str {
+        "sqlite"
+    }
+
+    fn supports_local_backups(&self) -> bool {
+        true
+    }
+
     async fn migrate(&self) -> Result<(), PersistError>;
     async fn bots(&self) -> Result<Vec<Bot>, PersistError>;
     async fn bot(&self, id: &str) -> Result<Bot, PersistError>;
@@ -179,27 +201,31 @@ pub trait Store: work::WorkStore + Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct SqliteStore {
+pub struct RelationalStore {
     connection: Arc<Mutex<Connection>>,
 }
 
-impl SqliteStore {
+pub type SqliteStore = RelationalStore;
+
+impl RelationalStore {
     pub fn open(path: &Path) -> Result<Self, PersistError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         }
-        let connection = Connection::open(path)?;
+        let connection = rusqlite::Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
         })
     }
 
     pub fn open_memory() -> Result<Self, PersistError> {
         Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+            connection: Arc::new(Mutex::new(Connection::Sqlite(
+                rusqlite::Connection::open_in_memory()?,
+            ))),
         })
     }
 
@@ -224,7 +250,24 @@ fn read_settings(connection: &Connection, key: &str) -> Result<(i64, Value), Per
     }
 }
 
-fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+fn merge_json_patch(target: Value, patch: Value) -> Value {
+    let Value::Object(patch) = patch else {
+        return patch;
+    };
+    let mut target = match target {
+        Value::Object(object) => object,
+        _ => serde_json::Map::new(),
+    };
+    for (key, value) in patch {
+        let previous = target.remove(&key).unwrap_or(Value::Null);
+        if !value.is_null() {
+            target.insert(key, merge_json_patch(previous, value));
+        }
+    }
+    Value::Object(target)
+}
+
+fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
         id: row.get(0)?,
         agent_id: row.get(1)?,
@@ -236,7 +279,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> 
 }
 
 #[async_trait]
-impl Store for SqliteStore {
+impl Store for RelationalStore {
     async fn bots(&self) -> Result<Vec<Bot>, PersistError> {
         bots::list(&*self.connection()?)
     }
@@ -299,14 +342,19 @@ impl Store for SqliteStore {
     ) -> Result<(i64, Value), PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (current, _) = read_settings(&transaction, key)?;
+        let (current, value) = read_settings(&transaction, key)?;
         if current != revision {
             return Err(PersistError::StaleRevision);
         }
+        let updated = if current == 0 {
+            patch
+        } else {
+            merge_json_patch(value, patch)
+        };
         transaction.execute(
             "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-             ON CONFLICT(key) DO UPDATE SET revision = revision + 1, value = json_patch(value, excluded.value)",
-            params![key, patch.to_string()],
+             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
+            params![key, updated.to_string()],
         )?;
         let updated = read_settings(&transaction, key)?;
         transaction.commit()?;
@@ -314,25 +362,36 @@ impl Store for SqliteStore {
     }
 
     fn snapshot_database(&self, destination: &Path) -> Result<(), PersistError> {
-        let source = self
-            .connection()?
-            .path()
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned);
+        let source = {
+            let connection = self.connection()?;
+            connection
+                .sqlite()
+                .ok_or(PersistError::BackupBackend)?
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+        };
         let path = destination.to_string_lossy();
         if let Some(source) = source {
-            let reader =
-                Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let reader = rusqlite::Connection::open_with_flags(
+                source,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
             reader.busy_timeout(Duration::from_secs(5))?;
             reader.execute("VACUUM INTO ?1", [path.as_ref()])?;
         } else {
             self.connection()?
+                .sqlite()
+                .ok_or(PersistError::BackupBackend)?
                 .execute("VACUUM INTO ?1", [path.as_ref()])?;
         }
         Ok(())
     }
     async fn migrate(&self) -> Result<(), PersistError> {
-        let connection = self.connection()?;
+        let db = self.connection()?;
+        let Some(connection) = db.sqlite() else {
+            return postgres_store::migrate(&db);
+        };
         connection.execute_batch(
             r#"
             PRAGMA foreign_keys = ON;
@@ -471,7 +530,8 @@ impl Store for SqliteStore {
              CREATE UNIQUE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
              COMMIT;"
         )?;
-        let migration = Transaction::new_unchecked(&connection, TransactionBehavior::Immediate)?;
+        let migration =
+            rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         for (table, name, definition) in [
             ("tasks", "lease_owner", "TEXT"),
             ("tasks", "source", "TEXT NOT NULL DEFAULT 'api'"),
@@ -493,7 +553,7 @@ impl Store for SqliteStore {
             if !present {
                 migration.execute(
                     &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
-                    [],
+                    params![],
                 )?;
             }
         }
@@ -544,7 +604,7 @@ impl Store for SqliteStore {
         let connection = self.connection()?;
         let mut statement = connection.prepare("SELECT id, agent_id, status, created_at, updated_at, closed_at FROM sessions ORDER BY updated_at DESC, id DESC")?;
         let rows = statement
-            .query_map([], session_from_row)?
+            .query_map(params![], session_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -557,8 +617,8 @@ impl Store for SqliteStore {
              FROM sessions s",
         )?;
         let titles = query
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            .query_map(params![], |row| {
+                Ok((row.get::<String>(0)?, row.get::<Option<String>>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(titles
@@ -700,7 +760,7 @@ impl Store for SqliteStore {
             "SELECT {TASK_COLUMNS} FROM tasks ORDER BY created_at DESC"
         ))?;
         let rows = statement
-            .query_map([], task_from_row)?
+            .query_map(params![], task_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -716,7 +776,7 @@ impl Store for SqliteStore {
         let connection = self.connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, agent_id, provider, model, source, input_tokens, output_tokens, input_bytes, output_bytes, cost_micros, created_at FROM usage_records ORDER BY created_at DESC")?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![], |row| {
                 Ok(UsageRecord {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -822,7 +882,7 @@ impl Store for SqliteStore {
         }
         transaction.execute(
             "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-             ON CONFLICT(key) DO UPDATE SET revision = revision + 1, value = excluded.value",
+             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
             params![key, checkpoint.to_string()],
         )?;
         transaction.commit()?;
@@ -861,7 +921,7 @@ impl Store for SqliteStore {
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE session_id = ?1
                 AND status IN ('running', 'cancel_requested', 'retry_wait'))",
             [&message.session_id],
-            |row| row.get::<_, bool>(0),
+            |row| row.get::<bool>(0),
         )?;
         if in_progress {
             return Err(PersistError::Conflict(
@@ -916,7 +976,7 @@ impl Store for SqliteStore {
         let connection = self.connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, agent_id, kind, status, skill_id, server_id, tool, created_at, updated_at, finished_at FROM runs ORDER BY created_at DESC")?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![], |row| {
                 Ok(RunRecord {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -986,7 +1046,7 @@ impl Store for SqliteStore {
         let connection = self.connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, run_id, status, summary, created_at, decided_at, decided_by FROM approvals ORDER BY created_at DESC")?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![], |row| {
                 Ok(ApprovalRecord {
                     id: row.get(0)?,
                     session_id: row.get(1)?,
@@ -1015,12 +1075,12 @@ impl Store for SqliteStore {
         platform_event_id: &str,
     ) -> Result<bool, PersistError> {
         let connection = self.connection()?;
-        let changed = connection.execute("INSERT OR IGNORE INTO channel_inbox(channel_id, platform_event_id, processed_at) VALUES (?1, ?2, ?3)", params![channel_id, platform_event_id, Utc::now().to_rfc3339()])?;
+        let changed = connection.execute("INSERT INTO channel_inbox(channel_id, platform_event_id, processed_at) VALUES (?1, ?2, ?3) ON CONFLICT(channel_id, platform_event_id) DO NOTHING", params![channel_id, platform_event_id, Utc::now().to_rfc3339()])?;
         Ok(changed == 1)
     }
 }
 
-fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
     Ok(TaskRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -1078,7 +1138,7 @@ fn read_events(
     after: i64,
     limit: i64,
 ) -> Result<Vec<EventRecord>, PersistError> {
-    let mut statement = connection.prepare("SELECT id, session_id, seq, event_type, data_json, created_at FROM events WHERE session_id = ?1 AND seq > ?2 AND (?3 IS NULL OR json_extract(data_json, '$.run_id') = ?3) ORDER BY seq ASC LIMIT ?4")?;
+    let mut statement = connection.prepare("SELECT id, session_id, seq, event_type, data_json, created_at FROM events WHERE session_id = ?1 AND seq > ?2 AND (CAST(?3 AS TEXT) IS NULL OR json_extract(data_json, '$.run_id') = ?3) ORDER BY seq ASC LIMIT ?4")?;
     let rows = statement
         .query_map(params![session_id, after, run_id, limit], |row| {
             let data_json: String = row.get(4)?;

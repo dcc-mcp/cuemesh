@@ -1,0 +1,19 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-claude
+agents:
+  - id: claude-code
+    type: claude
+    name: Claude Code
+    provider: anthropic
+    model: claude-code
+    entrypoints:
+      acp:
+        command: [claude]
+        cwd: env:CUEMESH_WORKSPACE
+        protocol: claude-cli
+        tools: ""
+    capabilities:
+      sessions: supported
+      acp: supported

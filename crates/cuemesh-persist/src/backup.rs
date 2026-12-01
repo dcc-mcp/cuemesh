@@ -3,7 +3,8 @@ use rusqlite::OpenFlags;
 use serde_json::json;
 
 pub fn write_backup_metadata(path: &Path, id: &str, manifest: &Value) -> Result<(), PersistError> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let connection =
+        rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS cuemesh_backup (
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -18,7 +19,7 @@ pub fn write_backup_metadata(path: &Path, id: &str, manifest: &Value) -> Result<
 }
 
 pub fn read_backup(path: &Path, integrity: bool) -> Result<(Value, Value), PersistError> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let connection = rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.execute_batch("PRAGMA trusted_schema = OFF;")?;
     if integrity {
         let check: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;

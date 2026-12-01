@@ -613,7 +613,7 @@ pub(super) async fn approve(
         "status":"running", "instance_id":target.instance_id, "completed_steps":0, "receipts":[], "started_at":started
     })).await;
     let (revision, execution) = match claimed {
-        Err(PersistError::Conflict(_)) => {
+        Err(PersistError::StaleRevision) => {
             return Ok((StatusCode::OK, Json(state.store.settings(&key).await?.1)))
         }
         outcome => outcome?,

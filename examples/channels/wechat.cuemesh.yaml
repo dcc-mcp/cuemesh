@@ -1,0 +1,9 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  manifest: wechat-overlay
+channels:
+  - id: wechat
+    type: bridge
+    route:
+      default_agent: claude-code

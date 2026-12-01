@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useState } from "react";
+import { lazy, Suspense, useCallback, useState, type ReactNode } from "react";
 import { AgentWorkspace } from "@auroraview/agent-ui";
 import "@auroraview/agent-ui/styles.css";
 import { Button } from "@lobehub/ui";
@@ -75,7 +75,7 @@ function ContextPanel({ agent, session, target, onClose }: {
   );
 }
 
-export function Workspace() {
+export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
   const host = embeddedDccHost()?.app;
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -276,6 +276,7 @@ export function Workspace() {
               Agent 详情
             </Button>
           )}
+          {accessAction}
         </header>
 
         <div className="work-content">
