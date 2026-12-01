@@ -156,49 +156,17 @@ async fn options(
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     if let Some(entry) = agent.entrypoints.get("acp") {
-        if codex_app_server::matches(entry) {
-            let options =
-                codex_app_server::session_options(state, id, entry, update.as_ref()).await?;
-            *handle.last_options.lock().await = Some(options.clone());
-            return Ok(options);
-        }
-        if managed_stdio(entry) {
-            let upstream = runtime.connect(state, &agent.id, id, entry).await?;
-            let process = process(state, &agent.id, id, &upstream).await?;
-            let mut process = process.lock().await;
-            if let Some(option) = update {
-                validate_option(&process.config_options, &option)?;
-                let updated = async {
-                    let (revision, mut saved) = saved_options(state, id).await?;
-                    apply_option(&mut process, &upstream, &option).await?;
-                    saved.retain(|previous| previous.config_id != option.config_id);
-                    // Replay mode and model before their dependent options.
-                    saved.push(option);
-                    saved.sort_by_key(|item| match item.config_id.as_str() {
-                        "mode" => 0,
-                        "model" => 1,
-                        _ => 2,
-                    });
-                    saved.retain(|item| is_selected(&process.config_options, item));
-                    state
-                        .store
-                        .merge_settings(&settings_key(id), revision, json!({"options":saved}))
-                        .await?;
-                    Ok::<(), ServerError>(())
-                }
-                .await;
-                if let Err(error) = updated {
-                    drop(process);
-                    runtime.disconnect(state, &agent.id, id).await;
-                    return Err(error);
-                }
-            }
-            let selectable: Vec<_> = process
-                .config_options
-                .iter()
-                .filter(|item| item["type"] == "select")
-                .collect();
-            let options = json!({"configOptions":selectable});
+        if let Some(adapter) = state.runtime_options.resolve(entry) {
+            let options = adapter
+                .options(runtime_options::Context {
+                    state,
+                    agent: &agent.id,
+                    session: id,
+                    entry,
+                    runtime: &mut runtime,
+                    update,
+                })
+                .await?;
             *handle.last_options.lock().await = Some(options.clone());
             return Ok(options);
         }
@@ -209,6 +177,56 @@ async fn options(
         ));
     }
     Ok(json!({"configOptions":[]}))
+}
+
+pub(super) async fn stdio_options(
+    context: runtime_options::Context<'_>,
+) -> Result<Value, ServerError> {
+    let runtime_options::Context {
+        state,
+        agent,
+        session: id,
+        entry,
+        runtime,
+        update,
+    } = context;
+    let upstream = runtime.connect(state, agent, id, entry).await?;
+    let process = process(state, agent, id, &upstream).await?;
+    let mut process = process.lock().await;
+    if let Some(option) = update {
+        validate_option(&process.config_options, &option)?;
+        let updated = async {
+            let (revision, mut saved) = saved_options(state, id).await?;
+            apply_option(&mut process, &upstream, &option).await?;
+            saved.retain(|previous| previous.config_id != option.config_id);
+            // Replay mode and model before their dependent options.
+            saved.push(option);
+            saved.sort_by_key(|item| match item.config_id.as_str() {
+                "mode" => 0,
+                "model" => 1,
+                _ => 2,
+            });
+            saved.retain(|item| is_selected(&process.config_options, item));
+            state
+                .store
+                .merge_settings(&settings_key(id), revision, json!({"options":saved}))
+                .await?;
+            Ok::<(), ServerError>(())
+        }
+        .await;
+        if let Err(error) = updated {
+            drop(process);
+            runtime.disconnect(state, agent, id).await;
+            return Err(error);
+        }
+    }
+    let selectable: Vec<_> = process
+        .config_options
+        .iter()
+        .filter(|item| item["type"] == "select")
+        .collect();
+    let options = json!({"configOptions":selectable});
+    Ok(options)
 }
 
 async fn process(
