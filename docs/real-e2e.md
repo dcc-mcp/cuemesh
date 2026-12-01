@@ -1,6 +1,6 @@
 # CueMesh real environment checks
 
-For WeCom, Feishu, and Monica, keep platform credentials in the process environment. Do not
+For WeCom and Feishu, keep platform credentials in the process environment. Do not
 put the values in a manifest, SQLite database, issue, or chat message.
 
 ## Local discovery and Desktop-managed DCC gateway
@@ -387,15 +387,6 @@ Point the application event callback to
 signature verification. A real message should create one session message,
 run the configured ACP agent, and send the final text through the Feishu Open
 API.
-
-## Monica
-
-The Monica adapter uses the logged-in token supplied through
-`CUEMESH_MONICA_TOKEN` and the workspace from `CUEMESH_MONICA_WORKSPACE`.
-If the host security layer returns HTTP 403, confirm the `cuemesh.exe` network
-access rule in the host security application, then retry the skills endpoint.
-CueMesh maps this condition to HTTP 403 and does not retry around the host
-security policy.
 
 ## DCC-MCP remote gateway
 
