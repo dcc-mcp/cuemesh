@@ -29,6 +29,15 @@ def write_checksum(archive):
     sidecar.write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii", newline="\n")
 
 
+def verify_build_paths(binary):
+    contents = binary.read_bytes().lower()
+    for root in (Path.home(), Path.cwd()):
+        for spelling in (str(root), root.as_posix()):
+            for encoding in ("utf-8", "utf-16-le"):
+                if spelling.lower().encode(encoding) in contents:
+                    raise SystemExit("The executable contains a build-machine path; use the distribution build recipe")
+
+
 @contextmanager
 def run_service(exe, unpacked, env, directory, token=None):
     endpoint = Path(env["CUEMESH_HOME"]) / "run" / "cuemesh.endpoint.json"
@@ -122,6 +131,7 @@ def main():
         raise SystemExit("Cargo workspace versions or Release Please markers disagree")
     binary_name = "cuemesh.exe" if system == "windows" else "cuemesh"
     source = args.binary or Path("target/distribution/release") / binary_name
+    verify_build_paths(source)
     output = Path("dist")
     output.mkdir(exist_ok=True)
     stem = f"cuemesh-v{version}-{args.target}"

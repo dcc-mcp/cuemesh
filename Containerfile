@@ -5,7 +5,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY web/index.html web/index.html
 COPY web/chat/dist/ web/chat/dist/
-RUN cargo build --locked --release --bin cuemesh --features web-chat
+RUN RUSTFLAGS="--remap-path-prefix=/src=/build/cuemesh --remap-path-prefix=/usr/local/cargo=/build/cargo" \
+    cargo build --locked --release --bin cuemesh --features web-chat
 
 FROM docker.io/library/debian:bookworm
 
