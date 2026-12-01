@@ -277,17 +277,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 RunMode::Remote => "remote",
             };
             let address = validate_bind(mode_name, &bind, token.as_deref())?;
-            let set = ManifestSet::load(&dir)?;
+            let directory = load_server_manifests(mode_name, &dir)?;
             let store = open_store(&database).await?;
             store.migrate().await.map_err(|error| error.to_string())?;
-            let directory = Directory::new(set);
             let listener = TcpListener::bind(address).await?;
             let address = listener.local_addr()?;
             let token = token.filter(|value| !value.trim().is_empty());
             let authenticated = token.is_some();
-            let state = AppState::new(directory, store, mode_name, address.to_string(), token)?
-                .with_backup_directory(cuemesh_home().join("backups"))
-                .with_manifest_directory(std::fs::canonicalize(dir)?);
+            let automatic = directory.files.is_empty();
+            let mut state = AppState::new(
+                Directory::new(directory),
+                store,
+                mode_name,
+                address.to_string(),
+                token,
+            )?
+            .with_backup_directory(cuemesh_home().join("backups"))
+            .with_manifest_directory(std::fs::canonicalize(dir)?);
+            if automatic {
+                let workspace = cuemesh_home().join("workspace");
+                std::fs::create_dir_all(&workspace)?;
+                state = state.with_local_runtime_defaults(workspace);
+            }
             endpoint::publish(&endpoint_file(), address, mode_name, authenticated)?;
             println!("CueMesh listening on http://{address}");
             serve(listener, state).await?;
@@ -309,6 +320,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn load_server_manifests(
+    mode: &str,
+    dir: &std::path::Path,
+) -> Result<ManifestSet, Box<dyn std::error::Error>> {
+    use cuemesh_manifest::{ComposeError, TeamManifest, TeamMetadata, API_VERSION, TEAM_KIND};
+    let set = match ManifestSet::load(dir) {
+        Ok(set) => set,
+        Err(ComposeError::DirectoryMissing(_) | ComposeError::NoManifests(_))
+            if mode == "local" && dir == default_manifest_dir() =>
+        {
+            std::fs::create_dir_all(dir)?;
+            ManifestSet {
+                files: Vec::new(),
+                team: TeamManifest {
+                    api_version: API_VERSION.into(),
+                    kind: TEAM_KIND.into(),
+                    metadata: TeamMetadata {
+                        name: Some("CueMesh".into()),
+                        ..TeamMetadata::default()
+                    },
+                    ..TeamManifest::default()
+                },
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(set)
 }
 
 async fn daemon_start(options: DaemonStart) -> Result<(), Box<dyn std::error::Error>> {

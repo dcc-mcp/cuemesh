@@ -405,6 +405,23 @@ pub(super) struct WorkspacePreferences {
     theme: Option<Theme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     locale: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_default_agent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    default_agent_id: Option<Option<String>>,
+}
+
+fn present_default_agent<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(Some)
+}
+
+pub(super) async fn preferred_agent_id(state: &AppState) -> Result<Option<String>, ServerError> {
+    let (_, settings) = state.store.settings("preferences").await?;
+    Ok(settings["default_agent_id"].as_str().map(str::to_owned))
 }
 
 fn preferences_response(revision: i64, stored: Value) -> Response {
@@ -413,6 +430,7 @@ fn preferences_response(revision: i64, stored: Value) -> Response {
         json!({
             "theme": stored["theme"].as_str().unwrap_or("system"),
             "locale": stored["locale"].as_str().filter(|value| !value.is_empty()),
+            "default_agent_id": stored["default_agent_id"].as_str(),
         }),
     )
 }
@@ -429,10 +447,14 @@ pub(super) async fn patch_preferences(
     headers: HeaderMap,
     Json(input): Json<WorkspacePreferences>,
 ) -> Result<Response, ServerError> {
-    if input.theme.is_none() && input.locale.is_none() {
+    if input.theme.is_none() && input.locale.is_none() && input.default_agent_id.is_none() {
         return Err(ServerError::InvalidRequest(
-            "provide a theme or locale".into(),
+            "provide a theme, locale or default agent".into(),
         ));
+    }
+    if let Some(Some(id)) = &input.default_agent_id {
+        conversations::identifier(id, "default_agent_id")?;
+        custom_agents::for_agent(&state, id).await?.agent(id)?;
     }
     if input.locale.as_ref().is_some_and(|locale| {
         !locale.is_empty()

@@ -2,6 +2,33 @@
 
 The Windows x86-64 archive contains `cuemesh.exe`, the three runtime presets under `examples/integrations/`, channel overlays under `examples/channels/`, and this Skill. Web Chat, its fonts and the MCP Apps sandbox are embedded. On Linux and macOS the executable is `./cuemesh`. For a Linux host, the image has the same paths under `/app` and `cuemesh` as its entry point.
 
+## Start on Windows with automatic selection
+
+From the extracted archive, run `.\cuemesh.exe serve` and open
+`http://127.0.0.1:7474/`. With the default local manifest directory empty,
+CueMesh checks the service host for Claude Code, Codex, and WorkBuddy in that
+order. It chooses the first ready runtime as soon as all higher-priority
+runtimes have returned a result. Checks continue in the background using CLI
+login status or a WorkBuddy ACP session handshake. Provider quotas and network access are checked
+when the provider receives a real message.
+
+Open **运行时设置** in Web Chat to see installation and readiness, or see
+`GET /api/v1/runtimes`. Install and sign in using your runtime's CLI first.
+CueMesh does not start a login or send a test prompt during discovery. Default
+sessions use the workspace under `CUEMESH_HOME`. Existing sessions keep their
+agent when you change the default. The local Codex default uses the installed
+`codex app-server`. Use the explicit presets below for a chosen workspace or
+Docker/remote setup.
+
+Desktop and other API clients can use `default_agent_id` from
+`GET /api/v1/agents` when opening a new conversation. If
+`recommendation_pending` is true, keep the current selection and read again.
+`GET /api/v1/runtimes` reports which service host probes are still checking.
+For an existing session, use `GET /api/v1/sessions/{id}/acp-options`.
+To change a supported option, use `PUT` on the same path with
+`{"configId":"…","value":"…"}`. CueMesh stores the confirmed session selection
+independently of the model directory.
+
 ## Choose a runtime
 
 All three providers require their own authentication and network access for live replies. Install the chosen executable where CueMesh will run. For local setup, verify it from the same shell that launches CueMesh.

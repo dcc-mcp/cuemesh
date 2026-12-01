@@ -683,3 +683,21 @@ button.settings-button:hover, button.settings-button[aria-pressed="true"] {
   border-radius: 6px;
   padding: 8px 12px;
 }
+
+.runtime-settings { position: relative; }
+.runtime-settings > summary { white-space: nowrap; }
+.runtime-settings-panel {
+  position: absolute;
+  z-index: 10;
+  inset-block-start: calc(100% + 8px);
+  inset-inline-end: 0;
+  width: min(320px, 80vw);
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.runtime-settings-panel ul { list-style: none; padding: 0; }
+.runtime-settings-panel li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; }
+.runtime-settings-panel label { display: grid; gap: 6px; margin-top: 12px; }
