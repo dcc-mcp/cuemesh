@@ -9,7 +9,10 @@ def distribution_environment():
     env = os.environ.copy()
     # Cargo's encoded form preserves paths containing spaces on all hosts.
     encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
-    flags = encoded.split("\x1f") if encoded is not None else env.get("RUSTFLAGS", "").split()
+    if encoded is None:
+        flags = env.get("RUSTFLAGS", "").split()
+    else:
+        flags = encoded.split("\x1f") if encoded else []
     roots = {
         Path.home(): "/build/home",
         Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(): "/build/cargo",
