@@ -945,7 +945,7 @@ mod tests {
     fn composes_includes_in_declared_order_and_unions_agent_bindings() {
         let dir = tempdir().unwrap();
         fs::write(
-            dir.path().join("CueMesh.yaml"),
+            dir.path().join("cuemesh.yaml"),
             r#"
 apiVersion: cuemesh.dev/v1
 kind: Team
@@ -1013,7 +1013,7 @@ agents:
                 .iter()
                 .map(|file| file.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["base", "tools", "CueMesh.yaml"]
+            vec!["base", "tools", "cuemesh.yaml"]
         );
         let agent = set.agent("maya").unwrap();
         assert_eq!(agent.skills.items.len(), 1);

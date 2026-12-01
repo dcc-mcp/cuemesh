@@ -13,6 +13,7 @@ mod mcp_apps;
 mod plugins;
 mod run_options;
 mod runtime_discovery;
+mod runtime_options;
 mod session_runtime;
 mod settings;
 mod studio;
@@ -78,6 +79,7 @@ pub struct AppState {
     acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
     runtime_sessions: session_runtime::Sessions,
+    runtime_options: runtime_options::Registry,
     codex_catalogs: codex_app_server::Catalogs,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
     wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
@@ -182,6 +184,7 @@ impl AppState {
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             local_discovery: None,
             runtime_sessions: session_runtime::Sessions::default(),
+            runtime_options: runtime_options::Registry::default(),
             codex_catalogs: codex_app_server::Catalogs::default(),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
             wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),

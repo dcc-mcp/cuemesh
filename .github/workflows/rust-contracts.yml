@@ -1,0 +1,44 @@
+name: Rust contracts
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/rust-contracts.yml'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'rust-toolchain.toml'
+      - 'vx.toml'
+      - 'vx.lock'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/rust-contracts.yml'
+      - 'Cargo.*'
+      - 'crates/**'
+      - 'rust-toolchain.toml'
+      - 'vx.toml'
+      - 'vx.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuemesh-rust-contracts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: vx-org/vx@d5ebd674ac95464372c1860d1655f30116dfb790 # v0.9.38
+        with:
+          version: '0.9.38'
+          github-token: ''
+          cache: 'false'
+      - run: vx lock --check
+      - run: vx cargo test --locked --workspace
