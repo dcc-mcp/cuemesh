@@ -124,6 +124,10 @@ function countInvocations(name) {
 const terminal = (run) => ["completed", "failed", "cancelled"].includes(run.status);
 const psql = (sql) => cli(["exec", database, "psql", "-XAt", "--no-password", "-U", "cuemesh", "-d", "cuemesh", "-c", sql]);
 
+function assertSchemaMigrations() {
+  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{1,2}");
+}
+
 function backendCount(name, predicate = "true") {
   return Number(psql("SELECT count(*) FROM pg_stat_activity WHERE application_name = '"
     + name + "' AND (" + predicate + ")"));
@@ -218,7 +222,7 @@ try {
   createApp(appB, password);
   cli(["start", appA, appB]);
   const [a, b] = await Promise.all([readyApp(appA), readyApp(appB)]);
-  assert.equal(psql("SELECT version FROM cuemesh_schema_migrations"), "1");
+  assertSchemaMigrations();
   assert.equal(backendCount(appA), 2);
   assert.equal(backendCount(appB), 4);
   console.log("Two CueMesh instances are ready on the migrated PostgreSQL schema");
@@ -302,7 +306,7 @@ try {
   assert.equal((await request(restarted, inboxItem)).pinned, true);
   assert.equal((await request(restarted, work.item)).status, "ready");
   assert.equal((await request(restarted, work.version)).data, work.payload);
-  assert.equal(psql("SELECT version FROM cuemesh_schema_migrations"), "1");
+  assertSchemaMigrations();
   await request(restarted, "/backups", { status: 501 });
   console.log("PASS PostgreSQL startup, migrations, due-task dispatch, run and webhook dedup, Inbox and Work revisions, restart recovery");
 } catch (error) {

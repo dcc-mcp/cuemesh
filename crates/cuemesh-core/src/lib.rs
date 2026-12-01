@@ -457,6 +457,9 @@ pub struct TaskRecord {
     pub run_after: String,
     pub lease_until: Option<String>,
     pub lease_owner: Option<String>,
+    /// Monotonic identity of a claim within the store.
+    #[serde(skip)]
+    pub lease_generation: i64,
     pub last_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
