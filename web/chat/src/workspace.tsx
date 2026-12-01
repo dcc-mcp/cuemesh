@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { embeddedDccHost, type Agent, type Session } from "./api";
 import { AgentAvatar, AgentMark } from "./identity";
+import { RuntimeSettings } from "./runtime-settings";
 import { messageTitle, useWorkspace } from "./use-workspace";
 import { ViewportPreview, type ViewportTarget } from "./viewport-preview";
 
@@ -83,7 +84,7 @@ export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
   const workspace = useWorkspace(Boolean(query));
   const {
     agent, agents, session, sessions, thread, threads, titles, indexingHistory,
-    loading, creating, bootstrapError, workspaceError,
+    loading, creating, bootstrapError, workspaceError, managedDefault, discoveryPending,
   } = workspace;
   const [showContext, setShowContext] = useState(!host);
   const [showSidebar, setShowSidebar] = useState(true);
@@ -276,6 +277,7 @@ export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
               Agent 详情
             </Button>
           )}
+          {!loading && !bootstrapError && <RuntimeSettings agents={agents} onSaved={workspace.retry} />}
           {accessAction}
         </header>
 
@@ -309,8 +311,8 @@ export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
             ) : (
               <div className="connection-error" role="status">
                 <AgentMark />
-                <h1>{loading ? "正在连接 CueMesh" : "还没有 Agent"}</h1>
-                {!loading && <p>在 CueMesh 清单中添加 Agent 后刷新页面。</p>}
+                <h1>{loading ? "正在连接 CueMesh" : discoveryPending ? "正在检查运行时" : managedDefault ? "没有可对话的运行时" : "还没有 Agent"}</h1>
+                {!loading && <p>{managedDefault ? "打开运行时设置，查看本机安装和登录状态。" : "在 CueMesh 清单中添加 Agent 后刷新页面。"}</p>}
               </div>
             )}
           </main>

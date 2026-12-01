@@ -480,17 +480,13 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
 }
 
 async fn discard_upstream(state: &AppState, agent_id: &str, session_id: &str) {
-    let upstream = state.acp_cuemesh_sessions.lock().await.remove(session_id);
-    if let Some(upstream) = upstream {
-        let process = state
-            .acp_sessions
-            .lock()
-            .await
-            .remove(&acp_session_key(agent_id, &upstream));
-        if let Some(process) = process {
-            let _ = process.lock().await.child.kill().await;
-        }
-    }
+    let runtime = state.runtime_sessions.get(session_id).await;
+    runtime
+        .session
+        .lock()
+        .await
+        .disconnect(state, agent_id, session_id)
+        .await;
 }
 
 async fn work_attempt(

@@ -10,6 +10,21 @@ export interface Agent {
   capabilities: Record<string, string>;
 }
 
+export interface RuntimeStatus {
+  id: string;
+  name: string;
+  installed: boolean;
+  availability: "available" | "checking" | "needs_login" | "needs_configuration" | "needs_verification" | "unavailable" | "missing";
+}
+
+export interface Runtimes {
+  execution_host?: "service";
+  discovery_pending?: boolean;
+  local_discovery?: { runtimes: RuntimeStatus[] } | null;
+  installed_commands?: { id: string; name: string; command: string }[];
+  runtimes: { agent_id: string; name?: string; entrypoints: Record<string, { available: boolean }> }[];
+}
+
 export interface Session {
   id: string;
   agent_id: string;
@@ -126,7 +141,19 @@ function post<T>(path: string, body: object, idempotencyKey?: string): Promise<T
 const sessionPath = (id: string) => `/sessions/${encodeURIComponent(id)}`;
 
 export const api = {
-  agents: (signal: AbortSignal) => request<{ agents: Agent[] }>("/agents", { signal }),
+  agents: (signal: AbortSignal) => request<{ agents: Agent[]; default_agent_id?: string | null; discovery_pending?: boolean }>("/agents", { signal }),
+  runtimes: (signal: AbortSignal) => request<Runtimes>("/runtimes", { signal, cache: "no-store" }),
+  preferences: async () => {
+    const response = await fetchApi("/settings/preferences", { cache: "no-store" });
+    const data = await response.json() as { default_agent_id?: string | null };
+    return { defaultAgentId: data.default_agent_id ?? "", revision: response.headers.get("etag") };
+  },
+  setDefaultAgent: (id: string, revision: string) =>
+    request("/settings/preferences", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "If-Match": revision },
+      body: JSON.stringify({ default_agent_id: id || null }),
+    }),
   sessions: (signal: AbortSignal) => request<{ sessions: Session[] }>("/sessions", { signal, cache: "no-store" }),
   createSession: (agentId: string) => post<Session>("/sessions", { agent_id: agentId }),
   messages: (id: string, signal?: AbortSignal) =>

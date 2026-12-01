@@ -1,0 +1,320 @@
+use super::*;
+
+#[derive(Clone, Default)]
+pub(super) struct Sessions(Arc<Mutex<HashMap<String, Arc<Handle>>>>);
+
+#[derive(Default)]
+pub(super) struct Handle {
+    pub(super) session: Mutex<RuntimeSession>,
+    last_options: Mutex<Option<Value>>,
+}
+
+impl Sessions {
+    pub(super) async fn get(&self, id: &str) -> Arc<Handle> {
+        self.0.lock().await.entry(id.into()).or_default().clone()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RuntimeSession {
+    upstream: Option<String>,
+    prompted: bool,
+}
+
+impl RuntimeSession {
+    pub(super) async fn connect(
+        &mut self,
+        state: &AppState,
+        agent: &str,
+        session: &str,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Result<String, ServerError> {
+        if let Some(upstream) = &self.upstream {
+            return Ok(upstream.clone());
+        }
+        let cwd = entrypoint_cwd(entry).or_else(|| {
+            managed_stdio(entry)
+                .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
+                .flatten()
+        });
+        let response = acp_request_inner(
+            state,
+            agent,
+            AcpRequest {
+                method: "session/new".into(),
+                params: json!({"cwd":cwd,"mcpServers":[]}),
+                id: json!("cuemesh-new"),
+                timeout_ms: Some(30_000),
+            },
+            None,
+            Some(session),
+        )
+        .await?;
+        let upstream = response["result"]["sessionId"]
+            .as_str()
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("ACP runtime could not open the session".into())
+            })?
+            .to_owned();
+        self.upstream = Some(upstream.clone());
+        if managed_stdio(entry) {
+            let replay = async {
+                let process = process(state, agent, session, &upstream).await?;
+                let mut process = process.lock().await;
+                let (_, saved) = saved_options(state, session).await?;
+                for option in saved {
+                    validate_option(&process.config_options, &option)?;
+                    apply_option(&mut process, &upstream, &option).await?;
+                }
+                Ok::<(), ServerError>(())
+            }
+            .await;
+            if let Err(error) = replay {
+                self.disconnect(state, agent, session).await;
+                return Err(error);
+            }
+        }
+        Ok(upstream)
+    }
+
+    pub(super) fn first_prompt(&self) -> bool {
+        !self.prompted
+    }
+
+    pub(super) fn prompt_succeeded(&mut self) {
+        self.prompted = true;
+    }
+
+    pub(super) async fn disconnect(&mut self, state: &AppState, agent: &str, session: &str) {
+        self.prompted = false;
+        if let Some(upstream) = self.upstream.take() {
+            let key = acp_session_key(agent, &upstream, Some(session));
+            let process = state.acp_sessions.lock().await.remove(&key);
+            if let Some(process) = process {
+                let _ = process.lock().await.child.kill().await;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SetAcpOption {
+    pub(super) config_id: String,
+    pub(super) value: String,
+}
+
+pub(super) fn managed_stdio(entry: &cuemesh_manifest::Entrypoint) -> bool {
+    entry
+        .command
+        .as_ref()
+        .is_some_and(|command| !command.is_empty())
+        && entry.endpoint.is_none()
+        && !is_claude_cli(entry)
+        && !codex_app_server::matches(entry)
+}
+
+pub(super) async fn get_options(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(options(&state, &id, None).await?))
+}
+
+pub(super) async fn set_option(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(option): Json<SetAcpOption>,
+) -> Result<Json<Value>, ServerError> {
+    conversations::identifier(&option.config_id, "configId")?;
+    conversations::identifier(&option.value, "option value")?;
+    Ok(Json(options(&state, &id, Some(option)).await?))
+}
+
+async fn options(
+    state: &AppState,
+    id: &str,
+    update: Option<SetAcpOption>,
+) -> Result<Value, ServerError> {
+    let session = ensure_session(state, id).await?;
+    if session.status != "open" {
+        return Err(ServerError::InvalidRequest("Session is closed".into()));
+    }
+    let handle = state.runtime_sessions.get(id).await;
+    let mut runtime = if let Ok(runtime) = handle.session.try_lock() {
+        runtime
+    } else if update.is_none() {
+        if let Some(options) = handle.last_options.lock().await.clone() {
+            return Ok(options);
+        }
+        handle.session.lock().await
+    } else {
+        return Err(ServerError::InvalidRequest(
+            "Session runtime is busy".into(),
+        ));
+    };
+    let directory = custom_agents::for_agent(state, &session.agent_id).await?;
+    let agent = directory.agent(&session.agent_id)?;
+    if let Some(entry) = agent.entrypoints.get("acp") {
+        if codex_app_server::matches(entry) {
+            let options =
+                codex_app_server::session_options(state, id, entry, update.as_ref()).await?;
+            *handle.last_options.lock().await = Some(options.clone());
+            return Ok(options);
+        }
+        if managed_stdio(entry) {
+            let upstream = runtime.connect(state, &agent.id, id, entry).await?;
+            let process = process(state, &agent.id, id, &upstream).await?;
+            let mut process = process.lock().await;
+            if let Some(option) = update {
+                validate_option(&process.config_options, &option)?;
+                let updated = async {
+                    let (revision, mut saved) = saved_options(state, id).await?;
+                    apply_option(&mut process, &upstream, &option).await?;
+                    saved.retain(|previous| previous.config_id != option.config_id);
+                    // Replay mode and model before their dependent options.
+                    saved.push(option);
+                    saved.sort_by_key(|item| match item.config_id.as_str() {
+                        "mode" => 0,
+                        "model" => 1,
+                        _ => 2,
+                    });
+                    saved.retain(|item| is_selected(&process.config_options, item));
+                    state
+                        .store
+                        .merge_settings(&settings_key(id), revision, json!({"options":saved}))
+                        .await?;
+                    Ok::<(), ServerError>(())
+                }
+                .await;
+                if let Err(error) = updated {
+                    drop(process);
+                    runtime.disconnect(state, &agent.id, id).await;
+                    return Err(error);
+                }
+            }
+            let selectable: Vec<_> = process
+                .config_options
+                .iter()
+                .filter(|item| item["type"] == "select")
+                .collect();
+            let options = json!({"configOptions":selectable});
+            *handle.last_options.lock().await = Some(options.clone());
+            return Ok(options);
+        }
+    }
+    if update.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "Runtime does not expose managed session options".into(),
+        ));
+    }
+    Ok(json!({"configOptions":[]}))
+}
+
+async fn process(
+    state: &AppState,
+    agent: &str,
+    session: &str,
+    upstream: &str,
+) -> Result<Arc<Mutex<AcpProcess>>, ServerError> {
+    state
+        .acp_sessions
+        .lock()
+        .await
+        .get(&acp_session_key(agent, upstream, Some(session)))
+        .cloned()
+        .ok_or_else(|| ServerError::InvalidRequest("ACP session is not connected".into()))
+}
+
+fn validate_option(options: &[Value], option: &SetAcpOption) -> Result<(), ServerError> {
+    let advertised = options
+        .iter()
+        .find(|item| item["id"] == option.config_id && item["type"] == "select")
+        .and_then(|item| item["options"].as_array());
+    let contains = |item: &Value| item["value"] == option.value;
+    if !advertised.is_some_and(|items| {
+        items.iter().any(|item| {
+            contains(item)
+                || item["options"]
+                    .as_array()
+                    .is_some_and(|group| group.iter().any(contains))
+        })
+    }) {
+        return Err(ServerError::InvalidRequest(
+            "ACP runtime did not advertise this option value".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn apply_option(
+    process: &mut AcpProcess,
+    upstream: &str,
+    option: &SetAcpOption,
+) -> Result<(), ServerError> {
+    let response = acp_send_request(
+        process,
+        json!({
+            "jsonrpc":"2.0", "id":Uuid::new_v4().to_string(), "method":"session/set_config_option",
+            "params":{"sessionId":upstream, "configId":option.config_id, "value":option.value}
+        }),
+        15_000,
+        None,
+    )
+    .await?;
+    if response.get("error").is_some() || !is_selected(&process.config_options, option) {
+        return Err(ServerError::InvalidRequest(
+            "ACP runtime did not confirm the requested setting".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_selected(options: &[Value], selection: &SetAcpOption) -> bool {
+    options.iter().any(|option| {
+        option["id"] == selection.config_id && option["currentValue"] == selection.value
+    })
+}
+
+fn settings_key(id: &str) -> String {
+    format!("session:{id}:acp")
+}
+
+async fn saved_options(
+    state: &AppState,
+    id: &str,
+) -> Result<(i64, Vec<SetAcpOption>), ServerError> {
+    let (revision, value) = state.store.settings(&settings_key(id)).await?;
+    let saved: Option<Vec<_>> = serde_json::from_value(value["options"].clone())?;
+    Ok((revision, saved.unwrap_or_default()))
+}
+
+pub(super) async fn emit_accepted(
+    sink: Option<DeltaSink<'_>>,
+    options: &[Value],
+) -> Result<(), ServerError> {
+    let Some(sink) = sink else { return Ok(()) };
+    let current = |category: &str| {
+        options
+            .iter()
+            .find(|option| option["category"] == category)
+            .and_then(|option| option["currentValue"].as_str())
+    };
+    let (model, effort) = (current("model"), current("thought_level"));
+    if let (Some(session), true) = (
+        sink.task.session_id.as_deref(),
+        model.is_some() || effort.is_some(),
+    ) {
+        let receipt = event(
+            session,
+            "prompt.options.accepted",
+            json!({
+                "run_id":sink.task.id, "attempt":sink.task.attempts, "provider":"acp", "model":model, "effort":effort
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &receipt).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
+}
