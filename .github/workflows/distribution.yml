@@ -80,7 +80,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: build-inputs-${{ github.sha }}
-      - run: vx cargo build --locked --release --bin cuemesh --features web-chat --target-dir target/distribution
+      - run: vx python scripts/build_distribution.py
       - name: Verify local runtime and session option contracts
         run: vx node tests/e2e/runtime-first-run.mjs target/distribution/release/cuemesh${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: vx python scripts/package_distribution.py ${{ matrix.target }}

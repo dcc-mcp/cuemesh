@@ -8,6 +8,9 @@ default:
 build:
     vx cargo build --release --locked
 
+build-distribution:
+    vx python scripts/build_distribution.py
+
 build-python:
     vx uv build python --python "{{`vx python -c "import sys; print(sys.executable)"`}}"
 
