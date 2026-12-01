@@ -534,6 +534,7 @@ impl Store for RelationalStore {
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         for (table, name, definition) in [
             ("tasks", "lease_owner", "TEXT"),
+            ("tasks", "lease_generation", "INTEGER NOT NULL DEFAULT 0"),
             ("tasks", "source", "TEXT NOT NULL DEFAULT 'api'"),
             ("tasks", "thread_id", "TEXT"),
             ("tasks", "worker_id", "TEXT"),
@@ -726,7 +727,7 @@ impl Store for RelationalStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute(
-            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json"),
+            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json"),
             params![
                 task.id,
                 task.session_id,
@@ -825,15 +826,21 @@ impl Store for RelationalStore {
             return Ok(None);
         };
         let attempts = task.attempts + 1;
+        let generation = task
+            .lease_generation
+            .checked_add(1)
+            .ok_or(PersistError::Conflict("task lease generation exhausted"))?;
         transaction.execute(
-            "UPDATE tasks SET status = 'running', attempts = ?1, lease_until = ?2, lease_owner = ?3, worker_id = ?3, updated_at = ?4 WHERE id = ?5",
-            params![attempts, lease_until, lease_owner, now, task.id],
+            "UPDATE tasks SET status = 'running', attempts = ?1, lease_until = ?2,
+             lease_owner = ?3, worker_id = ?3, updated_at = ?4, lease_generation = ?5 WHERE id = ?6",
+            params![attempts, lease_until, lease_owner, now, generation, task.id],
         )?;
         transaction.commit()?;
         task.status = "running".to_string();
         task.attempts = attempts;
         task.lease_until = Some(lease_until.to_string());
         task.lease_owner = Some(lease_owner.to_string());
+        task.lease_generation = generation;
         task.worker_id = Some(lease_owner.to_string());
         task.updated_at = now.to_string();
         Ok(Some(task))
@@ -857,8 +864,15 @@ impl Store for RelationalStore {
         Ok(connection.execute(
             "UPDATE tasks SET lease_until = ?1, updated_at = ?2
              WHERE id = ?3 AND status = 'running' AND lease_owner = ?4
-             AND attempts = ?5 AND lease_until > ?2",
-            params![lease_until, now, task.id, task.lease_owner, task.attempts],
+             AND attempts = ?5 AND lease_until > ?2 AND lease_generation = ?6",
+            params![
+                lease_until,
+                now,
+                task.id,
+                task.lease_owner,
+                task.attempts,
+                task.lease_generation
+            ],
         )? == 1)
     }
 
@@ -900,8 +914,15 @@ impl Store for RelationalStore {
             "UPDATE tasks SET status = 'queued', attempts = attempts - 1, run_after = ?1,
              updated_at = ?2, lease_until = NULL, lease_owner = NULL WHERE id = ?3
              AND kind = 'team' AND status = 'running' AND lease_owner = ?4
-             AND attempts = ?5 AND lease_until > ?2",
-            params![until, at, task.id, task.lease_owner, task.attempts],
+             AND attempts = ?5 AND lease_until > ?2 AND lease_generation = ?6",
+            params![
+                until,
+                at,
+                task.id,
+                task.lease_owner,
+                task.attempts,
+                task.lease_generation
+            ],
         )? == 1)
     }
 
@@ -1103,6 +1124,7 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         completed_at: row.get(18)?,
         options_json: row.get(19)?,
         context: row.get(20)?,
+        lease_generation: row.get(21)?,
     })
 }
 
@@ -1247,6 +1269,7 @@ mod tests {
                 run_after: "2026-01-01T00:00:00Z".to_string(),
                 lease_until: None,
                 lease_owner: None,
+                lease_generation: 0,
                 last_error: None,
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -1285,13 +1308,29 @@ mod tests {
             .await
             .unwrap());
     }
-    #[tokio::test]
-    async fn deferred_team_keeps_its_target_and_stale_worker_cannot_checkpoint() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_team_fences_the_earlier_claim_in_sqlite() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("teams.db");
         let worker = SqliteStore::open(&path).unwrap();
         let peer = SqliteStore::open(&path).unwrap();
         worker.migrate().await.unwrap();
+        verify_deferred_team_lease(&worker, &peer).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn deferred_team_fences_the_earlier_claim_in_postgres() {
+        let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN")
+            .expect("set a fresh disposable test database");
+        let worker = PostgresStore::open_with_pool_size(&dsn, 2).await.unwrap();
+        let peer = PostgresStore::open_with_pool_size(&dsn, 2).await.unwrap();
+        worker.migrate().await.unwrap();
+        peer.migrate().await.unwrap();
+        verify_deferred_team_lease(&worker, &peer).await;
+    }
+
+    async fn verify_deferred_team_lease(worker: &dyn Store, peer: &dyn Store) {
         let start = "2026-01-01T00:00:00Z";
         let waiting = "2026-01-01T00:00:02Z";
         let expires = "2026-01-01T00:01:00Z";
@@ -1313,6 +1352,7 @@ mod tests {
             run_after: start.into(),
             lease_until: None,
             lease_owner: None,
+            lease_generation: 0,
             last_error: None,
             created_at: start.into(),
             updated_at: start.into(),
@@ -1351,13 +1391,40 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let resumed = peer
-            .claim_next_task(waiting, expires, "peer")
-            .await
-            .unwrap()
-            .unwrap();
+        // Both processes use the same stable worker id. The defer retains
+        // its attempt budget and the same run is still first for this target.
+        let (left, right) = tokio::join!(
+            worker.claim_next_task(waiting, expires, "worker"),
+            peer.claim_next_task(waiting, expires, "worker"),
+        );
+        let resumed = match (left.unwrap(), right.unwrap()) {
+            (Some(resumed), None) | (None, Some(resumed)) => resumed,
+            claims => panic!("expected one claim for the same target, got {claims:?}"),
+        };
         assert_eq!(resumed.id, claimed.id);
         assert_eq!(resumed.attempts, claimed.attempts);
+        assert_eq!(resumed.worker_id, claimed.worker_id);
+        assert_eq!(resumed.lease_owner, claimed.lease_owner);
+        assert_eq!(resumed.lease_generation, claimed.lease_generation + 1);
+        assert!(serde_json::to_value(&resumed)
+            .unwrap()
+            .get("lease_generation")
+            .is_none());
+        assert!(!worker
+            .renew_task_lease(&claimed, waiting, expires)
+            .await
+            .unwrap());
+        assert!(!worker
+            .defer_team_task(&claimed, waiting, expires)
+            .await
+            .unwrap());
+        let mut stale_finish = claimed.clone();
+        stale_finish.status = "completed".into();
+        stale_finish.updated_at = waiting.into();
+        assert!(!worker
+            .finish_claimed_task(&stale_finish, None, None)
+            .await
+            .unwrap());
         assert!(matches!(
             worker
                 .checkpoint_team_task(&claimed, waiting, 1, serde_json::json!({}))
@@ -1367,6 +1434,32 @@ mod tests {
         assert_eq!(
             peer.settings("team-run:team_a").await.unwrap().1["active"],
             true
+        );
+        assert!(worker
+            .renew_task_lease(&resumed, waiting, expires)
+            .await
+            .unwrap());
+        assert_eq!(
+            peer.checkpoint_team_task(&resumed, waiting, 1, serde_json::json!({"active":false}))
+                .await
+                .unwrap(),
+            2
+        );
+        let mut completed = resumed;
+        completed.status = "completed".into();
+        completed.updated_at = waiting.into();
+        completed.completed_at = Some(waiting.into());
+        assert!(worker
+            .finish_claimed_task(&completed, None, None)
+            .await
+            .unwrap());
+        assert!(!peer
+            .finish_claimed_task(&completed, None, None)
+            .await
+            .unwrap());
+        assert_eq!(
+            peer.get_task(&completed.id).await.unwrap().unwrap().status,
+            "completed"
         );
     }
 }
