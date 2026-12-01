@@ -41,6 +41,9 @@ export function useWorkspace(searchHistory: boolean) {
   const [indexingHistory, setIndexingHistory] = useState(false);
   const titleCache = useRef(new Map<string, string | null>());
   const [loading, setLoading] = useState(true);
+  const [managedDefault, setManagedDefault] = useState(false);
+  const [discoveryPending, setDiscoveryPending] = useState(false);
+  const explicitAgent = useRef<string>(undefined);
   const [bootstrapError, setBootstrapError] = useState<string>();
   const [workspaceError, setWorkspaceError] = useState<string>();
   const [refresh, setRefresh] = useState(0);
@@ -86,10 +89,19 @@ export function useWorkspace(searchHistory: boolean) {
         const agentIds = new Set(agentData.agents.map((agent) => agent.id));
         const stored = localStorage.getItem(selectionKey);
         const visible = sessionData.sessions.filter((item) => agentIds.has(item.agent_id));
-        const session = visible.find((item) => item.id === stored) ?? (hostScope ? undefined : visible[0]);
-        const agent = agentData.agents.find((item) => item.capabilities.acp === "supported")
-          ?? agentData.agents[0];
-        select({ agentId: session?.agent_id ?? agent?.id, sessionId: session?.id });
+        const managed = agentData.default_agent_id !== undefined;
+        setManagedDefault(managed);
+        setDiscoveryPending(Boolean(agentData.discovery_pending));
+        const session = visible.find((item) => item.id === stored)
+          ?? (hostScope || managed ? undefined : visible[0]);
+        const automatic = managed
+          ? agentData.default_agent_id
+          : (agentData.agents.find((item) => item.capabilities.acp === "supported") ?? agentData.agents[0])?.id;
+        const chosen = explicitAgent.current;
+        select({
+          agentId: session?.agent_id ?? (chosen && agentIds.has(chosen) ? chosen : automatic ?? undefined),
+          sessionId: session?.id,
+        });
       })
       .catch((error: unknown) => {
         if (!abort.signal.aborted) setBootstrapError(errorMessage(error));
@@ -100,6 +112,29 @@ export function useWorkspace(searchHistory: boolean) {
 
     return () => abort.abort();
   }, [refresh, select, selectionKey, hostScope]);
+
+  useEffect(() => {
+    if (!discoveryPending || loading || bootstrapError) return;
+    const abort = new AbortController();
+    let timer: number;
+    async function refreshDiscovery() {
+      try {
+        const data = await api.agents(abort.signal);
+        if (abort.signal.aborted) return;
+        setAgents(data.agents);
+        if (!selected.current.agentId && data.default_agent_id) {
+          select({ agentId: data.default_agent_id });
+        }
+        setDiscoveryPending(Boolean(data.discovery_pending));
+        if (!data.discovery_pending) return;
+      } catch {
+        if (abort.signal.aborted) return;
+      }
+      timer = window.setTimeout(refreshDiscovery, 350);
+    }
+    timer = window.setTimeout(refreshDiscovery, 350);
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [bootstrapError, discoveryPending, loading, select]);
 
   useEffect(() => {
     if (!selection.sessionId) return;
@@ -190,6 +225,7 @@ export function useWorkspace(searchHistory: boolean) {
   }
 
   function selectAgent(id: string) {
+    explicitAgent.current = id;
     const session = hostScope ? undefined : sessions.find((item) => item.agent_id === id);
     select({ agentId: id, sessionId: session?.id });
   }
@@ -315,7 +351,7 @@ export function useWorkspace(searchHistory: boolean) {
 
   return {
     agents, agent, sessions, session, threads, thread, loading, creating, bootstrapError, workspaceError,
-    titles, indexingHistory,
+    titles, indexingHistory, managedDefault, discoveryPending,
     running: Object.values(threads).some((item) => Boolean(item.pending)),
     retry: () => setRefresh((value) => value + 1),
     openSession, selectAgent, createSession, send,

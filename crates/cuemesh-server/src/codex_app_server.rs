@@ -1,0 +1,459 @@
+use super::*;
+
+use super::session_runtime::SetAcpOption;
+use tokio::sync::RwLock;
+use tokio::time::Instant;
+
+pub(super) fn matches(entry: &cuemesh_manifest::Entrypoint) -> bool {
+    entry.extra.get("protocol").and_then(Value::as_str) == Some("codex-app-server")
+}
+
+pub(super) async fn prompt(
+    selection: Option<&Selection>,
+    entry: &cuemesh_manifest::Entrypoint,
+    instructions: Option<&str>,
+    blocks: &Value,
+    sink: DeltaSink<'_>,
+) -> Result<String, ServerError> {
+    let input = turn_input(blocks)?;
+    let mut process = initialize(entry).await?;
+    let mut thread_params = json!({
+        "cwd":entrypoint_cwd(entry), "ephemeral":true, "sandbox":"read-only",
+        "approvalPolicy":"never", "developerInstructions":instructions
+    });
+    if let Some(selection) = selection {
+        thread_params["model"] = json!(selection.model);
+        if let Some(effort) = &selection.effort {
+            thread_params["config"] = json!({"model_reasoning_effort":effort});
+        }
+    }
+    let thread = exchange(&mut process, 2, "thread/start", thread_params).await?;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .ok_or_else(invalid_response)?;
+    let mut turn_params = json!({"threadId":thread_id,"input":input});
+    if let Some(selection) = selection {
+        if thread["model"] != selection.model {
+            return Err(ServerError::InvalidRequest(
+                "Codex did not start with the selected model".into(),
+            ));
+        }
+        if let Some(effort) = &selection.effort {
+            if thread["reasoningEffort"] != *effort {
+                return Err(ServerError::InvalidRequest(
+                    "Codex did not start with the selected reasoning effort".into(),
+                ));
+            }
+            turn_params["effort"] = json!(effort);
+        }
+    }
+    let turn = exchange(&mut process, 3, "turn/start", turn_params).await?;
+    let turn_id = turn["turn"]["id"].as_str().ok_or_else(invalid_response)?;
+    if thread["model"].is_string() {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(invalid_response)?;
+        let receipt = event(
+            session,
+            "prompt.options.accepted",
+            json!({
+                "run_id":sink.task.id, "attempt":sink.task.attempts, "model":thread["model"],
+                "effort":thread["reasoningEffort"], "provider":"codex-app-server", "turn_id":turn_id
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &receipt).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    timeout(Duration::from_secs(120), async {
+        let mut output = String::new();
+        loop {
+            let value = receive(&mut process).await?;
+            let event = &value["params"];
+            if event["threadId"] != thread_id {
+                continue;
+            }
+            match value["method"].as_str() {
+                Some("item/agentMessage/delta") if event["turnId"] == turn_id => {
+                    if let Some(delta) = event["delta"].as_str() {
+                        output.push_str(delta);
+                        emit_prompt_delta(Some(sink), delta).await?;
+                    }
+                }
+                Some("turn/completed") if event["turn"]["id"] == turn_id => {
+                    return if event["turn"]["status"] == "completed" {
+                        Ok(output)
+                    } else {
+                        Err(ServerError::InvalidRequest(
+                            "Codex turn did not complete".into(),
+                        ))
+                    };
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| ServerError::InvalidRequest("Codex turn timed out".into()))?
+}
+
+fn turn_input(blocks: &Value) -> Result<Vec<Value>, ServerError> {
+    let invalid =
+        || ServerError::InvalidRequest("Codex requires text or a validated reference image".into());
+    blocks.as_array().ok_or_else(invalid)?.iter()
+        .map(|block| match block["type"].as_str() {
+            Some("text") => block["text"].as_str()
+                .map(|text| json!({"type":"text","text":text,"text_elements":[]})).ok_or_else(invalid),
+            Some("image") => {
+                let image = images::Content::parse(block["mimeType"].as_str(), block["data"].as_str())?;
+                Ok(json!({"type":"image","url":format!("data:{};base64,{}", image.mime_type, image.data)}))
+            }
+            _ => Err(invalid()),
+        })
+        .collect()
+}
+
+fn invalid_response() -> ServerError {
+    ServerError::InvalidRequest("Invalid Codex app-server response".into())
+}
+
+async fn exchange(
+    process: &mut AcpProcess,
+    id: u32,
+    method: &str,
+    params: Value,
+) -> Result<Value, ServerError> {
+    send(process, json!({"id":id,"method":method,"params":params})).await?;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let response = receive(process).await?;
+            if response["id"] == id && response.get("method").is_none() {
+                return response.get("result").cloned().ok_or_else(|| {
+                    if method == "turn/start" {
+                        return ServerError::InvalidRequest("Codex rejected the turn input".into());
+                    }
+                    ServerError::InvalidRequest(format!("Codex rejected {method}"))
+                });
+            }
+        }
+    })
+    .await
+    .map_err(|_| ServerError::InvalidRequest(format!("Codex {method} timed out")))?
+}
+
+async fn send(process: &mut AcpProcess, value: Value) -> Result<(), ServerError> {
+    let mut line = serde_json::to_vec(&value)?;
+    line.push(b'\n');
+    process
+        .stdin
+        .write_all(&line)
+        .await
+        .map_err(|_| invalid_response())?;
+    process.stdin.flush().await.map_err(|_| invalid_response())
+}
+
+async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
+    let mut line = String::new();
+    if process
+        .stdout
+        .read_line(&mut line)
+        .await
+        .map_err(|_| invalid_response())?
+        == 0
+    {
+        return Err(invalid_response());
+    }
+    let value: Value = serde_json::from_str(&line)?;
+    if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
+        let reply = match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                json!({"id":id,"result":{"decision":"decline"}})
+            }
+            _ => {
+                json!({"id":id,"error":{"code":-32601,"message":"Interactive requests are unavailable"}})
+            }
+        };
+        send(process, reply).await?;
+    }
+    Ok(value)
+}
+
+async fn initialize(entry: &cuemesh_manifest::Entrypoint) -> Result<AcpProcess, ServerError> {
+    let mut process = spawn_agent_process(entry, None, None, None).await?;
+    exchange(
+        &mut process,
+        1,
+        "initialize",
+        json!({
+            "clientInfo":{"name":"cuemesh","title":"CueMesh","version":env!("CARGO_PKG_VERSION")}
+        }),
+    )
+    .await?;
+    send(&mut process, json!({"method":"initialized"})).await?;
+    Ok(process)
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Selection {
+    model: String,
+    effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Model {
+    model: String,
+    display_name: String,
+    is_default: bool,
+    hidden: bool,
+    default_reasoning_effort: String,
+    supported_reasoning_efforts: Vec<Effort>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Effort {
+    reasoning_effort: String,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Catalogs(Arc<Mutex<HashMap<CatalogKey, Arc<CatalogSlot>>>>);
+
+#[derive(Eq, Hash, PartialEq)]
+struct CatalogKey {
+    command: Option<Vec<String>>,
+    cwd: Option<String>,
+}
+
+#[derive(Default)]
+struct CatalogSlot {
+    snapshot: RwLock<CatalogSnapshot>,
+    loading: Arc<Mutex<()>>,
+}
+
+#[derive(Default)]
+struct CatalogSnapshot {
+    models: Option<(Instant, Arc<Vec<Model>>)>,
+    retry_at: Option<Instant>,
+}
+
+impl Catalogs {
+    async fn models(
+        &self,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Result<Arc<Vec<Model>>, ServerError> {
+        // Each service process has one execution environment. A command or cwd
+        // change creates a new scope; login status and session choices are stored separately.
+        let key = CatalogKey {
+            command: entry.command.clone(),
+            cwd: entrypoint_cwd(entry),
+        };
+        let slot = self.0.lock().await.entry(key).or_default().clone();
+        {
+            let cached = slot.snapshot.read().await;
+            if let Some((loaded, models)) = &cached.models {
+                if loaded.elapsed() < Duration::from_secs(60) {
+                    return Ok(models.clone());
+                }
+                if loaded.elapsed() < Duration::from_secs(300) {
+                    if cached.retry_at.is_none_or(|retry| retry <= Instant::now()) {
+                        if let Ok(loading) = slot.loading.clone().try_lock_owned() {
+                            let slot = slot.clone();
+                            let entry = entry.clone();
+                            tokio::spawn(async move {
+                                let _loading = loading;
+                                let _ = slot.refresh(&entry).await;
+                            });
+                        }
+                    }
+                    return Ok(models.clone());
+                }
+            }
+        }
+        let _loading = slot.loading.lock().await;
+        {
+            let cached = slot.snapshot.read().await;
+            if let Some((loaded, models)) = &cached.models {
+                if loaded.elapsed() < Duration::from_secs(60) {
+                    return Ok(models.clone());
+                }
+            }
+            if cached.retry_at.is_some_and(|retry| retry > Instant::now()) {
+                return Err(ServerError::InvalidRequest(
+                    "Codex model catalog is temporarily unavailable".into(),
+                ));
+            }
+        }
+        slot.refresh(entry).await
+    }
+}
+
+impl CatalogSlot {
+    async fn refresh(
+        &self,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Result<Arc<Vec<Model>>, ServerError> {
+        let result = timeout(Duration::from_secs(15), catalog(entry))
+            .await
+            .map_err(|_| ServerError::InvalidRequest("Codex model catalog timed out".into()))
+            .and_then(|result| result);
+        let mut cached = self.snapshot.write().await;
+        match result {
+            Ok(models) => {
+                let models = Arc::new(models);
+                cached.models = Some((Instant::now(), models.clone()));
+                cached.retry_at = None;
+                Ok(models)
+            }
+            Err(error) => {
+                cached.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, ServerError> {
+    let mut process = initialize(entry).await?;
+    let mut models = Vec::new();
+    let mut cursor = Value::Null;
+    for id in 2..=21 {
+        let page = exchange(
+            &mut process,
+            id,
+            "model/list",
+            json!({"cursor":cursor,"includeHidden":false}),
+        )
+        .await?;
+        models.extend(
+            serde_json::from_value::<Vec<Model>>(page["data"].clone())?
+                .into_iter()
+                .filter(|model| !model.hidden),
+        );
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            return Ok(models);
+        }
+    }
+    Err(ServerError::InvalidRequest(
+        "Codex model catalog exceeded the page limit".into(),
+    ))
+}
+
+impl Model {
+    fn supports(&self, value: &str) -> bool {
+        self.supported_reasoning_efforts
+            .iter()
+            .any(|effort| effort.reasoning_effort == value)
+    }
+
+    fn default_effort(&self) -> Option<String> {
+        self.supports(&self.default_reasoning_effort)
+            .then(|| self.default_reasoning_effort.clone())
+    }
+}
+
+pub(super) async fn selection(
+    state: &AppState,
+    id: &str,
+) -> Result<(i64, Option<Selection>), ServerError> {
+    let (revision, stored) = state.store.settings(&format!("session:{id}:codex")).await?;
+    let selection = serde_json::from_value(stored["selection"].clone())?;
+    Ok((revision, selection))
+}
+
+pub(super) async fn session_options(
+    state: &AppState,
+    id: &str,
+    entry: &cuemesh_manifest::Entrypoint,
+    update: Option<&SetAcpOption>,
+) -> Result<Value, ServerError> {
+    let models = state.codex_catalogs.models(entry).await?;
+    let (revision, previous) = selection(state, id).await?;
+    let previous = previous.as_ref();
+    let default = models.iter().find(|model| model.is_default);
+    let target = match update {
+        Some(option) if option.config_id == "model" => {
+            models.iter().find(|model| model.model == option.value)
+        }
+        _ => match previous {
+            Some(selection) => models.iter().find(|model| model.model == selection.model),
+            None => default,
+        },
+    };
+    let model = target.ok_or_else(|| {
+        ServerError::InvalidRequest("Codex did not advertise the selected or default model".into())
+    })?;
+    let effort = match update {
+        Some(option) if option.config_id == "thought_level" && model.supports(&option.value) => {
+            Some(option.value.clone())
+        }
+        Some(option) if option.config_id != "model" => {
+            return Err(ServerError::InvalidRequest(
+                "Codex option is unsupported for this model".into(),
+            ))
+        }
+        _ => previous
+            .and_then(|selection| selection.effort.clone())
+            .filter(|effort| model.supports(effort))
+            .or_else(|| model.default_effort()),
+    };
+    let mut projected = vec![json!({
+        "id":"model", "category":"model", "type":"select", "name":"Model", "currentValue":model.model,
+        "options":models.iter().map(|model| json!({"value":model.model,"name":model.display_name})).collect::<Vec<_>>()
+    })];
+    if !model.supported_reasoning_efforts.is_empty() {
+        projected.push(json!({
+            "id":"thought_level", "category":"thought_level", "type":"select", "name":"Reasoning effort",
+            "currentValue":effort, "options":model.supported_reasoning_efforts.iter().map(|effort|
+                json!({"value":effort.reasoning_effort,"name":effort.reasoning_effort})).collect::<Vec<_>>()
+        }));
+    }
+    if update.is_some() {
+        let selected = Selection {
+            model: model.model.clone(),
+            effort,
+        };
+        state
+            .store
+            .merge_settings(
+                &format!("session:{id}:codex"),
+                revision,
+                json!({"selection": selected}),
+            )
+            .await?;
+    }
+    Ok(json!({"configOptions":projected}))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn turn_input_wraps_validated_images_without_paths_or_external_urls() {
+        let blocks = json!([
+            {"type":"text","text":"reference"},
+            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+        ]);
+        let input = turn_input(&blocks).unwrap();
+        assert_eq!(
+            input[0],
+            json!({"type":"text","text":"reference","text_elements":[]})
+        );
+        assert_eq!(
+            input[1],
+            json!({"type":"image","url":"data:image/png;base64,iVBORw0KGgo="})
+        );
+        for invalid in [
+            json!({"type":"localImage","path":"C:/private.png"}),
+            json!({"type":"image","url":"https://example.org/image.png"}),
+            json!({"type":"image","mimeType":"image/jpeg","data":"iVBORw0KGgo="}),
+            json!({"type":"image","mimeType":"image/png","data":"invalid"}),
+        ] {
+            assert!(turn_input(&json!([invalid])).is_err());
+        }
+    }
+}
