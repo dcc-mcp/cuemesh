@@ -32,12 +32,17 @@ Run the executable from the extracted directory in PowerShell.
 ```powershell
 .\cuemesh.exe --version
 .\cuemesh.exe update check --manifest release.json
-$env:CUEMESH_WORKSPACE = (Get-Location).Path
-.\cuemesh.exe serve --dir .\examples\integrations\claude-code
+.\cuemesh.exe serve
 ```
 
 Open `http://127.0.0.1:7474/` for the embedded Web Chat and `/console` for
-the lightweight Console. Use `./cuemesh` on Linux or macOS. The packaged
+the lightweight Console. When the default local manifest directory is empty,
+CueMesh checks runtimes on the service host and recommends the first ready
+one in this order: Claude Code, Codex, WorkBuddy. Install and authenticate a
+runtime first; settings show missing or pending runtimes without starting a
+login. Existing manifests, explicit choices and saved sessions are preserved.
+Default sessions use a workspace under `CUEMESH_HOME`.
+Use `./cuemesh` on Linux or macOS. The packaged
 [first-run walkthrough](skills/cuemesh-quickstart/references/first-run.md)
 covers Claude Code, Codex, WorkBuddy, and recovering a conversation after
 restart. The archive includes [channel overlays](skills/cuemesh-quickstart/references/channels.md)
