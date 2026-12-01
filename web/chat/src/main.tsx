@@ -8,13 +8,14 @@ import "@lobehub/ui/theme.css";
 import "@lobehub/ui/css/Button.css";
 import "./styles.css";
 import { Workspace } from "./workspace";
+import { BrowserAccess } from "./browser-access";
 
 document.documentElement.dataset.theme = "dark";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ConfigProvider motion={motion} locale="zh-CN" enableCustomFonts={false}>
-      <Workspace />
+      <BrowserAccess>{accessAction => <Workspace accessAction={accessAction} />}</BrowserAccess>
     </ConfigProvider>
   </StrictMode>,
 );

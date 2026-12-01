@@ -13,7 +13,7 @@ history, and runs durable tasks. Start with a single process and SQLite.
 
 ## Build a team
 
-Copy the two folders under `skills/` into your agent's skill directory. Use the [team Skill](skills/cuemesh-teams/SKILL.md) to configure agent roles,
+Copy the relevant folders under `skills/` into your agent's skill directory. The [quickstart Skill](skills/cuemesh-quickstart/SKILL.md) walks through the first saved conversation. Use the [team Skill](skills/cuemesh-teams/SKILL.md) to configure agent roles,
 instructions and WeCom, Feishu, or [personal WeChat](docs/wechat.md) routing. The [extensions Skill](skills/cuemesh-extensions/SKILL.md)
 covers per-agent MCP plugins, marketplace discovery and custom channel bridges.
 See the [extension API](docs/extensions.md) for the catalog and the Python
@@ -27,46 +27,48 @@ Silicon. The artifact name includes the source commit. Download the matching
 archive and its SHA-256 sidecar, verify the sidecar, and extract the archive.
 These are CI builds, distinct from [versioned releases](https://github.com/dcc-mcp/cuemesh/releases).
 
-Run the executable from the extracted directory (use `.cuemesh.exe` in
-PowerShell):
+Run the executable from the extracted directory in PowerShell.
 
-```sh
-./cuemesh --version
-./cuemesh update check --manifest release.json
-./cuemesh check --dir examples
-./cuemesh serve --mode local --bind 127.0.0.1:7474 --dir examples
+```powershell
+.\cuemesh.exe --version
+.\cuemesh.exe update check --manifest release.json
+$env:CUEMESH_WORKSPACE = (Get-Location).Path
+.\cuemesh.exe serve --dir .\examples\integrations\claude-code
 ```
 
-Open `http://127.0.0.1:7474/` for the built-in console. The distribution
-contains the CLI, embedded console, example manifests and license. The separate
-Web Chat build, DCC applications, agent executables, and remote services are
-not bundled. The native Linux build uses the OS OpenSSL 3 runtime
-(`libssl3` on Ubuntu 22.04); the container includes it.
+Open `http://127.0.0.1:7474/` for the embedded Web Chat and `/console` for
+the lightweight Console. Use `./cuemesh` on Linux or macOS. The packaged
+[first-run walkthrough](skills/cuemesh-quickstart/references/first-run.md)
+covers Claude Code, Codex, WorkBuddy, and recovering a conversation after
+restart. The archive includes [channel overlays](skills/cuemesh-quickstart/references/channels.md)
+for WeCom, personal WeChat, and Feishu, along with the Python client and bridge
+wheel. Native Linux uses the OS OpenSSL 3 runtime (`libssl3` on Ubuntu 22.04).
+
+The versioned Web Chat zip contains the same frontend files for independent
+hosting. Serve it with `/api/v1` proxied to CueMesh on the same origin.
 
 ## Run with Docker or Podman
 
-The same `Containerfile` builds with either engine. Run from the repository
-root, export a unique `CUEMESH_TOKEN` using your secret store, and use a
-named volume for SQLite and runtime state:
+Load the CI image with `docker load -i cuemesh-linux-amd64-image.tar.gz` and
+use the printed `cuemesh-ci:<commit>` tag. For a versioned deployment, use
+the release's `cuemesh-image-digest.txt` when available. Export a unique
+`CUEMESH_TOKEN` using your secret store and use a named volume.
 
 ```sh
-docker build -f Containerfile -t cuemesh:local .
 docker volume create cuemesh-runtime
 docker run --rm -p 127.0.0.1:7474:7474 -e CUEMESH_TOKEN \
-  -v cuemesh-runtime:/var/lib/cuemesh cuemesh:local
+  -v cuemesh-runtime:/var/lib/cuemesh cuemesh-ci:COMMIT_FROM_DOCKER_LOAD
 ```
 
-Replace `docker` with `podman` for the equivalent commands, or use
-`podman compose -f podman-compose.yaml up --build` with Compose installed.
-A CI image artifact can be loaded with `docker load -i cuemesh-linux-amd64-image.tar.gz`
-and run by its `cuemesh-ci:<commit>` tag; for a versioned deployment use the
-registry digest from the Release's `cuemesh-image-digest.txt`, when published.
-Do not expose port 7474 unauthenticated. To reach it from another machine,
-terminate TLS at a trusted reverse proxy and keep the CueMesh token required.
-Do not share one SQLite volume between concurrently running replicas.
+Use the same commands with Podman. Sign in to Web Chat using the CueMesh
+token. For a remote host, tunnel the loopback port over SSH or terminate TLS
+at a trusted reverse proxy. Keep the token required and turn off buffering
+for event streams. Run one process per SQLite volume.
 
-The built-in console and the API run in the image; upstream agent services and
-DCC gateways do not. `127.0.0.1` inside the container is the container itself.
+Web Chat, the Console, and the API run in the base image. The
+[runtime walkthrough](skills/cuemesh-quickstart/references/first-run.md#start-with-docker-on-a-linux-host)
+includes a derived image for the upstream you choose. `127.0.0.1` inside the
+container is the container itself.
 Provide `CUEMESH_DCC_MCP_URL` as an address reachable from the engine, or use
 the documented engine host gateway. Keep the DCC gateway private. For
 self-hosted integrations, mount a directory of your own manifests at
@@ -108,24 +110,44 @@ all Monica agents or bundle Monica itself. See [Monica checks](docs/real-e2e.md#
 
 ### Maintainer release gate
 
-The distribution workflow always builds release-mode binaries and smoke-tests
-the extracted archives and Linux container on PRs and pushes to `main`. For
-formal publishing, an administrator must configure the existing organization
-Release Please identity as `PERSONAL_ACCESS_TOKEN` and set
-`CUEMESH_RELEASE_READY=true` as a repository Actions variable. Until both are
-configured, the distribution build runs but the release jobs are skipped;
-no release PR or published artifact is created. Release Please then updates
-its release PR.
-Merging that release PR is the release decision: the workflow matches its
-immutable tag and SHA to the same run's artifacts, uploads verified assets,
-pushes and re-pulls the versioned image by digest, then makes the draft visible.
-The first run requires the repository's GHCR package access and public
-visibility to be configured where an anonymous pull is expected. No
-unqualified `latest` image is published by CI. Use the run artifacts when the
-release gate is off.
+Distribution builds the Web Chat bundle once and uses it for the static zip,
+native executable archives, and image. It tests the extracted archives and
+Linux image on PRs and pushes to `main`. Maintainers enable release jobs with
+the `CUEMESH_RELEASE_READY=true` repository Actions variable. Release Please
+uses the configured `PERSONAL_ACCESS_TOKEN` or the workflow token with its
+existing repository permissions.
+A release requires a draft whose versioned tag matches the tested main commit.
+A fresh dispatch on that same main commit can resume a partial draft. CI
+pushes the tested image with `GITHUB_TOKEN`, pulls and verifies it by digest,
+then verifies all uploaded asset names and SHA-256 digests before publishing.
+
+If GHCR reports `permission_denied: write_package`, open the existing
+`dcc-mcp/cuemesh` package settings and add the `dcc-mcp/cuemesh` repository
+under **Manage Actions access** with **Write**. The workflow token needs both
+the workflow's `packages: write` setting and permission on the package.
+Package visibility is an independent audience decision.
+[GitHub package access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+
+For the existing `v0.2.0` draft, after an authorized maintainer grants access
+and decides to publish, rerun just `release-assets` in the original run while
+its artifacts and the job rerun are available.
+
+```sh
+gh run rerun 46476042009 --job 142054915012 --repo dcc-mcp/cuemesh
+```
+
+That job uses the original commit and assets. The embedded Web Chat, presets,
+and wheel require a later release tag.
+[GitHub job reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
 
 ## Local development
+
+For a source image with embedded Web Chat, check out the pinned shared UI
+sibling described below, run `vx just install-web build-web build-python-wheel`,
+then run `docker build -f Containerfile -t cuemesh:local .` or use Podman.
+A plain Cargo build serves the lightweight Console at `/`. Pass
+`--features web-chat` to embed the built Web Chat in a local CLI build.
 
 Install [vx](https://github.com/vx-org/vx). The repository declares tool
 versions in `vx.toml` and `rust-toolchain.toml`. List recipes with

@@ -11,6 +11,9 @@ build:
 build-python:
     vx uv build python --python "{{`vx python -c "import sys; print(sys.executable)"`}}"
 
+build-python-wheel:
+    vx uv build python --wheel --out-dir python/dist --python "{{`vx python -c "import sys; print(sys.executable)"`}}"
+
 test: test-rust test-python
 
 test-rust:

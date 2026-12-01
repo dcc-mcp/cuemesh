@@ -15,6 +15,7 @@ mod runtime_discovery;
 mod settings;
 mod studio;
 mod studio_mcp;
+mod web_chat;
 mod work;
 mod workflows;
 
@@ -64,6 +65,7 @@ pub struct AppState {
     pub mode: String,
     pub bind: String,
     pub token: Option<String>,
+    web_session_key: Uuid,
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
     pub monica_adapter: Arc<dyn Adapter>,
@@ -153,6 +155,7 @@ impl AppState {
             mode: mode.into(),
             bind: bind.into(),
             token,
+            web_session_key: Uuid::new_v4(),
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
@@ -182,7 +185,6 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/", get(web_app))
         .route("/api/v1/runtime", get(get_runtime))
         .route("/api/v1/inbox", get(inbox::list))
         .route("/api/v1/backups", get(backups::list).post(backups::create))
@@ -340,7 +342,16 @@ pub fn router(state: AppState) -> Router {
         .route("/agui", post(agui_run))
         .route("/.well-known/agent-card.json", get(agent_card))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+        .route("/", get(web_chat::index))
+        .route("/console", get(web_chat::console))
+        .route(
+            "/api/v1/web-auth",
+            get(web_chat::status)
+                .post(web_chat::sign_in)
+                .delete(web_chat::sign_out),
+        )
         .merge(work::router())
+        .fallback(get(web_chat::static_file))
         .layer(cors_layer())
         .with_state(state)
 }
@@ -411,25 +422,11 @@ async fn authenticate(
     {
         return next.run(request).await;
     }
-    let authorized = state
-        .token
-        .as_ref()
-        .map(|token| {
-            headers
-                .get("x-cuemesh-token")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value == token)
-                || headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| {
-                        value
-                            .strip_prefix("Bearer ")
-                            .is_some_and(|candidate| candidate == token)
-                    })
-        })
-        .unwrap_or(true);
-    if authorized {
+    if state.token.is_none()
+        || has_api_token(&state, &headers)
+        || (request.uri().path().starts_with("/api/v1/")
+            && web_chat::browser_authorized(&state, &headers))
+    {
         next.run(request).await
     } else {
         (
@@ -438,6 +435,23 @@ async fn authenticate(
         )
             .into_response()
     }
+}
+
+fn has_api_token(state: &AppState, headers: &HeaderMap) -> bool {
+    use subtle::ConstantTimeEq;
+
+    let Some(token) = state.token.as_deref() else {
+        return false;
+    };
+    let matches = |value: &str| bool::from(value.as_bytes().ct_eq(token.as_bytes()));
+    headers
+        .get("x-cuemesh-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(matches)
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
+            .is_some_and(matches)
 }
 
 #[derive(Debug, Error)]
@@ -788,13 +802,6 @@ async fn ingest_usage(
     };
     state.store.append_usage(&record).await?;
     Ok((StatusCode::CREATED, Json(record)))
-}
-
-async fn web_app() -> Html<&'static str> {
-    Html(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../web/index.html"
-    )))
 }
 
 #[derive(Serialize)]
@@ -1439,7 +1446,11 @@ async fn prompt_acp_session(
             .pointer("/result/sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                ServerError::InvalidRequest("ACP session/new returned no sessionId".into())
+                let detail = response
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no sessionId was returned");
+                ServerError::InvalidRequest(format!("ACP session/new: {detail}"))
             })?
             .to_owned();
         state
@@ -1791,14 +1802,21 @@ async fn acp_request_inner(
                 "clientCapabilities": {}
             }
         });
-        let _ = acp_send_request(&mut process_guard, initialize, timeout_ms, None).await?;
+        let response = acp_send_request(&mut process_guard, initialize, timeout_ms, None).await?;
+        if response.get("error").is_some() {
+            return Ok(Json(json!({
+                "jsonrpc": "2.0",
+                "id": rpc["id"],
+                "error": response["error"],
+            })));
+        }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     } else {
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     };
     drop(process_guard);
 
-    if request.method == "session/new" {
+    if request.method == "session/new" && response.get("error").is_none() {
         let session_id = response
             .get("result")
             .and_then(|result| result.get("sessionId"))

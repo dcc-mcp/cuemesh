@@ -9,6 +9,9 @@ authors.workspace = true
 name = "cuemesh"
 path = "src/main.rs"
 
+[features]
+web-chat = ["cuemesh-server/web-chat"]
+
 [dependencies]
 clap.workspace = true
 chrono.workspace = true

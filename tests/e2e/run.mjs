@@ -165,6 +165,16 @@ try {
   });
   await vite.listen();
   browser = await chromium.launch();
+  const packaged = await browser.newPage();
+  assert.equal((await packaged.goto(base)).status(), 200);
+  await packaged.getByLabel("CueMesh 访问令牌").fill(token);
+  await packaged.getByRole("button", {name: "连接", exact: true}).click();
+  await packaged.getByText("CueMesh 已连接", {exact: true}).waitFor();
+  await packaged.reload();
+  await packaged.getByText("CueMesh 已连接", {exact: true}).waitFor();
+  await packaged.getByRole("button", {name: "退出登录"}).click();
+  await packaged.getByLabel("CueMesh 访问令牌").waitFor();
+  await packaged.close();
   const page = await browser.newPage();
   const failures = [];
   page.on("pageerror", (error) => failures.push(error.message));
@@ -236,11 +246,14 @@ try {
       base = await ready(server, 7474, "/api/v1/runtime", headers);
     },
   });
+  await completed(continuation);
+  assert.equal((await getMessages(path)).messages.at(-1).content, "fixture-history-restored");
   const evidence = {
     fixture: {id: lock.id, version: lock.version, catalogSha256: lock.sha256["catalog.json"]},
     sandboxToolCalls: 1, simulatedDccWrites: 1, approvalReceipts: 1,
     replayFrom: disconnected, replayThrough: replay.next_after,
-    replayedEvents: expectedReplay.length, sameSessionContinuation: true, work,
+    replayedEvents: expectedReplay.length, sameSessionContinuation: true, packagedChatSignIn: true,
+    savedConversationAfterRestart: true, work,
   };
   console.log(JSON.stringify(evidence));
   if (process.env.CUEMESH_E2E_EVIDENCE) {

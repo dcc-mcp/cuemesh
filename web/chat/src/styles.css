@@ -658,3 +658,28 @@ button.settings-button:hover, button.settings-button[aria-pressed="true"] {
 .dcc-tools-panel li { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding: 5px 0; }
 .dcc-tools-panel small { opacity: .75; }
 .studio-plan details summary { cursor: pointer; }
+.browser-access {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.browser-access section {
+  width: min(100%, 360px);
+}
+
+.browser-access form {
+  display: grid;
+  gap: 12px;
+}
+
+.browser-access input,
+.browser-access button {
+  font: inherit;
+  color: inherit;
+  background: #202622;
+  border: 1px solid #59665e;
+  border-radius: 6px;
+  padding: 8px 12px;
+}

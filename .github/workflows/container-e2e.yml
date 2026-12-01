@@ -14,7 +14,12 @@ on:
       - 'crates/**'
       - 'tests/e2e/**'
       - 'web/**'
+      - 'examples/**'
+      - 'skills/**'
+      - 'python/**'
+      - '.dockerignore'
       - 'docs/brand/**'
+      - 'START-HERE.md'
   push:
     branches: [main]
     paths:
@@ -28,7 +33,12 @@ on:
       - 'crates/**'
       - 'tests/e2e/**'
       - 'web/**'
+      - 'examples/**'
+      - 'skills/**'
+      - 'python/**'
+      - '.dockerignore'
       - 'docs/brand/**'
+      - 'START-HERE.md'
   workflow_dispatch:
 
 permissions:
@@ -65,7 +75,7 @@ jobs:
       - name: Install the Web Chat and isolated test dependencies
         run: |
           vx lock --check
-          vx just install-web install-e2e build-web
+          vx just install-web install-e2e build-web build-python-wheel
           vx just install-chromium --with-deps
       - name: Upload the CueMesh brand kit
         uses: actions/upload-artifact@v4

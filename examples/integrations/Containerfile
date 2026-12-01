@@ -1,0 +1,10 @@
+ARG CUEMESH_IMAGE=cuemesh:local
+FROM docker.io/library/node:22.22.3-bookworm-slim AS upstream
+ARG RUNTIME_PKG
+RUN test -n "$RUNTIME_PKG" \
+    && npm install -g --prefix /opt/cuemesh-runtime "$RUNTIME_PKG"
+
+FROM ${CUEMESH_IMAGE}
+COPY --from=upstream /usr/local/bin/node /usr/local/bin/node
+COPY --from=upstream /opt/cuemesh-runtime/ /opt/cuemesh-runtime/
+ENV PATH="/opt/cuemesh-runtime/bin:$PATH"

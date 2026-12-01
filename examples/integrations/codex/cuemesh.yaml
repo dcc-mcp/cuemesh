@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-codex
+agents:
+  - id: codex
+    type: generic
+    name: Codex via ACP
+    provider: openai
+    model: codex
+    entrypoints:
+      acp:
+        command: [codex-acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

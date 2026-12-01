@@ -35,6 +35,7 @@ async fn request_policy(
     next: Next,
 ) -> Response {
     if state.token.is_none()
+        && !web_chat::same_origin(request.headers())
         && (request.headers().contains_key(header::ORIGIN)
             || request
                 .headers()

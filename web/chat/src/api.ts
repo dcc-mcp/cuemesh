@@ -101,6 +101,7 @@ export interface DccProposal {
 async function fetchApi(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(`/api/v1${path}`, init);
   if (!response.ok) {
+    if (response.status === 401) window.dispatchEvent(new Event("cuemesh:unauthorized"));
     const body: { error?: unknown; message?: unknown } | null = await response.json().catch(() => null);
     const detail = body?.message ?? body?.error;
     throw new Error(typeof detail === "string" ? detail : `CueMesh 请求失败（HTTP ${response.status}）`);

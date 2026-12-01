@@ -42,6 +42,7 @@ export default defineConfig(async ({ command, mode }) => {
   };
 
   return {
+    base: "./",
     plugins: [react()],
     server: { host: "127.0.0.1", proxy },
     preview: { host: "127.0.0.1", port: 7510, strictPort: true, proxy },
