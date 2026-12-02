@@ -24,6 +24,17 @@ route. Adapters own validation, acknowledgement, revisioned persistence and
 protocol-specific recovery. They must not start authentication or expose
 credentials in their returned catalog.
 
+The CodeBuddy stdio adapter recognizes its default-effort toggle resolving to
+a concrete effective thought level. That compatibility rule requires an
+advertised request, a successful response and an agreeing notification for the
+same upstream session observed during this request. Missing, previously cached,
+conflicting or foreign notifications cannot confirm a normalized default.
+Models, concrete levels and generic ACP runtimes retain exact confirmation.
+Persist the requested default intent for replay; return the actual effective
+value to clients and run receipts. ACP notifications carry no request ID, so
+the receive window cannot prove causal freshness of a delayed same-session
+notification. This rule adds no login, provider prompt or background download.
+
 The fixture adapter exercises the real HTTP route, selection validation,
 separate sessions, busy-turn reads and rejected writes, missing sessions and
 recovery with a new server state. Existing native and stdio E2E fixtures cover
