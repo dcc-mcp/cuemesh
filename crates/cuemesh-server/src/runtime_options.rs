@@ -6,7 +6,7 @@ use futures_util::future::BoxFuture;
 
 pub(super) struct Context<'a> {
     pub state: &'a AppState,
-    pub agent: &'a str,
+    pub agent: &'a cuemesh_manifest::AgentManifest,
     pub session: &'a str,
     pub entry: &'a cuemesh_manifest::Entrypoint,
     pub runtime: &'a mut session_runtime::RuntimeSession,
@@ -14,8 +14,15 @@ pub(super) struct Context<'a> {
 }
 
 pub(super) trait Adapter: Send + Sync {
-    fn matches(&self, entry: &cuemesh_manifest::Entrypoint) -> bool;
+    fn matches(
+        &self,
+        agent: &cuemesh_manifest::AgentManifest,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> bool;
     fn options<'a>(&'a self, context: Context<'a>) -> BoxFuture<'a, Result<Value, ServerError>>;
+    fn confirmation(&self) -> Arc<dyn session_runtime::OptionConfirmation> {
+        Arc::new(session_runtime::ExactConfirmation)
+    }
 }
 
 #[derive(Clone)]
@@ -24,23 +31,45 @@ pub(super) struct Registry(Vec<Arc<dyn Adapter>>);
 impl Default for Registry {
     fn default() -> Self {
         // Specific protocols precede the generic ACP transport.
-        Self(vec![Arc::new(NativeCodex), Arc::new(StdioAcp)])
+        Self(vec![
+            Arc::new(NativeCodex),
+            Arc::new(codebuddy_acp::CodeBuddy),
+            Arc::new(StdioAcp),
+        ])
     }
 }
 
 impl Registry {
-    pub(super) fn resolve(&self, entry: &cuemesh_manifest::Entrypoint) -> Option<Arc<dyn Adapter>> {
+    pub(super) fn resolve(
+        &self,
+        agent: &cuemesh_manifest::AgentManifest,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Option<Arc<dyn Adapter>> {
         self.0
             .iter()
-            .find(|adapter| adapter.matches(entry))
+            .find(|adapter| adapter.matches(agent, entry))
             .cloned()
+    }
+
+    pub(super) fn confirmation(
+        &self,
+        agent: &cuemesh_manifest::AgentManifest,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> Arc<dyn session_runtime::OptionConfirmation> {
+        self.resolve(agent, entry)
+            .map(|adapter| adapter.confirmation())
+            .unwrap_or_else(|| Arc::new(session_runtime::ExactConfirmation))
     }
 }
 
 struct NativeCodex;
 
 impl Adapter for NativeCodex {
-    fn matches(&self, entry: &cuemesh_manifest::Entrypoint) -> bool {
+    fn matches(
+        &self,
+        _agent: &cuemesh_manifest::AgentManifest,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> bool {
         codex_app_server::matches(entry)
     }
 
@@ -60,7 +89,11 @@ impl Adapter for NativeCodex {
 struct StdioAcp;
 
 impl Adapter for StdioAcp {
-    fn matches(&self, entry: &cuemesh_manifest::Entrypoint) -> bool {
+    fn matches(
+        &self,
+        _agent: &cuemesh_manifest::AgentManifest,
+        entry: &cuemesh_manifest::Entrypoint,
+    ) -> bool {
         session_runtime::managed_stdio(entry)
     }
 
@@ -80,7 +113,11 @@ mod tests {
     struct Fixture;
 
     impl Adapter for Fixture {
-        fn matches(&self, entry: &cuemesh_manifest::Entrypoint) -> bool {
+        fn matches(
+            &self,
+            _agent: &cuemesh_manifest::AgentManifest,
+            entry: &cuemesh_manifest::Entrypoint,
+        ) -> bool {
             entry.extra.get("protocol").and_then(Value::as_str) == Some("fixture-options")
         }
 

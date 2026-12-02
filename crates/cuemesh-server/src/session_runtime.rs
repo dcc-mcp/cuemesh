@@ -25,7 +25,7 @@ impl RuntimeSession {
     pub(super) async fn connect(
         &mut self,
         state: &AppState,
-        agent: &str,
+        agent: &cuemesh_manifest::AgentManifest,
         session: &str,
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<String, ServerError> {
@@ -39,7 +39,7 @@ impl RuntimeSession {
         });
         let response = acp_request_inner(
             state,
-            agent,
+            &agent.id,
             AcpRequest {
                 method: "session/new".into(),
                 params: json!({"cwd":cwd,"mcpServers":[]}),
@@ -59,18 +59,19 @@ impl RuntimeSession {
         self.upstream = Some(upstream.clone());
         if managed_stdio(entry) {
             let replay = async {
-                let process = process(state, agent, session, &upstream).await?;
+                let process = process(state, &agent.id, session, &upstream).await?;
                 let mut process = process.lock().await;
+                let confirmation = state.runtime_options.confirmation(agent, entry);
                 let (_, saved) = saved_options(state, session).await?;
                 for option in saved {
                     validate_option(&process.config_options, &option)?;
-                    apply_option(&mut process, &upstream, &option).await?;
+                    apply_option(&mut process, &upstream, &option, confirmation.as_ref()).await?;
                 }
                 Ok::<(), ServerError>(())
             }
             .await;
             if let Err(error) = replay {
-                self.disconnect(state, agent, session).await;
+                self.disconnect(state, &agent.id, session).await;
                 return Err(error);
             }
         }
@@ -156,11 +157,11 @@ async fn options(
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     if let Some(entry) = agent.entrypoints.get("acp") {
-        if let Some(adapter) = state.runtime_options.resolve(entry) {
+        if let Some(adapter) = state.runtime_options.resolve(agent, entry) {
             let options = adapter
                 .options(runtime_options::Context {
                     state,
-                    agent: &agent.id,
+                    agent,
                     session: id,
                     entry,
                     runtime: &mut runtime,
@@ -191,13 +192,14 @@ pub(super) async fn stdio_options(
         update,
     } = context;
     let upstream = runtime.connect(state, agent, id, entry).await?;
-    let process = process(state, agent, id, &upstream).await?;
+    let process = process(state, &agent.id, id, &upstream).await?;
     let mut process = process.lock().await;
+    let confirmation = state.runtime_options.confirmation(agent, entry);
     if let Some(option) = update {
         validate_option(&process.config_options, &option)?;
         let updated = async {
             let (revision, mut saved) = saved_options(state, id).await?;
-            apply_option(&mut process, &upstream, &option).await?;
+            apply_option(&mut process, &upstream, &option, confirmation.as_ref()).await?;
             saved.retain(|previous| previous.config_id != option.config_id);
             // Replay mode and model before their dependent options.
             saved.push(option);
@@ -206,7 +208,7 @@ pub(super) async fn stdio_options(
                 "model" => 1,
                 _ => 2,
             });
-            saved.retain(|item| is_selected(&process.config_options, item));
+            saved.retain(|item| confirmation.selected(&process.config_options, item));
             state
                 .store
                 .merge_settings(&settings_key(id), revision, json!({"options":saved}))
@@ -216,7 +218,7 @@ pub(super) async fn stdio_options(
         .await;
         if let Err(error) = updated {
             drop(process);
-            runtime.disconnect(state, agent, id).await;
+            runtime.disconnect(state, &agent.id, id).await;
             return Err(error);
         }
     }
@@ -269,6 +271,7 @@ async fn apply_option(
     process: &mut AcpProcess,
     upstream: &str,
     option: &SetAcpOption,
+    confirmation: &dyn OptionConfirmation,
 ) -> Result<(), ServerError> {
     let response = acp_send_request(
         process,
@@ -280,7 +283,12 @@ async fn apply_option(
         None,
     )
     .await?;
-    if response.get("error").is_some() || !is_selected(&process.config_options, option) {
+    if !confirmation.confirmed(
+        &process.config_options,
+        option,
+        &response,
+        process.option_notification.as_deref(),
+    ) {
         return Err(ServerError::InvalidRequest(
             "ACP runtime did not confirm the requested setting".into(),
         ));
@@ -293,6 +301,25 @@ fn is_selected(options: &[Value], selection: &SetAcpOption) -> bool {
         option["id"] == selection.config_id && option["currentValue"] == selection.value
     })
 }
+
+pub(super) trait OptionConfirmation: Send + Sync {
+    fn selected(&self, options: &[Value], selection: &SetAcpOption) -> bool {
+        is_selected(options, selection)
+    }
+
+    fn confirmed(
+        &self,
+        options: &[Value],
+        selection: &SetAcpOption,
+        reply: &Value,
+        _notification: Option<&[Value]>,
+    ) -> bool {
+        reply.get("error").is_none() && is_selected(options, selection)
+    }
+}
+
+pub(super) struct ExactConfirmation;
+impl OptionConfirmation for ExactConfirmation {}
 
 fn settings_key(id: &str) -> String {
     format!("session:{id}:acp")

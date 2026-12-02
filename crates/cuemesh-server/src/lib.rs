@@ -1,5 +1,6 @@
 mod backups;
 mod bots;
+mod codebuddy_acp;
 mod codex_app_server;
 pub use backups::restore_backup;
 mod conversations;
@@ -99,6 +100,7 @@ struct AcpProcess {
     stdout: BufReader<tokio::process::ChildStdout>,
     output: String,
     config_options: Vec<Value>,
+    option_notification: Option<Vec<Value>>,
     allow_implicit_permission: bool,
 }
 
@@ -1517,7 +1519,7 @@ async fn prompt_acp_session(
     } else {
         Some(
             runtime
-                .connect(state, agent_id, session_id, entrypoint)
+                .connect(state, agent, session_id, entrypoint)
                 .await?,
         )
     };
@@ -2180,6 +2182,7 @@ async fn spawn_agent_process(
         stdout,
         output: String::new(),
         config_options: Vec::new(),
+        option_notification: None,
         allow_implicit_permission: !runtime_discovery::is_automatic(entrypoint),
     })
 }
@@ -2414,6 +2417,9 @@ async fn acp_send_request(
     delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<Value, ServerError> {
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
+    if request["method"] == "session/set_config_option" {
+        process.option_notification = None;
+    }
     let mut line = serde_json::to_vec(&request)?;
     line.push(b'\n');
     process.stdin.write_all(&line).await.map_err(|error| {
@@ -2450,6 +2456,9 @@ async fn acp_send_request(
                     if update["sessionUpdate"] == "config_option_update" {
                         if let Some(options) = update["configOptions"].as_array() {
                             process.config_options.clone_from(options);
+                            if request["method"] == "session/set_config_option" {
+                                process.option_notification = Some(options.clone());
+                            }
                         }
                     }
                     if request["method"] == "session/prompt" {
