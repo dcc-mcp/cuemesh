@@ -9,7 +9,7 @@ CueMesh is a lightweight, local-first backend for building apps around existing
 agents. One HTTP API connects agent runtimes and MCP tools, keeps conversation
 history, and runs durable tasks. Start with a single process and SQLite.
 
-[Download the CueMesh brand kit](docs/brand/cuemesh-brand-kit.zip?raw=true) for desktop, web, mobile, and social media.
+[Download the CueMesh brand kit](docs/brand/cuemesh-brand-kit.zip) for desktop, web, mobile, and social media.
 
 ## Build a team
 
@@ -18,6 +18,11 @@ instructions and WeCom, Feishu, or [personal WeChat](docs/wechat.md) routing. Th
 covers per-agent MCP plugins, marketplace discovery and custom channel bridges.
 See the [extension API](docs/extensions.md) for the catalog and the Python
 SuperAgent workflow.
+
+These folders use the portable Agent Skills format: each directory needs only a
+`SKILL.md` plus its own references and assets. They are not DCC-MCP gateway
+skills, so they do not declare `tools.yaml`; CueMesh discovers the gateway-side
+tool contract over MCP.
 
 ## Download a build
 
@@ -194,7 +199,24 @@ vx cargo run --locked --bin cuemesh -- serve --mode remote --bind 0.0.0.0:7474 -
 
 ## DCC-MCP Desktop integration
 
-The example CueMesh targets the local DCC-MCP gateway at `http://127.0.0.1:9765`. Set `CUEMESH_DCC_MCP_URL` when the gateway uses another address. The `dcc-mcp` adapter discovers gateway tools, loads a declared progressive skill when the gateway reports `skill-not-loaded`, retries the call, and persists the resulting run.
+Use the official `dccmcp` CLI as the standard installation and control path for
+DCC-MCP. Install it from the [DCCMCP CLI releases](https://github.com/dcc-mcp/dcc-mcp-cli#install),
+then discover a live DCC instance and call its tools through the CLI:
+
+```sh
+dccmcp dcc-types
+dccmcp list
+dccmcp mcp initialize --url http://127.0.0.1:9765/mcp
+dccmcp mcp tools list --url http://127.0.0.1:9765/mcp
+dccmcp mcp tools call --url http://127.0.0.1:9765/mcp \
+  --name <tool-name> --json '{"key":"value"}'
+```
+
+Set `CUEMESH_DCC_MCP_URL` when CueMesh should reach a gateway at another
+address. The adapter discovers gateway tools, loads a declared progressive
+skill when the gateway reports `skill-not-loaded`, retries the call, and
+persists the resulting run. The `cuemesh` executable below is the CueMesh
+service itself, not a DCC-MCP installation path.
 
 ```powershell
 vx just dev
