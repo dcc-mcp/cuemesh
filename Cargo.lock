@@ -460,6 +460,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuemesh-lifecycle"
+version = "0.2.0" # x-release-please-version
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
+ "windows-sys",
+]
+
+[[package]]
 name = "cuemesh-manifest"
 version = "0.2.0" # x-release-please-version
 dependencies = [
@@ -503,6 +513,7 @@ dependencies = [
  "chrono",
  "cuemesh-adapters",
  "cuemesh-core",
+ "cuemesh-lifecycle",
  "cuemesh-manifest",
  "cuemesh-persist",
  "futures-util",

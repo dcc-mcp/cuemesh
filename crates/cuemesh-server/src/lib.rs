@@ -95,13 +95,20 @@ struct WecomReplyContext {
 }
 
 struct AcpProcess {
-    child: tokio::process::Child,
+    child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
     output: String,
     config_options: Vec<Value>,
     option_notification: Option<Vec<Value>>,
     allow_implicit_permission: bool,
+}
+
+impl AcpProcess {
+    /// Stop the agent and every process it started.
+    async fn terminate(&mut self) {
+        let _ = self.child.kill().await;
+    }
 }
 
 fn is_claude_cli(entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
@@ -1843,8 +1850,7 @@ async fn acp_request_inner(
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
             if let Some(process) = state.acp_sessions.lock().await.remove(&key) {
-                let mut process = process.lock().await;
-                let _ = process.child.kill().await;
+                process.lock().await.terminate().await;
             }
         }
         return Ok(Json(json!({
@@ -1921,8 +1927,7 @@ async fn acp_request_inner(
             .await
             .insert(acp_session_key(id, session_id, scope), process);
     } else {
-        let mut process = process.lock().await;
-        let _ = process.child.kill().await;
+        process.lock().await.terminate().await;
     }
     Ok(Json(response))
 }
@@ -2167,13 +2172,13 @@ async fn spawn_agent_process(
     if let Some(cwd) = entrypoint_cwd(entrypoint) {
         process.current_dir(cwd);
     }
-    let mut child = process.spawn().map_err(|error| {
+    let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {
         ServerError::InvalidRequest(format!("ACP command failed to start: {error}"))
     })?;
-    let stdin = child.stdin.take().ok_or_else(|| {
+    let stdin = child.take_stdin().ok_or_else(|| {
         ServerError::InvalidRequest("ACP command stdin is unavailable".to_string())
     })?;
-    let stdout = BufReader::new(child.stdout.take().ok_or_else(|| {
+    let stdout = BufReader::new(child.take_stdout().ok_or_else(|| {
         ServerError::InvalidRequest("ACP command stdout is unavailable".to_string())
     })?);
     Ok(AcpProcess {

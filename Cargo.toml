@@ -4,6 +4,7 @@ members = [
     "crates/cuemesh-core",
     "crates/cuemesh-persist",
     "crates/cuemesh-adapters",
+    "crates/cuemesh-lifecycle",
     "crates/cuemesh-server",
     "crates/cuemesh-cli",
 ]

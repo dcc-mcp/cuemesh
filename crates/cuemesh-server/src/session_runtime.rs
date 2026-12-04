@@ -92,7 +92,7 @@ impl RuntimeSession {
             let key = acp_session_key(agent, &upstream, Some(session));
             let process = state.acp_sessions.lock().await.remove(&key);
             if let Some(process) = process {
-                let _ = process.lock().await.child.kill().await;
+                process.lock().await.terminate().await;
             }
         }
     }
