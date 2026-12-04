@@ -264,12 +264,11 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 async fn command_output(program: &str, arguments: &[&str]) -> Option<std::process::Output> {
     let mut command = runtime_command(program);
+    super::agent_env::withhold_service_environment(&mut command);
     timeout(
         Duration::from_secs(8),
         command
             .args(arguments)
-            .env_remove("CUEMESH_DATABASE_URL")
-            .env_remove("CUEMESH_TOKEN")
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),

@@ -80,9 +80,21 @@ impl Home {
     }
 
     fn serve(&self, extra: &[&str]) -> Child {
+        self.spawn_serve(extra, true)
+    }
+
+    fn serve_without_token(&self) -> Child {
+        self.spawn_serve(&[], false)
+    }
+
+    fn spawn_serve(&self, extra: &[&str], token: bool) -> Child {
         let mut args = vec!["serve", "--bind", "127.0.0.1:0"];
         args.extend_from_slice(extra);
-        self.command(&args)
+        let mut command = self.command(&args);
+        if !token {
+            command.env_remove("CUEMESH_TOKEN");
+        }
+        command
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -252,6 +264,66 @@ fn an_owner_that_is_not_running_is_rejected() {
     finished.wait().unwrap();
     let output = home.output(&["serve", "--bind", "127.0.0.1:0", "--owner-pid", &pid]);
     assert_eq!(output.status.code(), Some(78));
+}
+
+#[test]
+fn an_unauthenticated_listener_rejects_rebound_hosts_and_other_sites() {
+    let home = Home::new();
+    let service = Running(home.serve_without_token());
+    let bind = bind_of(&home.endpoint_of(service.0.id()));
+    let port = bind.rsplit(':').next().unwrap();
+    let rebound = format!("attacker.example:{port}");
+    assert_eq!(get(&bind, "/api/v1/runtime", &[("Host", &rebound)]).0, 421);
+    let localhost = format!("localhost:{port}");
+    assert_eq!(
+        get(&bind, "/api/v1/runtime", &[("Host", &localhost)]).0,
+        200
+    );
+    assert_eq!(
+        get(
+            &bind,
+            "/api/v1/runtime",
+            &[("Origin", "https://attacker.example")]
+        )
+        .0,
+        403
+    );
+    assert_eq!(get(&bind, "/api/v1/runtime", &[("Origin", "null")]).0, 403);
+    for origin in [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "http://127.0.0.1:1420",
+    ] {
+        assert_eq!(
+            get(&bind, "/api/v1/runtime", &[("Origin", origin)]).0,
+            200,
+            "{origin}"
+        );
+    }
+    let proxied = [
+        ("Origin", "https://cuemesh.example"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    assert_eq!(get(&bind, "/api/v1/runtime", &proxied).0, 200);
+}
+
+#[test]
+fn a_token_protected_listener_admits_proxied_hosts_but_not_other_sites() {
+    let home = Home::new();
+    let service = Running(home.serve(&[]));
+    let bind = bind_of(&home.endpoint_of(service.0.id()));
+    let proxied = [("Host", "cuemesh.example")];
+    assert_eq!(get(&bind, "/api/v1/runtime", &proxied).0, 401);
+    assert_eq!(authorized(&bind, "/api/v1/runtime", &proxied).0, 200);
+    assert_eq!(
+        authorized(
+            &bind,
+            "/api/v1/runtime",
+            &[("Origin", "https://attacker.example")]
+        )
+        .0,
+        403
+    );
 }
 
 #[test]

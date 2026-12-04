@@ -1,3 +1,5 @@
+mod admission;
+mod agent_env;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -225,6 +227,9 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    let origins = admission::Origins::from_env();
+    let admission =
+        admission::Admission::from_env(&state.bind, state.token.is_some(), origins.clone());
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
         .route("/api/v1/inbox", get(inbox::list))
@@ -397,22 +402,12 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(work::router())
         .fallback(get(web_chat::static_file))
-        .layer(cors_layer())
+        .layer(middleware::from_fn_with_state(admission, admission::admit))
+        .layer(cors_layer(&origins))
         .with_state(state)
 }
 
-fn cors_layer() -> CorsLayer {
-    let origins = std::env::var("CUEMESH_CORS_ORIGINS")
-        .ok()
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|origins| !origins.is_empty());
+fn cors_layer(origins: &admission::Origins) -> CorsLayer {
     let layer = CorsLayer::new()
         .allow_methods([
             http::Method::GET,
@@ -433,17 +428,15 @@ fn cors_layer() -> CorsLayer {
             http::HeaderName::from_static("idempotency-key"),
         ]);
     match origins {
-        Some(origins) if origins.iter().any(|origin| origin == "*") => {
-            layer.allow_origin(tower_http::cors::Any)
-        }
-        Some(origins) => {
+        admission::Origins::Any => layer.allow_origin(tower_http::cors::Any),
+        admission::Origins::Listed(origins) if origins.is_empty() => layer,
+        admission::Origins::Listed(origins) => {
             let headers = origins
-                .into_iter()
-                .filter_map(|origin| http::HeaderValue::from_str(&origin).ok())
+                .iter()
+                .filter_map(|origin| http::HeaderValue::from_str(origin).ok())
                 .collect::<Vec<_>>();
             layer.allow_origin(headers)
         }
-        None => layer,
     }
 }
 
@@ -2163,8 +2156,7 @@ async fn spawn_agent_process(
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
     let mut process = runtime_discovery::runtime_command(program);
-    process.env_remove("CUEMESH_DATABASE_URL");
-    process.env_remove("CUEMESH_TOKEN");
+    agent_env::withhold_service_environment(&mut process);
     process.args(&command[1..]);
     if let Some(config) = mcp_config {
         process.args(["--strict-mcp-config", "--mcp-config", config]);
