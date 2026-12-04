@@ -245,7 +245,7 @@ impl Service {
     async fn connect(explicit: Option<String>) -> Result<Self> {
         let endpoint = explicit
             .is_none()
-            .then(crate::published_endpoint)
+            .then(|| crate::endpoint::read(&crate::home::Home::current().endpoint()))
             .flatten()
             .filter(|entry| {
                 entry.product == "CueMesh" && entry.pid != 0 && entry.bind.ip().is_loopback()

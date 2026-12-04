@@ -69,6 +69,8 @@ pub struct AppState {
     pub mode: String,
     pub bind: String,
     pub token: Option<String>,
+    started_at: String,
+    owner_pid: Option<u32>,
     web_session_key: Uuid,
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
@@ -167,6 +169,13 @@ impl AppState {
         self.backup_dir = Some(directory);
         self
     }
+
+    /// Record the process whose exit ends this service, for status reports.
+    pub fn with_owner_pid(mut self, pid: Option<u32>) -> Self {
+        self.owner_pid = pid;
+        self
+    }
+
     pub fn new(
         directory: Directory,
         store: Arc<dyn Store>,
@@ -182,6 +191,8 @@ impl AppState {
             mode: mode.into(),
             bind: bind.into(),
             token,
+            started_at: now(),
+            owner_pid: None,
             web_session_key: Uuid::new_v4(),
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
@@ -436,13 +447,46 @@ fn cors_layer() -> CorsLayer {
     }
 }
 
+/// How long in-flight requests may finish once shutdown starts. Event streams
+/// stay open indefinitely, so the drain has a fixed bound.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
+
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
 ) -> Result<(), std::io::Error> {
+    serve_until(listener, state, std::future::pending::<()>()).await
+}
+
+/// Serve until `shutdown` resolves, then stop accepting connections and give
+/// in-flight requests a bounded time to finish.
+pub async fn serve_until<F>(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     start_scheduler(&state);
     start_wecom_connectors(&state);
-    axum::serve(listener, router(state)).await
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    });
+    let mut drain = stopping.clone();
+    let mut graceful = stopping;
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        let _ = graceful.wait_for(|stopping| *stopping).await;
+    });
+    tokio::select! {
+        result = async { server.await } => result,
+        _ = async move {
+            let _ = drain.wait_for(|stopping| *stopping).await;
+            tokio::time::sleep(SHUTDOWN_DRAIN).await;
+        } => Ok(()),
+    }
 }
 
 async fn authenticate(
@@ -540,6 +584,7 @@ impl IntoResponse for ServerError {
 #[derive(Serialize)]
 struct RuntimeResponse {
     product: &'static str,
+    version: &'static str,
     mode: String,
     bind: String,
     api_version: &'static str,
@@ -622,6 +667,7 @@ fn default_usage_source() -> String {
 async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     Json(RuntimeResponse {
         product: "CueMesh",
+        version: env!("CARGO_PKG_VERSION"),
         mode: state.mode,
         bind: state.bind,
         api_version: "v1",
@@ -636,8 +682,14 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
 async fn get_daemon_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "product": "CueMesh",
+        "version": env!("CARGO_PKG_VERSION"),
         "status": "running",
         "pid": std::process::id(),
+        "started_at": state.started_at,
+        "owner_pid": state.owner_pid,
+        "supervisor_pid": std::env::var("CUEMESH_SUPERVISOR_PID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok()),
         "instance_id": state.instance_id,
         "bind": state.bind,
         "mode": state.mode,
