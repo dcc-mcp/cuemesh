@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+/// The discovery record at `CUEMESH_HOME/run/cuemesh.endpoint.json`.
+///
+/// Fields are only ever added; readers must ignore fields they do not know.
+/// The record never contains credentials.
 #[derive(Deserialize, Serialize)]
 pub struct Endpoint {
     pub product: String,
@@ -10,11 +14,43 @@ pub struct Endpoint {
     pub mode: String,
     pub bind: SocketAddr,
     pub token_required: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
 }
 
-pub fn publish(path: &Path, bind: SocketAddr, mode: &str, token_required: bool) -> io::Result<()> {
+impl Endpoint {
+    /// Whether this record describes a live CueMesh process.
+    pub fn is_live(&self) -> bool {
+        self.product == "CueMesh" && cuemesh_lifecycle::is_alive(self.pid)
+    }
+}
+
+/// The published record of this process, withdrawn when dropped.
+pub struct Publication {
+    path: PathBuf,
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        withdraw(&self.path, std::process::id());
+    }
+}
+
+pub fn publish(
+    path: &Path,
+    bind: SocketAddr,
+    mode: &str,
+    token_required: bool,
+    owner_pid: Option<u32>,
+) -> io::Result<Publication> {
     let entry = Endpoint {
         product: "CueMesh".into(),
         pid: std::process::id(),
@@ -24,8 +60,33 @@ pub fn publish(path: &Path, bind: SocketAddr, mode: &str, token_required: bool) 
         supervisor_pid: std::env::var("CUEMESH_SUPERVISOR_PID")
             .ok()
             .and_then(|pid| pid.parse().ok()),
+        owner_pid,
+        api_version: Some("v1".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        started_at: Some(chrono::Utc::now().to_rfc3339()),
     };
-    write_private_json(path, &entry)
+    write_private_json(path, &entry)?;
+    Ok(Publication {
+        path: path.to_owned(),
+    })
+}
+
+pub fn read(path: &Path) -> Option<Endpoint> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Remove the record at `path` if it was published by `pid`.
+pub fn withdraw(path: &Path, pid: u32) {
+    if read(path).is_some_and(|entry| entry.pid == pid) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Remove the record at `path` if its publisher is no longer running.
+pub fn withdraw_stale(path: &Path) {
+    if let Some(entry) = read(path).filter(|entry| !entry.is_live()) {
+        withdraw(path, entry.pid);
+    }
 }
 
 pub fn write_private_json(path: &Path, value: &impl Serialize) -> io::Result<()> {

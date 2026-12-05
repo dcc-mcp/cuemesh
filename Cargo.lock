@@ -433,6 +433,7 @@ dependencies = [
  "chrono",
  "clap",
  "cuemesh-core",
+ "cuemesh-lifecycle",
  "cuemesh-manifest",
  "cuemesh-persist",
  "cuemesh-server",
@@ -457,6 +458,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "cuemesh-lifecycle"
+version = "0.2.0" # x-release-please-version
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
+ "windows-sys",
 ]
 
 [[package]]
@@ -503,6 +514,7 @@ dependencies = [
  "chrono",
  "cuemesh-adapters",
  "cuemesh-core",
+ "cuemesh-lifecycle",
  "cuemesh-manifest",
  "cuemesh-persist",
  "futures-util",

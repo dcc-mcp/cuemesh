@@ -23,7 +23,8 @@ GET  /api/v1/channels
 `/api/v1/runtime` also reports `storage: "localfs"` and
 `storage_mode: "local-first"`. The localfs backend stores runtime state below
 `CUEMESH_HOME`. A remote deployment can use the same backend on its own host or
-mounted volume.
+mounted volume. `version` is the CueMesh release and `api_version` is the
+contract version, currently `v1`.
 
 `/api/v1/runtimes` returns configured agents in `runtimes` and recognized
 commands on the service host's PATH in `installed_commands`. An installed
@@ -36,10 +37,18 @@ For a remote deployment, send `Authorization: Bearer <CUEMESH_TOKEN>` or
 Set `CUEMESH_CORS_ORIGINS` to a comma-separated origin allowlist for
 cross-origin frontends.
 
+Browser requests from other origins receive HTTP 403 unless the origin is a
+loopback origin or is listed in `CUEMESH_CORS_ORIGINS`. A loopback listener
+without a token returns HTTP 421 for a `Host` that is not a loopback name.
+Set `CUEMESH_ALLOWED_HOSTS` when a reverse proxy on the same machine preserves
+its public host name. See [Desktop integration](desktop-integration.md#security-defaults).
+
 Native local clients locate the service via `CUEMESH_HOME/run/cuemesh.endpoint.json`
 and fall back to `http://127.0.0.1:7474`. `cuemesh paths` prints the path as
 `endpoint`. The service publishes `product`, `pid`, `mode`, the actual `bind`,
-and `token_required` after binding. The record contains no credentials.
+and `token_required` after binding, together with `api_version`, `version`,
+`started_at`, and `owner_pid` or `supervisor_pid` when present. It removes the
+record when it stops. The record contains no credentials.
 Confirm a loopback candidate with `GET /api/v1/runtime` and, when a record is
 present, compare its PID with `GET /api/v1/daemon/status`. A protected candidate
 requires a credential before it can be confirmed. Use an explicit HTTPS URL for

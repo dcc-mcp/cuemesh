@@ -180,10 +180,15 @@ transactional database when they must coordinate the same task queue.
 
 CueMesh also owns the local daemon lifecycle. `daemon start` launches the
 supervisor, `daemon status` reports supervisor liveness, and `daemon stop`
-stops the complete process tree. The supervisor restarts the HTTP service and
-the configured database keeps sessions, messages, events, runs, usage records, and
-queued tasks across service replacement. Unix uses a process group, while
-Windows uses native process-tree termination.
+stops the complete process tree. The supervisor restarts the HTTP service with
+an increasing delay, and the configured database keeps sessions, messages,
+events, runs, usage records, and queued tasks across service replacement.
+Each `CUEMESH_HOME` runs at most one service. Agent runtimes start in their own
+process tree, a job object on Windows and a process group on Unix, so
+cancellation and shutdown also stop the processes they started.
+`--owner-pid` stops the service when a host application exits. See
+[Desktop integration](docs/desktop-integration.md) for the lifecycle contract,
+exit codes and security defaults.
 
 Remote mode requires `CUEMESH_TOKEN`.
 
@@ -195,6 +200,9 @@ vx cargo run --locked --bin cuemesh -- serve --mode remote --bind 0.0.0.0:7474 -
 ## DCC-MCP Desktop integration
 
 The example CueMesh targets the local DCC-MCP gateway at `http://127.0.0.1:9765`. Set `CUEMESH_DCC_MCP_URL` when the gateway uses another address. The `dcc-mcp` adapter discovers gateway tools, loads a declared progressive skill when the gateway reports `skill-not-loaded`, retries the call, and persists the resulting run.
+
+Desktop starts, discovers and stops CueMesh through the
+[Desktop integration contract](docs/desktop-integration.md).
 
 ```powershell
 vx just dev

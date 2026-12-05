@@ -1,3 +1,5 @@
+mod admission;
+mod agent_env;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -69,6 +71,8 @@ pub struct AppState {
     pub mode: String,
     pub bind: String,
     pub token: Option<String>,
+    started_at: String,
+    owner_pid: Option<u32>,
     web_session_key: Uuid,
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
@@ -95,13 +99,20 @@ struct WecomReplyContext {
 }
 
 struct AcpProcess {
-    child: tokio::process::Child,
+    child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
     output: String,
     config_options: Vec<Value>,
     option_notification: Option<Vec<Value>>,
     allow_implicit_permission: bool,
+}
+
+impl AcpProcess {
+    /// Stop the agent and every process it started.
+    async fn terminate(&mut self) {
+        let _ = self.child.kill().await;
+    }
 }
 
 fn is_claude_cli(entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
@@ -160,6 +171,13 @@ impl AppState {
         self.backup_dir = Some(directory);
         self
     }
+
+    /// Record the process whose exit ends this service, for status reports.
+    pub fn with_owner_pid(mut self, pid: Option<u32>) -> Self {
+        self.owner_pid = pid;
+        self
+    }
+
     pub fn new(
         directory: Directory,
         store: Arc<dyn Store>,
@@ -175,6 +193,8 @@ impl AppState {
             mode: mode.into(),
             bind: bind.into(),
             token,
+            started_at: now(),
+            owner_pid: None,
             web_session_key: Uuid::new_v4(),
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
@@ -207,6 +227,9 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    let origins = admission::Origins::from_env();
+    let admission =
+        admission::Admission::from_env(&state.bind, state.token.is_some(), origins.clone());
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
         .route("/api/v1/inbox", get(inbox::list))
@@ -379,22 +402,12 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(work::router())
         .fallback(get(web_chat::static_file))
-        .layer(cors_layer())
+        .layer(middleware::from_fn_with_state(admission, admission::admit))
+        .layer(cors_layer(&origins))
         .with_state(state)
 }
 
-fn cors_layer() -> CorsLayer {
-    let origins = std::env::var("CUEMESH_CORS_ORIGINS")
-        .ok()
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|origins| !origins.is_empty());
+fn cors_layer(origins: &admission::Origins) -> CorsLayer {
     let layer = CorsLayer::new()
         .allow_methods([
             http::Method::GET,
@@ -415,27 +428,58 @@ fn cors_layer() -> CorsLayer {
             http::HeaderName::from_static("idempotency-key"),
         ]);
     match origins {
-        Some(origins) if origins.iter().any(|origin| origin == "*") => {
-            layer.allow_origin(tower_http::cors::Any)
-        }
-        Some(origins) => {
+        admission::Origins::Any => layer.allow_origin(tower_http::cors::Any),
+        admission::Origins::Listed(origins) if origins.is_empty() => layer,
+        admission::Origins::Listed(origins) => {
             let headers = origins
-                .into_iter()
-                .filter_map(|origin| http::HeaderValue::from_str(&origin).ok())
+                .iter()
+                .filter_map(|origin| http::HeaderValue::from_str(origin).ok())
                 .collect::<Vec<_>>();
             layer.allow_origin(headers)
         }
-        None => layer,
     }
 }
+
+/// How long in-flight requests may finish once shutdown starts. Event streams
+/// stay open indefinitely, so the drain has a fixed bound.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
 
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
 ) -> Result<(), std::io::Error> {
+    serve_until(listener, state, std::future::pending::<()>()).await
+}
+
+/// Serve until `shutdown` resolves, then stop accepting connections and give
+/// in-flight requests a bounded time to finish.
+pub async fn serve_until<F>(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     start_scheduler(&state);
     start_wecom_connectors(&state);
-    axum::serve(listener, router(state)).await
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    });
+    let mut drain = stopping.clone();
+    let mut graceful = stopping;
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        let _ = graceful.wait_for(|stopping| *stopping).await;
+    });
+    tokio::select! {
+        result = async { server.await } => result,
+        _ = async move {
+            let _ = drain.wait_for(|stopping| *stopping).await;
+            tokio::time::sleep(SHUTDOWN_DRAIN).await;
+        } => Ok(()),
+    }
 }
 
 async fn authenticate(
@@ -533,6 +577,7 @@ impl IntoResponse for ServerError {
 #[derive(Serialize)]
 struct RuntimeResponse {
     product: &'static str,
+    version: &'static str,
     mode: String,
     bind: String,
     api_version: &'static str,
@@ -615,6 +660,7 @@ fn default_usage_source() -> String {
 async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     Json(RuntimeResponse {
         product: "CueMesh",
+        version: env!("CARGO_PKG_VERSION"),
         mode: state.mode,
         bind: state.bind,
         api_version: "v1",
@@ -629,8 +675,14 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
 async fn get_daemon_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "product": "CueMesh",
+        "version": env!("CARGO_PKG_VERSION"),
         "status": "running",
         "pid": std::process::id(),
+        "started_at": state.started_at,
+        "owner_pid": state.owner_pid,
+        "supervisor_pid": std::env::var("CUEMESH_SUPERVISOR_PID")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok()),
         "instance_id": state.instance_id,
         "bind": state.bind,
         "mode": state.mode,
@@ -1843,8 +1895,7 @@ async fn acp_request_inner(
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
             if let Some(process) = state.acp_sessions.lock().await.remove(&key) {
-                let mut process = process.lock().await;
-                let _ = process.child.kill().await;
+                process.lock().await.terminate().await;
             }
         }
         return Ok(Json(json!({
@@ -1921,8 +1972,7 @@ async fn acp_request_inner(
             .await
             .insert(acp_session_key(id, session_id, scope), process);
     } else {
-        let mut process = process.lock().await;
-        let _ = process.child.kill().await;
+        process.lock().await.terminate().await;
     }
     Ok(Json(response))
 }
@@ -2106,8 +2156,7 @@ async fn spawn_agent_process(
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
     let mut process = runtime_discovery::runtime_command(program);
-    process.env_remove("CUEMESH_DATABASE_URL");
-    process.env_remove("CUEMESH_TOKEN");
+    agent_env::withhold_service_environment(&mut process);
     process.args(&command[1..]);
     if let Some(config) = mcp_config {
         process.args(["--strict-mcp-config", "--mcp-config", config]);
@@ -2167,13 +2216,13 @@ async fn spawn_agent_process(
     if let Some(cwd) = entrypoint_cwd(entrypoint) {
         process.current_dir(cwd);
     }
-    let mut child = process.spawn().map_err(|error| {
+    let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {
         ServerError::InvalidRequest(format!("ACP command failed to start: {error}"))
     })?;
-    let stdin = child.stdin.take().ok_or_else(|| {
+    let stdin = child.take_stdin().ok_or_else(|| {
         ServerError::InvalidRequest("ACP command stdin is unavailable".to_string())
     })?;
-    let stdout = BufReader::new(child.stdout.take().ok_or_else(|| {
+    let stdout = BufReader::new(child.take_stdout().ok_or_else(|| {
         ServerError::InvalidRequest("ACP command stdout is unavailable".to_string())
     })?);
     Ok(AcpProcess {
