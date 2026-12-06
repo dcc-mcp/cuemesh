@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuemesh-client"
-version = "0.2.0" # x-release-please-version
+version = "0.3.0" # x-release-please-version
 description = "Zero-dependency Python client for the CueMesh HTTP API"
 readme = "README.md"
 requires-python = ">=3.10"
