@@ -4,11 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuemesh-client"
-version = "0.1.0"
+version = "0.2.0" # x-release-please-version
 description = "Zero-dependency Python client for the CueMesh HTTP API"
+readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "loonghao", email = "hal.long@outlook.com" }]
+
+[project.urls]
+Homepage = "https://github.com/dcc-mcp/cuemesh"
+Repository = "https://github.com/dcc-mcp/cuemesh"
+Issues = "https://github.com/dcc-mcp/cuemesh/issues"
 
 [project.optional-dependencies]
 wechat = ["qrcode[pil]>=8,<9"]

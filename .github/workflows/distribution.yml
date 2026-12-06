@@ -39,14 +39,14 @@ jobs:
           github-token: ''
           cache: 'false'
       - run: vx lock --check
-      - run: vx just install-web build-web build-python-wheel
+      - run: vx just install-web build-web build-python
       - run: vx python scripts/package_web.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-inputs-${{ github.sha }}
           path: |
             cuemesh/web/chat/dist/
-            cuemesh/python/dist/*.whl
+            cuemesh/python/dist/*
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -176,3 +176,20 @@ jobs:
           merge-multiple: true
       - name: Verify the draft, publish the digest and reconcile release assets
         run: bash scripts/release_assets.sh publish
+
+  publish-pypi:
+    needs: [release-please, release-assets]
+    if: needs.release-please.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: build-inputs-${{ github.sha }}
+      - name: Publish Python client to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: python/dist/
+          skip-existing: true

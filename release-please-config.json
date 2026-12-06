@@ -17,6 +17,14 @@
         {
           "type": "generic",
           "path": "Cargo.lock"
+        },
+        {
+          "type": "generic",
+          "path": "python/pyproject.toml"
+        },
+        {
+          "type": "generic",
+          "path": "python/uv.lock"
         }
       ]
     }
