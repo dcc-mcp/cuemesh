@@ -1,3 +1,5 @@
+pub mod platform;
+
 use async_trait::async_trait;
 use cuemesh_manifest::{
     AgentManifest, AgentType, Capabilities, Capability, ManifestRecord, ManifestSet,

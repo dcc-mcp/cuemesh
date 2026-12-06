@@ -454,10 +454,14 @@ name = "cuemesh-core"
 version = "0.2.0" # x-release-please-version
 dependencies = [
  "async-trait",
+ "chrono",
  "cuemesh-manifest",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

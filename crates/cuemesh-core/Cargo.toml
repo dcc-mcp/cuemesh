@@ -7,7 +7,13 @@ authors.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 cuemesh-manifest = { path = "../cuemesh-manifest" }
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
