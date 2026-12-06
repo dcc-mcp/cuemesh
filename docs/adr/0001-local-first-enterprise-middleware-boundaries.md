@@ -51,6 +51,17 @@ that carry zero external runtime dependencies in the default local profile:
      from hardcoded host enums (`Maya`, `Blender`) to declarative tool bindings
      supplied by manifests or DCC-MCP Gateway capability discovery, enabling any
      DCC application to integrate without server code changes.
+5. **User-Configurable Policy & Approval Engine (`PolicyEngine`, `cuemesh.policy.v1`)**:
+   - Sensitive operations (browser publishing, DCC scene writes, external tool calls)
+     evaluate against a declarative, user-owned policy schema reusable across
+     CueMesh, `dcc-cua`, `dcc-mcp-core`, and `dcc-mcp-desktop`.
+   - Each rule matches by `app`, `origin`, `title_contains`, `categories`, and
+     `actions`, supports optional `expires_at` TTLs, and resolves to `allow`, `ask`
+     (suspend and wait for user approval rather than hard-failing), or `deny`.
+   - Enforcement is **enabled (`enforce`) by default**, and can be switched to
+     `audit_only` or `disabled` via global config or environment variables
+     (`CUEMESH_POLICY_ENFORCEMENT` / `DCC_MCP_POLICY_ENFORCEMENT`) without code
+     changes for enterprise deployments managed by an external gateway.
 
 ## Consequences
 
