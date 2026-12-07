@@ -476,7 +476,9 @@ impl PolicyEngine {
     }
 
     pub fn from_json_file(path: &Path) -> Result<Self, std::io::Error> {
-        Ok(Self::new(PolicyConfig::load_json_file(path)?.with_env_override()))
+        Ok(Self::new(
+            PolicyConfig::load_json_file(path)?.with_env_override(),
+        ))
     }
 
     pub fn config(&self) -> &PolicyConfig {
@@ -559,7 +561,10 @@ impl PolicyEngine {
             return false;
         }
         if !m.actions.is_empty()
-            && !m.actions.iter().any(|a| a.eq_ignore_ascii_case(&req.action))
+            && !m
+                .actions
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&req.action))
         {
             return false;
         }
@@ -601,7 +606,10 @@ mod tests {
         assert!(matches!(err, BlobError::InvalidKey(_)));
 
         assert!(store.delete(&written.meta.key).await.expect("delete"));
-        assert!(!store.exists(&written.meta.key).await.expect("exists after delete"));
+        assert!(!store
+            .exists(&written.meta.key)
+            .await
+            .expect("exists after delete"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -688,7 +696,9 @@ mod tests {
         let allowed = engine.evaluate(
             &PolicyRequest {
                 app: Some("chrome.exe".to_string()),
-                origin: Some("https://pypi.org/manage/organization/dcc-mcp/publishing/".to_string()),
+                origin: Some(
+                    "https://pypi.org/manage/organization/dcc-mcp/publishing/".to_string(),
+                ),
                 title: Some("Trusted Publisher Management for 'dcc-mcp' · PyPI".to_string()),
                 category: "publishing".to_string(),
                 action: "click".to_string(),
@@ -741,8 +751,17 @@ mod tests {
         })
         .evaluate(&req, now);
         assert_eq!(disabled.decision, PolicyDecision::Allow);
-        assert_eq!(PolicyEnforcementMode::parse("off"), Some(PolicyEnforcementMode::Disabled));
-        assert_eq!(PolicyEnforcementMode::parse("audit_only"), Some(PolicyEnforcementMode::AuditOnly));
-        assert_eq!(PolicyEnforcementMode::parse("enforce"), Some(PolicyEnforcementMode::Enforce));
+        assert_eq!(
+            PolicyEnforcementMode::parse("off"),
+            Some(PolicyEnforcementMode::Disabled)
+        );
+        assert_eq!(
+            PolicyEnforcementMode::parse("audit_only"),
+            Some(PolicyEnforcementMode::AuditOnly)
+        );
+        assert_eq!(
+            PolicyEnforcementMode::parse("enforce"),
+            Some(PolicyEnforcementMode::Enforce)
+        );
     }
 }

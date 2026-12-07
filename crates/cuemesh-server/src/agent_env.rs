@@ -46,7 +46,9 @@ pub(crate) fn withhold_service_environment(command: &mut Command) {
 pub(crate) fn augment_dccmcp_path(command: &mut Command) {
     let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let dir1 = std::path::PathBuf::from(&local_app).join("dcc-mcp").join("bin");
+        let dir1 = std::path::PathBuf::from(&local_app)
+            .join("dcc-mcp")
+            .join("bin");
         if dir1.is_dir() {
             extra_dirs.push(dir1);
         }

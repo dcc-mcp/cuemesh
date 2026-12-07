@@ -444,7 +444,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         }
         Err(error) => {
             if let Some(session_id) = task.session_id.as_deref() {
-                discard_upstream(state, &task.agent_id, session_id).await;
+                let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
+                discard_upstream(state, &task.agent_id, runtime_key).await;
             }
             task.last_error = Some(redact_secrets(&error.to_string()));
             if task.attempts < task.max_attempts {
@@ -463,6 +464,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         .await;
     if let Err(error) = &committed {
         eprintln!("CueMesh could not persist run completion: {error}");
+    } else {
+        personal::record_turn_diary(state, &task, output.as_ref());
     }
     let completed = matches!(committed, Ok(true))
         && state
@@ -474,7 +477,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .is_some_and(|current| current.status == "completed");
     if usage.is_some() && !completed {
         if let Some(session) = task.session_id.as_deref() {
-            discard_upstream(state, &task.agent_id, session).await;
+            let runtime_key = task.thread_id.as_deref().unwrap_or(session);
+            discard_upstream(state, &task.agent_id, runtime_key).await;
         }
     }
 }
