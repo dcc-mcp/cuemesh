@@ -77,6 +77,18 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/personal/{id}/memory/recall",
             get(context::recall_endpoint),
         )
+        .route(
+            "/api/v1/personal/{id}/memory/search",
+            get(memory_api::search_memory_fts),
+        )
+        .route(
+            "/api/v1/personal/{id}/memory/read",
+            get(memory_api::read_memory_window),
+        )
+        .route(
+            "/api/v1/personal/{id}/memory/query",
+            post(memory_api::query_memory_sql),
+        )
         .route("/api/v1/personal/{id}/compact", post(context::compact_now))
         .route(
             "/api/v1/personal/{id}/episodes/{ep_id}",

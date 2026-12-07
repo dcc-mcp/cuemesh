@@ -4,6 +4,7 @@ mod db;
 
 use rusqlite::OptionalExtension as _;
 mod inbox;
+pub mod memory_fts;
 mod postgres_store;
 mod turns;
 pub mod work;
@@ -198,6 +199,20 @@ pub trait Store: work::WorkStore + Send + Sync {
         channel_id: &str,
         platform_event_id: &str,
     ) -> Result<bool, PersistError>;
+    async fn search_messages_fts(
+        &self,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<cuemesh_core::mesh::MemorySearchHit>, PersistError>;
+    async fn read_message_window(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        to_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, PersistError>;
+    async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError>;
 }
 
 #[derive(Clone)]
@@ -561,6 +576,7 @@ impl Store for RelationalStore {
         inbox::migrate(&migration)?;
         bots::migrate(&migration)?;
         migration.execute_batch(include_str!("work.sql"))?;
+        memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
         Ok(())
     }
@@ -1107,6 +1123,32 @@ impl Store for RelationalStore {
         let connection = self.connection()?;
         let changed = connection.execute("INSERT INTO channel_inbox(channel_id, platform_event_id, processed_at) VALUES (?1, ?2, ?3) ON CONFLICT(channel_id, platform_event_id) DO NOTHING", params![channel_id, platform_event_id, Utc::now().to_rfc3339()])?;
         Ok(changed == 1)
+    }
+
+    async fn search_messages_fts(
+        &self,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<cuemesh_core::mesh::MemorySearchHit>, PersistError> {
+        let connection = self.connection()?;
+        memory_fts::search_messages_fts(&connection, session_id, query, limit)
+    }
+
+    async fn read_message_window(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        to_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, PersistError> {
+        let connection = self.connection()?;
+        memory_fts::read_message_window(&connection, session_id, from_seq, to_seq, limit)
+    }
+
+    async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError> {
+        let connection = self.connection()?;
+        memory_fts::query_memory_readonly(&connection, sql, limit)
     }
 }
 

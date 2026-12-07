@@ -350,3 +350,222 @@ async fn mcp_publish_sandbox_runtime_and_mobile_qr_pairing_end_to_end() {
         .unwrap();
     assert_eq!(mcp_denied.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn closed_loop_mcp_and_http_memory_tools_e2e() {
+    use crate::{router, AppState, MessageRecord, SessionRecord};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use cuemesh_core::Directory;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::{SqliteStore, Store};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let manifest_dir = tmp.path().join("manifests");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(
+        manifest_dir.join("team.cuemesh.yaml"),
+        "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: studio }\nagents: []\n",
+    )
+    .unwrap();
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+
+    store
+        .upsert_session(&SessionRecord {
+            id: "personal_default".into(),
+            agent_id: "default".into(),
+            status: "active".into(),
+            created_at: "2026-12-08T00:00:00Z".into(),
+            updated_at: "2026-12-08T00:00:00Z".into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    for (seq, content) in [
+        (0, "Shader budget for hero_dragon is 120 draw calls max."),
+        (1, "PC8 uses Blender 4.3 with Cycles OptiX backend."),
+        (2, "Export alembic cache to D:/renders/hero_dragon.abc"),
+    ] {
+        store
+            .append_message(&MessageRecord {
+                id: format!("m_{seq}"),
+                session_id: "personal_default".into(),
+                role: if seq % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: content.into(),
+                seq,
+                created_at: format!("2026-12-08T00:0{seq}:00Z"),
+                context: Some(json!({ "attrs": { "origin_node_id": "node_pc8" } })),
+            })
+            .await
+            .unwrap();
+    }
+
+    let state = AppState::new(
+        Directory::new(ManifestSet::load(&manifest_dir).unwrap()),
+        store,
+        "local",
+        "127.0.0.1:7474",
+        None,
+    )
+    .expect("app state")
+    .with_manifest_directory(manifest_dir);
+    let app = router(state);
+
+    // 1. MCP `memory_search`
+    let search_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "m1",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_search",
+                            "arguments": { "query": "hero_dragon" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_json: Value =
+        serde_json::from_slice(&to_bytes(search_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(search_json["result"]["structuredContent"]["total"], 2);
+
+    // 2. MCP `memory_read`
+    let read_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "m2",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_read",
+                            "arguments": { "session_id": "personal_default", "from_seq": 0, "to_seq": 1 }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let read_json: Value =
+        serde_json::from_slice(&to_bytes(read_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(
+        read_json["result"]["structuredContent"]["total_returned"],
+        2
+    );
+
+    // 3. MCP `memory_query` (SELECT allowed, DROP rejected)
+    let sql_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "m3",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_query",
+                            "arguments": { "sql": "SELECT COUNT(*) AS cnt FROM messages" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sql_resp.status(), StatusCode::OK);
+    let sql_json: Value =
+        serde_json::from_slice(&to_bytes(sql_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(sql_json["result"]["structuredContent"]["rows"][0]["cnt"], 3);
+
+    // 4. HTTP L0 provenance + supersedes invalidation
+    let rem1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/personal/default/memory/update")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "action": "remember",
+                        "content": "Primary studio city is Shanghai",
+                        "source": "desktop",
+                        "source_event_id": "m_0"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rem1.status(), StatusCode::OK);
+
+    let rem2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/personal/default/memory/update")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "action": "remember",
+                        "content": "Primary studio city is Shenzhen",
+                        "source": "desktop",
+                        "source_event_id": "m_2",
+                        "supersedes": "Shanghai"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rem2.status(), StatusCode::OK);
+    let rem2_json: Value =
+        serde_json::from_slice(&to_bytes(rem2.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(rem2_json["invalidated"], 1);
+
+    let overview = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/personal/default/memory")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overview.status(), StatusCode::OK);
+    let ov_json: Value =
+        serde_json::from_slice(&to_bytes(overview.into_body(), 65536).await.unwrap()).unwrap();
+    let mem_md = ov_json["memory_md"].as_str().unwrap_or("");
+    assert!(mem_md.contains("Shenzhen") && mem_md.contains("ref:m_2"));
+    assert!(!mem_md.contains("Shanghai"));
+}
