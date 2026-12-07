@@ -526,6 +526,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",

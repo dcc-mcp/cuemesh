@@ -4,6 +4,7 @@ mod database;
 mod endpoint;
 mod failure;
 mod home;
+mod mcp_stdio;
 mod service;
 mod shutdown;
 mod supervisor;
@@ -73,6 +74,8 @@ enum Command {
     },
     /// Run the service in the foreground and restart it when it exits.
     Supervise(supervisor::SuperviseArgs),
+    /// Bridge stdio MCP requests to CueMesh's Magpie-compatible /mcp HTTP endpoint.
+    Mcp(mcp_stdio::McpArgs),
     Check {
         #[arg(long, env = "CUEMESH_DIR", default_value_os_t = default_manifests())]
         dir: PathBuf,
@@ -122,6 +125,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             println!("Restored CueMesh home at {}", home.display());
         }
         Command::Paths => print_paths()?,
+        Command::Mcp(args) => mcp_stdio::run(args).await?,
         Command::Check { dir } => check(&dir)?,
         Command::Serve(args) => service::serve(args).await?,
         Command::Daemon { command } => daemon::run(command).await?,
