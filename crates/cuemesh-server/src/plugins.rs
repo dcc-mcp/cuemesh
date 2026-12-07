@@ -6,6 +6,156 @@ use std::collections::BTreeMap;
 const REGISTRY: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 const OFFICIAL_METADATA: &str = "/_meta/io.modelcontextprotocol.registry~1official/status";
 const REMOTE_TRANSPORT: &str = "streamable-http";
+const INSTALLED_KEY: &str = "installed-plugins";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct InstalledPlugin {
+    pub(super) id: String,
+    pub(super) version: String,
+    pub(super) endpoint: String,
+}
+
+fn valid_plugin_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 150
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._/+".contains(&byte))
+        && !matches!(value, "__proto__" | "constructor" | "prototype")
+}
+
+fn parse_https_plugin_endpoint(endpoint: &str) -> Result<String, ServerError> {
+    if endpoint.len() > 2048 {
+        return Err(ServerError::InvalidRequest(
+            "plugin endpoint is too long".into(),
+        ));
+    }
+    let url = parse_endpoint(endpoint)
+        .filter(|url| url.scheme() == "https")
+        .ok_or_else(|| {
+            ServerError::InvalidRequest(
+                "plugin endpoint must be a valid HTTPS URL without credentials, query or fragment"
+                    .into(),
+            )
+        })?;
+    Ok(url.to_string())
+}
+
+pub(super) async fn installed_map(
+    state: &AppState,
+) -> Result<BTreeMap<String, InstalledPlugin>, ServerError> {
+    let (_, stored) = state.store.settings(INSTALLED_KEY).await?;
+    let mut map = BTreeMap::new();
+    if let Some(entries) = stored.as_object() {
+        for (key, value) in entries {
+            if let Ok(plugin) = serde_json::from_value::<InstalledPlugin>(value.clone()) {
+                if key == &plugin.id
+                    && valid_plugin_id(&plugin.id)
+                    && valid_plugin_id(&plugin.version)
+                    && parse_https_plugin_endpoint(&plugin.endpoint).is_ok()
+                {
+                    map.insert(key.clone(), plugin);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+pub(super) async fn list_installed(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ServerError> {
+    let plugins = installed_map(&state).await?;
+    Ok(Json(json!({ "plugins": plugins })))
+}
+
+pub(super) async fn register_installed(
+    State(state): State<AppState>,
+    Json(mut input): Json<InstalledPlugin>,
+) -> Result<Json<InstalledPlugin>, ServerError> {
+    if !valid_plugin_id(&input.id) || !valid_plugin_id(&input.version) {
+        return Err(ServerError::InvalidRequest(
+            "invalid plugin id or version".into(),
+        ));
+    }
+    input.endpoint = parse_https_plugin_endpoint(&input.endpoint)?;
+    let mut patch = Map::new();
+    patch.insert(input.id.clone(), serde_json::to_value(&input)?);
+    for _ in 0..5 {
+        let (revision, _) = state.store.settings(INSTALLED_KEY).await?;
+        match state
+            .store
+            .merge_settings(INSTALLED_KEY, revision, Value::Object(patch.clone()))
+            .await
+        {
+            Ok(_) => return Ok(Json(input)),
+            Err(PersistError::StaleRevision) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(PersistError::Conflict("Plugin registry changed concurrently. Retry registration.").into())
+}
+
+pub(super) async fn augment_set(
+    state: &AppState,
+    set: &mut cuemesh_manifest::ManifestSet,
+) -> Result<bool, ServerError> {
+    let installed = installed_map(state).await?;
+    let mut mutated = false;
+    for (_, plugin) in &installed {
+        if set.mcp_catalog(&plugin.id).is_none() {
+            set.team
+                .catalogs
+                .mcp_servers
+                .push(cuemesh_manifest::McpCatalogEntry {
+                    id: plugin.id.clone(),
+                    name: Some(plugin.id.clone()),
+                    description: None,
+                    transport: Some(REMOTE_TRANSPORT.into()),
+                    source: Some("installed".into()),
+                    workspace: None,
+                    extra: BTreeMap::from([
+                        ("endpoint".into(), json!(plugin.endpoint)),
+                        ("version".into(), json!(plugin.version)),
+                    ]),
+                });
+            mutated = true;
+        }
+    }
+    let catalog_ids: Vec<String> = set
+        .team
+        .catalogs
+        .mcp_servers
+        .iter()
+        .filter(|entry| entry.transport.as_deref() == Some(REMOTE_TRANSPORT))
+        .map(|entry| entry.id.clone())
+        .collect();
+    if catalog_ids.is_empty() {
+        return Ok(mutated);
+    }
+    for agent in &mut set.team.agents {
+        if !agent.entrypoints.get("acp").is_some_and(is_claude_cli) {
+            continue;
+        }
+        let overrides = state.store.plugin_overrides(&agent.id).await?;
+        for (plugin_id, enabled) in overrides {
+            if catalog_ids.iter().any(|id| id == &plugin_id)
+                && !agent
+                    .mcp_servers
+                    .items
+                    .iter()
+                    .any(|item| item.reference == plugin_id)
+            {
+                agent.mcp_servers.items.push(cuemesh_manifest::McpBinding {
+                    reference: plugin_id,
+                    enabled: Some(enabled),
+                });
+                mutated = true;
+            }
+        }
+    }
+    Ok(mutated)
+}
 
 #[derive(Deserialize)]
 pub(super) struct SearchQuery {
@@ -127,13 +277,12 @@ pub(super) async fn set_agent_plugin(
     })))
 }
 
-pub(super) fn require_binding(
+pub(super) fn require_connectable(
     directory: &Directory,
     id: &str,
     plugin_id: &str,
 ) -> Result<(), ServerError> {
     let agent = directory.agent(id)?;
-    directory.mcp_server(id, plugin_id)?;
     let supported = agent.entrypoints.get("acp").is_some_and(is_claude_cli)
         && directory
             .set()
@@ -145,6 +294,15 @@ pub(super) fn require_binding(
         ));
     }
     Ok(())
+}
+
+pub(super) fn require_binding(
+    directory: &Directory,
+    id: &str,
+    plugin_id: &str,
+) -> Result<(), ServerError> {
+    directory.mcp_server(id, plugin_id)?;
+    require_connectable(directory, id, plugin_id)
 }
 
 pub(super) fn claude_config(

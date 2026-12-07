@@ -366,7 +366,7 @@ pub(super) async fn connect(
     Json(input): Json<ConnectionInput>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &input.agent_id).await?;
-    plugins::require_binding(&directory, &input.agent_id, &input.plugin_id)?;
+    plugins::require_connectable(&directory, &input.agent_id, &input.plugin_id)?;
     state
         .store
         .set_plugin_enabled(&input.agent_id, &input.plugin_id, true)

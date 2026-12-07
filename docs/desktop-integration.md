@@ -200,15 +200,17 @@ is no Intel macOS build yet.
   `tauri://localhost` on macOS and Linux) to `CUEMESH_CORS_ORIGINS`.
 - Bundle CueMesh from a release archive with the archive and executable
   digests pinned in the sidecar manifest.
-- Desktop main calls routes that CueMesh main does not serve:
-  `sessions/{id}/fork`, `sessions/{id}/subagents`,
-  `sessions/{id}/subagents/assign`, `sessions/{id}/workbuddy-local/messages`,
-  `runs/{id}/approvals/{id}`, `plugins/installed`,
+- Desktop main calls optional WorkBuddy-specific connector routes that are
+  omitted unless a WorkBuddy connector is installed:
+  `sessions/{id}/workbuddy-local/messages`,
   `agents/{id}/workbuddy-cloud/connection`,
   `agents/{id}/workbuddy-enterprise/connection`,
   `agents/{id}/workbuddy-http/auth`, `agents/{id}/workbuddy-http/runtime` and
   `connectors/workbuddy-local/*`. Hide those features unless the connected
-  service provides them.
+  service provides them. Core vendor-neutral Desktop routes
+  (`plugins/installed`, `connections`, `sessions/{id}/fork`,
+  `sessions/{id}/subagents`, `sessions/{id}/subagents/assign` and
+  `runs/{id}/approvals/{id}`) are served directly by CueMesh.
 
 ### Known limits
 

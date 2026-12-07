@@ -65,35 +65,55 @@ pub(super) async fn for_agent<'a>(
     state: &'a AppState,
     id: &str,
 ) -> Result<Cow<'a, Directory>, ServerError> {
-    if !id.starts_with(PREFIX) || !state.directory.set().manifests_for(id).is_empty() {
-        return Ok(Cow::Borrowed(&state.directory));
-    }
-    let (_, entries) = state.store.settings(KEY).await?;
+    let custom_needed =
+        id.starts_with(PREFIX) && state.directory.set().manifests_for(id).is_empty();
+    let (_, entries) = if custom_needed {
+        state.store.settings(KEY).await?
+    } else {
+        (0, Value::Null)
+    };
     let mut set = state.directory.set().clone();
-    if let Some(profile) = entries.get(id) {
-        append(
-            &mut set,
-            &state.directory,
-            id,
-            serde_json::from_value(profile.clone())?,
-        )?;
+    let mut mutated = false;
+    if custom_needed {
+        if let Some(profile) = entries.get(id) {
+            append(
+                &mut set,
+                &state.directory,
+                id,
+                serde_json::from_value(profile.clone())?,
+            )?;
+            mutated = true;
+        }
+    }
+    if plugins::augment_set(state, &mut set).await? {
+        mutated = true;
+    }
+    if !mutated {
+        return Ok(Cow::Borrowed(&state.directory));
     }
     Ok(Cow::Owned(Directory::new(set)))
 }
 
 pub(super) async fn directory(state: &AppState) -> Result<Cow<'_, Directory>, ServerError> {
     let (_, entries) = state.store.settings(KEY).await?;
-    let Some(entries) = entries.as_object().filter(|entries| !entries.is_empty()) else {
-        return Ok(Cow::Borrowed(&state.directory));
-    };
     let mut set = state.directory.set().clone();
-    for (id, entry) in entries {
-        let profile: CustomAgent = serde_json::from_value(entry.clone())?;
-        if template(&state.directory, &profile.template_id).is_ok()
-            && state.directory.set().manifests_for(id).is_empty()
-        {
-            append(&mut set, &state.directory, id, profile)?;
+    let mut mutated = false;
+    if let Some(entries) = entries.as_object().filter(|entries| !entries.is_empty()) {
+        for (id, entry) in entries {
+            let profile: CustomAgent = serde_json::from_value(entry.clone())?;
+            if template(&state.directory, &profile.template_id).is_ok()
+                && state.directory.set().manifests_for(id).is_empty()
+            {
+                append(&mut set, &state.directory, id, profile)?;
+                mutated = true;
+            }
         }
+    }
+    if plugins::augment_set(state, &mut set).await? {
+        mutated = true;
+    }
+    if !mutated {
+        return Ok(Cow::Borrowed(&state.directory));
     }
     Ok(Cow::Owned(Directory::new(set)))
 }
