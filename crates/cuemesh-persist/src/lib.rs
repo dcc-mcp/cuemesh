@@ -1535,47 +1535,115 @@ mod tests {
         // Legacy tasks carry only gateway_session: the effective lock falls
         // back to it so same-host lanes still serialize.
         let legacy = [
-            ("dcc-0", serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-a"}}), "2026-01-01T00:00:01Z"),
-            ("dcc-1", serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-a"}}), "2026-01-01T00:00:02Z"),
-            ("dcc-2", serde_json::json!({"kind":"dcc","app":"blender","attrs":{"gateway_session":"blender-a"}}), "2026-01-01T00:00:03Z"),
+            (
+                "dcc-0",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-a"}}),
+                "2026-01-01T00:00:01Z",
+            ),
+            (
+                "dcc-1",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-a"}}),
+                "2026-01-01T00:00:02Z",
+            ),
+            (
+                "dcc-2",
+                serde_json::json!({"kind":"dcc","app":"blender","attrs":{"gateway_session":"blender-a"}}),
+                "2026-01-01T00:00:03Z",
+            ),
         ];
         for (id, attrs, created) in legacy {
-            store.enqueue_task(&dcc_task(id, attrs, created, start), None).await.unwrap();
+            store
+                .enqueue_task(&dcc_task(id, attrs, created, start), None)
+                .await
+                .unwrap();
         }
-        let first = store.claim_next_task(start, expires, "worker-a").await.unwrap().unwrap();
+        let first = store
+            .claim_next_task(start, expires, "worker-a")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(first.id, "dcc-0");
-        let parallel = store.claim_next_task(start, expires, "worker-b").await.unwrap().unwrap();
+        let parallel = store
+            .claim_next_task(start, expires, "worker-b")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(parallel.id, "dcc-2");
-        assert!(store.claim_next_task(start, expires, "worker-c").await.unwrap().is_none());
+        assert!(store
+            .claim_next_task(start, expires, "worker-c")
+            .await
+            .unwrap()
+            .is_none());
         let mut completed = first.clone();
         completed.status = "completed".into();
         completed.updated_at = start.into();
         completed.completed_at = Some(start.into());
-        assert!(store.finish_claimed_task(&completed, None, None).await.unwrap());
-        let resumed = store.claim_next_task(start, expires, "worker-c").await.unwrap().unwrap();
+        assert!(store
+            .finish_claimed_task(&completed, None, None)
+            .await
+            .unwrap());
+        let resumed = store
+            .claim_next_task(start, expires, "worker-c")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(resumed.id, "dcc-1");
 
         // Explicit nested dcc_lock: two different hosts/lanes with the same
         // lock must not both claim, while a different lock runs in parallel.
         let explicit = [
-            ("dcc-3", serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-x","dcc_lock":"host-x"}}), "2026-01-01T00:00:11Z"),
-            ("dcc-4", serde_json::json!({"kind":"dcc","app":"blender","attrs":{"gateway_session":"blender-y","dcc_lock":"host-x"}}), "2026-01-01T00:00:12Z"),
-            ("dcc-5", serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-z","dcc_lock":"host-z"}}), "2026-01-01T00:00:13Z"),
+            (
+                "dcc-3",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-x","dcc_lock":"host-x"}}),
+                "2026-01-01T00:00:11Z",
+            ),
+            (
+                "dcc-4",
+                serde_json::json!({"kind":"dcc","app":"blender","attrs":{"gateway_session":"blender-y","dcc_lock":"host-x"}}),
+                "2026-01-01T00:00:12Z",
+            ),
+            (
+                "dcc-5",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-z","dcc_lock":"host-z"}}),
+                "2026-01-01T00:00:13Z",
+            ),
         ];
         for (id, attrs, created) in explicit {
-            store.enqueue_task(&dcc_task(id, attrs, created, start), None).await.unwrap();
+            store
+                .enqueue_task(&dcc_task(id, attrs, created, start), None)
+                .await
+                .unwrap();
         }
-        let owner = store.claim_next_task(start, expires, "worker-d").await.unwrap().unwrap();
+        let owner = store
+            .claim_next_task(start, expires, "worker-d")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(owner.id, "dcc-3");
-        let different_lock = store.claim_next_task(start, expires, "worker-e").await.unwrap().unwrap();
+        let different_lock = store
+            .claim_next_task(start, expires, "worker-e")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(different_lock.id, "dcc-5");
-        assert!(store.claim_next_task(start, expires, "worker-f").await.unwrap().is_none());
+        assert!(store
+            .claim_next_task(start, expires, "worker-f")
+            .await
+            .unwrap()
+            .is_none());
         let mut owner_done = owner.clone();
         owner_done.status = "completed".into();
         owner_done.updated_at = start.into();
         owner_done.completed_at = Some(start.into());
-        assert!(store.finish_claimed_task(&owner_done, None, None).await.unwrap());
-        let same_lock = store.claim_next_task(start, expires, "worker-f").await.unwrap().unwrap();
+        assert!(store
+            .finish_claimed_task(&owner_done, None, None)
+            .await
+            .unwrap());
+        let same_lock = store
+            .claim_next_task(start, expires, "worker-f")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(same_lock.id, "dcc-4");
     }
 }
