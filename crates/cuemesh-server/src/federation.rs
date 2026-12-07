@@ -54,6 +54,9 @@ pub struct FederationConfig {
     pub known_peers: Vec<FederationPeerNode>,
     #[serde(default)]
     pub forget_tombstones: Vec<String>,
+    /// Per-origin-node watermark vector clock for conflict-free L2 event log replication.
+    #[serde(default)]
+    pub watermarks: cuemesh_core::mesh::EventLogWatermark,
 }
 
 fn default_node_role() -> String {
@@ -157,6 +160,7 @@ pub fn load_or_init_config(root: &FsPath) -> FederationConfig {
         last_sync_error: None,
         known_peers: Vec::new(),
         forget_tombstones: Vec::new(),
+        watermarks: cuemesh_core::mesh::EventLogWatermark::default(),
     };
     let _ = save_config(root, &cfg);
     cfg
@@ -308,6 +312,7 @@ pub async fn get_status_value(state: &AppState, agent_id: &str) -> Value {
         "last_sync_error": cfg.last_sync_error,
         "known_peers": cfg.known_peers,
         "forget_tombstones_count": cfg.forget_tombstones.len(),
+        "watermarks": cfg.watermarks,
     })
 }
 
@@ -415,6 +420,8 @@ struct MemoryWorkspaceSnapshot {
 struct ReplicaExchangePayload {
     sender: ReplicaNodeDescriptor,
     want_messages_after_seq: i64,
+    #[serde(default)]
+    sender_watermarks: cuemesh_core::mesh::EventLogWatermark,
     pushed_messages: Vec<MessageRecord>,
     workspace: MemoryWorkspaceSnapshot,
 }
@@ -424,8 +431,55 @@ struct ReplicaExchangeResponse {
     responder: ReplicaNodeDescriptor,
     accepted_messages: usize,
     merged_memory_facts: usize,
+    #[serde(default)]
+    responder_watermarks: cuemesh_core::mesh::EventLogWatermark,
     delta_messages: Vec<MessageRecord>,
     workspace: MemoryWorkspaceSnapshot,
+}
+
+fn extract_message_origin_coord(msg: &MessageRecord, fallback_node_id: &str) -> (String, i64) {
+    let origin_node = msg
+        .context
+        .as_ref()
+        .and_then(|c| c.pointer("/attrs/origin_node_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_node_id)
+        .to_string();
+    let origin_seq = msg
+        .context
+        .as_ref()
+        .and_then(|c| c.pointer("/attrs/origin_seq"))
+        .and_then(Value::as_i64)
+        .unwrap_or(msg.seq);
+    (origin_node, origin_seq)
+}
+
+fn select_delta_by_watermarks(
+    messages: Vec<MessageRecord>,
+    peer_watermarks: &cuemesh_core::mesh::EventLogWatermark,
+    fallback_after_seq: i64,
+    local_node_id: &str,
+    skip_ids: &HashSet<&str>,
+) -> Vec<MessageRecord> {
+    let use_watermarks = !peer_watermarks.nodes.is_empty();
+    messages
+        .into_iter()
+        .filter(|m| {
+            if skip_ids.contains(m.id.as_str())
+                || (m.role == "assistant" && personal::is_silent_heartbeat_reply(&m.content))
+            {
+                return false;
+            }
+            if use_watermarks {
+                let (origin_node, origin_seq) = extract_message_origin_coord(m, local_node_id);
+                origin_seq > peer_watermarks.seq_for(&origin_node)
+            } else {
+                m.seq > fallback_after_seq
+            }
+        })
+        .take(MAX_MESSAGES_PER_EXCHANGE)
+        .collect()
 }
 
 fn read_workspace_snapshot(root: &FsPath, cfg: &FederationConfig) -> MemoryWorkspaceSnapshot {
@@ -760,6 +814,7 @@ pub async fn sync_with_upstream_now(
     let payload = ReplicaExchangePayload {
         sender: sender_desc,
         want_messages_after_seq: cfg.last_pulled_seq,
+        sender_watermarks: cfg.watermarks.clone(),
         pushed_messages,
         workspace: read_workspace_snapshot(&root, &cfg),
     };
@@ -836,6 +891,12 @@ pub async fn sync_with_upstream_now(
 
     cfg.last_pushed_seq = cfg.last_pushed_seq.max(max_pushed_in_batch);
     cfg.last_pulled_seq = cfg.last_pulled_seq.max(max_pulled_in_batch);
+    cfg.watermarks.merge(&exchange_resp.responder_watermarks);
+    for msg in &exchange_resp.delta_messages {
+        let (origin_node, origin_seq) =
+            extract_message_origin_coord(msg, &exchange_resp.responder.node_id);
+        cfg.watermarks.observe(&origin_node, origin_seq);
+    }
     cfg.last_sync_at = Some(now());
     cfg.last_sync_status = Some("synced".to_string());
     cfg.last_sync_error = None;
@@ -914,6 +975,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/personal/{id}/sync/status", get(get_sync_status))
         .route("/api/v1/personal/{id}/sync/config", put(put_sync_config))
         .route("/api/v1/personal/{id}/sync/now", post(post_sync_now))
+        .route(
+            "/api/v1/personal/{id}/sync/peer/{target_node}",
+            post(post_sync_peer_over_relay),
+        )
         .route(
             "/api/v1/personal/{id}/sync/replica/handshake",
             post(post_replica_handshake),
@@ -1035,6 +1100,97 @@ async fn post_sync_now(
     Ok(Json(result))
 }
 
+/// Trigger watermark L2 Event Log + L0 CRDT sync with a connected mesh peer directly
+/// over the Cloud Relay reverse WebSocket tunnel (no public federation port required).
+async fn post_sync_peer_over_relay(
+    State(state): State<AppState>,
+    Path((agent_id, target_node)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    let tenant_id = crate::relay::mesh::extract_tenant_id(&headers, &state);
+    let root = personal::workspace_root(&state, &agent_id);
+    personal::ensure_workspace_dirs(&root)?;
+    let mut cfg = load_or_init_config(&root);
+    let session = personal::ensure_personal_session(&state, &agent_id).await?;
+    let all_messages = state.store.list_messages(&session.id).await?;
+    let local_latest_seq = all_messages.last().map(|m| m.seq).unwrap_or(0);
+    let sensor = personal::load_sensor_state(&root);
+
+    let empty_skips = HashSet::new();
+    let pushed_messages = select_delta_by_watermarks(
+        all_messages,
+        &cuemesh_core::mesh::EventLogWatermark::default(),
+        cfg.last_pushed_seq,
+        &cfg.node_id,
+        &empty_skips,
+    );
+
+    let payload = ReplicaExchangePayload {
+        sender: ReplicaNodeDescriptor {
+            agent_uid: cfg.agent_uid.clone(),
+            node_id: cfg.node_id.clone(),
+            node_label: cfg.node_label.clone(),
+            node_role: cfg.node_role.clone(),
+            os: cfg.os.clone(),
+            hostname: cfg.hostname.clone(),
+            capabilities: local_capabilities(&cfg, sensor.live_dcc_count),
+            latest_seq: local_latest_seq,
+        },
+        want_messages_after_seq: cfg.last_pulled_seq,
+        sender_watermarks: cfg.watermarks.clone(),
+        pushed_messages,
+        workspace: read_workspace_snapshot(&root, &cfg),
+    };
+
+    let path = format!("/api/v1/personal/{agent_id}/sync/replica/exchange");
+    let (status, body) = state
+        .relay_hub
+        .invoke_json(&tenant_id, &target_node, "POST", &path, json!(payload))
+        .await
+        .map_err(ServerError::InvalidRequest)?;
+
+    if status >= 400 {
+        return Err(ServerError::InvalidRequest(format!(
+            "Peer '{target_node}' rejected relay sync (HTTP {status}): {body}"
+        )));
+    }
+
+    let exchange_resp: ReplicaExchangeResponse = serde_json::from_value(body)
+        .map_err(|e| ServerError::InvalidRequest(format!("invalid peer exchange response: {e}")))?;
+
+    let (pulled_applied, merged_facts) = apply_incoming_exchange(
+        &state,
+        &agent_id,
+        &root,
+        &mut cfg,
+        &exchange_resp.responder,
+        &exchange_resp.delta_messages,
+        &exchange_resp.workspace,
+    )
+    .await?;
+
+    cfg.watermarks.merge(&exchange_resp.responder_watermarks);
+    for msg in &exchange_resp.delta_messages {
+        let (origin_node, origin_seq) =
+            extract_message_origin_coord(msg, &exchange_resp.responder.node_id);
+        cfg.watermarks.observe(&origin_node, origin_seq);
+    }
+    cfg.last_sync_at = Some(now());
+    cfg.last_sync_status = Some("synced_via_relay".to_string());
+    cfg.last_sync_error = None;
+    save_config(&root, &cfg)?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "transport": "cloud_relay",
+        "target_node": target_node,
+        "pushed_accepted": exchange_resp.accepted_messages,
+        "pulled_applied": pulled_applied,
+        "merged_remote_facts": merged_facts,
+        "watermarks": cfg.watermarks,
+    })))
+}
+
 async fn post_replica_handshake(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
@@ -1112,15 +1268,13 @@ async fn post_replica_exchange(
         .iter()
         .map(|m| m.id.as_str())
         .collect();
-    let delta_messages: Vec<MessageRecord> = pre_existing_messages
-        .into_iter()
-        .filter(|m| {
-            m.seq > incoming.want_messages_after_seq
-                && !incoming_ids.contains(m.id.as_str())
-                && !(m.role == "assistant" && personal::is_silent_heartbeat_reply(&m.content))
-        })
-        .take(MAX_MESSAGES_PER_EXCHANGE)
-        .collect();
+    let delta_messages = select_delta_by_watermarks(
+        pre_existing_messages,
+        &incoming.sender_watermarks,
+        incoming.want_messages_after_seq,
+        &cfg.node_id,
+        &incoming_ids,
+    );
 
     let (accepted_messages, merged_memory_facts) = apply_incoming_exchange(
         &state,
@@ -1133,6 +1287,11 @@ async fn post_replica_exchange(
     )
     .await?;
 
+    cfg.watermarks.merge(&incoming.sender_watermarks);
+    for msg in &incoming.pushed_messages {
+        let (origin_node, origin_seq) = extract_message_origin_coord(msg, &incoming.sender.node_id);
+        cfg.watermarks.observe(&origin_node, origin_seq);
+    }
     cfg.last_sync_at = Some(now());
     cfg.last_sync_status = Some("synced".to_string());
     cfg.last_sync_error = None;
@@ -1174,6 +1333,7 @@ async fn post_replica_exchange(
         },
         accepted_messages,
         merged_memory_facts,
+        responder_watermarks: cfg.watermarks.clone(),
         delta_messages,
         workspace: read_workspace_snapshot(&root, &cfg),
     }))
@@ -1233,5 +1393,112 @@ mod tests {
         assert!(!merged.contains("Obsolete secret alpha"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watermark_l2_event_log_sync_across_nodes_and_fts5_recall() {
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+
+        let dir_pc3 =
+            std::env::temp_dir().join(format!("cuemesh_watermark_pc3_{}", Uuid::new_v4().simple()));
+        let manifest_dir = dir_pc3.join("manifests");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::write(
+            manifest_dir.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: studio }\nagents:\n  - id: default\n    type: generic\n    name: Voxy\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(
+            cuemesh_core::Directory::new(
+                cuemesh_manifest::ManifestSet::load(&manifest_dir).unwrap(),
+            ),
+            store.clone(),
+            "local",
+            "127.0.0.1:7474",
+            None,
+        )
+        .unwrap()
+        .with_manifest_directory(manifest_dir);
+
+        let root = personal::workspace_root(&state, "default");
+        personal::ensure_workspace_dirs(&root).unwrap();
+        let mut cfg = load_or_init_config(&root);
+        cfg.node_id = "node_pc3".to_string();
+        save_config(&root, &cfg).unwrap();
+
+        // Simulate PC8 pushing two L2 event log messages with origin coordinates.
+        let pc8_sender = ReplicaNodeDescriptor {
+            agent_uid: cfg.agent_uid.clone(),
+            node_id: "node_pc8".to_string(),
+            node_label: "PC8 Workstation".to_string(),
+            node_role: "worker".to_string(),
+            os: "windows".to_string(),
+            hostname: "STUDIO-PC8".to_string(),
+            capabilities: vec!["dcc:blender".to_string()],
+            latest_seq: 2,
+        };
+        let pushed = vec![
+            MessageRecord {
+                id: "pc8_m1".to_string(),
+                session_id: "personal_default".to_string(),
+                role: "user".to_string(),
+                content: "PC8 rendered dragon_shot_042 with Cycles OptiX in 14 seconds."
+                    .to_string(),
+                seq: 1,
+                created_at: "2026-12-08T01:00:00Z".to_string(),
+                context: Some(json!({
+                    "attrs": { "origin_node_id": "node_pc8", "origin_seq": 1 }
+                })),
+            },
+            MessageRecord {
+                id: "pc8_m2".to_string(),
+                session_id: "personal_default".to_string(),
+                role: "assistant".to_string(),
+                content: "Archived dragon_shot_042 EXR frames to D:/renders/042/.".to_string(),
+                seq: 2,
+                created_at: "2026-12-08T01:01:00Z".to_string(),
+                context: Some(json!({
+                    "attrs": { "origin_node_id": "node_pc8", "origin_seq": 2 }
+                })),
+            },
+        ];
+
+        let snapshot = read_workspace_snapshot(&root, &cfg);
+        let (accepted, _) = apply_incoming_exchange(
+            &state,
+            "default",
+            &root,
+            &mut cfg,
+            &pc8_sender,
+            &pushed,
+            &snapshot,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, 2);
+
+        for msg in &pushed {
+            let (orig, oseq) = extract_message_origin_coord(msg, "node_pc8");
+            cfg.watermarks.observe(&orig, oseq);
+        }
+        assert_eq!(cfg.watermarks.seq_for("node_pc8"), 2);
+
+        // Verify delta selection skips messages already covered by watermark!
+        let all_msgs = store.list_messages("personal_default").await.unwrap();
+        let empty = HashSet::new();
+        let delta = select_delta_by_watermarks(all_msgs, &cfg.watermarks, 0, "node_pc3", &empty);
+        assert_eq!(delta.len(), 0);
+
+        // Verify replicated L2 messages were AUTOMATICALLY indexed into local SQLite FTS5 L1 index!
+        let fts_hits = store
+            .search_messages_fts(Some("personal_default"), "dragon_shot_042", 10)
+            .await
+            .unwrap();
+        assert_eq!(fts_hits.len(), 2);
+        assert_eq!(fts_hits[0].origin_node_id.as_deref(), Some("node_pc8"));
+
+        let _ = fs::remove_dir_all(&dir_pc3);
     }
 }
