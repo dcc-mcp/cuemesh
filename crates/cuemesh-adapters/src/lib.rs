@@ -520,6 +520,94 @@ impl DccMcpAdapter {
         })
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Discover and invoke a Gateway-owned or DCC-owned capability by name
+    /// (for example `artefact_publication__list` or `artefact_publication__read`
+    /// under `dcc_type = Some("gateway")`).
+    pub async fn call_discovered_capability(
+        &self,
+        dcc_type: Option<&str>,
+        capability: &str,
+        arguments: &Value,
+    ) -> Result<Value, AdapterError> {
+        let slug = if capability.split('.').count() >= 3 {
+            capability.to_string()
+        } else {
+            let search = self
+                .gateway_json(
+                    &self.base_url,
+                    reqwest::Method::POST,
+                    "/v1/search",
+                    Some(json!({
+                        "query": capability,
+                        "dcc_type": dcc_type,
+                        "limit": 10,
+                        "loaded_only": false,
+                        "response_format": "json"
+                    })),
+                )
+                .await?;
+            search
+                .get("hits")
+                .and_then(Value::as_array)
+                .and_then(|hits| {
+                    hits.iter().find_map(|hit| {
+                        hit.get("target_tool_slug")
+                            .or_else(|| hit.get("tool_slug"))
+                            .or_else(|| hit.get("slug"))
+                            .and_then(Value::as_str)
+                            .filter(|candidate| {
+                                candidate.ends_with(&format!(".{capability}"))
+                                    || *candidate == capability
+                            })
+                    })
+                })
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    AdapterError::Unsupported(format!(
+                        "DCC-MCP capability was not found: {capability}"
+                    ))
+                })?
+        };
+        self.call_gateway_tool(&self.base_url, &slug, arguments)
+            .await
+    }
+
+    /// Stream an immutable publication file from a `dcc-mcp-core#3069` Gateway
+    /// `/reviews/{id}/{version}/{name}` endpoint so single-port CueMesh HTTP/mobile
+    /// clients never need direct port `:9765` access or hit `frame-ancestors 'none'`.
+    pub async fn fetch_gateway_review_file(
+        &self,
+        id: &str,
+        version: i64,
+        name: &str,
+    ) -> Result<(String, Vec<u8>), AdapterError> {
+        let trimmed = name.trim_start_matches('/');
+        let url = format!("{}/reviews/{id}/{version}/{trimmed}", self.base_url);
+        let response = self.client.get(url).send().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP review fetch failed: {error}"))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AdapterError::Failed(format!(
+                "DCC-MCP review returned {status}"
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|val| val.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = response.bytes().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP review body read failed: {error}"))
+        })?;
+        Ok((content_type, bytes.to_vec()))
+    }
+
     async fn gateway_json(
         &self,
         base_url: &str,

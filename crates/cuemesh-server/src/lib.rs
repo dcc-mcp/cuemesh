@@ -1,5 +1,6 @@
 mod admission;
 mod agent_env;
+pub mod artifacts;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -92,6 +93,12 @@ pub struct AppState {
     wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
     scheduler_notify: Arc<Notify>,
     scheduler_last_tick: Arc<Mutex<Option<String>>>,
+    artifact_store_cache: Arc<std::sync::OnceLock<artifacts::store::ArtifactStore>>,
+    artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
+    artifact_runtime_txs:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
+    pub(crate) mobile_pair_tickets: Arc<Mutex<HashMap<String, web_chat::MobilePairTicket>>>,
+    pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +195,7 @@ impl AppState {
         token: Option<String>,
     ) -> Result<Self, AdapterError> {
         let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
+        let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
             directory: Arc::new(directory),
             store,
@@ -214,7 +222,54 @@ impl AppState {
             wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_last_tick: Arc::new(Mutex::new(None)),
+            artifact_store_cache: Arc::new(std::sync::OnceLock::new()),
+            artifact_events_tx,
+            artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
+            paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub fn artifact_store(
+        &self,
+    ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
+        if let Some(existing) = self.artifact_store_cache.get() {
+            return Ok(existing.clone());
+        }
+        let store =
+            artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?;
+        let _ = self.artifact_store_cache.set(store.clone());
+        Ok(store)
+    }
+
+    pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
+        let _ = self.artifact_events_tx.send(payload);
+    }
+
+    pub(crate) fn subscribe_artifact_events(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.artifact_events_tx.subscribe()
+    }
+
+    pub(crate) fn broadcast_artifact_runtime_event(&self, artifact_id: &str, payload: Value) {
+        if let Ok(guard) = self.artifact_runtime_txs.lock() {
+            if let Some(tx) = guard.get(artifact_id) {
+                let _ = tx.send(payload);
+            }
+        }
+    }
+
+    pub(crate) fn subscribe_artifact_runtime_events(
+        &self,
+        artifact_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<Value> {
+        let mut guard = self
+            .artifact_runtime_txs
+            .lock()
+            .expect("artifact runtime channels lock");
+        let tx = guard
+            .entry(artifact_id.to_string())
+            .or_insert_with(|| tokio::sync::broadcast::channel(128).0);
+        tx.subscribe()
     }
 
     fn adapter_for(&self, agent_type: AgentType) -> Arc<dyn Adapter> {
@@ -348,6 +403,9 @@ pub fn router(state: AppState) -> Router {
         .merge(mcp_apps::routes(state.clone()))
         .merge(personal::routes())
         .merge(federation::routes())
+        .merge(artifacts::protected_routes())
+        .route("/api/v1/web-auth/pair", post(web_chat::create_mobile_pair))
+        .route("/api/v1/web-auth/network", get(web_chat::network_status))
         .route("/api/v1/sessions/{id}/images", post(images::upload))
         .route("/api/v1/sessions/{id}/images/{image_id}", get(images::get))
         .route(
@@ -404,6 +462,11 @@ pub fn router(state: AppState) -> Router {
                 .post(web_chat::sign_in)
                 .delete(web_chat::sign_out),
         )
+        .route(
+            "/api/v1/web-auth/pair/redeem",
+            get(web_chat::redeem_mobile_pair),
+        )
+        .merge(artifacts::sandbox_and_viewer_routes())
         .merge(work::router())
         .fallback(get(web_chat::static_file))
         .layer(middleware::from_fn_with_state(admission, admission::admit))
