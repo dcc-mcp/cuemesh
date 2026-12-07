@@ -8,11 +8,13 @@ pub use backups::restore_backup;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod federation;
 mod feishu;
 mod images;
 mod inbox;
 mod manifest_changes;
 mod mcp_apps;
+mod personal;
 mod plugins;
 mod run_options;
 mod runtime_discovery;
@@ -344,6 +346,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/sessions/{id}", get(get_session))
         .merge(mcp_apps::routes(state.clone()))
+        .merge(personal::routes())
+        .merge(federation::routes())
         .route("/api/v1/sessions/{id}/images", post(images::upload))
         .route("/api/v1/sessions/{id}/images/{image_id}", get(images::get))
         .route(
@@ -424,6 +428,10 @@ fn cors_layer(origins: &admission::Origins) -> CorsLayer {
             header::ACCEPT,
             header::IF_MATCH,
             http::HeaderName::from_static("x-cuemesh-token"),
+            http::HeaderName::from_static("x-cuemesh-agent-uid"),
+            http::HeaderName::from_static("x-cuemesh-node-id"),
+            http::HeaderName::from_static("x-cuemesh-timestamp"),
+            http::HeaderName::from_static("x-cuemesh-signature"),
             http::HeaderName::from_static("last-event-id"),
             http::HeaderName::from_static("idempotency-key"),
         ]);
@@ -489,7 +497,9 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     if request.method() == http::Method::POST
-        && request.uri().path() == "/api/v1/channels/feishu/events"
+        && (request.uri().path() == "/api/v1/channels/feishu/events"
+            || (request.uri().path().contains("/sync/replica/")
+                && headers.contains_key("x-cuemesh-signature")))
     {
         return next.run(request).await;
     }
@@ -1482,8 +1492,11 @@ async fn get_scheduler(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+const MAX_CONCURRENT_SCHEDULER_LANES: usize = 6;
+
 fn start_scheduler(state: &AppState) {
     let state = state.clone();
+    let lane_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SCHEDULER_LANES));
     tokio::spawn(async move {
         let startup_time = now();
         let _ = state.store.recover_running_tasks(&startup_time).await;
@@ -1496,14 +1509,30 @@ fn start_scheduler(state: &AppState) {
                     redact_secrets(&error.to_string())
                 );
             }
-            let lease_until = timestamp_after_seconds(120);
-            if let Ok(Some(task)) = state
-                .store
-                .claim_next_task(&tick, &lease_until, &state.instance_id)
-                .await
-            {
-                execute_task(&state, task).await;
+            personal::tick_scheduler(&state).await;
+
+            while lane_permits.available_permits() > 0 {
+                let lease_until = timestamp_after_seconds(120);
+                let Ok(Some(task)) = state
+                    .store
+                    .claim_next_task(&tick, &lease_until, &state.instance_id)
+                    .await
+                else {
+                    break;
+                };
+                if let Ok(permit) = lane_permits.clone().try_acquire_owned() {
+                    let worker_state = state.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        execute_task(&worker_state, task).await;
+                        worker_state.scheduler_notify.notify_one();
+                    });
+                } else {
+                    execute_task(&state, task).await;
+                    break;
+                }
             }
+
             tokio::select! {
                 _ = state.scheduler_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -1563,7 +1592,8 @@ async fn prompt_acp_session(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-    let runtime = state.runtime_sessions.get(session_id).await;
+    let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
+    let runtime = state.runtime_sessions.get(runtime_key).await;
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
     let upstream = if native_codex {
@@ -1571,7 +1601,7 @@ async fn prompt_acp_session(
     } else {
         Some(
             runtime
-                .connect(state, agent, session_id, entrypoint)
+                .connect(state, agent, runtime_key, entrypoint)
                 .await?,
         )
     };
@@ -1584,10 +1614,27 @@ async fn prompt_acp_session(
             .position(|message| message.id == user_message_id)
             .map(|position| &messages[..position])
             .unwrap_or(&messages);
+        let (windowed_history, personal_mem_block, ctx_receipt) =
+            personal::compile_turn_context(state, agent_id, history, &task.prompt);
+        let ctx_event = event(
+            session_id,
+            "personal.context.assembled",
+            json!({
+                "run_id": task.id,
+                "receipt": ctx_receipt,
+            }),
+        );
+        let _ = state.store.append_prompt_delta(task, &ctx_event).await;
         if is_claude_cli(entrypoint) {
-            let mut blocks = claude_prompt_blocks(history, &task.prompt);
+            let mut blocks = claude_prompt_blocks(windowed_history, &task.prompt);
+            if let Some(mem_block) = personal_mem_block {
+                if let Some(items) = blocks.as_array_mut() {
+                    items.insert(0, json!({"type": "text", "text": mem_block}));
+                }
+            }
             let receipt = if entrypoint.extra.contains_key("studio_dcc_agent") {
-                studio::history_receipt(state, history, agent_id, task.context.as_ref()).await?
+                studio::history_receipt(state, windowed_history, agent_id, task.context.as_ref())
+                    .await?
             } else {
                 None
             };
@@ -1598,10 +1645,32 @@ async fn prompt_acp_session(
             }
             blocks
         } else {
-            json!([{ "type": "text", "text": prompt_with_history(history, &task.prompt) }])
+            let mut text = prompt_with_history(windowed_history, &task.prompt);
+            if let Some(mem_block) = personal_mem_block {
+                text = format!("{mem_block}\n\n{text}");
+            }
+            json!([{ "type": "text", "text": text }])
         }
     } else {
-        json!([{ "type": "text", "text": task.prompt }])
+        let (_, personal_mem_block, ctx_receipt) =
+            personal::compile_turn_context(state, agent_id, &[], &task.prompt);
+        let ctx_event = event(
+            session_id,
+            "personal.context.assembled",
+            json!({
+                "run_id": task.id,
+                "receipt": ctx_receipt,
+            }),
+        );
+        let _ = state.store.append_prompt_delta(task, &ctx_event).await;
+        if let Some(mem_block) = personal_mem_block {
+            json!([
+                { "type": "text", "text": mem_block },
+                { "type": "text", "text": task.prompt }
+            ])
+        } else {
+            json!([{ "type": "text", "text": task.prompt }])
+        }
     };
     if entrypoint.extra.contains_key("studio_dcc_agent") && receipt.is_none() {
         let targets = studio::available_targets(state).await;
@@ -1649,6 +1718,10 @@ async fn prompt_acp_session(
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
     };
+    let acp_timeout_ms = std::env::var("CUEMESH_CLAUDE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300_000);
     let response = acp_request_inner(
         state,
         agent_id,
@@ -1656,7 +1729,7 @@ async fn prompt_acp_session(
             method: "session/prompt".into(),
             params: json!({ "sessionId": upstream, "prompt": prompt }),
             id: json!(format!("cuemesh-{}-{}", task.id, task.attempts)),
-            timeout_ms: Some(120_000),
+            timeout_ms: Some(acp_timeout_ms),
         },
         Some(sink),
         Some(session_id),
@@ -2096,7 +2169,7 @@ fn prompt_context(context: &Value) -> Value {
             data.insert(key.into(), value.clone());
         }
     }
-    let attrs: serde_json::Map<_, _> = fields
+    let mut attrs: serde_json::Map<_, _> = fields
         .iter()
         .filter_map(|key| {
             context
@@ -2105,6 +2178,13 @@ fn prompt_context(context: &Value) -> Value {
                 .map(|value| ((*key).to_owned(), value.clone()))
         })
         .collect();
+    if let Some(raw_attrs) = context.get("attrs").and_then(Value::as_object) {
+        for extra_key in ["turn_context", "dcc_refs", "feed_refs", "skill_chips"] {
+            if let Some(val) = raw_attrs.get(extra_key) {
+                attrs.insert(extra_key.to_owned(), val.clone());
+            }
+        }
+    }
     if !attrs.is_empty() {
         data.insert("attrs".into(), Value::Object(attrs));
     }
@@ -2200,13 +2280,22 @@ async fn spawn_agent_process(
             process.args(["--permission-mode", permission_mode]);
         }
         if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
-            process.args([
-                "--append-system-prompt",
-                &format!(
-                    "[CueMesh custom instructions]\n{}\n[End CueMesh custom instructions]",
-                    instructions
-                ),
-            ]);
+            let slim = entrypoint
+                .extra
+                .get("slim_system_prompt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if slim {
+                process.args(["--system-prompt", instructions]);
+            } else {
+                process.args([
+                    "--append-system-prompt",
+                    &format!(
+                        "[CueMesh custom instructions]\n{}\n[End CueMesh custom instructions]",
+                        instructions
+                    ),
+                ]);
+            }
         }
     }
     process
@@ -2298,8 +2387,11 @@ async fn claude_cli_send_prompt(
 
     timeout(Duration::from_millis(timeout_ms), async {
         let mut assistant_text = String::new();
+        let mut subturn_text = String::new();
         let mut model = None;
         let mut streamed = false;
+        let mut streamed_thinking = false;
+        let mut active_tool_ids: Vec<String> = Vec::new();
         loop {
             let mut response_line = String::new();
             let read = process
@@ -2318,24 +2410,119 @@ async fn claude_cli_send_prompt(
                 serde_json::from_str::<Value>(response_line.trim()).map_err(|error| {
                     ServerError::InvalidRequest(format!("Claude CLI response is not JSON: {error}"))
                 })?;
+
+            // 1. Real-time native extended thinking deltas (`thinking_delta`)
+            if let Some(thinking_delta) = claude_thinking_delta(&response) {
+                streamed_thinking = true;
+                emit_thought_delta(delta_sink, thinking_delta, "thinking").await?;
+            }
+
+            // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
+            //    so the main reply bubble stays clean until the final post-tool answer!
+            if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
+                if !subturn_text.trim().is_empty() {
+                    emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                    subturn_text.clear();
+                }
+                if !active_tool_ids.iter().any(|id| id == tool_id) {
+                    active_tool_ids.push(tool_id.to_owned());
+                }
+                emit_tool_event(
+                    delta_sink,
+                    "prompt.tool.started",
+                    tool_id,
+                    tool_name,
+                    &format_tool_label(tool_name, None),
+                    "running",
+                )
+                .await?;
+            }
+
+            // 3. Real-time assistant text deltas
             if let Some(delta) = claude_text_delta(&response) {
                 streamed = true;
                 assistant_text.push_str(delta);
+                subturn_text.push_str(delta);
                 emit_prompt_delta(delta_sink, delta).await?;
             }
+
             let kind = response.get("type").and_then(Value::as_str);
             if kind == Some("assistant") {
                 if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str) {
                     model = Some(actual.to_owned());
                 }
+                // Extract complete tool_use input summaries or unstreamed thinking blocks if present
+                if let Some(items) = response.pointer("/message/content").and_then(Value::as_array) {
+                    let has_tool_use = items
+                        .iter()
+                        .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
+                    if has_tool_use && !subturn_text.trim().is_empty() {
+                        emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                        subturn_text.clear();
+                    }
+                    for it in items {
+                        match it.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let tid = it.get("id").and_then(Value::as_str).unwrap_or("tool");
+                                let tname = it.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let summary = summarize_tool_input(it.get("input"));
+                                let label = format_tool_label(tname, summary.as_deref());
+                                let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
+                                    "prompt.tool.updated"
+                                } else {
+                                    active_tool_ids.push(tid.to_owned());
+                                    "prompt.tool.started"
+                                };
+                                emit_tool_event(delta_sink, event_kind, tid, tname, &label, "running")
+                                    .await?;
+                            }
+                            Some("thinking") if !streamed_thinking => {
+                                if let Some(th) = it.get("thinking").and_then(Value::as_str) {
+                                    emit_thought_delta(delta_sink, th, "thinking").await?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if !streamed {
                     let previous_len = assistant_text.len();
                     collect_claude_assistant_text(&response, &mut assistant_text);
                     if assistant_text.len() > previous_len {
-                        emit_prompt_delta(delta_sink, &assistant_text[previous_len..]).await?;
+                        let chunk = &assistant_text[previous_len..];
+                        subturn_text.push_str(chunk);
+                        emit_prompt_delta(delta_sink, chunk).await?;
                     }
                 }
             }
+
+            // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
+            if kind == Some("user") {
+                if let Some(items) = response.pointer("/message/content").and_then(Value::as_array) {
+                    for it in items {
+                        if it.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let tid = it
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let is_err = it
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            emit_tool_event(
+                                delta_sink,
+                                "prompt.tool.completed",
+                                tid,
+                                "",
+                                "",
+                                if is_err { "failed" } else { "done" },
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+
             if kind != Some("result") {
                 continue;
             }
@@ -2355,7 +2542,13 @@ async fn claude_cli_send_prompt(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|value| !value.is_empty())
-                .unwrap_or(assistant_text);
+                .unwrap_or_else(|| {
+                    if !subturn_text.trim().is_empty() {
+                        subturn_text
+                    } else {
+                        assistant_text
+                    }
+                });
             let usage = response.get("usage");
             let tokens = |name| {
                 usage
@@ -2401,6 +2594,172 @@ fn claude_text_delta(response: &Value) -> Option<&str> {
     response
         .pointer("/event/delta/text")
         .and_then(Value::as_str)
+}
+
+fn claude_thinking_delta(response: &Value) -> Option<&str> {
+    if response.get("type").and_then(Value::as_str)? != "stream_event"
+        || response.pointer("/event/type").and_then(Value::as_str)? != "content_block_delta"
+        || response
+            .pointer("/event/delta/type")
+            .and_then(Value::as_str)?
+            != "thinking_delta"
+    {
+        return None;
+    }
+    response
+        .pointer("/event/delta/thinking")
+        .and_then(Value::as_str)
+}
+
+fn claude_tool_use_start(response: &Value) -> Option<(&str, &str)> {
+    if response.get("type").and_then(Value::as_str)? != "stream_event"
+        || response.pointer("/event/type").and_then(Value::as_str)? != "content_block_start"
+        || response
+            .pointer("/event/content_block/type")
+            .and_then(Value::as_str)?
+            != "tool_use"
+    {
+        return None;
+    }
+    let id = response
+        .pointer("/event/content_block/id")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let name = response
+        .pointer("/event/content_block/name")
+        .and_then(Value::as_str)?;
+    Some((id, name))
+}
+
+pub(crate) fn format_tool_label(raw_name: &str, arg_summary: Option<&str>) -> String {
+    let clean = raw_name
+        .strip_prefix("mcp__")
+        .map(|rest| {
+            if let Some((srv, tool)) = rest.split_once("__") {
+                format!("{srv} · {tool}")
+            } else {
+                rest.to_string()
+            }
+        })
+        .unwrap_or_else(|| raw_name.to_string());
+    match arg_summary.filter(|s| !s.trim().is_empty()) {
+        Some(arg) => format!("{clean} ({arg})"),
+        None => clean,
+    }
+}
+
+pub(crate) fn summarize_tool_input(input: Option<&Value>) -> Option<String> {
+    let obj = input?.as_object()?;
+    for key in [
+        "dcc_app",
+        "dcc",
+        "target",
+        "query",
+        "path",
+        "url",
+        "command",
+        "skill_name",
+        "action",
+        "reply_language",
+    ] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let clipped: String = trimmed.chars().take(48).collect();
+                return Some(format!("{key}={clipped}"));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn emit_thought_delta(
+    sink: Option<DeltaSink<'_>>,
+    delta: &str,
+    kind: &str,
+) -> Result<(), ServerError> {
+    if let Some(sink) = sink.filter(|_| !delta.is_empty()) {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let ev = event(
+            session,
+            "prompt.thought.delta",
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "delta": redact_secrets(delta),
+                "kind": kind,
+                "status": "running",
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn emit_reply_promote_to_thought(
+    sink: Option<DeltaSink<'_>>,
+    promoted_text: &str,
+) -> Result<(), ServerError> {
+    if let Some(sink) = sink.filter(|_| !promoted_text.trim().is_empty()) {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let ev = event(
+            session,
+            "prompt.reply.promote_to_thought",
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "delta": redact_secrets(promoted_text.trim()),
+                "status": "running",
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn emit_tool_event(
+    sink: Option<DeltaSink<'_>>,
+    event_type: &str,
+    tool_id: &str,
+    tool_name: &str,
+    title: &str,
+    status: &str,
+) -> Result<(), ServerError> {
+    if let Some(sink) = sink {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let ev = event(
+            session,
+            event_type,
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "tool_id": tool_id,
+                "tool_name": tool_name,
+                "title": redact_secrets(title),
+                "status": status,
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
 }
 
 async fn emit_prompt_delta(sink: Option<DeltaSink<'_>>, delta: &str) -> Result<(), ServerError> {

@@ -17,8 +17,13 @@ pub(super) async fn prompt(
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
     let mut process = initialize(entry).await?;
+    let sandbox_mode = entry
+        .extra
+        .get("sandbox")
+        .and_then(Value::as_str)
+        .unwrap_or("read-only");
     let mut thread_params = json!({
-        "cwd":entrypoint_cwd(entry), "ephemeral":true, "sandbox":"read-only",
+        "cwd":entrypoint_cwd(entry), "ephemeral":true, "sandbox":sandbox_mode,
         "approvalPolicy":"never", "developerInstructions":instructions
     });
     if let Some(selection) = selection {
@@ -67,7 +72,7 @@ pub(super) async fn prompt(
             return Err(ServerError::InvalidRequest("run stopped".into()));
         }
     }
-    timeout(Duration::from_secs(120), async {
+    timeout(Duration::from_secs(180), async {
         let mut output = String::new();
         loop {
             let value = receive(&mut process).await?;
@@ -76,6 +81,66 @@ pub(super) async fn prompt(
                 continue;
             }
             match value["method"].as_str() {
+                Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta")
+                    if event["turnId"] == turn_id =>
+                {
+                    if let Some(delta) = event["delta"].as_str() {
+                        emit_thought_delta(Some(sink), delta, "reasoning").await?;
+                    }
+                }
+                Some("item/started") if event["turnId"] == turn_id => {
+                    let item = &event["item"];
+                    let item_type = item["type"].as_str().unwrap_or("");
+                    if matches!(
+                        item_type,
+                        "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
+                    ) {
+                        if !output.trim().is_empty() {
+                            emit_reply_promote_to_thought(Some(sink), &output).await?;
+                            output.clear();
+                        }
+                        let tid = item["id"].as_str().unwrap_or("codex_tool");
+                        let raw_name = item["tool"]
+                            .as_str()
+                            .or_else(|| item["command"].as_str())
+                            .unwrap_or(item_type);
+                        let srv = item["server"].as_str();
+                        let label = match srv {
+                            Some(s) => format!("{s} · {raw_name}"),
+                            None => format_tool_label(raw_name, None),
+                        };
+                        emit_tool_event(
+                            Some(sink),
+                            "prompt.tool.started",
+                            tid,
+                            raw_name,
+                            &label,
+                            "running",
+                        )
+                        .await?;
+                    }
+                }
+                Some("item/completed") if event["turnId"] == turn_id => {
+                    let item = &event["item"];
+                    let item_type = item["type"].as_str().unwrap_or("");
+                    if matches!(
+                        item_type,
+                        "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
+                    ) {
+                        let tid = item["id"].as_str().unwrap_or("codex_tool");
+                        let failed = item["status"].as_str() == Some("failed")
+                            || item.get("error").is_some_and(|e| !e.is_null());
+                        emit_tool_event(
+                            Some(sink),
+                            "prompt.tool.completed",
+                            tid,
+                            item_type,
+                            "",
+                            if failed { "failed" } else { "done" },
+                        )
+                        .await?;
+                    }
+                }
                 Some("item/agentMessage/delta") if event["turnId"] == turn_id => {
                     if let Some(delta) = event["delta"].as_str() {
                         output.push_str(delta);
@@ -315,31 +380,117 @@ impl CatalogSlot {
     }
 }
 
-async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, ServerError> {
-    let mut process = initialize(entry).await?;
-    let mut models = Vec::new();
-    let mut cursor = Value::Null;
-    for id in 2..=21 {
-        let page = exchange(
-            &mut process,
-            id,
-            "model/list",
-            json!({"cursor":cursor,"includeHidden":false}),
-        )
-        .await?;
-        models.extend(
-            serde_json::from_value::<Vec<Model>>(page["data"].clone())?
-                .into_iter()
-                .filter(|model| !model.hidden),
-        );
-        cursor = page["nextCursor"].clone();
-        if cursor.is_null() {
-            return Ok(models);
+fn codex_models_cache_fallback() -> Vec<Model> {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let Some(path) = std::env::var_os(home)
+        .map(|p| std::path::PathBuf::from(p).join(".codex").join("models_cache.json"))
+    else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let vis = item.get("visibility").and_then(Value::as_str).unwrap_or("list");
+        if vis == "hide" {
+            continue;
         }
+        let Some(slug) = item.get("slug").and_then(Value::as_str) else {
+            continue;
+        };
+        let display = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(slug)
+            .to_string();
+        let default_effort = item
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .unwrap_or("medium")
+            .to_string();
+        let efforts = item
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|lv| {
+                        lv.get("effort")
+                            .and_then(Value::as_str)
+                            .or_else(|| lv.as_str())
+                            .map(|s| Effort {
+                                reasoning_effort: s.to_string(),
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    Effort { reasoning_effort: "low".into() },
+                    Effort { reasoning_effort: "medium".into() },
+                    Effort { reasoning_effort: "high".into() },
+                ]
+            });
+        out.push(Model {
+            model: slug.to_string(),
+            display_name: display,
+            is_default: idx == 0,
+            hidden: false,
+            default_reasoning_effort: default_effort,
+            supported_reasoning_efforts: efforts,
+        });
     }
-    Err(ServerError::InvalidRequest(
-        "Codex model catalog exceeded the page limit".into(),
-    ))
+    out
+}
+
+async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, ServerError> {
+    let live = async {
+        let mut process = initialize(entry).await?;
+        let mut models = Vec::new();
+        let mut cursor = Value::Null;
+        for id in 2..=21 {
+            let page = exchange(
+                &mut process,
+                id,
+                "model/list",
+                json!({"cursor":cursor,"includeHidden":false}),
+            )
+            .await?;
+            models.extend(
+                serde_json::from_value::<Vec<Model>>(page["data"].clone())?
+                    .into_iter()
+                    .filter(|model| !model.hidden),
+            );
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                return Ok::<Vec<Model>, ServerError>(models);
+            }
+        }
+        Err(ServerError::InvalidRequest(
+            "Codex model catalog exceeded the page limit".into(),
+        ))
+    }
+    .await;
+
+    match live {
+        Ok(models) if !models.is_empty() => Ok(models),
+        Err(err) => {
+            let fallback = codex_models_cache_fallback();
+            if !fallback.is_empty() {
+                Ok(fallback)
+            } else {
+                Err(err)
+            }
+        }
+        Ok(_) => Ok(codex_models_cache_fallback()),
+    }
 }
 
 impl Model {
