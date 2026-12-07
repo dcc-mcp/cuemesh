@@ -406,7 +406,7 @@ async fn prompt_child(
         TurnRequest {
             content: &content,
             context: Some(json!({"kind":"dcc","app":submission.workflow.app,
-            "attrs":{"gateway_session":submission.instance_id}})),
+            "attrs":{"gateway_session":submission.instance_id,"dcc_lock":submission.instance_id}})),
             source: "team-workflow",
             key: Some(&step.id),
             options: Default::default(),

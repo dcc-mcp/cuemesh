@@ -183,14 +183,39 @@ pub(super) struct TurnRequest<'a> {
     pub run_after: Option<String>,
 }
 
+/// Give every DCC turn a stable host key so the claim query can serialize
+/// turns that mutate the same host even when they use different thread lanes.
+/// An explicit `dcc_lock` wins; otherwise fall back to the gateway session id.
+pub(super) fn with_dcc_lock(context: Option<Value>) -> Option<Value> {
+    let mut context = context?;
+    if context["kind"] != "dcc" {
+        return Some(context);
+    }
+    let Some(attrs) = context.get_mut("attrs").and_then(Value::as_object_mut) else {
+        return Some(context);
+    };
+    if attrs.contains_key("dcc_lock") {
+        return Some(context);
+    }
+    if let Some(session) = attrs
+        .get("gateway_session")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        attrs.insert("dcc_lock".into(), json!(session));
+    }
+    Some(context)
+}
+
 pub(super) async fn enqueue_turn(
     state: &AppState,
     session: &SessionRecord,
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
+    let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
-    validate_context(request.context.as_ref())?;
-    images::validate_reference(state, &session.id, request.context.as_ref()).await?;
+    validate_context(context.as_ref())?;
+    images::validate_reference(state, &session.id, context.as_ref()).await?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
@@ -219,7 +244,7 @@ pub(super) async fn enqueue_turn(
     if let Some(options) = &options_json {
         input.push(json!(options));
     }
-    if let Some(context) = &request.context {
+    if let Some(context) = &context {
         input.push(json!({ "context": context }));
     }
     let fingerprint = digest(&json!(input));
@@ -234,7 +259,7 @@ pub(super) async fn enqueue_turn(
         execution_dir: entrypoint_cwd(entrypoint),
         prompt: redact_secrets(request.content),
         options_json,
-        context: request.context,
+        context,
         status: "queued".into(),
         attempts: 0,
         max_attempts: request.max_attempts,
@@ -677,4 +702,40 @@ fn sse(
         })
     }))
     .keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dcc_lock_defaults_to_the_gateway_session() {
+        let context = with_dcc_lock(Some(json!({
+            "kind": "dcc", "app": "maya",
+            "attrs": {"gateway_session": "maya-session", "scene": "shot"}
+        })))
+        .unwrap();
+        assert_eq!(context["attrs"]["dcc_lock"], "maya-session");
+        assert_eq!(context["attrs"]["gateway_session"], "maya-session");
+        assert_eq!(context["attrs"]["scene"], "shot");
+    }
+
+    #[test]
+    fn dcc_lock_keeps_an_explicit_host_key() {
+        let context = with_dcc_lock(Some(json!({
+            "kind": "dcc", "app": "blender",
+            "attrs": {"gateway_session": "blender-session", "dcc_lock": "shared-host"}
+        })))
+        .unwrap();
+        assert_eq!(context["attrs"]["dcc_lock"], "shared-host");
+    }
+
+    #[test]
+    fn dcc_lock_leaves_non_dcc_and_attachmentless_contexts_untouched() {
+        assert!(with_dcc_lock(None).is_none());
+        let other = json!({"kind": "channel", "attrs": {"gateway_session": "x"}});
+        assert_eq!(with_dcc_lock(Some(other.clone())).unwrap(), other);
+        let bare = json!({"kind": "dcc", "app": "maya"});
+        assert_eq!(with_dcc_lock(Some(bare.clone())).unwrap(), bare);
+    }
 }
