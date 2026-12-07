@@ -310,7 +310,10 @@ pub fn compile_turn_context<'a>(
         "CONTINUITY & LIVE-STATE GUARDRAIL: Historical conversation messages reflect past turns only. NEVER assume an old port/instance mentioned in history is still online; ALWAYS rely on current-turn DCC-MCP Gateway tools (`inspect_live_scenes` / `list_live_dcc_sessions`) for live endpoints.\n",
     );
     block.push_str(
-        "AUTONOMOUS PERSONAL AGENT CAPABILITY: Whenever you identify a concrete follow-up action you should monitor or complete autonomously later, you may append `[AUTONOMY_TASK: <concise title> | <concrete goal>]` at the end of your reply, or `[MEMORY_REMEMBER: <durable project fact>]` to persist a new long-term convention into MEMORY.md.\n\n",
+        "AUTONOMOUS PERSONAL AGENT CAPABILITY: Whenever you identify a concrete follow-up action you should monitor or complete autonomously later, you may append `[AUTONOMY_TASK: <concise title> | <concrete goal>]` at the end of your reply, or `[MEMORY_REMEMBER: <durable project fact>]` to persist a new long-term convention into MEMORY.md.\n",
+    );
+    block.push_str(
+        "CLOSED-LOOP MEMORY SEARCH (L1/L2): Do NOT guess past details from truncated summaries. Use `memory_search` (SQLite FTS5), `memory_read(session_id, from_seq, to_seq)` (verbatim event log window), and `memory_query` (read-only SQL over sessions/messages/events/runs/tasks) whenever you need exact historical recall.\n\n",
     );
 
     let display_name = parse_identity_name(&identity_md);
@@ -369,9 +372,12 @@ pub fn compile_turn_context<'a>(
         block.push('\n');
     }
     if !recent_eps.is_empty() {
-        block.push_str("## Layer 3 · Earlier Episode Rollouts\n");
+        block.push_str("## Layer 3 · L1 Episode Index (use `memory_read` with seq range for verbatim L2 log)\n");
         for ep in recent_eps.into_iter().rev() {
-            block.push_str(&format!("- [{}] {}\n", ep.reason, ep.summary));
+            block.push_str(&format!(
+                "- [{} · seq {}..{} · {}] {}\n",
+                ep.id, ep.start_seq, ep.end_seq, ep.reason, ep.summary
+            ));
         }
         block.push('\n');
     }

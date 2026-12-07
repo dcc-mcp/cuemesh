@@ -248,6 +248,12 @@ pub(crate) struct UpdateMemoryRequest {
     source: String,
     topic: Option<String>,
     until: Option<String>,
+    /// Optional L2 provenance pointer (e.g. `msg_xxx` or `node_pc8#seq42`) attached to L0 cache entry.
+    #[serde(default)]
+    source_event_id: Option<String>,
+    /// Optional keyword/fragment to invalidate an older L0 cached fact before writing the new one.
+    #[serde(default)]
+    supersedes: Option<String>,
 }
 
 pub(crate) async fn update_memory(
@@ -259,10 +265,34 @@ pub(crate) async fn update_memory(
     ensure_workspace_dirs(&root)?;
     match req.action.as_str() {
         "remember" => {
-            let gauge = append_memory_fact(&root, &req.content, &req.source, req.until.as_deref())?;
-            Ok(Json(
-                json!({ "ok": true, "action": "remember", "gauge": gauge }),
-            ))
+            let invalidated = if let Some(old_kw) = req
+                .supersedes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                forget_memory_keyword(&root, old_kw)?
+            } else {
+                0
+            };
+            let content_with_ref = match req
+                .source_event_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ev_ref) => format!("{} · ref:{ev_ref}", req.content.trim()),
+                None => req.content.clone(),
+            };
+            let gauge =
+                append_memory_fact(&root, &content_with_ref, &req.source, req.until.as_deref())?;
+            Ok(Json(json!({
+                "ok": true,
+                "action": "remember",
+                "invalidated": invalidated,
+                "source_event_id": req.source_event_id,
+                "gauge": gauge,
+            })))
         }
         "forget" => {
             let removed = forget_memory_keyword(&root, &req.content)?;
@@ -333,5 +363,105 @@ pub(crate) async fn get_personal_traces(
         "agent_id": agent_id,
         "trace_file": trace_path.display().to_string(),
         "items": items,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct MemorySearchQuery {
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    all_sessions: Option<bool>,
+}
+
+/// Closed-loop L1/L2 FTS5 full-text search over the immutable message log.
+pub(crate) async fn search_memory_fts(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Query(q): Query<MemorySearchQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let session_scope = if q.all_sessions.unwrap_or(false) {
+        None
+    } else {
+        Some(personal_session_id(&agent_id))
+    };
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let hits = state
+        .store
+        .search_messages_fts(session_scope.as_deref(), &q.q, limit)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": agent_id,
+        "session_scope": session_scope,
+        "query": q.q,
+        "total": hits.len(),
+        "hits": hits,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MemoryReadQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+    from_seq: i64,
+    to_seq: i64,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Closed-loop L2 verbatim window read (`from_seq..=to_seq`) directly from the immutable log.
+pub(crate) async fn read_memory_window(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Query(q): Query<MemoryReadQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let session_id = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| personal_session_id(&agent_id));
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let messages = state
+        .store
+        .read_message_window(&session_id, q.from_seq, q.to_seq, limit)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": agent_id,
+        "session_id": session_id,
+        "from_seq": q.from_seq,
+        "to_seq": q.to_seq,
+        "total_returned": messages.len(),
+        "messages": messages,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MemorySqlQueryRequest {
+    sql: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Closed-loop L2 strictly read-only SQL query over safe memory/event tables.
+pub(crate) async fn query_memory_sql(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<MemorySqlQueryRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let limit = req.limit.unwrap_or(50).clamp(1, 200);
+    let result = state
+        .store
+        .query_memory_readonly(&req.sql, limit)
+        .await
+        .map_err(|e| ServerError::InvalidRequest(e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": agent_id,
+        "result": result,
     })))
 }

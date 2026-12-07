@@ -86,7 +86,7 @@ pub async fn handle_mcp_post(
                     return json_rpc_ok(id, tool_error_payload(&err.to_string()));
                 }
             };
-            match dispatch_tool(&state, &store, &base_url, name, args) {
+            match dispatch_tool(&state, &store, &base_url, name, args).await {
                 Ok(payload) => json_rpc_ok(id, tool_success_payload(payload)),
                 Err(err) => json_rpc_ok(id, tool_error_payload(&err)),
             }
@@ -95,7 +95,7 @@ pub async fn handle_mcp_post(
     }
 }
 
-fn dispatch_tool(
+async fn dispatch_tool(
     state: &AppState,
     store: &ArtifactStore,
     base_url: &str,
@@ -103,6 +103,85 @@ fn dispatch_tool(
     args: Value,
 ) -> Result<Value, String> {
     match name {
+        "memory_search" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "memory_search requires `query`".to_string())?;
+            let session_id = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let hits = state
+                .store
+                .search_messages_fts(session_id, query, limit)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "query": query,
+                "session_id": session_id,
+                "total": hits.len(),
+                "hits": hits,
+            }))
+        }
+        "memory_read" => {
+            let session_id = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("personal_default");
+            let from_seq = args
+                .get("from_seq")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "memory_read requires integer `from_seq`".to_string())?;
+            let to_seq = args
+                .get("to_seq")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "memory_read requires integer `to_seq`".to_string())?;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(50)
+                .clamp(1, 200);
+            let messages = state
+                .store
+                .read_message_window(session_id, from_seq, to_seq, limit)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "session_id": session_id,
+                "from_seq": from_seq,
+                "to_seq": to_seq,
+                "total_returned": messages.len(),
+                "messages": messages,
+            }))
+        }
+        "memory_query" => {
+            let sql = args
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "memory_query requires `sql`".to_string())?;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(50)
+                .clamp(1, 200);
+            state
+                .store
+                .query_memory_readonly(sql, limit)
+                .await
+                .map_err(|e| e.to_string())
+        }
         "artifact_guide" => {
             let requested = args
                 .get("capabilities")
@@ -545,6 +624,45 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "capabilities": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
+            "name": "memory_search",
+            "description": "Closed-loop L1/L2 SQLite FTS5 full-text search across immutable historical messages, returning ranked snippets with session_id, seq, and origin_node_id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search keywords or phrase" },
+                    "session_id": { "type": "string", "description": "Optional session scope (omit to search across all sessions)" },
+                    "limit": { "type": "integer", "description": "Max hits (1..100, default 20)" }
+                }
+            }
+        }),
+        json!({
+            "name": "memory_read",
+            "description": "Read a lossless verbatim window of messages (from_seq..=to_seq) from a session in the immutable L2 event log.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["from_seq", "to_seq"],
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session ID (defaults to personal_default)" },
+                    "from_seq": { "type": "integer" },
+                    "to_seq": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "memory_query",
+            "description": "Run a strictly read-only SELECT/WITH SQL query against the local immutable memory event log tables (sessions, messages, events, runs, tasks).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sql"],
+                "properties": {
+                    "sql": { "type": "string", "description": "Read-only SELECT or WITH SQL query" },
+                    "limit": { "type": "integer", "description": "Max rows (1..200, default 50)" }
                 }
             }
         }),
