@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0](https://github.com/dcc-mcp/cuemesh/compare/v0.3.0...v0.4.0) (2026-12-07)
+
+
+### Features
+
+* **artifacts:** add Magpie-compatible MCP artifact runtime, Gateway review proxy, and mobile QR pairing ([#25](https://github.com/dcc-mcp/cuemesh/issues/25)) ([d8dd50a](https://github.com/dcc-mcp/cuemesh/commit/d8dd50a4c9119d552bf0e7779bb2d1c8d2672be7))
+* **persist:** scope task concurrency by thread lane and add dcc_lock mutex ([#22](https://github.com/dcc-mcp/cuemesh/issues/22)) ([4243869](https://github.com/dcc-mcp/cuemesh/commit/42438694db665a36fbd7bc03f6bd6767e49e3bd1))
+* **personal:** add multi-lane Personal Agent autonomy, 5-tier memory, and sovereign federation sync ([#24](https://github.com/dcc-mcp/cuemesh/issues/24)) ([b6270cd](https://github.com/dcc-mcp/cuemesh/commit/b6270cd92320afe77e16032caf53dbbd248a1a6f))
+* **relay:** add outbound Cloud Relay reverse WebSocket tunnel for 4G/5G mobile access ([#28](https://github.com/dcc-mcp/cuemesh/issues/28)) ([09aadce](https://github.com/dcc-mcp/cuemesh/commit/09aadce2ca1d4ad13157aafc515b481069f7ec6a))
+* **runtime:** inject official dccmcp CLI PATH and discover Claude capability models ([#23](https://github.com/dcc-mcp/cuemesh/issues/23)) ([ba4f229](https://github.com/dcc-mcp/cuemesh/commit/ba4f2296cf83f6aef563bcdb85934bdc509bda95))
+* **server:** add Desktop plugin registry, subagents, session fork, and run approvals ([#30](https://github.com/dcc-mcp/cuemesh/issues/30)) ([e2f9d8c](https://github.com/dcc-mcp/cuemesh/commit/e2f9d8c5d43e7883d13129ed7d3284c09a545dfe))
+
+
+### Bug Fixes
+
+* **persist:** enforce DCC host lock on both backends ([#27](https://github.com/dcc-mcp/cuemesh/issues/27)) ([a86f1a0](https://github.com/dcc-mcp/cuemesh/commit/a86f1a0c15be2de57ed8adfe244b8e5dd46b5a3d))
+* **runtime:** preserve PATH order and scope model catalog to picker options ([#26](https://github.com/dcc-mcp/cuemesh/issues/26)) ([3fcc84c](https://github.com/dcc-mcp/cuemesh/commit/3fcc84c1f3fc7fb6f3f6eb44064149d27c0b19bb))
+
 ## [0.3.0](https://github.com/dcc-mcp/cuemesh/compare/v0.2.0...v0.3.0) (2026-12-06)
 
 
