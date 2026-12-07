@@ -809,9 +809,14 @@ impl Store for RelationalStore {
         let task = transaction
             .query_row(
                 &format!("SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
-                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE blocker.session_id = ready.session_id
+                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
                     AND (blocker.status IN ('running', 'cancel_requested') OR
                         (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
+                AND NOT EXISTS (SELECT 1 FROM tasks AS dcc_owner
+                    WHERE json_extract(ready.context_json, '$.attrs.dcc_lock') IS NOT NULL
+                    AND json_extract(dcc_owner.context_json, '$.attrs.dcc_lock') = json_extract(ready.context_json, '$.attrs.dcc_lock')
+                    AND (dcc_owner.status IN ('running', 'cancel_requested') OR
+                        (dcc_owner.status IN ('queued', 'retry_wait') AND (dcc_owner.created_at, dcc_owner.id) < (ready.created_at, ready.id))))
                 AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
                     AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
                     AND (owner.status IN ('running', 'cancel_requested') OR
