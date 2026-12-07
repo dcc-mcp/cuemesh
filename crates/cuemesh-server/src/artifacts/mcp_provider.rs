@@ -288,6 +288,14 @@ fn format_store_err(err: ArtifactStoreError) -> String {
 }
 
 pub fn resolve_external_origin(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(relay_origin) = headers
+        .get("x-cuemesh-relay-origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return relay_origin.trim_end_matches('/').to_string();
+    }
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())

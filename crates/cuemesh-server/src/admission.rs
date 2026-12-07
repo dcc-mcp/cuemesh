@@ -197,7 +197,12 @@ pub(crate) async fn admit(
     let same_origin = headers
         .get("sec-fetch-site")
         .is_some_and(|site| site == "same-origin");
-    if let Some(origin) = headers.get(header::ORIGIN).filter(|_| !same_origin) {
+    let sandboxed_artifact_runtime = request.uri().path().contains("/api/v1/artifact-runtime/")
+        && headers.get(header::ORIGIN).is_some_and(|v| v == "null");
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .filter(|_| !same_origin && !sandboxed_artifact_runtime)
+    {
         let admitted = origin
             .to_str()
             .is_ok_and(|origin| admission.admits_origin(origin, host));
