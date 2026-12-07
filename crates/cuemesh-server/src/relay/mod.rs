@@ -9,6 +9,7 @@
 
 pub mod connector;
 pub mod hub;
+pub mod mesh;
 #[cfg(test)]
 mod tests;
 pub mod types;
@@ -28,6 +29,13 @@ pub(crate) fn protected_routes() -> Router<AppState> {
         .route("/api/v1/relay/status", get(get_relay_status))
         .route("/api/v1/relay/config", put(put_relay_config))
         .route("/api/v1/relay/reconnect", post(post_relay_reconnect))
+        .route("/api/v1/mesh/nodes", get(mesh::http_list_mesh_nodes))
+        .route("/api/v1/mesh/dispatch", post(mesh::http_dispatch_mesh_task))
+        .route(
+            "/api/v1/mesh/dispatch/batch",
+            post(mesh::http_dispatch_mesh_batch),
+        )
+        .route("/api/v1/mesh/local-execute", post(mesh::http_local_execute))
 }
 
 /// Public Cloud Relay ingress & tunnel upgrade routes (mounted AFTER `authenticate`
@@ -40,6 +48,18 @@ pub(crate) fn public_routes() -> Router<AppState> {
         .route("/r/{node_id}", any(hub::proxy_node_root))
         .route("/r/{node_id}/", any(hub::proxy_node_root))
         .route("/r/{node_id}/{*rest}", any(hub::proxy_node_subpath))
+        .route(
+            "/r/t/{tenant_id}/{node_id}",
+            any(hub::proxy_tenant_node_root),
+        )
+        .route(
+            "/r/t/{tenant_id}/{node_id}/",
+            any(hub::proxy_tenant_node_root),
+        )
+        .route(
+            "/r/t/{tenant_id}/{node_id}/{*rest}",
+            any(hub::proxy_tenant_node_subpath),
+        )
 }
 
 async fn get_relay_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -72,6 +92,27 @@ async fn put_relay_config(
         } else {
             Some(trimmed.to_string())
         };
+    }
+    if let Some(tenant) = patch.tenant_id {
+        let trimmed = tenant.trim();
+        if valid_relay_node_id(trimmed) {
+            cfg.tenant_id = trimmed.to_string();
+        }
+    }
+    if let Some(alias) = patch.alias {
+        let trimmed = alias.trim();
+        cfg.alias = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(tags) = patch.tags {
+        cfg.tags = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
     }
 
     if let Err(err) = connector::save_relay_config(&state, &cfg) {

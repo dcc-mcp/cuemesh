@@ -313,8 +313,10 @@ pub fn compile_turn_context<'a>(
         "AUTONOMOUS PERSONAL AGENT CAPABILITY: Whenever you identify a concrete follow-up action you should monitor or complete autonomously later, you may append `[AUTONOMY_TASK: <concise title> | <concrete goal>]` at the end of your reply, or `[MEMORY_REMEMBER: <durable project fact>]` to persist a new long-term convention into MEMORY.md.\n",
     );
     block.push_str(
-        "CLOSED-LOOP MEMORY SEARCH (L1/L2): Do NOT guess past details from truncated summaries. Use `memory_search` (SQLite FTS5), `memory_read(session_id, from_seq, to_seq)` (verbatim event log window), and `memory_query` (read-only SQL over sessions/messages/events/runs/tasks) whenever you need exact historical recall.\n\n",
+        "CLOSED-LOOP MEMORY SEARCH (L1/L2): Do NOT guess past details from truncated summaries. Use `memory_search` (SQLite FTS5), `memory_read(session_id, from_seq, to_seq)` (verbatim event log window), and `memory_query` (read-only SQL over sessions/messages/events/runs/tasks) whenever you need exact historical recall.\n",
     );
+    block.push_str(&crate::relay::mesh::compile_mesh_roster_context_sync(state));
+    block.push('\n');
 
     let display_name = parse_identity_name(&identity_md);
     block.push_str(&crate::federation::compile_continuity_layer(

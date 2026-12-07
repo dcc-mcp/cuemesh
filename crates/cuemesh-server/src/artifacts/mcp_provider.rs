@@ -95,6 +95,17 @@ pub async fn handle_mcp_post(
     }
 }
 
+/// Invoke a built-in CueMesh MCP tool directly in-process (used by local mesh dispatch).
+pub(crate) async fn invoke_builtin_tool(
+    state: &AppState,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let store = state.artifact_store().map_err(|e| e.to_string())?;
+    let base_url = format!("http://{}", state.bind);
+    Box::pin(dispatch_tool(state, &store, &base_url, name, args)).await
+}
+
 async fn dispatch_tool(
     state: &AppState,
     store: &ArtifactStore,
@@ -103,6 +114,46 @@ async fn dispatch_tool(
     args: Value,
 ) -> Result<Value, String> {
     match name {
+        "mesh_list_nodes" => {
+            let tenant_id = args
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID);
+            let nodes = crate::relay::mesh::list_mesh_nodes(state, tenant_id).await;
+            Ok(json!({
+                "tenant_id": tenant_id,
+                "total": nodes.len(),
+                "nodes": nodes,
+            }))
+        }
+        "mesh_delegate" => {
+            let tenant_id = args
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID)
+                .to_string();
+            let req: cuemesh_core::mesh::MeshDispatchRequest = serde_json::from_value(args)
+                .map_err(|e| format!("invalid mesh_delegate args: {e}"))?;
+            let res = crate::relay::mesh::dispatch_mesh_task(state, &tenant_id, req).await;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "mesh_batch_delegate" => {
+            let tenant_id = args
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID)
+                .to_string();
+            let req: cuemesh_core::mesh::MeshBatchDispatchRequest = serde_json::from_value(args)
+                .map_err(|e| format!("invalid mesh_batch_delegate args: {e}"))?;
+            let res = crate::relay::mesh::dispatch_mesh_batch(state, &tenant_id, req).await;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
         "memory_search" => {
             let query = args
                 .get("query")
@@ -663,6 +714,59 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 "properties": {
                     "sql": { "type": "string", "description": "Read-only SELECT or WITH SQL query" },
                     "limit": { "type": "integer", "description": "Max rows (1..200, default 50)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_list_nodes",
+            "description": "List all online and known machines in this user's Personal Agent Mesh (including local workstation, PC8, PC3, aliases, OS, tags, and live DCC sessions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tenant_id": { "type": "string", "description": "Optional tenant namespace (defaults to 'default')" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_delegate",
+            "description": "Dispatch a goal or MCP tool invocation to a specific machine in the Personal Agent Mesh by alias (e.g. 'PC8', 'PC3', 'local'), node_id, hostname, or tag.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_node", "goal"],
+                "properties": {
+                    "tenant_id": { "type": "string" },
+                    "target_node": { "type": "string", "description": "Node alias (e.g. PC8, PC3, local), node_id, hostname, or tag" },
+                    "agent_id": { "type": "string" },
+                    "goal": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" },
+                    "idempotency_key": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_batch_delegate",
+            "description": "Concurrently fan out multiple tasks across different machines in the Personal Agent Mesh (e.g. PC8, PC3, and local in parallel).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["tasks"],
+                "properties": {
+                    "tenant_id": { "type": "string" },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["target_node", "goal"],
+                            "properties": {
+                                "target_node": { "type": "string" },
+                                "goal": { "type": "string" },
+                                "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
+                                "tool": { "type": "string" },
+                                "arguments": { "type": "object" }
+                            }
+                        }
+                    }
                 }
             }
         }),

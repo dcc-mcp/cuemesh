@@ -107,6 +107,16 @@ pub fn load_relay_config(state: &AppState) -> RelayConfig {
         relay_token: env_token,
         node_id_override: None,
         node_label_override: None,
+        tenant_id: std::env::var("CUEMESH_TENANT_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| cuemesh_core::platform::DEFAULT_TENANT_ID.to_string()),
+        alias: std::env::var("CUEMESH_NODE_ALIAS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        tags: Vec::new(),
     }
 }
 
@@ -211,6 +221,7 @@ pub fn start_relay_connector(state: &AppState) {
 
             match run_single_tunnel_session(
                 &state,
+                &cfg,
                 &ws_url,
                 &relay_http,
                 &node_id,
@@ -244,6 +255,7 @@ pub fn start_relay_connector(state: &AppState) {
 #[allow(clippy::too_many_arguments)]
 async fn run_single_tunnel_session(
     state: &AppState,
+    cfg: &RelayConfig,
     ws_url: &str,
     relay_http: &str,
     node_id: &str,
@@ -257,6 +269,12 @@ async fn run_single_tunnel_session(
         .into_client_request()
         .map_err(|e| format!("invalid relay WS URL: {e}"))?;
 
+    let tenant_id = if cfg.tenant_id.trim().is_empty() {
+        cuemesh_core::platform::DEFAULT_TENANT_ID
+    } else {
+        cfg.tenant_id.trim()
+    };
+
     let ts = Utc::now().timestamp();
     let mut mac =
         Hmac::<Sha256>::new_from_slice(shared_secret.as_bytes()).map_err(|e| e.to_string())?;
@@ -264,6 +282,15 @@ async fn run_single_tunnel_session(
     let sig_hex = hex::encode(mac.finalize().into_bytes());
 
     let headers = req.headers_mut();
+    insert_header(headers, "x-cuemesh-tenant-id", tenant_id);
+    if let Some(alias) = cfg
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        insert_header(headers, "x-cuemesh-node-alias", alias);
+    }
     insert_header(headers, "x-cuemesh-node-id", node_id);
     insert_header(headers, "x-cuemesh-node-label", node_label);
     insert_header(headers, "x-cuemesh-agent-uid", agent_uid);
@@ -280,6 +307,12 @@ async fn run_single_tunnel_session(
         .map_err(|e| format!("relay connect failed: {e}"))?;
     let (mut ws_sink, mut ws_rx) = ws_stream.split();
 
+    let runtimes: Vec<String> = state
+        .directory
+        .agent_views()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayFrame>();
     let _ = out_tx.send(RelayFrame::Hello {
         node_id: node_id.to_string(),
@@ -287,6 +320,13 @@ async fn run_single_tunnel_session(
         agent_uid: agent_uid.to_string(),
         hostname: hostname.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        tenant_id: tenant_id.to_string(),
+        alias: cfg.alias.clone(),
+        os: std::env::consts::OS.to_string(),
+        tags: cfg.tags.clone(),
+        capabilities: vec![format!("os:{}", std::env::consts::OS)],
+        runtimes,
+        live_dcc_sessions: Vec::new(),
     });
     let _ = out_tx.send(RelayFrame::Ping {
         ts_ms: Utc::now().timestamp_millis(),
@@ -426,6 +466,40 @@ async fn dispatch_local_request(
         format!("/{path_and_query}")
     };
     let body_bytes = BASE64.decode(body_base64).unwrap_or_default();
+
+    let is_internal_mesh = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-cuemesh-mesh-internal") && v.trim() == "1");
+    if is_internal_mesh && parsed_method == Method::POST && uri == "/api/v1/mesh/local-execute" {
+        let cfg = load_relay_config(&state);
+        let (node_id, _, _, _, _) = resolve_node_identity(&state, &cfg);
+        let (status, out_bytes) =
+            match serde_json::from_slice::<cuemesh_core::mesh::MeshDispatchRequest>(&body_bytes) {
+                Ok(mesh_req) => {
+                    let res = super::mesh::execute_local_mesh_request(
+                        &state, &mesh_req, node_id, cfg.alias,
+                    )
+                    .await;
+                    let code = if res.ok { 200 } else { 500 };
+                    (
+                        code,
+                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+                    )
+                }
+                Err(err) => (
+                    400,
+                    serde_json::to_vec(&serde_json::json!({ "error": err.to_string() }))
+                        .unwrap_or_else(|_| b"{}".to_vec()),
+                ),
+            };
+        let _ = reply_tx.send(RelayFrame::HttpResponse {
+            request_id,
+            status,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body_base64: BASE64.encode(&out_bytes),
+        });
+        return;
+    }
 
     let mut builder = Request::builder()
         .method(parsed_method)
