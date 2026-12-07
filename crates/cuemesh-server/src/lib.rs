@@ -18,6 +18,7 @@ mod mcp_apps;
 mod personal;
 mod plugins;
 pub mod relay;
+mod run_approvals;
 mod run_options;
 mod runtime_discovery;
 mod runtime_options;
@@ -25,6 +26,7 @@ mod session_runtime;
 mod settings;
 mod studio;
 mod studio_mcp;
+mod subagents;
 mod web_chat;
 mod work;
 mod workflows;
@@ -102,6 +104,8 @@ pub struct AppState {
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
+    pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
+    pub(crate) subagent_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -232,6 +236,8 @@ impl AppState {
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
+            pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            subagent_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -403,6 +409,15 @@ pub fn router(state: AppState) -> Router {
             get(dcc_context::skills).post(dcc_context::load_skill),
         )
         .route("/api/v1/sessions/{id}/runs", post(create_session_run))
+        .route("/api/v1/sessions/{id}/fork", post(subagents::fork_session))
+        .route(
+            "/api/v1/sessions/{id}/subagents",
+            get(subagents::get_state).post(subagents::start_proposal),
+        )
+        .route(
+            "/api/v1/sessions/{id}/subagents/assign",
+            post(subagents::assign),
+        )
         .route(
             "/api/v1/sessions/{id}/acp-options",
             get(session_runtime::get_options).put(session_runtime::set_option),
@@ -446,9 +461,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        .route(
+            "/api/v1/runs/{run_id}/approvals/{approval_id}",
+            post(run_approvals::decide),
+        )
         .route("/api/v1/approvals", get(list_approvals))
         .route("/api/v1/approvals/{id}", post(decide_approval))
         .route("/api/v1/plugins/search", get(plugins::search_plugins))
+        .route(
+            "/api/v1/plugins/installed",
+            get(plugins::list_installed).post(plugins::register_installed),
+        )
         .route(
             "/api/v1/agents/{id}/plugins/{plugin_id}",
             post(plugins::set_agent_plugin),
@@ -833,10 +856,9 @@ async fn local_runtime_discovery(state: &AppState) -> Option<runtime_discovery::
 async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
     let discovery = local_runtime_discovery(&state).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
-    let runtimes = state
-        .directory
-        .set()
-        .team
+    let directory = custom_agents::directory(&state).await?;
+    let runtimes = directory
+        .team()
         .agents
         .iter()
         .map(|agent| {
@@ -883,7 +905,8 @@ async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, Ser
                 "name": agent.name,
                 "provider": agent.provider,
                 "model": agent.model,
-                "entrypoints": entrypoints
+                "entrypoints": entrypoints,
+                "subagents": subagents::runtime_capabilities(agent)
             })
         })
         .collect::<Vec<_>>();
@@ -1090,12 +1113,17 @@ async fn list_skills(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    let prompt_guidance = subagents::prompt_guidance_ids(&directory, &id)?;
     let declared = directory.skills(&id)?;
     let skills = state
         .adapter_for(agent.agent_type)
         .list_skills(agent, declared)
         .await?;
-    Ok(Json(json!({ "agent_id": id, "skills": skills })))
+    Ok(Json(json!({
+        "agent_id": id,
+        "skills": skills,
+        "prompt_guidance": prompt_guidance
+    })))
 }
 
 async fn get_skill(
@@ -1627,6 +1655,7 @@ fn timestamp_after_seconds(seconds: i64) -> String {
 struct DeltaSink<'a> {
     store: &'a dyn Store,
     task: &'a TaskRecord,
+    approvals: &'a run_approvals::PendingRunApprovals,
 }
 
 async fn prompt_acp_session(
@@ -1782,6 +1811,7 @@ async fn prompt_acp_session(
     let sink = DeltaSink {
         store: state.store.as_ref(),
         task,
+        approvals: &state.pending_run_approvals,
     };
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
@@ -1958,14 +1988,31 @@ async fn acp_request_inner(
                 || r#"{"mcpServers":{}}"#.to_owned(),
                 studio_mcp::Connection::config,
             ))
-        } else if request.method == "session/prompt" {
-            let overrides = state.store.plugin_overrides(id).await?;
-            plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
-                runtime_discovery::is_automatic(entrypoint)
-                    .then(|| r#"{"mcpServers":{}}"#.to_owned())
-            })
         } else {
-            None
+            let selected_skills = run_options
+                .as_ref()
+                .and_then(|opts| opts.skill_ids.as_deref());
+            let session_scope = delta_sink
+                .and_then(|sink| sink.task.session_id.as_deref())
+                .or(scope);
+            instructions = subagents::augment_claude_instructions(
+                state,
+                &directory,
+                agent,
+                session_scope,
+                selected_skills,
+                instructions,
+            )
+            .await?;
+            if request.method == "session/prompt" {
+                let overrides = state.store.plugin_overrides(id).await?;
+                plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
+                    runtime_discovery::is_automatic(entrypoint)
+                        .then(|| r#"{"mcpServers":{}}"#.to_owned())
+                })
+            } else {
+                None
+            }
         };
         return claude_cli_request(
             entrypoint,
@@ -2966,6 +3013,7 @@ async fn acp_send_request(
                         process,
                         &response,
                         for_session && request["method"] == "session/prompt",
+                        delta_sink,
                     )
                     .await?;
                 }
@@ -3030,13 +3078,25 @@ async fn acp_reply_to_agent(
     process: &mut AcpProcess,
     request: &Value,
     matching_prompt: bool,
+    delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<(), ServerError> {
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let response = if method == "session/request_permission" {
-        let outcome = if matching_prompt && process.allow_implicit_permission {
+        let explicit = if matching_prompt {
+            if let Some(sink) = delta_sink {
+                run_approvals::request_acp_permission(sink, &request["params"]).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let outcome = if let Some(explicit) = explicit {
+            explicit
+        } else if matching_prompt && process.allow_implicit_permission {
             json!({"outcome":"selected", "optionId":"approve_for_session"})
         } else {
             json!({"outcome":"cancelled"})

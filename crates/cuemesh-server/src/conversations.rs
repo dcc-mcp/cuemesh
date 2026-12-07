@@ -227,7 +227,10 @@ pub(super) async fn enqueue_turn(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-    let options_json = request.options.encode(entrypoint)?;
+    let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
+    let options_json = request
+        .options
+        .encode_with_skills(entrypoint, &allowed_skills)?;
     let timestamp = now();
     let scheduled = request
         .run_after
@@ -403,11 +406,13 @@ pub(super) async fn cancel_run(
 }
 
 pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRecord, ServerError> {
-    state
+    let task = state
         .store
         .cancel_task(id, &now())
         .await?
-        .ok_or_else(|| ServerError::NotFound(id.into()))
+        .ok_or_else(|| ServerError::NotFound(id.into()))?;
+    state.pending_run_approvals.cancel_for_run(id).await;
+    Ok(task)
 }
 
 pub(super) fn terminal(status: &str) -> bool {
@@ -500,6 +505,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .ok()
             .flatten()
             .is_some_and(|current| current.status == "completed");
+    if completed {
+        subagents::on_task_completed(state, &task, output.as_ref()).await;
+    }
     if usage.is_some() && !completed {
         if let Some(session) = task.session_id.as_deref() {
             let runtime_key = task.thread_id.as_deref().unwrap_or(session);
