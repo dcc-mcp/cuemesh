@@ -1,7 +1,13 @@
 //! Protocol frames, persistent configuration, and runtime status types for
 //! CueMesh's Monica-style outbound Cloud Relay reverse WebSocket tunnel.
 
+use cuemesh_core::mesh::LiveDccSummary;
+use cuemesh_core::platform::DEFAULT_TENANT_ID;
 use serde::{Deserialize, Serialize};
+
+fn default_tenant_id() -> String {
+    DEFAULT_TENANT_ID.to_string()
+}
 
 /// Maximum buffered proxied HTTP body over the reverse WebSocket tunnel (32 MiB).
 pub const MAX_RELAY_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -19,6 +25,33 @@ pub enum RelayFrame {
         agent_uid: String,
         hostname: String,
         version: String,
+        #[serde(default = "default_tenant_id")]
+        tenant_id: String,
+        #[serde(default)]
+        alias: Option<String>,
+        #[serde(default)]
+        os: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        runtimes: Vec<String>,
+        #[serde(default)]
+        live_dcc_sessions: Vec<LiveDccSummary>,
+    },
+    Heartbeat {
+        node_id: String,
+        #[serde(default)]
+        alias: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        runtimes: Vec<String>,
+        #[serde(default)]
+        live_dcc_sessions: Vec<LiveDccSummary>,
     },
     HttpRequest {
         request_id: String,
@@ -71,6 +104,15 @@ pub struct RelayConfig {
     pub node_id_override: Option<String>,
     #[serde(default)]
     pub node_label_override: Option<String>,
+    /// Multi-account / multi-tenant isolation namespace (defaults to `"default"`).
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+    /// Human-friendly short alias for cross-machine dispatch (e.g. `"PC8"`, `"PC3"`).
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// Optional routing tags (e.g. `["gpu", "blender", "render"]`).
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Patch payload accepted by `PUT /api/v1/relay/config`.
@@ -81,15 +123,32 @@ pub struct UpdateRelayConfigRequest {
     pub relay_token: Option<String>,
     pub clear_relay_token: Option<bool>,
     pub node_label_override: Option<String>,
+    pub tenant_id: Option<String>,
+    pub alias: Option<String>,
+    pub tags: Option<Vec<String>>,
 }
 
 /// Connected workstation summary hosted by a Cloud Relay instance.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostedTunnelPeer {
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
     pub node_id: String,
+    #[serde(default)]
+    pub alias: Option<String>,
     pub node_label: String,
     pub agent_uid: String,
     pub hostname: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub runtimes: Vec<String>,
+    #[serde(default)]
+    pub live_dcc_sessions: Vec<LiveDccSummary>,
     pub connected_at: String,
 }
 

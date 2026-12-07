@@ -345,3 +345,152 @@ async fn end_to_end_cloud_relay_reverse_tunnel_mobile_pair_artifact_and_sse() {
     let _ = work_stop_tx.send(());
     let _ = relay_stop_tx.send(());
 }
+
+#[tokio::test]
+async fn multitenant_relay_hub_and_parallel_mesh_batch_dispatch_pc8_pc3_local() {
+    use super::connector::{save_relay_config, start_relay_connector};
+
+    // 1. Start Cloud Relay Hub (also acts as the user's Main Controller in this test).
+    let relay_dir = TempDir::new().expect("relay tempdir");
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+    let relay_addr = relay_listener.local_addr().expect("relay addr");
+    let relay_state = make_isolated_state(
+        &relay_dir,
+        &relay_addr.to_string(),
+        Some("hub_master_token".to_string()),
+    )
+    .await;
+    let relay_app = crate::router(relay_state.clone());
+    let (relay_stop_tx, relay_stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(relay_listener, relay_app)
+            .with_graceful_shutdown(async {
+                let _ = relay_stop_rx.await;
+            })
+            .await;
+    });
+
+    // Helper to spin up a NAT-isolated worker workstation dialing outbound into Relay Hub.
+    async fn spawn_worker(
+        relay_addr: std::net::SocketAddr,
+        tenant_id: &str,
+        alias: &str,
+        node_id: &str,
+    ) -> (AppState, TempDir) {
+        let dir = TempDir::new().expect("worker tempdir");
+        let st =
+            make_isolated_state(&dir, "127.0.0.1:0", Some("worker_local_secret".to_string())).await;
+        save_relay_config(
+            &st,
+            &RelayConfig {
+                enabled: true,
+                relay_url: Some(format!("http://{relay_addr}")),
+                relay_token: Some("hub_master_token".to_string()),
+                node_id_override: Some(node_id.to_string()),
+                node_label_override: Some(format!("{alias} Workstation")),
+                tenant_id: tenant_id.to_string(),
+                alias: Some(alias.to_string()),
+                tags: vec!["gpu".to_string(), alias.to_ascii_lowercase()],
+            },
+        )
+        .expect("save worker relay cfg");
+        start_relay_connector(&st);
+        (st, dir)
+    }
+
+    // 2. Boot PC8 & PC3 in `studio-a`, plus another account's PC8 in `studio-b`!
+    let (pc8_state, _pc8_dir) = spawn_worker(relay_addr, "studio-a", "PC8", "node_pc8_a").await;
+    let (pc3_state, _pc3_dir) = spawn_worker(relay_addr, "studio-a", "PC3", "node_pc3_a").await;
+    let (other_pc8_state, _other_dir) =
+        spawn_worker(relay_addr, "studio-b", "PC8", "node_pc8_b").await;
+
+    // Wait until all 3 outbound reverse WebSocket tunnels are registered on the Hub.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let a_peers = relay_state
+            .relay_hub
+            .list_hosted_for_tenant("studio-a")
+            .await;
+        let b_peers = relay_state
+            .relay_hub
+            .list_hosted_for_tenant("studio-b")
+            .await;
+        if a_peers.len() == 2 && b_peers.len() == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 3 workers; studio-a={} studio-b={}",
+            a_peers.len(),
+            b_peers.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let client = reqwest::Client::new();
+
+    // 3. Verify `GET /api/v1/mesh/nodes` enforces strict tenant isolation!
+    let nodes_resp = client
+        .get(format!("http://{relay_addr}/api/v1/mesh/nodes"))
+        .bearer_auth("hub_master_token")
+        .header("x-cuemesh-tenant-id", "studio-a")
+        .send()
+        .await
+        .expect("GET mesh nodes")
+        .json::<serde_json::Value>()
+        .await
+        .expect("mesh nodes json");
+    let nodes_arr = nodes_resp["nodes"].as_array().expect("nodes array");
+    // studio-a sees local + node_pc8_a + node_pc3_a, and MUST NOT see node_pc8_b!
+    assert_eq!(nodes_arr.len(), 3);
+    assert!(nodes_arr
+        .iter()
+        .any(|n| n["alias"] == "PC8" && n["node_id"] == "node_pc8_a"));
+    assert!(nodes_arr
+        .iter()
+        .any(|n| n["alias"] == "PC3" && n["node_id"] == "node_pc3_a"));
+    assert!(!nodes_arr.iter().any(|n| n["node_id"] == "node_pc8_b"));
+
+    // 4. Parallel fan-out batch dispatch: "去 PC8 做 A，去 PC3 做 B，在本机做 C"!
+    let batch_resp = client
+        .post(format!("http://{relay_addr}/api/v1/mesh/dispatch/batch"))
+        .bearer_auth("hub_master_token")
+        .header("x-cuemesh-tenant-id", "studio-a")
+        .json(&json!({
+            "tasks": [
+                { "target_node": "PC8", "goal": "Render hero shot in Blender on PC8", "mode": "agent" },
+                { "target_node": "PC3", "goal": "Simulate cloth cache in Houdini on PC3", "mode": "agent" },
+                { "target_node": "local", "goal": "Summarize pipeline notes locally", "mode": "agent" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("POST batch dispatch")
+        .json::<serde_json::Value>()
+        .await
+        .expect("batch json");
+
+    assert_eq!(batch_resp["total"], 3);
+    assert_eq!(batch_resp["succeeded"], 3);
+    assert_eq!(batch_resp["failed"], 0);
+
+    // 5. Confirm tasks actually landed on each isolated SQLite store, and studio-b was untouched!
+    let pc8_tasks = pc8_state.store.list_tasks().await.unwrap();
+    let pc3_tasks = pc3_state.store.list_tasks().await.unwrap();
+    let local_tasks = relay_state.store.list_tasks().await.unwrap();
+    let other_tasks = other_pc8_state.store.list_tasks().await.unwrap();
+
+    assert_eq!(pc8_tasks.len(), 1);
+    assert!(pc8_tasks[0].prompt.contains("Blender on PC8"));
+    assert_eq!(pc3_tasks.len(), 1);
+    assert!(pc3_tasks[0].prompt.contains("Houdini on PC3"));
+    assert_eq!(local_tasks.len(), 1);
+    assert!(local_tasks[0].prompt.contains("pipeline notes locally"));
+    assert_eq!(
+        other_tasks.len(),
+        0,
+        "studio-b PC8 must be completely isolated from studio-a dispatches"
+    );
+
+    let _ = relay_stop_tx.send(());
+}
