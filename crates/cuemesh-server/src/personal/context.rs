@@ -354,7 +354,10 @@ pub fn compile_turn_context<'a>(
     if !topics.is_empty() {
         block.push_str("## Layer 2A · Topic Memory Files Index\n");
         for t in topics.iter().take(30) {
-            block.push_str(&format!("- `{}`: {} — {}\n", t.path, t.title, t.description));
+            block.push_str(&format!(
+                "- `{}`: {} — {}\n",
+                t.path, t.title, t.description
+            ));
         }
         block.push('\n');
     }
@@ -410,7 +413,14 @@ pub fn record_turn_diary(
 
     for line in task.prompt.lines() {
         let trimmed = line.trim();
-        for prefix in ["记住：", "记住:", "请记住：", "请记住:", "Remember:", "remember:"] {
+        for prefix in [
+            "记住：",
+            "记住:",
+            "请记住：",
+            "请记住:",
+            "Remember:",
+            "remember:",
+        ] {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
                 let _ = append_memory_fact(&root, rest, &task.source, None);
             }
@@ -439,7 +449,10 @@ pub fn record_turn_diary(
                 &root,
                 "proactive",
                 "proactive.silent_heartbeat_ok",
-                &format!("Silent [HEARTBEAT_OK] suppressed chat noise for run {}", task.id),
+                &format!(
+                    "Silent [HEARTBEAT_OK] suppressed chat noise for run {}",
+                    task.id
+                ),
                 json!({ "run_id": task.id, "source": task.source }),
             );
         }
@@ -522,8 +535,7 @@ pub fn record_turn_diary(
                     .take(180)
                     .collect();
                 for it in &mut items {
-                    if it.last_run_id.as_deref() == Some(task.id.as_str())
-                        && it.status == "running"
+                    if it.last_run_id.as_deref() == Some(task.id.as_str()) && it.status == "running"
                     {
                         it.status = "completed".to_string();
                         it.completed_at = Some(now());
@@ -667,7 +679,11 @@ pub(crate) async fn recall_endpoint(
         &root,
         "memory",
         "memory.recall",
-        &format!("Recall query '{}' returned {} passage(s)", query.q, hits.len()),
+        &format!(
+            "Recall query '{}' returned {} passage(s)",
+            query.q,
+            hits.len()
+        ),
         json!({ "query": query.q, "hits_count": hits.len() }),
     );
     Ok(Json(json!({ "query": query.q, "hits": hits })))

@@ -56,10 +56,9 @@ pub(crate) async fn get_timeline(
     for m in &all_messages {
         if m.role == "assistant" && is_silent_heartbeat_reply(&m.content) {
             silent_ids.insert(m.id.clone());
-            if let Some(run_id) = m
-                .id
-                .strip_prefix("msg_")
-                .and_then(|s| s.strip_suffix("_assistant"))
+            if let Some(run_id) =
+                m.id.strip_prefix("msg_")
+                    .and_then(|s| s.strip_suffix("_assistant"))
             {
                 silent_ids.insert(format!("msg_{run_id}_user"));
             }
@@ -71,10 +70,9 @@ pub(crate) async fn get_timeline(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if matches!(app, "proactive" | "autonomy") {
-                if let Some(run_id) = m
-                    .id
-                    .strip_prefix("msg_")
-                    .and_then(|s| s.strip_suffix("_user"))
+                if let Some(run_id) =
+                    m.id.strip_prefix("msg_")
+                        .and_then(|s| s.strip_suffix("_user"))
                 {
                     let assistant_msg_id = format!("msg_{run_id}_assistant");
                     if !all_ids.contains(assistant_msg_id.as_str()) {
@@ -167,7 +165,11 @@ pub(crate) fn infer_dcc_lock(
             {
                 return Some(format!("dcc:{gw}"));
             }
-            if let Some(app) = ctx.get("app").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(app) = ctx
+                .get("app")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 return Some(app.trim().to_lowercase());
             }
         }
@@ -204,7 +206,14 @@ pub(crate) async fn start_personal_run(
     let _ = ensure_workspace_dirs(&root);
     for line in req.content.lines() {
         let trimmed = line.trim();
-        for prefix in ["记住：", "记住:", "请记住：", "请记住:", "Remember:", "remember:"] {
+        for prefix in [
+            "记住：",
+            "记住:",
+            "请记住：",
+            "请记住:",
+            "Remember:",
+            "remember:",
+        ] {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
                 let _ = append_memory_fact(&root, rest, effective_source, None);
             }
@@ -257,8 +266,11 @@ pub(crate) async fn start_personal_run(
         }
     };
 
-    let computed_dcc_lock =
-        infer_dcc_lock(effective_source, req.context.as_ref(), req.dcc_lock.as_deref());
+    let computed_dcc_lock = infer_dcc_lock(
+        effective_source,
+        req.context.as_ref(),
+        req.dcc_lock.as_deref(),
+    );
     let (local_node_id, local_node_label) =
         crate::federation::local_node_identity(&state, &agent_id);
     let enriched_context = match req.context {
@@ -277,9 +289,7 @@ pub(crate) async fn start_personal_run(
             {
                 map.insert("app".to_string(), json!(effective_source));
             }
-            let attrs = map
-                .entry("attrs".to_string())
-                .or_insert_with(|| json!({}));
+            let attrs = map.entry("attrs".to_string()).or_insert_with(|| json!({}));
             if let Some(attr_obj) = attrs.as_object_mut() {
                 attr_obj
                     .entry("origin_node_id".to_string())

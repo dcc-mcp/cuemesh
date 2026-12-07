@@ -2452,7 +2452,10 @@ async fn claude_cli_send_prompt(
                     model = Some(actual.to_owned());
                 }
                 // Extract complete tool_use input summaries or unstreamed thinking blocks if present
-                if let Some(items) = response.pointer("/message/content").and_then(Value::as_array) {
+                if let Some(items) = response
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                {
                     let has_tool_use = items
                         .iter()
                         .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
@@ -2464,7 +2467,8 @@ async fn claude_cli_send_prompt(
                         match it.get("type").and_then(Value::as_str) {
                             Some("tool_use") => {
                                 let tid = it.get("id").and_then(Value::as_str).unwrap_or("tool");
-                                let tname = it.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let tname =
+                                    it.get("name").and_then(Value::as_str).unwrap_or("tool");
                                 let summary = summarize_tool_input(it.get("input"));
                                 let label = format_tool_label(tname, summary.as_deref());
                                 let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
@@ -2473,8 +2477,10 @@ async fn claude_cli_send_prompt(
                                     active_tool_ids.push(tid.to_owned());
                                     "prompt.tool.started"
                                 };
-                                emit_tool_event(delta_sink, event_kind, tid, tname, &label, "running")
-                                    .await?;
+                                emit_tool_event(
+                                    delta_sink, event_kind, tid, tname, &label, "running",
+                                )
+                                .await?;
                             }
                             Some("thinking") if !streamed_thinking => {
                                 if let Some(th) = it.get("thinking").and_then(Value::as_str) {
@@ -2498,17 +2504,18 @@ async fn claude_cli_send_prompt(
 
             // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
             if kind == Some("user") {
-                if let Some(items) = response.pointer("/message/content").and_then(Value::as_array) {
+                if let Some(items) = response
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                {
                     for it in items {
                         if it.get("type").and_then(Value::as_str) == Some("tool_result") {
                             let tid = it
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool");
-                            let is_err = it
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
+                            let is_err =
+                                it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             emit_tool_event(
                                 delta_sink,
                                 "prompt.tool.completed",

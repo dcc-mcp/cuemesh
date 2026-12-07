@@ -46,7 +46,10 @@ pub(crate) async fn put_personal_identity(
                 }
             }
         }
-        atomic_write(&identity_path, &format!("{}\n", lines.join("\n").trim_end()))?;
+        atomic_write(
+            &identity_path,
+            &format!("{}\n", lines.join("\n").trim_end()),
+        )?;
     }
     let identity_md = fs::read_to_string(&identity_path).unwrap_or_default();
     Ok(Json(json!({
@@ -256,8 +259,7 @@ pub(crate) async fn update_memory(
     ensure_workspace_dirs(&root)?;
     match req.action.as_str() {
         "remember" => {
-            let gauge =
-                append_memory_fact(&root, &req.content, &req.source, req.until.as_deref())?;
+            let gauge = append_memory_fact(&root, &req.content, &req.source, req.until.as_deref())?;
             Ok(Json(
                 json!({ "ok": true, "action": "remember", "gauge": gauge }),
             ))

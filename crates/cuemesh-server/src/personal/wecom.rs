@@ -3,7 +3,9 @@
 //! 2. Connect Existing Smart Bot (`BYO` long-connection `bot_id` + `secret` + `bot_name`, or Group Webhook)
 //! 3. Auto-Discovery & 1-Click Reuse of existing WeCom installations across CueMesh / WorkBuddy / local configs.
 
-use super::workspace::{append_trace_event, ensure_workspace_dirs, personal_base_dir, workspace_root};
+use super::workspace::{
+    append_trace_event, ensure_workspace_dirs, personal_base_dir, workspace_root,
+};
 use crate::{now, AppState, ServerError, Sha256};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -131,7 +133,10 @@ fn configured_wecom_source_id(root: &FsPath) -> Option<String> {
         })
 }
 
-fn discover_existing_candidates(state: &AppState, current_agent_id: &str) -> Vec<DiscoveredWecomCandidate> {
+fn discover_existing_candidates(
+    state: &AppState,
+    current_agent_id: &str,
+) -> Vec<DiscoveredWecomCandidate> {
     let mut out: Vec<DiscoveredWecomCandidate> = Vec::new();
     let base = personal_base_dir(state);
 
@@ -212,7 +217,11 @@ fn discover_existing_candidates(state: &AppState, current_agent_id: &str) -> Vec
     // De-duplicate by bot_id while prioritizing unbound or other-agent entries
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| {
-        let key = format!("{}:{}", c.bot_id, c.already_bound_to.as_deref().unwrap_or(""));
+        let key = format!(
+            "{}:{}",
+            c.bot_id,
+            c.already_bound_to.as_deref().unwrap_or("")
+        );
         if c.already_bound_to.as_deref() == Some(current_agent_id) {
             return false;
         }
@@ -255,12 +264,20 @@ pub(crate) async fn begin_wecom_scan_install(
     ensure_workspace_dirs(&root)?;
     let req = body.map(|b| b.0).unwrap_or_default();
 
-    if let Some(ref sid) = req.source_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref sid) = req
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let cfg_path = root
             .parent()
             .unwrap_or(&root)
             .join("_wecom_provider_config.json");
-        let _ = fs::write(&cfg_path, serde_json::to_string_pretty(&json!({ "source_id": sid }))?);
+        let _ = fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({ "source_id": sid }))?,
+        );
     }
 
     let session_id = format!("wcs_{}", Uuid::new_v4().simple());
@@ -551,7 +568,10 @@ pub(crate) async fn register_wecom_byo(
         .unwrap_or_else(|| {
             if req.existing_candidate_id.is_some() {
                 "reused_existing"
-            } else if req.webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            } else if req
+                .webhook_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
                 && req.bot_id.trim().is_empty()
             {
                 "group_webhook"
@@ -693,7 +713,10 @@ fn finalize_wecom_installation(
         &root,
         "wecom",
         "wecom.installation.bound",
-        &format!("Bound WeCom bot '{}' ({bot_id}, mode={mode})", inst.bot_name),
+        &format!(
+            "Bound WeCom bot '{}' ({bot_id}, mode={mode})",
+            inst.bot_name
+        ),
         json!({
             "installation_id": inst.id,
             "bot_id": inst.bot_id,

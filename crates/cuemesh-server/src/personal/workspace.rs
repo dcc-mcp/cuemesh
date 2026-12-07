@@ -77,10 +77,18 @@ pub fn append_trace_event(
     });
     let line = format!("{record}\n");
     let local_trace = root.join("trace.jsonl");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(local_trace) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(local_trace)
+    {
         let _ = f.write_all(line.as_bytes());
     }
-    if let Some(shared_logs) = root.parent().and_then(|p| p.parent()).map(|p| p.join("logs")) {
+    if let Some(shared_logs) = root
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("logs"))
+    {
         let _ = fs::create_dir_all(&shared_logs);
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
@@ -426,10 +434,7 @@ pub(crate) fn load_episodes(root: &FsPath) -> Vec<EpisodeSummary> {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_episodes(
-    root: &FsPath,
-    episodes: &[EpisodeSummary],
-) -> Result<(), ServerError> {
+pub(crate) fn save_episodes(root: &FsPath, episodes: &[EpisodeSummary]) -> Result<(), ServerError> {
     let p = root.join("memory").join("episodes.json");
     let body = serde_json::to_string_pretty(episodes)?;
     atomic_write(&p, &body)
@@ -460,7 +465,10 @@ pub(crate) fn load_sensor_state(root: &FsPath) -> WorldSensorState {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_sensor_state(root: &FsPath, sensor: &WorldSensorState) -> Result<(), ServerError> {
+pub(crate) fn save_sensor_state(
+    root: &FsPath,
+    sensor: &WorldSensorState,
+) -> Result<(), ServerError> {
     let p = root.join("heartbeat_state.json");
     let body = serde_json::to_string_pretty(sensor)?;
     atomic_write(&p, &body)
@@ -498,7 +506,10 @@ pub(crate) fn load_proactive_config(root: &FsPath) -> ProactiveConfig {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_proactive_config(root: &FsPath, cfg: &ProactiveConfig) -> Result<(), ServerError> {
+pub(crate) fn save_proactive_config(
+    root: &FsPath,
+    cfg: &ProactiveConfig,
+) -> Result<(), ServerError> {
     let p = root.join("proactive.json");
     let body = serde_json::to_string_pretty(cfg)?;
     atomic_write(&p, &body)

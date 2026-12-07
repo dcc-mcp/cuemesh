@@ -144,7 +144,11 @@ pub async fn tick_scheduler(state: &AppState) {
         if !root.is_dir() {
             continue;
         }
-        let Some(agent_id) = root.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+        let Some(agent_id) = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         if agent_id == "logs" || agent_id.starts_with('_') {

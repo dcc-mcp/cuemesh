@@ -42,7 +42,13 @@ fn default_check_interval() -> u64 {
 
 fn default_component_toggles() -> HashMap<String, bool> {
     let mut m = HashMap::new();
-    for k in ["dcc-mcp", "dcc-cua", "dcc-buddy", "cuemesh", "dcc-mcp-desktop"] {
+    for k in [
+        "dcc-mcp",
+        "dcc-cua",
+        "dcc-buddy",
+        "cuemesh",
+        "dcc-mcp-desktop",
+    ] {
         m.insert(k.to_string(), true);
     }
     m
@@ -107,7 +113,11 @@ impl Default for DccMcpBindingPolicy {
             external_gateway_url: default_gateway_url(),
             respect_user_configs: true,
             backup_before_provision: true,
-            selected_dccs: vec!["maya".to_string(), "blender".to_string(), "houdini".to_string()],
+            selected_dccs: vec![
+                "maya".to_string(),
+                "blender".to_string(),
+                "houdini".to_string(),
+            ],
             updated_at: None,
         }
     }
@@ -208,7 +218,12 @@ fn probe_cli_version(bin: &FsPath, args: &[&str]) -> Option<String> {
     // Extract clean semver token like `0.23.3` if present
     let ver = line
         .split_whitespace()
-        .find(|tok| tok.trim_start_matches('v').chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .find(|tok| {
+            tok.trim_start_matches('v')
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        })
         .unwrap_or(line)
         .trim_start_matches('v')
         .to_string();
@@ -244,11 +259,20 @@ fn assemble_component_cards(policy: &EcosystemUpdatePolicy) -> Vec<EcosystemComp
         .or_else(|| {
             let cli = dccmcp_bin.as_deref()?;
             let out = Command::new(cli)
-                .args(["--no-update-maintenance", "--output", "json", "components", "status", "dcc-cua"])
+                .args([
+                    "--no-update-maintenance",
+                    "--output",
+                    "json",
+                    "components",
+                    "status",
+                    "dcc-cua",
+                ])
                 .output()
                 .ok()?;
             let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-            val.get("version").and_then(Value::as_str).map(ToOwned::to_owned)
+            val.get("version")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
         });
 
     let buddy_bin = find_binary_on_machine(&["dcc-buddy-daemon", "dcc-buddy"]);
@@ -274,7 +298,10 @@ fn assemble_component_cards(policy: &EcosystemUpdatePolicy) -> Vec<EcosystemComp
             "dcc-mcp/dcc-mcp-core",
             dccmcp_ver,
             dccmcp_bin.as_ref().map(|p| p.display().to_string()),
-            if dccmcp_bin.as_ref().is_some_and(|p| p.to_string_lossy().contains("dcc-mcp")) {
+            if dccmcp_bin
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().contains("dcc-mcp"))
+            {
                 "User / dccmcp installer"
             } else {
                 "Desktop sidecar"
@@ -325,7 +352,16 @@ fn assemble_component_cards(policy: &EcosystemUpdatePolicy) -> Vec<EcosystemComp
 
     rows.into_iter()
         .map(
-            |(id, name, role_desc, repo, installed_version, installed_path, managed_by, upgrade_method)| {
+            |(
+                id,
+                name,
+                role_desc,
+                repo,
+                installed_version,
+                installed_path,
+                managed_by,
+                upgrade_method,
+            )| {
                 let latest = policy
                     .cached_latest
                     .get(id)
@@ -411,9 +447,10 @@ async fn refresh_latest_releases(base: &FsPath) -> EcosystemUpdatePolicy {
                 if resp.status().is_success() {
                     if let Ok(val) = resp.json::<Value>().await {
                         if let Some(tag) = val.get("tag_name").and_then(Value::as_str) {
-                            policy
-                                .cached_latest
-                                .insert(comp_id.to_string(), tag.trim_start_matches('v').to_string());
+                            policy.cached_latest.insert(
+                                comp_id.to_string(),
+                                tag.trim_start_matches('v').to_string(),
+                            );
                         }
                     }
                 }
@@ -455,7 +492,10 @@ pub(crate) async fn put_ecosystem_update_policy(
     if let Some(en) = req.auto_upgrade_enabled {
         policy.auto_upgrade_enabled = en;
     }
-    if let Some(ch) = req.channel.filter(|s| matches!(s.as_str(), "stable" | "nightly")) {
+    if let Some(ch) = req
+        .channel
+        .filter(|s| matches!(s.as_str(), "stable" | "nightly"))
+    {
         policy.channel = ch;
     }
     if let Some(iv) = req.check_interval_minutes {
@@ -505,7 +545,13 @@ pub(crate) async fn trigger_ecosystem_upgrade(
     if matches!(cid, "dcc-cua" | "dcc-buddy") {
         if let Some(cli) = find_binary_on_machine(&["dccmcp"]) {
             if let Ok(out) = Command::new(&cli)
-                .args(["--no-update-maintenance", "components", "ensure", cid, "--yes"])
+                .args([
+                    "--no-update-maintenance",
+                    "components",
+                    "ensure",
+                    cid,
+                    "--yes",
+                ])
                 .output()
             {
                 executed = out.status.success();
@@ -573,7 +619,10 @@ fn discover_user_dcc_mcp_environment() -> Value {
 
     let agent_files = [
         ("claude-code", home.join(".claude.json")),
-        ("claude-settings", home.join(".claude").join("settings.json")),
+        (
+            "claude-settings",
+            home.join(".claude").join("settings.json"),
+        ),
         ("codex", home.join(".codex").join("config.toml")),
         ("cursor", home.join(".cursor").join("mcp.json")),
     ];
@@ -581,7 +630,8 @@ fn discover_user_dcc_mcp_environment() -> Value {
     let mut detected_configs = Vec::new();
     for (agent_name, path) in agent_files {
         if let Ok(raw) = fs::read_to_string(&path) {
-            let mentions_dcc_mcp = raw.contains("dcc-mcp") || raw.contains("dccmcp") || raw.contains("9765");
+            let mentions_dcc_mcp =
+                raw.contains("dcc-mcp") || raw.contains("dccmcp") || raw.contains("9765");
             if mentions_dcc_mcp {
                 let owned_by_desktop = raw.contains("dcc-mcp-desktop");
                 detected_configs.push(json!({

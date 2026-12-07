@@ -382,9 +382,11 @@ impl CatalogSlot {
 
 fn codex_models_cache_fallback() -> Vec<Model> {
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let Some(path) = std::env::var_os(home)
-        .map(|p| std::path::PathBuf::from(p).join(".codex").join("models_cache.json"))
-    else {
+    let Some(path) = std::env::var_os(home).map(|p| {
+        std::path::PathBuf::from(p)
+            .join(".codex")
+            .join("models_cache.json")
+    }) else {
         return Vec::new();
     };
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -398,7 +400,10 @@ fn codex_models_cache_fallback() -> Vec<Model> {
     };
     let mut out = Vec::new();
     for (idx, item) in arr.iter().enumerate() {
-        let vis = item.get("visibility").and_then(Value::as_str).unwrap_or("list");
+        let vis = item
+            .get("visibility")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
         if vis == "hide" {
             continue;
         }
@@ -433,9 +438,15 @@ fn codex_models_cache_fallback() -> Vec<Model> {
             })
             .unwrap_or_else(|| {
                 vec![
-                    Effort { reasoning_effort: "low".into() },
-                    Effort { reasoning_effort: "medium".into() },
-                    Effort { reasoning_effort: "high".into() },
+                    Effort {
+                        reasoning_effort: "low".into(),
+                    },
+                    Effort {
+                        reasoning_effort: "medium".into(),
+                    },
+                    Effort {
+                        reasoning_effort: "high".into(),
+                    },
                 ]
             });
         out.push(Model {

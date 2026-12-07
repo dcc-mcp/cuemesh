@@ -26,12 +26,12 @@ pub use context::{compile_turn_context, record_turn_diary};
 pub(crate) use lanes::ensure_personal_session;
 pub use scheduler::tick_scheduler;
 pub use types::*;
+pub use workspace::{
+    append_trace_event, is_silent_heartbeat_reply, personal_session_id, workspace_root,
+};
 pub(crate) use workspace::{
     atomic_write, ensure_workspace_dirs, file_mtime_iso, load_autonomy_tasks, load_episodes,
     load_sensor_state, save_autonomy_tasks, save_episodes,
-};
-pub use workspace::{
-    append_trace_event, is_silent_heartbeat_reply, personal_session_id, workspace_root,
 };
 
 use crate::AppState;
@@ -42,12 +42,18 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         // Timeline & Multi-Lane Execution
         .route("/api/v1/personal/{id}/timeline", get(lanes::get_timeline))
-        .route("/api/v1/personal/{id}/runs", post(lanes::start_personal_run))
+        .route(
+            "/api/v1/personal/{id}/runs",
+            post(lanes::start_personal_run),
+        )
         .route(
             "/api/v1/personal/{id}/runs/{run_id}/steer",
             post(lanes::steer_personal_run),
         )
-        .route("/api/v1/personal/{id}/lanes", get(lanes::list_personal_lanes))
+        .route(
+            "/api/v1/personal/{id}/lanes",
+            get(lanes::list_personal_lanes),
+        )
         // 5-Tier Memory & Identity
         .route(
             "/api/v1/personal/{id}/identity",

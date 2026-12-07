@@ -490,7 +490,10 @@ fn merge_memory_md_crdt(
                 continue;
             }
             let low = trimmed.to_lowercase();
-            if tombstones.iter().any(|kw| !kw.is_empty() && low.contains(kw)) {
+            if tombstones
+                .iter()
+                .any(|kw| !kw.is_empty() && low.contains(kw))
+            {
                 continue;
             }
             let key = normalize_fact_key(trimmed);
@@ -663,7 +666,8 @@ async fn apply_incoming_exchange(
             if let Some(&idx) = by_id.get(&rtask.id) {
                 if rtask.status == "completed" && local_tasks[idx].status != "completed" {
                     local_tasks[idx].status = "completed".to_string();
-                    local_tasks[idx].completed_at = rtask.completed_at.clone().or_else(|| Some(now()));
+                    local_tasks[idx].completed_at =
+                        rtask.completed_at.clone().or_else(|| Some(now()));
                     local_tasks[idx].last_result = rtask.last_result.clone();
                     tasks_dirty = true;
                 }
@@ -1051,7 +1055,11 @@ async fn post_replica_handshake(
             last_seen_at: now(),
             last_seq: sender.latest_seq,
         };
-        if let Some(existing) = cfg.known_peers.iter_mut().find(|p| p.node_id == sender.node_id) {
+        if let Some(existing) = cfg
+            .known_peers
+            .iter_mut()
+            .find(|p| p.node_id == sender.node_id)
+        {
             *existing = peer_record;
         } else {
             cfg.known_peers.push(peer_record);
@@ -1189,9 +1197,14 @@ mod tests {
 
         let body = b"{\"hello\":\"continuum\"}";
         let ts = Utc::now().timestamp();
-        let sig =
-            compute_hmac_signature(&cfg.shared_secret, &cfg.agent_uid, "node_cloud_01", ts, body)
-                .unwrap();
+        let sig = compute_hmac_signature(
+            &cfg.shared_secret,
+            &cfg.agent_uid,
+            "node_cloud_01",
+            ts,
+            body,
+        )
+        .unwrap();
 
         let mut headers = HeaderMap::new();
         headers.insert("x-cuemesh-agent-uid", cfg.agent_uid.parse().unwrap());

@@ -37,8 +37,7 @@ fn memory_budget_archives_oldest_and_recalls_from_archive() {
 
 #[test]
 fn recall_finds_cjk_and_ascii_facts_across_topics_and_history() {
-    let dir =
-        std::env::temp_dir().join(format!("cuemesh_recall_test_{}", Uuid::new_v4().simple()));
+    let dir = std::env::temp_dir().join(format!("cuemesh_recall_test_{}", Uuid::new_v4().simple()));
     ensure_workspace_dirs(&dir).unwrap();
     atomic_write(
         &dir.join("memory").join("cloth.md"),
