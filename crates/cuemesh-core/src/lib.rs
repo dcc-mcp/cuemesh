@@ -1,3 +1,4 @@
+pub mod mesh;
 pub mod platform;
 
 use async_trait::async_trait;
