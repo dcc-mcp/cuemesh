@@ -2157,6 +2157,7 @@ async fn spawn_agent_process(
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
     let mut process = runtime_discovery::runtime_command(program);
     agent_env::withhold_service_environment(&mut process);
+    agent_env::augment_dccmcp_path(&mut process);
     process.args(&command[1..]);
     if let Some(config) = mcp_config {
         process.args(["--strict-mcp-config", "--mcp-config", config]);
