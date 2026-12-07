@@ -41,6 +41,45 @@ pub(crate) fn withhold_service_environment(command: &mut Command) {
     }
 }
 
+/// Ensure official installed `dccmcp` CLI directories (such as `%LOCALAPPDATA%\dcc-mcp\bin`
+/// and `~/.local/bin`) are present on the spawned agent's `PATH`.
+pub(crate) fn augment_dccmcp_path(command: &mut Command) {
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let dir1 = std::path::PathBuf::from(&local_app).join("dcc-mcp").join("bin");
+        if dir1.is_dir() {
+            extra_dirs.push(dir1);
+        }
+        let dir2 = std::path::PathBuf::from(&local_app).join("dcc-mcp Desktop");
+        if dir2.is_dir() {
+            extra_dirs.push(dir2);
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let local_bin = std::path::PathBuf::from(home).join(".local").join("bin");
+        if local_bin.is_dir() {
+            extra_dirs.push(local_bin);
+        }
+    }
+    if extra_dirs.is_empty() {
+        return;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    let mut changed = false;
+    for dir in extra_dirs {
+        if !paths.iter().any(|p| p == &dir) {
+            paths.insert(0, dir);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("PATH", joined);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::withheld;

@@ -502,18 +502,21 @@ pub(super) fn find_claude_command(program: &str) -> Option<PathBuf> {
     find_command(program)
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct ClaudeSettings {
-    #[serde(rename = "modelPicker")]
-    model_picker: ClaudeModelPicker,
+    #[serde(default, rename = "modelPicker")]
+    model_picker: Option<ClaudeModelPicker>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct ClaudeModelPicker {
+    #[serde(default)]
     options: Vec<ClaudeModel>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 pub(super) struct ClaudeModel {
     pub model: String,
     pub label: Option<String>,
@@ -527,23 +530,62 @@ pub(super) fn claude_models() -> Vec<ClaudeModel> {
             let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
             env::var_os(home).map(|path| PathBuf::from(path).join(".claude"))
         });
-    let Some(file) = config.and_then(|path| std::fs::File::open(path.join("settings.json")).ok())
-    else {
-        return Vec::new();
-    };
-    const MAX_BYTES: usize = 1024 * 1024;
-    let mut bytes = Vec::new();
-    if file
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > MAX_BYTES
+    let mut out: Vec<ClaudeModel> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(file) = config.and_then(|path| std::fs::File::open(path.join("settings.json")).ok())
     {
-        return Vec::new();
+        const MAX_BYTES: usize = 1024 * 1024;
+        let mut bytes = Vec::new();
+        if file
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() <= MAX_BYTES
+        {
+            if let Ok(settings) = serde_json::from_slice::<ClaudeSettings>(&bytes) {
+                if let Some(picker) = settings.model_picker {
+                    for opt in picker.options {
+                        if seen.insert(opt.model.clone()) {
+                            out.push(opt);
+                        }
+                    }
+                }
+                if let Some(caps) = settings.env.get("CLAUDE_CODE_MODEL_CAPABILITIES") {
+                    for entry in caps.split(';') {
+                        if let Some((model_id, _)) = entry.split_once('=') {
+                            let trimmed = model_id.trim();
+                            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                                out.push(ClaudeModel {
+                                    model: trimmed.to_string(),
+                                    label: Some(trimmed.to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    serde_json::from_slice::<ClaudeSettings>(&bytes)
-        .map(|settings| settings.model_picker.options)
-        .unwrap_or_default()
+
+    // Always append canonical Claude CLI aliases & flagship IDs so saved selections remain valid
+    for (id, label) in [
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-opus-4-6", "Claude Opus 4.6"),
+        ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+        ("sonnet", "Sonnet (Default Alias)"),
+        ("opus", "Opus (Default Alias)"),
+        ("haiku", "Haiku (Fast Alias)"),
+    ] {
+        if seen.insert(id.to_string()) {
+            out.push(ClaudeModel {
+                model: id.to_string(),
+                label: Some(label.to_string()),
+            });
+        }
+    }
+
+    out
 }
 
 fn executable(path: &Path) -> bool {
