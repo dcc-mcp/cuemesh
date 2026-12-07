@@ -274,10 +274,19 @@ pub(super) async fn create_mobile_pair(
 
     let port = extract_bind_port(&state.bind);
     let lan_hosts = discover_reachable_hosts(&state.bind, &headers);
-    let redeem_urls: Vec<String> = lan_hosts
+    let mut redeem_urls: Vec<String> = lan_hosts
         .iter()
         .map(|host| format!("http://{host}:{port}/api/v1/web-auth/pair/redeem?ticket={ticket}"))
         .collect();
+    let relay_base = state.relay_active_public_base().await;
+    let relay_redeem_url = relay_base.as_ref().map(|base| {
+        let prefix = base.find("/r/").map(|idx| &base[idx..]).unwrap_or("");
+        let redirect = format!("{prefix}/?mobile=1");
+        format!("{base}/api/v1/web-auth/pair/redeem?ticket={ticket}&redirect={redirect}")
+    });
+    if let Some(ref r_url) = relay_redeem_url {
+        redeem_urls.push(r_url.clone());
+    }
     let primary_url = redeem_urls.first().cloned().unwrap_or_else(|| {
         format!("http://127.0.0.1:{port}/api/v1/web-auth/pair/redeem?ticket={ticket}")
     });
@@ -293,6 +302,9 @@ pub(super) async fn create_mobile_pair(
             "bind": state.bind,
             "loopback_only": state.bind.starts_with("127.0.0.1:") || state.bind.starts_with("[::1]:"),
             "primary_redeem_url": primary_url,
+            "relay_connected": relay_base.is_some(),
+            "relay_public_url": relay_base.as_ref().map(|b| format!("{b}/?mobile=1")),
+            "relay_redeem_url": relay_redeem_url,
             "redeem_urls": redeem_urls,
             "lan_hosts": lan_hosts
         })),
@@ -388,6 +400,7 @@ pub(super) async fn network_status(
         .map(|h| format!("http://{h}:{port}/"))
         .collect();
     let loopback_only = state.bind.starts_with("127.0.0.1:") || state.bind.starts_with("[::1]:");
+    let relay_base = state.relay_active_public_base().await;
 
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -401,6 +414,8 @@ pub(super) async fn network_status(
             "mcp_http_url": format!("http://127.0.0.1:{port}/mcp"),
             "lan_hosts": lan_hosts,
             "workbench_urls": workbench_urls,
+            "relay_connected": relay_base.is_some(),
+            "relay_public_url": relay_base.map(|b| format!("{b}/?mobile=1")),
             "paired_sessions": paired
         })),
     )

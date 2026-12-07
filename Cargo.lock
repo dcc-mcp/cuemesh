@@ -525,6 +525,8 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "rusqlite",
  "serde",

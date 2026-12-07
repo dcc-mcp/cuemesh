@@ -17,6 +17,7 @@ mod manifest_changes;
 mod mcp_apps;
 mod personal;
 mod plugins;
+pub mod relay;
 mod run_options;
 mod runtime_discovery;
 mod runtime_options;
@@ -99,6 +100,8 @@ pub struct AppState {
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
     pub(crate) mobile_pair_tickets: Arc<Mutex<HashMap<String, web_chat::MobilePairTicket>>>,
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
+    pub(crate) relay_hub: relay::hub::RelayHub,
+    pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +230,13 @@ impl AppState {
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
+            relay_hub: relay::hub::RelayHub::default(),
+            relay_runtime: relay::connector::RelayRuntimeState::default(),
         })
+    }
+
+    pub(crate) async fn relay_active_public_base(&self) -> Option<String> {
+        self.relay_runtime.active_public_base().await
     }
 
     pub fn artifact_store(
@@ -403,6 +412,7 @@ pub fn router(state: AppState) -> Router {
         .merge(personal::routes())
         .merge(federation::routes())
         .merge(artifacts::protected_routes())
+        .merge(relay::protected_routes())
         .route("/api/v1/web-auth/pair", post(web_chat::create_mobile_pair))
         .route("/api/v1/web-auth/network", get(web_chat::network_status))
         .route("/api/v1/sessions/{id}/images", post(images::upload))
@@ -466,6 +476,7 @@ pub fn router(state: AppState) -> Router {
             get(web_chat::redeem_mobile_pair),
         )
         .merge(artifacts::sandbox_and_viewer_routes())
+        .merge(relay::public_routes())
         .merge(work::router())
         .fallback(get(web_chat::static_file))
         .layer(middleware::from_fn_with_state(admission, admission::admit))
@@ -492,6 +503,10 @@ fn cors_layer(origins: &admission::Origins) -> CorsLayer {
             http::HeaderName::from_static("x-cuemesh-token"),
             http::HeaderName::from_static("x-cuemesh-agent-uid"),
             http::HeaderName::from_static("x-cuemesh-node-id"),
+            http::HeaderName::from_static("x-cuemesh-node-label"),
+            http::HeaderName::from_static("x-cuemesh-hostname"),
+            http::HeaderName::from_static("x-cuemesh-relay-origin"),
+            http::HeaderName::from_static("x-cuemesh-artifact-token"),
             http::HeaderName::from_static("x-cuemesh-timestamp"),
             http::HeaderName::from_static("x-cuemesh-signature"),
             http::HeaderName::from_static("last-event-id"),
@@ -533,6 +548,7 @@ where
 {
     start_scheduler(&state);
     start_wecom_connectors(&state);
+    relay::connector::start_relay_connector(&state);
     let (stop, stopping) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
