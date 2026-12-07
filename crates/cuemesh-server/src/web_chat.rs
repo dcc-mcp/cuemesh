@@ -9,8 +9,8 @@ use std::path::{Component, Path as StdPath, PathBuf};
 #[cfg(feature = "web-chat")]
 include!(concat!(env!("OUT_DIR"), "/web_chat.rs"));
 
-const SECURE_COOKIE_NAME: &str = "__Secure-cuemesh-browser";
-const HTTP_COOKIE_NAME: &str = "cuemesh-browser";
+const COOKIE_NAME: &str = "__Secure-cuemesh-browser";
+const MOBILE_COOKIE_NAME: &str = "cuemesh-mobile";
 const SESSION_SECONDS: i64 = 12 * 60 * 60;
 const PAIR_TICKET_SECONDS: i64 = 5 * 60;
 
@@ -34,22 +34,13 @@ pub(super) async fn console() -> Html<&'static str> {
 }
 
 fn resolve_runtime_web_dir() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("CUEMESH_WEB_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.join("index.html").is_file() {
-                return Some(p);
-            }
-        }
+    let custom = std::env::var("CUEMESH_WEB_DIR").ok()?;
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    for candidate in ["web/workbench/dist", "web/chat/dist"] {
-        let p = PathBuf::from(candidate);
-        if p.join("index.html").is_file() {
-            return Some(p);
-        }
-    }
-    None
+    let p = PathBuf::from(trimmed);
+    p.join("index.html").is_file().then_some(p)
 }
 
 fn serve_runtime_web_file(root: &StdPath, rel: &str) -> Option<Response> {
@@ -146,24 +137,19 @@ fn asset(name: &str) -> Response {
 }
 
 pub(super) fn same_origin(headers: &HeaderMap) -> bool {
-    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        Some("same-origin" | "none") => true,
-        Some(_) => false,
-        // Mobile embedded views or older browsers without `Sec-Fetch-Site`
-        None => !headers.contains_key(header::ORIGIN),
-    }
+    headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value == "same-origin")
 }
 
-pub(crate) fn browser_cookie_valid(state: &AppState, headers: &HeaderMap) -> bool {
+fn verify_cookie_token(state: &AppState, headers: &HeaderMap, target_name: &str) -> bool {
     let Some((expiry, proof)) = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|item| item.trim().split_once('='))
-        .find_map(|(name, value)| {
-            (name == SECURE_COOKIE_NAME || name == HTTP_COOKIE_NAME).then_some(value)
-        })
+        .find_map(|(name, value)| (name == target_name).then_some(value))
         .and_then(|value| value.split_once('.'))
     else {
         return false;
@@ -179,15 +165,20 @@ pub(crate) fn browser_cookie_valid(state: &AppState, headers: &HeaderMap) -> boo
     }
 }
 
+pub(crate) fn browser_cookie_valid(state: &AppState, headers: &HeaderMap) -> bool {
+    verify_cookie_token(state, headers, COOKIE_NAME)
+        || verify_cookie_token(state, headers, MOBILE_COOKIE_NAME)
+}
+
 pub(super) fn browser_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    if headers
+    if same_origin(headers) && verify_cookie_token(state, headers, COOKIE_NAME) {
+        return true;
+    }
+    let cross_site = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|site| site == "cross-site")
-    {
-        return false;
-    }
-    browser_cookie_valid(state, headers)
+        .is_some_and(|site| site == "cross-site" || site == "same-site");
+    !cross_site && verify_cookie_token(state, headers, MOBILE_COOKIE_NAME)
 }
 
 fn session_mac(state: &AppState, expiry: &str) -> Hmac<Sha256> {
@@ -210,10 +201,7 @@ pub(super) async fn status(State(state): State<AppState>, headers: HeaderMap) ->
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "authorized": state.token.is_none() || signed_in || has_api_token(&state, &headers),
-            "signed_in": signed_in,
-            "token_required": state.token.is_some(),
-            "mode": state.mode,
-            "bind": state.bind
+            "signed_in": signed_in
         })),
     )
 }
@@ -222,23 +210,19 @@ pub(super) async fn sign_in(State(state): State<AppState>, headers: HeaderMap) -
     if !same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if state.token.is_some() && !has_api_token(&state, &headers) {
+    if state.token.is_none() || !has_api_token(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let expiry = (Utc::now().timestamp() + SESSION_SECONDS).to_string();
     let proof = hex::encode(session_mac(&state, &expiry).finalize().into_bytes());
-    cookie_response(
-        &format!("{expiry}.{proof}"),
-        SESSION_SECONDS,
-        request_is_https(&headers),
-    )
+    cookie_response(&format!("{expiry}.{proof}"), SESSION_SECONDS)
 }
 
 pub(super) async fn sign_out(headers: HeaderMap) -> Response {
     if !same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    cookie_response("", 0, request_is_https(&headers))
+    cookie_response("", 0)
 }
 
 #[derive(Default, Deserialize)]
@@ -376,7 +360,7 @@ pub(super) async fn redeem_mobile_pair(
         .unwrap_or("/?mobile=1");
 
     let is_https = request_is_https(&headers);
-    let cookie = build_session_cookie(&format!("{expiry_str}.{proof}"), SESSION_SECONDS, is_https);
+    let cookie = build_mobile_cookie(&format!("{expiry_str}.{proof}"), SESSION_SECONDS, is_https);
     let mut resp = Redirect::to(target).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
     resp.headers_mut().insert(
@@ -474,21 +458,19 @@ fn discover_reachable_hosts(bind: &str, headers: &HeaderMap) -> Vec<String> {
     hosts
 }
 
-fn build_session_cookie(value: &str, max_age: i64, is_https: bool) -> HeaderValue {
-    let formatted = if is_https {
-        format!(
-            "{SECURE_COOKIE_NAME}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={max_age}"
-        )
-    } else {
-        format!(
-            "{HTTP_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
-        )
-    };
+fn build_mobile_cookie(value: &str, max_age: i64, is_https: bool) -> HeaderValue {
+    let secure_part = if is_https { "; Secure" } else { "" };
+    let formatted = format!(
+        "{MOBILE_COOKIE_NAME}={value}; Path=/; HttpOnly{secure_part}; SameSite=Lax; Max-Age={max_age}"
+    );
     HeaderValue::from_str(&formatted).expect("cookie value has no invalid header characters")
 }
 
-fn cookie_response(value: &str, max_age: i64, is_https: bool) -> Response {
-    let cookie = build_session_cookie(value, max_age, is_https);
+fn cookie_response(value: &str, max_age: i64) -> Response {
+    let cookie = HeaderValue::from_str(&format!(
+        "{COOKIE_NAME}={value}; Path=/api/v1; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}"
+    ))
+    .expect("cookie value has no special characters");
     (
         StatusCode::NO_CONTENT,
         [
