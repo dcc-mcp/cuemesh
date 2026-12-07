@@ -383,7 +383,8 @@ impl ArtifactStore {
         }
 
         let index_entry = files.get("index.html").expect("checked index.html");
-        let index_html = String::from_utf8_lossy(&self.read_blob(&index_entry.sha256)?).into_owned();
+        let index_html =
+            String::from_utf8_lossy(&self.read_blob(&index_entry.sha256)?).into_owned();
         let resolved_title = req
             .title
             .filter(|s| !s.trim().is_empty())
@@ -836,9 +837,9 @@ impl ArtifactStore {
                 Ok(json!({ "collection": collection, "documents": items }))
             }
             "set" => {
-                let doc_id = req
-                    .doc_id
-                    .unwrap_or_else(|| format!("doc_{}", &Uuid::new_v4().simple().to_string()[..12]));
+                let doc_id = req.doc_id.unwrap_or_else(|| {
+                    format!("doc_{}", &Uuid::new_v4().simple().to_string()[..12])
+                });
                 let data = req.data.unwrap_or_else(|| json!({}));
                 let serialized = serde_json::to_string(&data)
                     .map_err(|err| ArtifactStoreError::InvalidRequest(err.to_string()))?;
@@ -850,7 +851,9 @@ impl ArtifactStore {
                     params![id, collection, doc_id, serialized, now_str],
                 )
                 .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                Ok(json!({ "collection": collection, "doc_id": doc_id, "data": data, "updated_at": now_str }))
+                Ok(
+                    json!({ "collection": collection, "doc_id": doc_id, "data": data, "updated_at": now_str }),
+                )
             }
             "update" => {
                 let doc_id = req.doc_id.unwrap_or_else(|| "root".to_string());
@@ -888,7 +891,9 @@ impl ArtifactStore {
                     params![id, collection, doc_id, serialized, now_str],
                 )
                 .map_err(|err| ArtifactStoreError::Storage(err.to_string()))?;
-                Ok(json!({ "collection": collection, "doc_id": doc_id, "data": base, "updated_at": now_str }))
+                Ok(
+                    json!({ "collection": collection, "doc_id": doc_id, "data": base, "updated_at": now_str }),
+                )
             }
             "seed" => {
                 let Some(Value::Object(entries)) = req.data else {

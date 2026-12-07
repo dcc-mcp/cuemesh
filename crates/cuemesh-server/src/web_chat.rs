@@ -45,7 +45,11 @@ fn resolve_runtime_web_dir() -> Option<PathBuf> {
 
 fn serve_runtime_web_file(root: &StdPath, rel: &str) -> Option<Response> {
     let clean = rel.trim_start_matches('/');
-    let rel_path = if clean.is_empty() { "index.html" } else { clean };
+    let rel_path = if clean.is_empty() {
+        "index.html"
+    } else {
+        clean
+    };
     let candidate_rel = StdPath::new(rel_path);
     if candidate_rel
         .components()
@@ -272,11 +276,7 @@ pub(super) async fn create_mobile_pair(
     let lan_hosts = discover_reachable_hosts(&state.bind, &headers);
     let redeem_urls: Vec<String> = lan_hosts
         .iter()
-        .map(|host| {
-            format!(
-                "http://{host}:{port}/api/v1/web-auth/pair/redeem?ticket={ticket}"
-            )
-        })
+        .map(|host| format!("http://{host}:{port}/api/v1/web-auth/pair/redeem?ticket={ticket}"))
         .collect();
     let primary_url = redeem_urls.first().cloned().unwrap_or_else(|| {
         format!("http://127.0.0.1:{port}/api/v1/web-auth/pair/redeem?ticket={ticket}")
@@ -363,10 +363,8 @@ pub(super) async fn redeem_mobile_pair(
     let cookie = build_mobile_cookie(&format!("{expiry_str}.{proof}"), SESSION_SECONDS, is_https);
     let mut resp = Redirect::to(target).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -389,8 +387,7 @@ pub(super) async fn network_status(
         .iter()
         .map(|h| format!("http://{h}:{port}/"))
         .collect();
-    let loopback_only =
-        state.bind.starts_with("127.0.0.1:") || state.bind.starts_with("[::1]:");
+    let loopback_only = state.bind.starts_with("127.0.0.1:") || state.bind.starts_with("[::1]:");
 
     (
         [(header::CACHE_CONTROL, "no-store")],

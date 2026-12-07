@@ -46,7 +46,10 @@ pub async fn list_gateway_reviews(
     if let Some(before) = query.before {
         args.insert("before".into(), json!(before));
     }
-    args.insert("limit".into(), json!(query.limit.unwrap_or(20).clamp(1, 100)));
+    args.insert(
+        "limit".into(),
+        json!(query.limit.unwrap_or(20).clamp(1, 100)),
+    );
 
     let raw = match state
         .dcc_mcp_adapter
@@ -99,7 +102,9 @@ pub async fn list_gateway_reviews(
             );
             obj.insert(
                 "proxy_page_path".into(),
-                json!(format!("/api/v1/gateway/reviews/{id}/{ver}/files/index.html")),
+                json!(format!(
+                    "/api/v1/gateway/reviews/{id}/{ver}/files/index.html"
+                )),
             );
         }
     }
@@ -163,7 +168,9 @@ pub async fn read_gateway_review(
             if let Some(meta_obj) = meta.as_object_mut() {
                 meta_obj.insert(
                     "proxy_url".into(),
-                    json!(format!("/api/v1/gateway/reviews/{id}/{version}/files/{rel_name}")),
+                    json!(format!(
+                        "/api/v1/gateway/reviews/{id}/{version}/files/{rel_name}"
+                    )),
                 );
             }
         }
@@ -295,7 +302,9 @@ pub async fn stream_workspace_file(
     let Some(canonical) = authorize_streamable_path(&state, &query.path) else {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "file path is outside permitted workspace roots or unsupported" })),
+            Json(
+                json!({ "error": "file path is outside permitted workspace roots or unsupported" }),
+            ),
         )
             .into_response();
     };

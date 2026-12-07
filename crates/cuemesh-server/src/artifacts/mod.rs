@@ -41,14 +41,23 @@ use types::*;
 /// Authenticated REST & MCP routes (mounted BEFORE the global `authenticate` layer).
 pub(crate) fn protected_routes() -> Router<AppState> {
     Router::new()
-        .route("/mcp", get(mcp_provider::handle_mcp_get).post(mcp_provider::handle_mcp_post))
-        .route("/api/v1/artifacts", get(list_artifacts).post(publish_artifact))
+        .route(
+            "/mcp",
+            get(mcp_provider::handle_mcp_get).post(mcp_provider::handle_mcp_post),
+        )
+        .route(
+            "/api/v1/artifacts",
+            get(list_artifacts).post(publish_artifact),
+        )
         .route("/api/v1/artifacts/events", get(artifact_workspace_events))
         .route(
             "/api/v1/artifacts/{id}",
             get(read_artifact).delete(delete_artifact),
         )
-        .route("/api/v1/artifacts/{id}/versions", get(list_artifact_versions))
+        .route(
+            "/api/v1/artifacts/{id}/versions",
+            get(list_artifact_versions),
+        )
         .route("/api/v1/artifacts/{id}/open", post(open_artifact))
         .route(
             "/api/v1/artifacts/{id}/data",
@@ -94,21 +103,36 @@ pub(crate) fn sandbox_and_viewer_routes() -> Router<AppState> {
         .route("/a/{id}/", get(serve_artifact_head))
         .route("/a/{id}/v/{version}", get(redirect_artifact_version_slash))
         .route("/a/{id}/v/{version}/", get(serve_artifact_version))
-        .route("/a/{id}/v/{version}/{*file}", get(serve_artifact_supporting_file))
+        .route(
+            "/a/{id}/v/{version}/{*file}",
+            get(serve_artifact_supporting_file),
+        )
         .route("/api/v1/artifact-runtime/{id}/db", post(runtime_db))
         .route("/api/v1/artifact-runtime/{id}/user", get(runtime_user))
         .route(
             "/api/v1/artifact-runtime/{id}/self-publish",
             post(runtime_self_publish),
         )
-        .route("/api/v1/artifact-runtime/{id}/assets", post(runtime_upload_asset))
+        .route(
+            "/api/v1/artifact-runtime/{id}/assets",
+            post(runtime_upload_asset),
+        )
         .route(
             "/api/v1/artifact-runtime/{id}/comments",
             get(runtime_list_comments).post(runtime_create_comment),
         )
-        .route("/api/v1/artifact-runtime/{id}/mcp-call", post(runtime_mcp_call))
-        .route("/api/v1/artifact-runtime/{id}/room", post(runtime_room_emit))
-        .route("/api/v1/artifact-runtime/{id}/events", get(runtime_events_sse))
+        .route(
+            "/api/v1/artifact-runtime/{id}/mcp-call",
+            post(runtime_mcp_call),
+        )
+        .route(
+            "/api/v1/artifact-runtime/{id}/room",
+            post(runtime_room_emit),
+        )
+        .route(
+            "/api/v1/artifact-runtime/{id}/events",
+            get(runtime_events_sse),
+        )
 }
 
 #[derive(Default, Deserialize)]
@@ -247,7 +271,11 @@ async fn delete_artifact(State(state): State<AppState>, Path(id): Path<String>) 
         Err(err) => return store_err_response(err),
     };
     match store.delete(&id) {
-        Ok(deleted) => (StatusCode::OK, Json(json!({ "id": id, "deleted": deleted }))).into_response(),
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "id": id, "deleted": deleted })),
+        )
+            .into_response(),
         Err(err) => store_err_response(err),
     }
 }
@@ -300,10 +328,7 @@ async fn mutate_artifact_data(
     }
 }
 
-async fn list_artifact_comments(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn list_artifact_comments(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
@@ -392,7 +417,8 @@ async fn serve_blob(
         )
             .into_response();
     };
-    let mut resp = gateway_reviews::stream_file_with_range(&path, "application/octet-stream", &headers);
+    let mut resp =
+        gateway_reviews::stream_file_with_range(&path, "application/octet-stream", &headers);
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         "*".parse().expect("valid header"),
@@ -664,11 +690,11 @@ async fn runtime_self_publish(
     Path(id): Path<String>,
     Json(payload): Json<SelfPublishPayload>,
 ) -> Response {
-    let (manifest, _) =
-        match verify_runtime_request(&state, &headers, &id, Some("artifact"), None) {
-            Ok(v) => v,
-            Err(err) => return with_runtime_cors(err),
-        };
+    let (manifest, _) = match verify_runtime_request(&state, &headers, &id, Some("artifact"), None)
+    {
+        Ok(v) => v,
+        Err(err) => return with_runtime_cors(err),
+    };
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return with_runtime_cors(store_err_response(err)),

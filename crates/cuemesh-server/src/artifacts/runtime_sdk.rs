@@ -95,7 +95,11 @@ pub fn inject_runtime_into_html(
     let lower = raw_html.to_ascii_lowercase();
     if let Some(head_idx) = lower.find("<head>") {
         let insert_at = head_idx + "<head>".len();
-        format!("{}{bootstrap}{}", &raw_html[..insert_at], &raw_html[insert_at..])
+        format!(
+            "{}{bootstrap}{}",
+            &raw_html[..insert_at],
+            &raw_html[insert_at..]
+        )
     } else if let Some(html_idx) = lower.find("<html") {
         if let Some(rel_close) = raw_html[html_idx..].find('>') {
             let insert_at = html_idx + rel_close + 1;

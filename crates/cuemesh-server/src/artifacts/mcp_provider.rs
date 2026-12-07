@@ -76,7 +76,10 @@ pub async fn handle_mcp_post(
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return json_rpc_error(id, -32602, "tools/call requires params.name");
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let store = match state.artifact_store() {
                 Ok(s) => s,
                 Err(err) => {

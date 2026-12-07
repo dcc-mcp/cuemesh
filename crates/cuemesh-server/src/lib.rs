@@ -236,8 +236,7 @@ impl AppState {
         if let Some(existing) = self.artifact_store_cache.get() {
             return Ok(existing.clone());
         }
-        let store =
-            artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?;
+        let store = artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?;
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
     }

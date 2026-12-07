@@ -256,7 +256,10 @@ async fn mcp_publish_sandbox_runtime_and_mobile_qr_pairing_end_to_end() {
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/web-auth/pair/redeem?ticket={ticket}"))
-                .header(header::USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)")
+                .header(
+                    header::USER_AGENT,
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -300,9 +303,13 @@ async fn mcp_publish_sandbox_runtime_and_mobile_qr_pairing_end_to_end() {
         .await
         .unwrap();
     assert_eq!(authed_page.status(), StatusCode::OK);
-    let html_str =
-        String::from_utf8(to_bytes(authed_page.into_body(), 131072).await.unwrap().to_vec())
-            .unwrap();
+    let html_str = String::from_utf8(
+        to_bytes(authed_page.into_body(), 131072)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(
         html_str.contains("sandbox=\"allow-scripts allow-forms allow-downloads\""),
         "must isolate untrusted JS in opaque-origin sandbox without allow-same-origin"
@@ -343,4 +350,3 @@ async fn mcp_publish_sandbox_runtime_and_mobile_qr_pairing_end_to_end() {
         .unwrap();
     assert_eq!(mcp_denied.status(), StatusCode::FORBIDDEN);
 }
-
