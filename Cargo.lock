@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-adapters"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "async-trait",
  "cuemesh-core",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-cli"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "chrono",
  "clap",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-core"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "async-trait",
  "chrono",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-lifecycle"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "libc",
  "tempfile",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-manifest"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "serde",
  "serde_json",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-persist"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "async-trait",
  "bytes",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "cuemesh-server"
-version = "0.4.0"
+version = "0.4.0" # x-release-please-version
 dependencies = [
  "aes",
  "axum",
