@@ -417,7 +417,7 @@ pub(crate) fn query_memory_readonly(
             break;
         }
         let mut obj = serde_json::Map::with_capacity(col_count);
-        for idx in 0..col_count {
+        for (idx, col_name) in columns.iter().enumerate().take(col_count) {
             let val = match row.get_ref(idx)? {
                 rusqlite::types::ValueRef::Null => Value::Null,
                 rusqlite::types::ValueRef::Integer(i) => json!(i),
@@ -435,7 +435,7 @@ pub(crate) fn query_memory_readonly(
                     json!(format!("<blob {} bytes>", bytes.len()))
                 }
             };
-            obj.insert(columns[idx].clone(), val);
+            obj.insert(col_name.clone(), val);
         }
         rows_out.push(Value::Object(obj));
     }

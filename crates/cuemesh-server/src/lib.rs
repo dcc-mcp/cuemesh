@@ -85,6 +85,7 @@ pub struct AppState {
     pub monica_adapter: Arc<dyn Adapter>,
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
+    pub(crate) web_dir: Option<std::path::PathBuf>,
     registry_client: reqwest::Client,
     mcp_apps: Arc<mcp_apps::Apps>,
     acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
@@ -173,6 +174,18 @@ impl AppState {
         self
     }
 
+    pub fn with_web_directory(mut self, directory: std::path::PathBuf) -> Self {
+        if directory.join("index.html").is_file() {
+            self.web_dir = Some(directory);
+        }
+        self
+    }
+
+    pub fn with_dcc_mcp_url(mut self, base_url: impl Into<String>) -> Result<Self, AdapterError> {
+        self.dcc_mcp_adapter = Arc::new(DccMcpAdapter::new(base_url)?);
+        Ok(self)
+    }
+
     pub fn with_local_runtime_defaults(mut self, workspace: std::path::PathBuf) -> Self {
         let mut set = self.directory.set().clone();
         set.team
@@ -218,6 +231,7 @@ impl AppState {
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
             backup_dir: None,
             manifest_dir: None,
+            web_dir: None,
             registry_client: reqwest::Client::new(),
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -537,13 +551,22 @@ fn cors_layer(origins: &admission::Origins) -> CorsLayer {
         ]);
     match origins {
         admission::Origins::Any => layer.allow_origin(tower_http::cors::Any),
-        admission::Origins::Listed(origins) if origins.is_empty() => layer,
-        admission::Origins::Listed(origins) => {
-            let headers = origins
-                .iter()
-                .filter_map(|origin| http::HeaderValue::from_str(origin).ok())
-                .collect::<Vec<_>>();
-            layer.allow_origin(headers)
+        admission::Origins::Listed(listed) => {
+            let listed = listed.clone();
+            layer
+                .allow_credentials(true)
+                .allow_origin(tower_http::cors::AllowOrigin::predicate(
+                    move |origin: &http::HeaderValue, _parts: &http::request::Parts| {
+                        let Ok(text) = origin.to_str() else {
+                            return false;
+                        };
+                        let clean = text.trim().trim_end_matches('/');
+                        admission::is_loopback_origin(clean)
+                            || listed
+                                .iter()
+                                .any(|item| item.trim_end_matches('/').eq_ignore_ascii_case(clean))
+                    },
+                ))
         }
     }
 }
@@ -606,6 +629,7 @@ async fn authenticate(
     }
     if state.token.is_none()
         || has_api_token(&state, &headers)
+        || has_sse_query_token(&state, &request)
         || (request.uri().path().starts_with("/api/v1/")
             && web_chat::browser_authorized(&state, &headers))
     {
@@ -634,6 +658,26 @@ fn has_api_token(state: &AppState, headers: &HeaderMap) -> bool {
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
             .is_some_and(matches)
+}
+
+fn has_sse_query_token(state: &AppState, request: &Request<axum::body::Body>) -> bool {
+    use subtle::ConstantTimeEq;
+
+    if request.method() != http::Method::GET || !request.uri().path().ends_with("/events") {
+        return false;
+    }
+    let Some(token) = state.token.as_deref() else {
+        return false;
+    };
+    let Some(query) = request.uri().query() else {
+        return false;
+    };
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(key, value)| {
+            key == "access_token" && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
+        })
 }
 
 #[derive(Debug, Error)]

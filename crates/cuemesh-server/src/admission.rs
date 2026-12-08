@@ -170,6 +170,21 @@ fn is_loopback_name(name: &str) -> bool {
         || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(uri) = origin.trim().trim_end_matches('/').parse::<Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    is_loopback_name(
+        authority
+            .host()
+            .to_ascii_lowercase()
+            .trim_matches(['[', ']']),
+    )
+}
+
 fn rejected(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }

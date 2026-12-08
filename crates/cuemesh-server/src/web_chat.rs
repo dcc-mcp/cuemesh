@@ -33,7 +33,12 @@ pub(super) async fn console() -> Html<&'static str> {
     Html(include_str!("../../../web/index.html"))
 }
 
-fn resolve_runtime_web_dir() -> Option<PathBuf> {
+fn resolve_runtime_web_dir(state: &AppState) -> Option<PathBuf> {
+    if let Some(ref dir) = state.web_dir {
+        if dir.join("index.html").is_file() {
+            return Some(dir.clone());
+        }
+    }
     let custom = std::env::var("CUEMESH_WEB_DIR").ok()?;
     let trimmed = custom.trim();
     if trimmed.is_empty() {
@@ -50,6 +55,13 @@ fn serve_runtime_web_file(root: &StdPath, rel: &str) -> Option<Response> {
     } else {
         clean
     };
+    if rel_path == "api"
+        || rel_path.starts_with("api/")
+        || rel_path == ".well-known"
+        || rel_path.starts_with(".well-known/")
+    {
+        return None;
+    }
     let candidate_rel = StdPath::new(rel_path);
     if candidate_rel
         .components()
@@ -90,8 +102,8 @@ fn serve_runtime_web_file(root: &StdPath, rel: &str) -> Option<Response> {
     )
 }
 
-pub(super) async fn index() -> Response {
-    if let Some(dir) = resolve_runtime_web_dir() {
+pub(super) async fn index(State(state): State<AppState>) -> Response {
+    if let Some(dir) = resolve_runtime_web_dir(&state) {
         if let Some(resp) = serve_runtime_web_file(&dir, "index.html") {
             return resp;
         }
@@ -102,9 +114,12 @@ pub(super) async fn index() -> Response {
     asset("index.html")
 }
 
-pub(super) async fn static_file(OriginalUri(uri): OriginalUri) -> Response {
+pub(super) async fn static_file(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
     let req_path = uri.path().trim_start_matches('/');
-    if let Some(dir) = resolve_runtime_web_dir() {
+    if let Some(dir) = resolve_runtime_web_dir(&state) {
         if let Some(resp) = serve_runtime_web_file(&dir, req_path) {
             return resp;
         }
@@ -410,7 +425,7 @@ pub(super) async fn network_status(
             "port": port,
             "loopback_only": loopback_only,
             "token_configured": state.token.is_some(),
-            "web_bundle_hosted": resolve_runtime_web_dir().is_some() || cfg!(feature = "web-chat"),
+            "web_bundle_hosted": resolve_runtime_web_dir(&state).is_some() || cfg!(feature = "web-chat"),
             "mcp_http_url": format!("http://127.0.0.1:{port}/mcp"),
             "lan_hosts": lan_hosts,
             "workbench_urls": workbench_urls,
@@ -491,4 +506,25 @@ fn cookie_response(value: &str, max_age: i64) -> Response {
         ],
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_web_dir_serves_spa_routes_but_never_api_fallbacks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><title>DCC Buddy</title>",
+        )
+        .expect("write index.html");
+        assert!(serve_runtime_web_file(dir.path(), "").is_some());
+        assert!(serve_runtime_web_file(dir.path(), "/workbench").is_some());
+        assert!(serve_runtime_web_file(dir.path(), "/api/config").is_none());
+        assert!(serve_runtime_web_file(dir.path(), "api/plugins").is_none());
+        assert!(serve_runtime_web_file(dir.path(), "/.well-known/custom").is_none());
+        assert!(serve_runtime_web_file(dir.path(), "../index.html").is_none());
+    }
 }

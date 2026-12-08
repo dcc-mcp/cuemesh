@@ -132,8 +132,8 @@ fn bind_of(entry: &serde_json::Value) -> String {
     entry["bind"].as_str().unwrap().to_owned()
 }
 
-/// A raw HTTP/1.1 GET, so that the test controls the Host and Origin headers.
-fn get(bind: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+/// A raw HTTP/1.1 GET returning `(status, raw_headers_and_body)`.
+fn get_raw(bind: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
     let mut stream = TcpStream::connect(bind).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut request = format!("GET {path} HTTP/1.1\r\nConnection: close\r\n");
@@ -155,6 +155,12 @@ fn get(bind: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap();
+    (status, response)
+}
+
+/// A raw HTTP/1.1 GET, so that the test controls the Host and Origin headers.
+fn get(bind: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    let (status, response) = get_raw(bind, path, headers);
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_owned())
@@ -294,10 +300,16 @@ fn an_unauthenticated_listener_rejects_rebound_hosts_and_other_sites() {
         "http://tauri.localhost",
         "http://127.0.0.1:1420",
     ] {
-        assert_eq!(
-            get(&bind, "/api/v1/runtime", &[("Origin", origin)]).0,
-            200,
-            "{origin}"
+        let (status, raw_response) = get_raw(&bind, "/api/v1/runtime", &[("Origin", origin)]);
+        assert_eq!(status, 200, "{origin}");
+        let lower = raw_response.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!("access-control-allow-origin: {origin}")),
+            "missing CORS allow-origin header for {origin}: {raw_response}"
+        );
+        assert!(
+            lower.contains("access-control-allow-credentials: true"),
+            "missing CORS allow-credentials header for {origin}: {raw_response}"
         );
     }
     let proxied = [

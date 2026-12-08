@@ -76,7 +76,13 @@ impl Params for &[&dyn rusqlite::ToSql] {
 fn value(param: &dyn rusqlite::ToSql) -> Result<Value> {
     match param.to_sql()? {
         ToSqlOutput::Owned(value) => Ok(value),
-        ToSqlOutput::Borrowed(value) => Ok(value.into()),
+        ToSqlOutput::Borrowed(ValueRef::Null) => Ok(Value::Null),
+        ToSqlOutput::Borrowed(ValueRef::Integer(v)) => Ok(Value::Integer(v)),
+        ToSqlOutput::Borrowed(ValueRef::Real(v)) => Ok(Value::Real(v)),
+        ToSqlOutput::Borrowed(ValueRef::Text(bytes)) => std::str::from_utf8(bytes)
+            .map(|s| Value::Text(s.to_owned()))
+            .map_err(|_| Error::Parameter),
+        ToSqlOutput::Borrowed(ValueRef::Blob(bytes)) => Ok(Value::Blob(bytes.to_vec())),
         _ => Err(Error::Parameter),
     }
 }
