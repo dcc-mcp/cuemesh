@@ -136,7 +136,7 @@ mod platform {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+        OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
     };
 
     /// A kill-on-close job. Closing the handle, including at process exit,
@@ -175,8 +175,9 @@ mod platform {
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
         // The child starts suspended so that it cannot create a descendant
-        // before it belongs to the job.
-        command.creation_flags(CREATE_SUSPENDED);
+        // before it belongs to the job, and without a console window so GUI
+        // hosts embedding CueMesh never flash a black cmd/conhost window.
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let mut child = command.spawn()?;
         let Some(pid) = child.id() else {
             let _ = child.start_kill();
