@@ -430,10 +430,12 @@ name = "cuemesh-adapters"
 version = "0.5.0" # x-release-please-version
 dependencies = [
  "async-trait",
+ "axum",
  "cuemesh-core",
  "cuemesh-manifest",
  "reqwest",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

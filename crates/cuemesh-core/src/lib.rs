@@ -69,6 +69,10 @@ pub struct ResourceList<T> {
     pub items: Option<Vec<T>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Whether `items` is the complete inventory (`true`) or only a bounded
+    /// result window (`false`). Absent when completeness is not determined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
 }
 
 impl<T> ResourceList<T> {
@@ -77,6 +81,28 @@ impl<T> ResourceList<T> {
             status: Capability::Supported,
             items: Some(items),
             reason: None,
+            complete: None,
+        }
+    }
+
+    /// A listing proven to contain every resolvable item.
+    pub fn supported_complete(items: Vec<T>) -> Self {
+        Self {
+            status: Capability::Supported,
+            items: Some(items),
+            reason: None,
+            complete: Some(true),
+        }
+    }
+
+    /// A listing that may omit items, for example a single Gateway search
+    /// window or a keyword search. The reason explains the limitation.
+    pub fn supported_bounded(items: Vec<T>, reason: impl Into<String>) -> Self {
+        Self {
+            status: Capability::Supported,
+            items: Some(items),
+            reason: Some(reason.into()),
+            complete: Some(false),
         }
     }
 
@@ -85,6 +111,7 @@ impl<T> ResourceList<T> {
             status: Capability::Unknown,
             items: None,
             reason: Some(reason.into()),
+            complete: None,
         }
     }
 
@@ -93,6 +120,7 @@ impl<T> ResourceList<T> {
             status: Capability::Unsupported,
             items: None,
             reason: Some(reason.into()),
+            complete: None,
         }
     }
 }
@@ -320,6 +348,19 @@ pub trait Adapter: Send + Sync {
         _agent: &AgentManifest,
         _server_id: &str,
     ) -> Result<ResourceList<ToolView>, AdapterError>;
+    /// Targeted discovery by keyword or partial name. Adapters that implement
+    /// search override this with a bounded result set. The default reports
+    /// `unsupported` so clients never mistake "not implemented" for a search
+    /// that ran and found no matches.
+    async fn search_tools(
+        &self,
+        _agent: &AgentManifest,
+        query: &str,
+    ) -> Result<ResourceList<ToolView>, AdapterError> {
+        Ok(ResourceList::unsupported(format!(
+            "targeted tool search is not supported by this adapter (query: {query})"
+        )))
+    }
     async fn invoke_skill(
         &self,
         _agent: &AgentManifest,
@@ -505,4 +546,26 @@ pub struct ApprovalRecord {
     pub created_at: String,
     pub decided_at: Option<String>,
     pub decided_by: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuemesh_manifest::AgentManifest;
+
+    /// The default `search_tools` reports `unsupported`: an adapter that never
+    /// ran a search must not look like a successful search with zero matches.
+    #[tokio::test]
+    async fn default_search_tools_is_unsupported() {
+        let adapter = GenericAdapter;
+        let agent = AgentManifest::default();
+        let result = adapter.search_tools(&agent, "anything").await.unwrap();
+        assert_eq!(result.status, Capability::Unsupported);
+        assert!(result.items.is_none());
+        assert!(result
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("not supported"));
+    }
 }
