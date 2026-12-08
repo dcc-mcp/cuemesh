@@ -4770,6 +4770,7 @@ agents:
         enum GatewayMode {
             Paged,
             Capped,
+            MalformedHits,
         }
 
         #[derive(Clone)]
@@ -4800,6 +4801,11 @@ agents:
             State(fixture): State<Fixture>,
             Json(body): Json<Value>,
         ) -> Json<Value> {
+            // A malformed Gateway page must never be reported as a complete
+            // inventory through the public HTTP route.
+            if fixture.mode == GatewayMode::MalformedHits {
+                return Json(json!({"total": 0, "hits": null}));
+            }
             let tools = fixture_catalog();
             let query = body.get("query").and_then(Value::as_str).unwrap_or("");
             let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -4915,6 +4921,20 @@ agents:
             serde_json::from_slice(&bytes).unwrap()
         }
 
+        /// Raw GET for cases that assert a non-success status.
+        async fn get_raw(app: &Router, uri: &str) -> (StatusCode, Value) {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
         async fn post_json(app: &Router, uri: &str, body: Value) -> Value {
             let response = app
                 .clone()
@@ -4994,6 +5014,64 @@ agents:
                 &[TARGET.to_string()]
             );
             handle.abort();
+        }
+
+        /// A Gateway page with a non-array `hits` must surface as an error
+        /// through the public route, never as `complete: true`.
+        #[tokio::test]
+        async fn malformed_hits_http_does_not_claim_complete_inventory() {
+            let (url, _fixture, handle) = start_gateway(GatewayMode::MalformedHits).await;
+            let dir = tempdir().unwrap();
+            write_manifest(&dir, &url);
+            let app = build_app(&url, &dir).await;
+
+            let (status, body) = get_raw(&app, "/api/v1/agents/blender/tools").await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "a malformed Gateway page must fail instead of returning a listing"
+            );
+            assert!(body.get("error").is_some());
+            assert!(body.get("tools").is_none());
+            handle.abort();
+        }
+
+        /// An adapter without a search implementation (e.g. Monica) must
+        /// report `unsupported`, not a successful search with zero matches.
+        #[tokio::test]
+        async fn unsupported_agent_search_http_reports_unsupported() {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+agents:
+  - id: monica
+    type: monica
+    name: Monica
+    capabilities:
+      tools: supported
+"#,
+            )
+            .unwrap();
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            let store = Arc::new(SqliteStore::open_memory().unwrap());
+            store.migrate().await.unwrap();
+            let app =
+                router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
+
+            let found = get_json(&app, "/api/v1/agents/monica/tools/search?q=anything").await;
+            assert_eq!(
+                found.pointer("/tools/status"),
+                Some(&json!("unsupported")),
+                "a non-searching adapter must report unsupported"
+            );
+            assert!(
+                found.pointer("/tools/items").is_none(),
+                "unsupported search must not return an empty items array"
+            );
         }
     }
 }

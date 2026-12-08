@@ -348,17 +348,18 @@ pub trait Adapter: Send + Sync {
         _agent: &AgentManifest,
         _server_id: &str,
     ) -> Result<ResourceList<ToolView>, AdapterError>;
-    /// Targeted discovery by keyword or partial name. Returns a bounded result
-    /// set; adapters that support catalog-wide enumeration may override this.
+    /// Targeted discovery by keyword or partial name. Adapters that implement
+    /// search override this with a bounded result set. The default reports
+    /// `unsupported` so clients never mistake "not implemented" for a search
+    /// that ran and found no matches.
     async fn search_tools(
         &self,
         _agent: &AgentManifest,
         query: &str,
     ) -> Result<ResourceList<ToolView>, AdapterError> {
-        Ok(ResourceList::supported_bounded(
-            Vec::new(),
-            format!("targeted tool search is not supported by this adapter (query: {query})"),
-        ))
+        Ok(ResourceList::unsupported(format!(
+            "targeted tool search is not supported by this adapter (query: {query})"
+        )))
     }
     async fn invoke_skill(
         &self,
@@ -545,4 +546,26 @@ pub struct ApprovalRecord {
     pub created_at: String,
     pub decided_at: Option<String>,
     pub decided_by: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuemesh_manifest::AgentManifest;
+
+    /// The default `search_tools` reports `unsupported`: an adapter that never
+    /// ran a search must not look like a successful search with zero matches.
+    #[tokio::test]
+    async fn default_search_tools_is_unsupported() {
+        let adapter = GenericAdapter;
+        let agent = AgentManifest::default();
+        let result = adapter.search_tools(&agent, "anything").await.unwrap();
+        assert_eq!(result.status, Capability::Unsupported);
+        assert!(result.items.is_none());
+        assert!(result
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("not supported"));
+    }
 }

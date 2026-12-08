@@ -645,14 +645,19 @@ impl DccMcpAdapter {
                     })),
                 )
                 .await?;
+            // An absent or non-array `hits` is a malformed Gateway response,
+            // not an empty page. Treating it as empty would let a broken
+            // response masquerade as a complete inventory (`complete: true`).
             let page = search
                 .get("hits")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    AdapterError::Failed("DCC-MCP search response has no hits array".to_string())
+                })?;
+            let page = page.clone();
             let page_len = page.len() as u32;
             if page_len == 0 {
-                // An empty tail proves the preceding page exhausted the index.
+                // A valid empty array is the only proof of exhaustion.
                 return Ok((hits, true));
             }
             let mut added = 0usize;
@@ -1475,6 +1480,7 @@ mod tests {
         enum GatewayMode {
             Paged,
             Capped,
+            MalformedHits,
         }
 
         #[derive(Clone)]
@@ -1546,6 +1552,11 @@ mod tests {
         }
 
         async fn search(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Json<Value> {
+            // A malformed Gateway response must be reported as an error, never
+            // treated as an empty tail and turned into `complete: true`.
+            if fixture.mode == GatewayMode::MalformedHits {
+                return Json(json!({"total": 0, "hits": null}));
+            }
             let tools = catalog();
             let query = body.get("query").and_then(Value::as_str).unwrap_or("");
             let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1668,6 +1679,22 @@ mod tests {
             assert_eq!(
                 fixture.calls.lock().unwrap().as_slice(),
                 &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn malformed_hits_is_an_error_not_a_complete_inventory() {
+            let (url, _fixture, handle) = start(GatewayMode::MalformedHits).await;
+            let adapter = DccMcpAdapter::new(&url).unwrap();
+            let agent = agent(&url);
+
+            // `hits: null` is malformed: it must never be reported as an empty
+            // (complete) inventory. The caller receives an adapter error.
+            let result = adapter.list_tools(&agent, "all").await;
+            assert!(
+                result.is_err(),
+                "a non-array hits field must surface as an error"
             );
             handle.abort();
         }
