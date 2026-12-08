@@ -17,6 +17,8 @@ type Result<T> = std::result::Result<T, PersistError>;
 
 /// Upper bound on the summed payload bytes of one change page (at least one row).
 pub const MAX_CHANGE_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// The hub rejects a record key longer than this, so capture refuses it first.
+const MAX_RECORD_KEY_BYTES: usize = 1024;
 const APPLIED: &str = "applied";
 const DUPLICATE: &str = "duplicate";
 const CONFLICT: &str = "conflict";
@@ -231,6 +233,14 @@ pub(super) fn capture(
         return Ok(());
     }
     if let Some((key, payload)) = build(db, role)? {
+        // The hub rejects keys over this bound before applying any record, so a
+        // JSON-escaped natural key must be refused here. Otherwise one oversized
+        // key wedges the outbox: the same batch is retried and never advances.
+        if key.len() > MAX_RECORD_KEY_BYTES {
+            return Err(PersistError::InvalidInput(
+                "event_key is too long to sync; use a shorter key",
+            ));
+        }
         log(db, kind, &key, &payload, None)?;
     }
     Ok(())

@@ -760,6 +760,10 @@ pub enum ServerError {
     Forbidden,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("runtime timed out: {0}")]
+    Timeout(String),
+    #[error("needs reconciliation: {0}")]
+    ReconciliationRequired(String),
     #[error("{0}")]
     BadGateway(String),
     #[error("resource not found: {0}")]
@@ -782,6 +786,8 @@ impl IntoResponse for ServerError {
             Self::InvalidRequest(_) | Self::Persist(PersistError::InvalidInput(_)) => {
                 StatusCode::BAD_REQUEST
             }
+            Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            Self::ReconciliationRequired(_) => StatusCode::CONFLICT,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
             Self::Persist(PersistError::BackupBackend) => StatusCode::NOT_IMPLEMENTED,
@@ -789,7 +795,14 @@ impl IntoResponse for ServerError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut body = json!({ "error": self.to_string() });
+        if let Self::ReconciliationRequired(run_id) = &self {
+            // A caller must be able to tell "retry the request" from "inspect the
+            // original run first", without parsing the message text.
+            body["needs_reconciliation"] = json!(true);
+            body["run_id"] = json!(run_id);
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -1738,6 +1751,21 @@ struct DeltaSink<'a> {
 }
 
 impl DeltaSink<'_> {
+    /// Stage the user message and its `prompt.started` marker as the last durable
+    /// write before a transport send, so failing to start a runtime is not
+    /// mistaken for an outcome we can no longer confirm.
+    async fn arm_dispatch(&self) -> Result<(), ServerError> {
+        let session = self
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let mut user = conversations::message_record(session, "user", &self.task.prompt);
+        user.context = self.task.context.clone();
+        user.id = format!("msg_{}_user", self.task.id);
+        self.mark_dispatch(&user).await
+    }
+
     /// Freshly fence the claim after potentially slow preflight, immediately before a prompt send.
     async fn mark_dispatch(self, user: &MessageRecord) -> Result<(), ServerError> {
         let mut marker = user.clone();
@@ -1926,7 +1954,6 @@ async fn prompt_acp_session(
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300_000);
-    sink.mark_dispatch(user).await?;
     let response = acp_request_inner(
         state,
         agent_id,
@@ -2212,6 +2239,11 @@ async fn acp_request_inner(
                 process.output.clear();
                 if request.method == "session/prompt" {
                     session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
+                    // Same ordering on an already connected runtime: the marker is the
+                    // last durable write before the prompt bytes leave the process.
+                    if let Some(sink) = delta_sink {
+                        sink.arm_dispatch().await?;
+                    }
                 }
                 let response = acp_send_request(&mut process, rpc, timeout_ms, delta_sink).await?;
                 return Ok(Json(add_acp_output(
@@ -2249,6 +2281,13 @@ async fn acp_request_inner(
         }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     } else {
+        // The runtime is running now. Record the dispatch as the last durable
+        // write before the prompt bytes, so a crash here is genuinely uncertain.
+        if request.method == "session/prompt" {
+            if let Some(sink) = delta_sink {
+                sink.arm_dispatch().await?;
+            }
+        }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     };
     drop(process_guard);
@@ -2300,6 +2339,11 @@ async fn claude_cli_request(
             let prompt = claude_cli_blocks(&request.params)?;
             let mut process =
                 spawn_agent_process(entrypoint, instructions, mcp_config, run_options).await?;
+            // The CLI is running now: stage the dispatch immediately before the
+            // prompt write. A failing spawn above stays retryable, not uncertain.
+            if let Some(sink) = delta_sink {
+                sink.arm_dispatch().await?;
+            }
             let output = claude_cli_send_prompt(
                 &mut process,
                 &prompt,
@@ -3224,67 +3268,286 @@ async fn acp_reply_to_agent(
 #[derive(Debug, Deserialize)]
 struct A2aRequest {
     #[serde(default)]
-    jsonrpc: Option<String>,
-    #[serde(default)]
     id: Value,
     method: String,
     #[serde(default)]
     params: Value,
 }
 
-async fn a2a_message(
-    State(state): State<AppState>,
-    Json(request): Json<A2aRequest>,
-) -> Result<Json<Value>, ServerError> {
-    if request.method != "message/send" && request.method != "tasks/send" {
-        return Err(ServerError::InvalidRequest(
-            "A2A endpoint supports message/send and tasks/send".to_string(),
-        ));
+async fn a2a_message(State(state): State<AppState>, Json(request): Json<A2aRequest>) -> Response {
+    let id = request.id.clone();
+    match request.method.as_str() {
+        "message/send" | "tasks/send" => match a2a_send(&state, &request.params).await {
+            Ok(task) => {
+                let blocking = request
+                    .params
+                    .get("blocking")
+                    .or_else(|| request.params.pointer("/configuration/blocking"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let task = if blocking {
+                    match await_output(&state, &task).await {
+                        Ok(_) => task,
+                        // The run exists; report its state instead of a transport error so
+                        // the caller can still inspect it with tasks/get.
+                        Err(ServerError::ReconciliationRequired(_))
+                        | Err(ServerError::BadGateway(_))
+                        | Err(ServerError::Timeout(_)) => task,
+                        Err(error) => return a2a_failure(&id, error),
+                    }
+                } else {
+                    task
+                };
+                // await_output observes a fresh row; the receipt must too, or a
+                // completed blocking call would answer "submitted".
+                let task = state
+                    .store
+                    .get_task(&task.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(task);
+                a2a_result(&id, a2a_task(&state, &task).await)
+            }
+            Err(error) => a2a_failure(&id, error),
+        },
+        "tasks/get" => match a2a_task_id(&request.params) {
+            Ok(task_id) => match state.store.get_task(&task_id).await {
+                Ok(Some(task)) => a2a_result(&id, a2a_task(&state, &task).await),
+                Ok(None) => a2a_error(&id, A2A_TASK_NOT_FOUND, "task not found", Value::Null),
+                Err(error) => a2a_failure(&id, error.into()),
+            },
+            Err(error) => a2a_failure(&id, error),
+        },
+        "tasks/cancel" => match a2a_task_id(&request.params) {
+            Ok(task_id) => match request_cancel(&state, &task_id).await {
+                Ok(task) => a2a_result(&id, a2a_task(&state, &task).await),
+                Err(error) => a2a_failure(&id, error),
+            },
+            Err(error) => a2a_failure(&id, error),
+        },
+        "tasks/resubscribe" => match a2a_task_id(&request.params) {
+            Ok(task_id) => match state.store.get_task(&task_id).await {
+                Ok(Some(task)) => a2a_stream(state.clone(), task, a2a_after(&request.params)),
+                Ok(None) => a2a_error(&id, A2A_TASK_NOT_FOUND, "task not found", Value::Null),
+                Err(error) => a2a_failure(&id, error.into()),
+            },
+            Err(error) => a2a_failure(&id, error),
+        },
+        // A streaming send carries a message, not a task id: admit it exactly like
+        // message/send and then stream the run it produced.
+        "message/stream" => match a2a_send(&state, &request.params).await {
+            Ok(task) => a2a_stream(state.clone(), task, a2a_after(&request.params)),
+            Err(error) => a2a_failure(&id, error),
+        },
+        other => a2a_error(
+            &id,
+            A2A_METHOD_NOT_FOUND,
+            format!("unsupported A2A method: {other}"),
+            Value::Null,
+        ),
     }
-    let agent_id = request
-        .params
+}
+
+const A2A_INVALID_PARAMS: i64 = -32602;
+const A2A_INTERNAL_ERROR: i64 = -32603;
+const A2A_METHOD_NOT_FOUND: i64 = -32601;
+const A2A_TASK_NOT_FOUND: i64 = -32001;
+const A2A_NEEDS_RECONCILIATION: i64 = -32002;
+
+fn a2a_result(id: &Value, result: Value) -> Response {
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+fn a2a_error(id: &Value, code: i64, message: impl Into<String>, data: Value) -> Response {
+    let mut error = json!({ "code": code, "message": message.into() });
+    if !data.is_null() {
+        error["data"] = data;
+    }
+    Json(json!({ "jsonrpc": "2.0", "id": id, "error": error })).into_response()
+}
+
+fn a2a_failure(id: &Value, error: ServerError) -> Response {
+    match error {
+        ServerError::ReconciliationRequired(run_id) => a2a_error(
+            id,
+            A2A_NEEDS_RECONCILIATION,
+            cuemesh_core::RECONCILIATION_REQUIRED_ERROR,
+            json!({ "needs_reconciliation": true, "run_id": run_id }),
+        ),
+        ServerError::NotFound(_) => {
+            a2a_error(id, A2A_TASK_NOT_FOUND, "task not found", Value::Null)
+        }
+        ServerError::InvalidRequest(message) | ServerError::BadGateway(message) => {
+            a2a_error(id, A2A_INVALID_PARAMS, message, Value::Null)
+        }
+        // A runtime timeout is not a parse failure; report it as a server-side
+        // error so an A2A client retries instead of "fixing" its request.
+        ServerError::Timeout(message) => a2a_error(id, A2A_INTERNAL_ERROR, message, Value::Null),
+        other => a2a_error(id, A2A_INVALID_PARAMS, other.to_string(), Value::Null),
+    }
+}
+
+fn a2a_task_id(params: &Value) -> Result<String, ServerError> {
+    params
+        .get("id")
+        .or_else(|| params.get("taskId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| ServerError::InvalidRequest("A2A params.id is required".into()))
+}
+
+fn a2a_after(params: &Value) -> i64 {
+    params
+        .get("after")
+        .and_then(Value::as_i64)
+        .or_else(|| params.pointer("/metadata/after").and_then(Value::as_i64))
+        .unwrap_or(-1)
+}
+
+/// A2A states, mapped from the durable run status instead of a parallel table.
+fn a2a_state(status: &str) -> &'static str {
+    match status {
+        "queued" => "submitted",
+        "running" | "retry_wait" | "cancel_requested" => "working",
+        "completed" => "completed",
+        "cancelled" => "canceled",
+        _ => "failed",
+    }
+}
+
+async fn a2a_task(state: &AppState, task: &TaskRecord) -> Value {
+    let mut status = json!({ "state": a2a_state(&task.status) });
+    if task.needs_reconciliation() {
+        status["message"] = json!({ "role": "agent", "parts": [{ "kind": "text",
+            "text": cuemesh_core::RECONCILIATION_REQUIRED_ERROR }] });
+    } else if let Some(error) = &task.last_error {
+        status["message"] =
+            json!({ "role": "agent", "parts": [{ "kind": "text", "text": error }] });
+    }
+    let mut receipt = json!({
+        "id": task.id, "contextId": task.session_id, "kind": "task", "status": status,
+        "metadata": {
+            "attempts": task.attempts, "max_attempts": task.max_attempts,
+            "needs_reconciliation": task.needs_reconciliation(), "created_at": task.created_at
+        }
+    });
+    if task.status == "completed" {
+        if let Ok(Some(output)) = run_output(state, task).await {
+            receipt["artifacts"] = json!([{
+                "artifactId": format!("{}-output", task.id), "name": "output",
+                "parts": [{ "kind": "text", "text": output }]
+            }]);
+        }
+    }
+    receipt
+}
+
+async fn a2a_send(state: &AppState, params: &Value) -> Result<TaskRecord, ServerError> {
+    let agent_id = params
         .get("agent_id")
-        .or_else(|| request.params.get("agentId"))
+        .or_else(|| params.get("agentId"))
         .and_then(Value::as_str)
         .ok_or_else(|| {
             ServerError::InvalidRequest("A2A params.agent_id is required".to_string())
         })?;
-    let text = extract_message_text(&request.params)
+    let text = extract_message_text(params)
         .ok_or_else(|| ServerError::InvalidRequest("A2A message text is required".into()))?;
-    let context = request
-        .params
+    let context = params
         .get("contextId")
-        .or_else(|| request.params.pointer("/message/contextId"))
+        .or_else(|| params.pointer("/message/contextId"))
         .and_then(Value::as_str);
-    let session = if let Some(id) = context {
-        let session = ensure_session(&state, id).await?;
-        if session.agent_id != agent_id {
-            return Err(ServerError::InvalidRequest(
-                "context agent does not match request agent".into(),
-            ));
+    let session = match context {
+        Some(id) => {
+            identifier(id, "contextId")?;
+            match state.store.get_session(id).await? {
+                Some(session) => {
+                    if session.agent_id != agent_id {
+                        return Err(ServerError::InvalidRequest(
+                            "context agent does not match request agent".into(),
+                        ));
+                    }
+                    session
+                }
+                None => open_channel_session(state, agent_id, "protocol:a2a", id).await?,
+            }
         }
-        session
-    } else {
-        open_session_for_agent(&state, agent_id).await?
+        None => open_session_for_agent(state, agent_id).await?,
     };
-    let task = enqueue_prompt(&state, &session, &text, "a2a", None).await?;
-    let output = await_output(&state, &task).await?;
-    let mut result = json!({
-        "id": task.id,
-        "contextId": session.id,
-        "kind": "task",
-        "status": { "state": "completed" }
+    // The A2A message ID is the natural idempotency key: a retried send must
+    // recover the original run instead of paying for a second one.
+    let key = params
+        .pointer("/message/messageId")
+        .or_else(|| params.get("messageId"))
+        .and_then(Value::as_str)
+        .map(|id| {
+            identifier(id, "messageId")?;
+            Ok::<_, ServerError>(format!("a2a:{id}"))
+        })
+        .transpose()?;
+    enqueue_prompt(state, &session, &text, "a2a", key.as_deref()).await
+}
+
+fn a2a_event(payload: Value) -> Event {
+    Event::default()
+        .event("status-update")
+        .data(payload.to_string())
+}
+
+fn a2a_stream(state: AppState, task: TaskRecord, after: i64) -> Response {
+    let session = task.session_id.clone().unwrap_or_default();
+    let run_id = task.id.clone();
+    let mut events = subscribe(state.clone(), session.clone(), Some(run_id.clone()), after);
+    let (send, receive) = mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        if let Some(task) = state.store.get_task(&run_id).await.ok().flatten() {
+            let update = a2a_event(json!({ "kind": "status-update", "taskId": run_id,
+                "contextId": session, "final": terminal(&task.status),
+                "status": { "state": a2a_state(&task.status) } }));
+            if send.send(Ok(update)).await.is_err() {
+                return;
+            }
+        }
+        while let Some(item) = events.next().await {
+            let Ok(item) = item else { break };
+            match item.event_type.as_str() {
+                "prompt.delta" => {
+                    let delta = item
+                        .data
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    let update = a2a_event(json!({ "kind": "artifact-update", "taskId": run_id,
+                        "contextId": session, "append": true, "lastChunk": false,
+                        "artifact": { "artifactId": format!("{run_id}-output"), "name": "output",
+                            "parts": [{ "kind": "text", "text": delta }] } }));
+                    if send.send(Ok(update)).await.is_err() {
+                        return;
+                    }
+                }
+                "prompt.completed" | "prompt.failed" | "prompt.cancelled" => {
+                    let status = state
+                        .store
+                        .get_task(&run_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map_or("completed", |task| a2a_state(&task.status));
+                    let update = a2a_event(json!({ "kind": "status-update", "taskId": run_id,
+                        "contextId": session, "final": true, "status": { "state": status } }));
+                    let _ = send.send(Ok(update)).await;
+                    return;
+                }
+                _ => {}
+            }
+        }
     });
-    if let Some(output) = output {
-        result["artifacts"] = json!([{
-            "parts": [{ "kind": "text", "text": output }]
-        }]);
-    }
-    Ok(Json(json!({
-        "jsonrpc": request.jsonrpc.unwrap_or_else(|| "2.0".to_string()),
-        "id": request.id,
-        "result": result
-    })))
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -4498,6 +4761,30 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_runtime_timeout_and_a_fence_are_not_reported_as_bad_requests() {
+        let response =
+            ServerError::Timeout("Codex turn produced no output for 120s".into()).into_response();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("runtime timed out:"));
+
+        let response = ServerError::ReconciliationRequired("run_1".into()).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["needs_reconciliation"], json!(true));
+        assert_eq!(body["run_id"], json!("run_1"));
+    }
 
     #[test]
     fn claude_history_reaches_the_cli_in_a_separate_text_block() {

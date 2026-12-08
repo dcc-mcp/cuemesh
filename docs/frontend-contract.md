@@ -164,6 +164,21 @@ one at a time per session, including across workers sharing the database.
 An optional RFC3339 `run_after` schedules the run instead of starting it now;
 it stays `queued` until it is due and is claimed by any worker after that.
 
+Synchronous callers (`POST .../runs` with a wait, `POST /a2a`, integrations)
+receive a status that matches the outcome, so a client never has to parse text:
+
+| Status | Meaning | What a client should do |
+| --- | --- | --- |
+| 409 + `needs_reconciliation: true` and `run_id` | The runtime was dispatched and its outcome is unconfirmed | Inspect that run and acknowledge it; a retry is not a fix |
+| 502 | The runtime ran and reported a failure | Retry the request, or show the runtime's error |
+| 504 | The runtime did not finish: no output within the idle limit, or past the absolute limit | Retry; long tool work is not killed while it keeps reporting progress |
+| 400 | The request itself is invalid | Fix the request |
+
+A dispatched run is limited by silence. Codex turns default to 120 s without
+any event and 30 minutes absolute; `CUEMESH_CODEX_IDLE_TIMEOUT_MS` and
+`CUEMESH_CODEX_TIMEOUT_MS` override them. The Claude CLI path uses
+`CUEMESH_CLAUDE_TIMEOUT_MS` for its per-request limit.
+
 `GET /api/v1/agents/{id}/run-options` provides the available `models`, `tiers`,
 `efforts`, optional `model_labels`, and the `fast_models` allowlist. A Claude
 entrypoint can declare `models` or set `discover_models: true` to use the local
@@ -374,6 +389,23 @@ AG-UI maps each `threadId` to a durable CueMesh session for the selected
 agent. An existing CueMesh session ID can be used as the thread ID. When a
 client provides `runId`, retries of the same latest user message replay the
 same run. The response emits a state snapshot with both IDs.
+
+`POST /a2a` is JSON-RPC 2.0. Every response is `200` with either `result` or
+`error`; errors carry `code`, `message`, and, when the run is fenced, `data`
+with `needs_reconciliation` and `run_id`.
+
+| Method | Behaviour |
+| --- | --- |
+| `message/send`, `tasks/send` | Accepts `params.agent_id`, `params.message` (with `messageId`), optional `message.contextId`. The message ID is the idempotency key and is scoped per context like every CueMesh idempotency key, so a retry that repeats both `messageId` and `contextId` returns the original run; without a context each send opens a new session and cannot be deduplicated. Blocking by default; `params.blocking: false` (or `configuration.blocking`) returns the run immediately. |
+| `tasks/get` | `params.id` returns the task receipt, including artifacts for a completed run. |
+| `tasks/cancel` | `params.id` requests cancellation of the underlying run. |
+| `tasks/resubscribe`, `message/stream` | Server-sent `status-update` and `artifact-update` events for a run. `params.after` resumes at an event cursor. |
+
+Task states map from the durable run status: `queued` → `submitted`,
+`running`/`retry_wait`/`cancel_requested` → `working`, `completed` →
+`completed`, `cancelled` → `canceled`, anything else → `failed`. A fenced run
+stays `failed` with `needs_reconciliation` in `metadata`, so an A2A caller sees
+the same truth as every other client instead of a placeholder success.
 
 Set `entrypoints.acp.endpoint` to an HTTP JSON-RPC runtime on another host.
 For bearer authentication set `entrypoints.acp.token_env` to the name of an

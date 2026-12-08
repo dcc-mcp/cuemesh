@@ -456,10 +456,15 @@ pub(super) async fn await_output(
         match task.status.as_str() {
             "completed" => return run_output(state, &task).await,
             "failed" | "cancelled" => {
-                return Err(ServerError::InvalidRequest(
+                // A fenced run is not a bad request: the caller must inspect the
+                // original attempt before any retry can mean anything.
+                if task.needs_reconciliation() {
+                    return Err(ServerError::ReconciliationRequired(task.id.clone()));
+                }
+                return Err(ServerError::BadGateway(
                     task.last_error
                         .unwrap_or_else(|| format!("run was {}", task.status)),
-                ))
+                ));
             }
             _ => tokio::time::sleep(Duration::from_millis(200)).await,
         }

@@ -448,3 +448,65 @@ async fn prior_dispatch_survives_upgrade_with_second_claim_not_yet_sent() {
         1
     );
 }
+
+/// Two runs in one session can be claimed together when they use different
+/// threads (parallel lanes). If one becomes uncertain, the other must not be
+/// allowed to send its prompt into a session the operator has not reconciled.
+#[tokio::test]
+async fn a_claimed_lane_does_not_dispatch_once_the_session_needs_reconciliation() {
+    let store = SqliteStore::open_memory().unwrap();
+    store.migrate().await.unwrap();
+    session(&store, "lanes").await;
+    for (id, thread) in [("lane-a", "thread-a"), ("lane-b", "thread-b")] {
+        let mut task = task(id, "lanes");
+        task.thread_id = Some(thread.into());
+        store.enqueue_task(&task, None).await.unwrap();
+    }
+    let first = claim(&store, START, EXPIRE).await;
+    assert_eq!(first.id, "lane-a");
+    let second = claim(&store, START, EXPIRE).await;
+    assert_eq!(second.id, "lane-b");
+    assert!(store
+        .start_prompt_attempt(&first, &msg(&first, START))
+        .await
+        .unwrap());
+
+    // The dispatched lane times out with an unprovable external outcome.
+    let mut failed = first.clone();
+    failed.status = "failed".into();
+    failed.last_error = Some("runtime timed out: Codex turn made no progress".into());
+    failed.updated_at = LIVE.into();
+    failed.completed_at = Some(LIVE.into());
+    assert!(store
+        .finish_claimed_task(&failed, None, None)
+        .await
+        .unwrap());
+    assert!(store
+        .get_task(&first.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .needs_reconciliation());
+
+    // The already-claimed lane keeps its lease but must not dispatch.
+    assert!(!store
+        .prepare_prompt_attempt(&second, &msg(&second, LIVE))
+        .await
+        .unwrap());
+    assert_eq!(
+        store.list_messages("lanes").await.unwrap().len(),
+        1,
+        "only the dispatched lane wrote a user message"
+    );
+    assert_eq!(
+        store.get_task(&second.id).await.unwrap().unwrap().status,
+        "running"
+    );
+
+    // And a new submission in the fenced session is refused outright.
+    let later = task("lane-c", "lanes");
+    assert!(matches!(
+        store.enqueue_task(&later, None).await.unwrap_err(),
+        PersistError::Conflict(_)
+    ));
+}
