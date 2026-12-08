@@ -77,6 +77,39 @@ The HMAC covers `timestamp + "." + body`, not the body alone.
 - `event_type` mismatch answers `{"matched": false}` and admits nothing.
 - `GET .../triggers/{id}/deliveries` shows what arrived.
 
+## One event, several automations
+
+When one host event should start more than one trigger, do not post it once per
+trigger. Create an event source and publish once with Standard Webhooks headers:
+
+```http
+POST /api/v1/workspaces/{workspace}/event-sources
+Content-Type: application/json
+
+{"secret_env": "CUEMESH_WEBHOOK_DCC_EVENTS"}
+```
+
+```http
+POST /api/v1/work/events/{source_id}
+webhook-id: export-shot_010-v3
+webhook-timestamp: 1796750000
+webhook-signature: v1,<base64 HMAC-SHA256("<id>.<timestamp>." + body)>
+
+{"event_type":"dcc.file.exported","external_id":"shot_010.abc","title":"Maya exported shot_010.abc"}
+```
+
+Every enabled trigger in the workspace with that `event_type` receives it, each
+deduplicated by `webhook-id`. A 503 means some delivery failed: retry with the
+**same** `webhook-id`. A 200 with `matched: 0` means no trigger listens for that
+type yet.
+
+## Delegated runs
+
+When a run starts work on behalf of another run, pass `parent_run_id` (and
+`on_parent_cancel: "abandon"` only if the child must survive the parent being
+cancelled). Cancelling the parent then cancels the child. Read the tree with
+`GET /api/v1/runs/{id}/children`.
+
 ## Reporting back
 
 Tell the user three things: which mechanism you created, the exact interval or

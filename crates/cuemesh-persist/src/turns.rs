@@ -310,7 +310,25 @@ pub(super) fn cancel(
     at: &str,
 ) -> Result<Option<TaskRecord>, PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(mut task) = task_by_id(&transaction, id)? else {
+    let Some(task) = cancel_one(&transaction, id, at)? else {
+        return Ok(None);
+    };
+    // ADR 0006: an explicit cancel reaches every descendant whose policy is
+    // request_cancel, in the same transaction. Walking even when the parent is
+    // already terminal lets a repeated cancel repair an interrupted one.
+    for child in crate::lineage::cancellable_descendants(&transaction, id)? {
+        cancel_one(&transaction, &child, at)?;
+    }
+    transaction.commit()?;
+    Ok(Some(task))
+}
+
+fn cancel_one(
+    transaction: &Connection,
+    id: &str,
+    at: &str,
+) -> Result<Option<TaskRecord>, PersistError> {
+    let Some(mut task) = task_by_id(transaction, id)? else {
         return Ok(None);
     };
     match task.status.as_str() {
@@ -321,7 +339,7 @@ pub(super) fn cancel(
                 "UPDATE tasks SET status = 'cancel_requested', updated_at = ?1 WHERE id = ?2",
                 params![at, id],
             )?;
-            task_event(&transaction, &task, "prompt.cancel_requested", at)?;
+            task_event(transaction, &task, "prompt.cancel_requested", at)?;
         }
         "queued" | "retry_wait" => {
             task.status = "cancelled".into();
@@ -330,14 +348,13 @@ pub(super) fn cancel(
             task.completed_at = Some(at.into());
             task.lease_until = None;
             task.lease_owner = None;
-            if started(&transaction, &task)? {
+            if started(transaction, &task)? {
                 mark_uncertain(&mut task);
             }
-            settle(&transaction, &task)?;
+            settle(transaction, &task)?;
         }
         _ => {}
     }
-    transaction.commit()?;
     Ok(Some(task))
 }
 

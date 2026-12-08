@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("prompt_dispatch.sql"),
     include_str!("subscriptions.sql"),
     include_str!("postgres/007_sync.sql"),
+    include_str!("lineage.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -604,6 +605,28 @@ impl Store for PostgresStore {
         dispatch!(self, Store::cancel_task, &id, &at)
     }
 
+    async fn link_run(
+        &self,
+        run: &str,
+        parent: &str,
+        on_parent_cancel: &str,
+        at: &str,
+    ) -> Result<RunLink, PersistError> {
+        let (run, parent) = (run.to_owned(), parent.to_owned());
+        let (policy, at) = (on_parent_cancel.to_owned(), at.to_owned());
+        dispatch!(self, Store::link_run, &run, &parent, &policy, &at)
+    }
+
+    async fn run_parent(&self, run: &str) -> Result<Option<RunLink>, PersistError> {
+        let run = run.to_owned();
+        dispatch!(self, Store::run_parent, &run)
+    }
+
+    async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError> {
+        let run = run.to_owned();
+        dispatch!(self, Store::run_children, &run)
+    }
+
     async fn import_session(
         &self,
         session: &SessionRecord,
@@ -1117,6 +1140,37 @@ impl WorkStore for PostgresStore {
     async fn create_trigger(&self, trigger: &Trigger) -> Result<(), PersistError> {
         let trigger = trigger.to_owned();
         dispatch!(self, WorkStore::create_trigger, &trigger)
+    }
+
+    async fn event_sources(&self, workspace: &str) -> Result<Vec<EventSource>, PersistError> {
+        let workspace = workspace.to_owned();
+        dispatch!(self, WorkStore::event_sources, &workspace)
+    }
+
+    async fn event_source(&self, id: &str) -> Result<EventSource, PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, WorkStore::event_source, &id)
+    }
+
+    async fn create_event_source(&self, source: &EventSource) -> Result<(), PersistError> {
+        let source = source.to_owned();
+        dispatch!(self, WorkStore::create_event_source, &source)
+    }
+
+    async fn disable_event_source(&self, workspace: &str, id: &str) -> Result<(), PersistError> {
+        let workspace = workspace.to_owned();
+        let id = id.to_owned();
+        dispatch!(self, WorkStore::disable_event_source, &workspace, &id)
+    }
+
+    async fn matching_triggers(
+        &self,
+        workspace: &str,
+        event_type: &str,
+    ) -> Result<Vec<Trigger>, PersistError> {
+        let workspace = workspace.to_owned();
+        let event_type = event_type.to_owned();
+        dispatch!(self, WorkStore::matching_triggers, &workspace, &event_type)
     }
 
     async fn disable_trigger(&self, workspace: &str, id: &str) -> Result<(), PersistError> {

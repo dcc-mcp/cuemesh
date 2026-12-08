@@ -17,6 +17,7 @@ pub use sync::{
 
 use rusqlite::OptionalExtension as _;
 mod inbox;
+mod lineage;
 pub mod memory_fts;
 mod postgres_store;
 mod reconciliation;
@@ -25,6 +26,7 @@ mod turns;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use inbox::{InboxEdit, InboxFilter};
+pub use lineage::{RunLink, ABANDON, REQUEST_CANCEL};
 pub use postgres_store::PostgresStore;
 
 use async_trait::async_trait;
@@ -217,6 +219,16 @@ pub trait Store: work::WorkStore + Send + Sync {
         event: &EventRecord,
     ) -> Result<bool, PersistError>;
     async fn cancel_task(&self, id: &str, at: &str) -> Result<Option<TaskRecord>, PersistError>;
+    /// ADR 0006: record that `run` was started on behalf of `parent`.
+    async fn link_run(
+        &self,
+        run: &str,
+        parent: &str,
+        on_parent_cancel: &str,
+        at: &str,
+    ) -> Result<RunLink, PersistError>;
+    async fn run_parent(&self, run: &str) -> Result<Option<RunLink>, PersistError>;
+    async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError>;
     async fn import_session(
         &self,
         session: &SessionRecord,
@@ -812,6 +824,7 @@ impl Store for RelationalStore {
         migration.execute_batch(include_str!("resume.sql"))?;
         migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
         migration.execute_batch(include_str!("sync.sql"))?;
+        migration.execute_batch(include_str!("lineage.sql"))?;
         memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
         subscription_migration::sqlite(&db)?;
@@ -999,6 +1012,24 @@ impl Store for RelationalStore {
 
     async fn cancel_task(&self, id: &str, at: &str) -> Result<Option<TaskRecord>, PersistError> {
         turns::cancel(&mut *self.connection()?, id, at)
+    }
+
+    async fn link_run(
+        &self,
+        run: &str,
+        parent: &str,
+        on_parent_cancel: &str,
+        at: &str,
+    ) -> Result<RunLink, PersistError> {
+        lineage::link(&*self.connection()?, run, parent, on_parent_cancel, at)
+    }
+
+    async fn run_parent(&self, run: &str) -> Result<Option<RunLink>, PersistError> {
+        lineage::parent(&*self.connection()?, run)
+    }
+
+    async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError> {
+        lineage::children(&*self.connection()?, run)
     }
 
     async fn import_session(

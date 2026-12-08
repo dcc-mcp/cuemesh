@@ -2,7 +2,9 @@ use super::*;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::delete;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cuemesh_persist::work::{ArtifactDecision, Grant, NewItem, Role, Trigger, Upload, Workspace};
+use cuemesh_persist::work::{
+    ArtifactDecision, Delivery, EventSource, Grant, NewItem, Role, Trigger, Upload, Workspace,
+};
 use cuemesh_persist::Bot;
 use sha2::Digest;
 use subtle::ConstantTimeEq;
@@ -17,6 +19,15 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/v1/work/me", get(me))
         .route("/api/v1/work/pair", post(pair))
         .route("/api/v1/work/ingress/{trigger}", post(ingress))
+        .route("/api/v1/work/events/{source}", post(publish))
+        .route(
+            &format!("{WORKSPACE}/event-sources"),
+            get(event_sources).post(create_event_source),
+        )
+        .route(
+            &format!("{WORKSPACE}/event-sources/{{id}}"),
+            delete(disable_event_source),
+        )
         .route(WORKSPACE, put(save_workspace))
         .route(&format!("{WORKSPACE}/grants"), get(grants).post(invite))
         .route(&format!("{WORKSPACE}/grants/{{id}}"), delete(revoke))
@@ -537,7 +548,7 @@ struct CreateTrigger {
     secret_env: String,
 }
 
-fn event_secret(name: &str) -> Result<String, ServerError> {
+fn secret_name(name: &str) -> Result<(), ServerError> {
     if !name.starts_with("CUEMESH_WEBHOOK_")
         || name.len() > 128
         || !name
@@ -546,6 +557,74 @@ fn event_secret(name: &str) -> Result<String, ServerError> {
     {
         return Err(invalid("Use a CUEMESH_WEBHOOK_ environment variable name"));
     }
+    Ok(())
+}
+
+/// ADR 0006: an event source variable holds one or more whitespace-separated
+/// secrets, so an operator can rotate without downtime. `whsec_<base64>` values
+/// (issued by Standard Webhooks tooling) are decoded; anything else is raw bytes.
+fn source_secrets(name: &str) -> Result<Vec<Vec<u8>>, ServerError> {
+    secret_name(name)?;
+    let raw = std::env::var(name)
+        .map_err(|_| invalid("Event source secret must be configured before use"))?;
+    let mut keys = Vec::new();
+    for part in raw.split_whitespace() {
+        let key = match part.strip_prefix("whsec_") {
+            Some(encoded) => STANDARD
+                .decode(encoded)
+                .ok()
+                .filter(|key| key.len() >= 24)
+                .ok_or_else(|| invalid("A whsec_ secret must hold at least 24 base64 bytes"))?,
+            None if part.len() >= 32 => part.as_bytes().to_vec(),
+            None => return Err(invalid("Event source secrets must be at least 32 bytes")),
+        };
+        keys.push(key);
+    }
+    if keys.is_empty() || keys.len() > 4 {
+        return Err(invalid("Configure one to four event source secrets"));
+    }
+    Ok(keys)
+}
+
+/// Standard Webhooks verification: HMAC-SHA256 over `id.timestamp.body`, base64,
+/// any `v1,` entry of the space-separated header matching any configured secret.
+fn standard_signature_valid(
+    secrets: &[Vec<u8>],
+    id: &str,
+    timestamp: &str,
+    now: i64,
+    body: &[u8],
+    header: &str,
+) -> bool {
+    let Ok(at) = timestamp.parse::<i64>() else {
+        return false;
+    };
+    if now.abs_diff(at) > 300 {
+        return false;
+    }
+    let candidates: Vec<Vec<u8>> = header
+        .split_whitespace()
+        .take(8)
+        .filter_map(|entry| entry.strip_prefix("v1,"))
+        .filter_map(|encoded| STANDARD.decode(encoded).ok())
+        .collect();
+    secrets.iter().any(|secret| {
+        candidates.iter().any(|signature| {
+            let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+                return false;
+            };
+            mac.update(id.as_bytes());
+            mac.update(b".");
+            mac.update(timestamp.as_bytes());
+            mac.update(b".");
+            mac.update(body);
+            mac.verify_slice(signature).is_ok()
+        })
+    })
+}
+
+fn event_secret(name: &str) -> Result<String, ServerError> {
+    secret_name(name)?;
     std::env::var(name)
         .ok()
         .filter(|value| value.len() >= 32)
@@ -667,13 +746,39 @@ async fn ingress(
         return Ok((StatusCode::OK, Json(json!({"matched":false}))));
     }
     let event_id = text(&event.event_id, 180, true)?;
-    let digest = hash(&body);
-    if let Some(previous) = state
-        .store
-        .delivery(&trigger.id, &event_id, &digest)
-        .await?
-    {
-        return Ok((StatusCode::ACCEPTED, Json(json!(previous))));
+    let fields = EventFields::new(&event.title, &event.description, &event.external_id)?;
+    let delivery = deliver(&state, &trigger, &event_id, &hash(&body), &fields).await?;
+    state.scheduler_notify.notify_one();
+    Ok((StatusCode::ACCEPTED, Json(json!(delivery))))
+}
+
+struct EventFields {
+    title: String,
+    description: String,
+    external_id: String,
+}
+
+impl EventFields {
+    fn new(title: &str, description: &str, external_id: &str) -> Result<Self, ServerError> {
+        Ok(Self {
+            title: text(title, 180, true)?,
+            description: text(description, 16384, false)?,
+            external_id: text(external_id, 240, true)?,
+        })
+    }
+}
+
+/// One trigger's delivery. Deduplicated by `(trigger, event id)`, so a fan-out
+/// retry only admits work for the triggers that did not receive it yet.
+async fn deliver(
+    state: &AppState,
+    trigger: &Trigger,
+    event_id: &str,
+    digest: &str,
+    fields: &EventFields,
+) -> Result<Delivery, ServerError> {
+    if let Some(previous) = state.store.delivery(&trigger.id, event_id, digest).await? {
+        return Ok(previous);
     }
     let bot = match &trigger.bot_id {
         Some(id) => Some(state.store.bot(id).await?),
@@ -682,29 +787,179 @@ async fn ingress(
     let dispatch = bot
         .as_ref()
         .filter(|bot| bot.config.enabled)
-        .map(|bot| prepare(&state, bot, "bot-event").map(|task| (bot, task)))
+        .map(|bot| prepare(state, bot, "bot-event").map(|task| (bot, task)))
         .transpose()?;
     let item = NewItem {
         id: super::work::id("work"),
         workspace_id: trigger.workspace_id.clone(),
-        title: text(&event.title, 180, true)?,
-        description: text(&event.description, 16384, false)?,
+        title: fields.title.clone(),
+        description: fields.description.clone(),
         session: bot.as_ref().map(|bot| new_session(&bot.config.agent_id)),
         session_id: None,
-        external: Some((trigger.source.clone(), text(&event.external_id, 240, true)?)),
+        external: Some((trigger.source.clone(), fields.external_id.clone())),
     };
-    let delivery = state
+    Ok(state
         .store
         .receive(
-            &trigger,
-            &event_id,
-            &digest,
+            trigger,
+            event_id,
+            digest,
             item,
             dispatch.as_ref().map(|(bot, task)| (*bot, task)),
         )
+        .await?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Published {
+    event_type: String,
+    external_id: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// ADR 0006: verify once with Standard Webhooks headers, then deliver to every
+/// enabled trigger in the workspace whose event type matches. Each trigger is
+/// independent: one failing delivery is reported without blocking the others.
+async fn publish(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ServerError> {
+    if body.len() > 32768 {
+        return Err(invalid("Event body exceeds 32 KiB"));
+    }
+    let source = state.store.event_source(&id).await?;
+    if !source.enabled {
+        return Err(ServerError::NotFound(id));
+    }
+    let secrets = source_secrets(&source.secret_env).map_err(|_| ServerError::Unauthorized)?;
+    let event_id = header_text(&headers, "webhook-id").ok_or(ServerError::Unauthorized)?;
+    let timestamp = header_text(&headers, "webhook-timestamp").ok_or(ServerError::Unauthorized)?;
+    let signature = header_text(&headers, "webhook-signature").ok_or(ServerError::Unauthorized)?;
+    if !standard_signature_valid(
+        &secrets,
+        event_id,
+        timestamp,
+        Utc::now().timestamp(),
+        &body,
+        signature,
+    ) {
+        return Err(ServerError::Unauthorized);
+    }
+    let event_id = text(event_id, 180, true)?;
+    let event: Published =
+        serde_json::from_slice(&body).map_err(|_| invalid("Invalid event body"))?;
+    let event_type = text(&event.event_type, 96, true)?;
+    let fields = EventFields::new(&event.title, &event.description, &event.external_id)?;
+    let digest = hash(&body);
+    let triggers = state
+        .store
+        .matching_triggers(&source.workspace_id, &event_type)
         .await?;
-    state.scheduler_notify.notify_one();
-    Ok((StatusCode::ACCEPTED, Json(json!(delivery))))
+    let (mut conflict, mut retryable) = (false, false);
+    let mut results = Vec::with_capacity(triggers.len());
+    for trigger in &triggers {
+        match deliver(&state, trigger, &event_id, &digest, &fields).await {
+            Ok(delivery) => results.push(json!({"trigger_id": trigger.id, "delivery": delivery})),
+            Err(error) => {
+                if matches!(error, ServerError::Persist(PersistError::Conflict(_))) {
+                    conflict = true;
+                } else {
+                    retryable = true;
+                }
+                results.push(json!({
+                    "trigger_id": trigger.id,
+                    "error": redact_secrets(&error.to_string())
+                }));
+            }
+        }
+    }
+    if !triggers.is_empty() {
+        state.scheduler_notify.notify_one();
+    }
+    // A retry is safe: delivered triggers deduplicate, so only failures re-run.
+    let status = if retryable {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if conflict {
+        StatusCode::CONFLICT
+    } else if triggers.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((
+        status,
+        Json(json!({
+            "event_id": event_id,
+            "event_type": event_type,
+            "matched": triggers.len(),
+            "deliveries": results,
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateEventSource {
+    secret_env: String,
+}
+
+fn event_source_view(source: &EventSource) -> Value {
+    json!({
+        "id": source.id,
+        "workspace_id": source.workspace_id,
+        "enabled": source.enabled,
+        "publish_url": format!("/api/v1/work/events/{}", source.id),
+    })
+}
+
+async fn create_event_source(
+    State(state): State<AppState>,
+    Path(workspace): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CreateEventSource>,
+) -> Result<(StatusCode, Json<Value>), ServerError> {
+    authorize(&state, &headers, &workspace, Access::Owner).await?;
+    // Fail at creation, not at the first event, when the secret is missing.
+    source_secrets(&body.secret_env)?;
+    let source = EventSource {
+        id: id("source"),
+        workspace_id: workspace,
+        secret_env: body.secret_env,
+        enabled: true,
+    };
+    state.store.create_event_source(&source).await?;
+    Ok((StatusCode::CREATED, Json(event_source_view(&source))))
+}
+
+async fn event_sources(
+    State(state): State<AppState>,
+    Path(workspace): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ServerError> {
+    authorize(&state, &headers, &workspace, Access::Owner).await?;
+    let items: Vec<Value> = state
+        .store
+        .event_sources(&workspace)
+        .await?
+        .iter()
+        .map(event_source_view)
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn disable_event_source(
+    State(state): State<AppState>,
+    Path((workspace, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ServerError> {
+    authorize(&state, &headers, &workspace, Access::Owner).await?;
+    state.store.disable_event_source(&workspace, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn artifacts(
@@ -852,4 +1107,87 @@ async fn review(
             )
             .await?
     )))
+}
+
+#[cfg(test)]
+mod event_source_tests {
+    use super::*;
+
+    fn sign(secret: &[u8], id: &str, timestamp: &str, body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        mac.update(format!("{id}.{timestamp}.").as_bytes());
+        mac.update(body);
+        format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()))
+    }
+
+    #[test]
+    fn matches_the_standard_webhooks_reference_vector() {
+        // Published by the Standard Webhooks / Svix libraries; independent of this code.
+        let secret = STANDARD.decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap();
+        let id = "msg_p5jXN8AQM9LWM0D4loKWxJek";
+        let timestamp = "1614265330";
+        let body = br#"{"test": 2432232314}"#;
+        let expected = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
+        assert!(standard_signature_valid(
+            &[secret.clone()],
+            id,
+            timestamp,
+            1614265330,
+            body,
+            expected
+        ));
+        assert_eq!(sign(&secret, id, timestamp, body), expected);
+    }
+
+    #[test]
+    fn rotation_accepts_either_secret_and_any_listed_signature() {
+        let old = b"old-secret-old-secret-old-secret-0".to_vec();
+        let new = b"new-secret-new-secret-new-secret-1".to_vec();
+        let body = br#"{"event_type":"dcc.file.exported"}"#;
+        let header = format!("v1,AAAA {}", sign(&old, "evt_1", "1000", body));
+        assert!(standard_signature_valid(
+            &[new.clone(), old.clone()],
+            "evt_1",
+            "1000",
+            1000,
+            body,
+            &header
+        ));
+        // Removing the old secret after rotation stops accepting its signatures.
+        assert!(!standard_signature_valid(
+            &[new],
+            "evt_1",
+            "1000",
+            1000,
+            body,
+            &header
+        ));
+    }
+
+    #[test]
+    fn rejects_a_replayed_or_altered_event() {
+        let secret = b"a-secret-of-at-least-thirty-two-bytes".to_vec();
+        let body = br#"{"event_type":"dcc.file.exported"}"#;
+        let header = sign(&secret, "evt_1", "1000", body);
+        let keys = [secret];
+        // Outside the five-minute window.
+        assert!(!standard_signature_valid(
+            &keys, "evt_1", "1000", 1301, body, &header
+        ));
+        // The id is bound into the signature, so it cannot be swapped.
+        assert!(!standard_signature_valid(
+            &keys, "evt_2", "1000", 1000, body, &header
+        ));
+        // A different body.
+        assert!(!standard_signature_valid(
+            &keys, "evt_1", "1000", 1000, b"{}", &header
+        ));
+        // Body-only HMAC (the earlier per-trigger mistake) is not accepted here.
+        let mut mac = Hmac::<Sha256>::new_from_slice(&keys[0]).unwrap();
+        mac.update(body);
+        let body_only = format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()));
+        assert!(!standard_signature_valid(
+            &keys, "evt_1", "1000", 1000, body, &body_only
+        ));
+    }
 }

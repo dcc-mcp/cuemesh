@@ -38,6 +38,10 @@ pub(super) struct AssignSubagentInput {
     options: Option<SubagentAssignmentOptions>,
     #[serde(default)]
     dcc_source_run_id: Option<String>,
+    /// ADR 0006: the parent-session run that delegates this work. Cancelling it
+    /// cancels the child.
+    #[serde(default)]
+    parent_run_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -617,6 +621,19 @@ pub(super) async fn assign(
         None
     };
 
+    let parent_run = match input.parent_run_id.as_deref() {
+        Some(run) => {
+            conversations::identifier(run, "parent_run_id")?;
+            state
+                .store
+                .get_task(run)
+                .await?
+                .filter(|task| task.session_id.as_deref() == Some(id.as_str()))
+                .ok_or_else(|| ServerError::NotFound(run.to_owned()))?;
+            Some(run.to_owned())
+        }
+        None => None,
+    };
     let _guard = state.subagent_lock.lock().await;
     let key = parent_settings_key(&id);
     let (_, raw_parent) = state.store.settings(&key).await?;
@@ -647,6 +664,17 @@ pub(super) async fn assign(
         &seed,
     )
     .await?;
+    if let Some(parent) = parent_run.as_deref() {
+        state
+            .store
+            .link_run(
+                &record.run_id,
+                parent,
+                cuemesh_persist::REQUEST_CANCEL,
+                &now(),
+            )
+            .await?;
+    }
     let hydrated = hydrate_child(&state, &record).await?;
     stored.children.push(record);
     let serialized = serde_json::to_value(&stored)?;
