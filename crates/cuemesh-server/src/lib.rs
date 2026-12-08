@@ -408,6 +408,7 @@ pub fn router(state: AppState) -> Router {
             post(call_mcp_tool),
         )
         .route("/api/v1/agents/{id}/tools", get(list_tools))
+        .route("/api/v1/agents/{id}/tools/search", get(search_tools))
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
@@ -1413,6 +1414,35 @@ async fn list_tools(
         .list_tools(agent, "all")
         .await?;
     Ok(Json(json!({ "agent_id": id, "tools": tools })))
+}
+
+#[derive(Deserialize)]
+struct ToolSearchQuery {
+    q: String,
+}
+
+/// Targeted tool discovery. Lets a client find a callable tool beyond the
+/// Gateway default result window without knowing its exact name.
+async fn search_tools(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<ToolSearchQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let query = params.q.trim();
+    if query.is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "a non-empty tool search query is required".into(),
+        ));
+    }
+    let directory = custom_agents::for_agent(&state, &id).await?;
+    let agent = directory.agent(&id)?;
+    let tools = state
+        .adapter_for(agent.agent_type)
+        .search_tools(agent, query)
+        .await?;
+    Ok(Json(
+        json!({ "agent_id": id, "query": query, "tools": tools }),
+    ))
 }
 
 fn mcp_result_failed(result: &Value) -> bool {

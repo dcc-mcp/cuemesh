@@ -69,6 +69,10 @@ pub struct ResourceList<T> {
     pub items: Option<Vec<T>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Whether `items` is the complete inventory (`true`) or only a bounded
+    /// result window (`false`). Absent when completeness is not determined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
 }
 
 impl<T> ResourceList<T> {
@@ -77,6 +81,28 @@ impl<T> ResourceList<T> {
             status: Capability::Supported,
             items: Some(items),
             reason: None,
+            complete: None,
+        }
+    }
+
+    /// A listing proven to contain every resolvable item.
+    pub fn supported_complete(items: Vec<T>) -> Self {
+        Self {
+            status: Capability::Supported,
+            items: Some(items),
+            reason: None,
+            complete: Some(true),
+        }
+    }
+
+    /// A listing that may omit items, for example a single Gateway search
+    /// window or a keyword search. The reason explains the limitation.
+    pub fn supported_bounded(items: Vec<T>, reason: impl Into<String>) -> Self {
+        Self {
+            status: Capability::Supported,
+            items: Some(items),
+            reason: Some(reason.into()),
+            complete: Some(false),
         }
     }
 
@@ -85,6 +111,7 @@ impl<T> ResourceList<T> {
             status: Capability::Unknown,
             items: None,
             reason: Some(reason.into()),
+            complete: None,
         }
     }
 
@@ -93,6 +120,7 @@ impl<T> ResourceList<T> {
             status: Capability::Unsupported,
             items: None,
             reason: Some(reason.into()),
+            complete: None,
         }
     }
 }
@@ -320,6 +348,18 @@ pub trait Adapter: Send + Sync {
         _agent: &AgentManifest,
         _server_id: &str,
     ) -> Result<ResourceList<ToolView>, AdapterError>;
+    /// Targeted discovery by keyword or partial name. Returns a bounded result
+    /// set; adapters that support catalog-wide enumeration may override this.
+    async fn search_tools(
+        &self,
+        _agent: &AgentManifest,
+        query: &str,
+    ) -> Result<ResourceList<ToolView>, AdapterError> {
+        Ok(ResourceList::supported_bounded(
+            Vec::new(),
+            format!("targeted tool search is not supported by this adapter (query: {query})"),
+        ))
+    }
     async fn invoke_skill(
         &self,
         _agent: &AgentManifest,
