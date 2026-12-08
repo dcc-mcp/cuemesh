@@ -810,6 +810,27 @@ async fn deliver(
         .await?)
 }
 
+/// Upper bound on triggers one event may reach. Exceeding it is refused before
+/// anything is delivered, instead of silently skipping the tail.
+const MAX_FANOUT: usize = 64;
+
+/// Whether retrying the same event could change this trigger's outcome. A
+/// missing bot or an invalid workflow fails identically on every retry, so it
+/// must not tell the producer to retry.
+fn delivery_failure_is_transient(error: &ServerError) -> bool {
+    match error {
+        ServerError::Persist(PersistError::Conflict(_))
+        | ServerError::Persist(PersistError::NotFound(_))
+        | ServerError::Persist(PersistError::InvalidInput(_))
+        | ServerError::NotFound(_)
+        | ServerError::Directory(_)
+        | ServerError::InvalidRequest(_)
+        | ServerError::Forbidden
+        | ServerError::Unauthorized => false,
+        _ => true,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Published {
@@ -860,7 +881,12 @@ async fn publish(
         .store
         .matching_triggers(&source.workspace_id, &event_type)
         .await?;
-    let (mut conflict, mut retryable) = (false, false);
+    if triggers.len() > MAX_FANOUT {
+        return Err(invalid(
+            "More than 64 enabled triggers match this event type; narrow the event types",
+        ));
+    }
+    let (mut conflict, mut retryable, mut failed) = (false, false, false);
     let mut results = Vec::with_capacity(triggers.len());
     for trigger in &triggers {
         match deliver(&state, trigger, &event_id, &digest, &fields).await {
@@ -868,8 +894,10 @@ async fn publish(
             Err(error) => {
                 if matches!(error, ServerError::Persist(PersistError::Conflict(_))) {
                     conflict = true;
-                } else {
+                } else if delivery_failure_is_transient(&error) {
                     retryable = true;
+                } else {
+                    failed = true;
                 }
                 results.push(json!({
                     "trigger_id": trigger.id,
@@ -897,6 +925,9 @@ async fn publish(
             "event_id": event_id,
             "event_type": event_type,
             "matched": triggers.len(),
+            // Permanent per-trigger failures are reported but do not ask for a
+            // retry: the owner must fix that trigger, not the producer resend.
+            "failed": failed,
             "deliveries": results,
         })),
     ))
@@ -1118,6 +1149,32 @@ mod event_source_tests {
         mac.update(format!("{id}.{timestamp}.").as_bytes());
         mac.update(body);
         format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()))
+    }
+
+    #[test]
+    fn only_transient_delivery_failures_ask_the_producer_to_retry() {
+        assert!(delivery_failure_is_transient(&ServerError::Timeout(
+            "db".into()
+        )));
+        assert!(delivery_failure_is_transient(&ServerError::Unavailable(
+            "db".into()
+        )));
+        assert!(delivery_failure_is_transient(&ServerError::BadGateway(
+            "up".into()
+        )));
+        // Retrying cannot fix these; a 503 would loop the producer forever.
+        assert!(!delivery_failure_is_transient(&ServerError::NotFound(
+            "bot".into()
+        )));
+        assert!(!delivery_failure_is_transient(
+            &ServerError::InvalidRequest("workflow".into())
+        ));
+        assert!(!delivery_failure_is_transient(&ServerError::Persist(
+            PersistError::NotFound("trigger".into())
+        )));
+        assert!(!delivery_failure_is_transient(&ServerError::Persist(
+            PersistError::Conflict("event")
+        )));
     }
 
     #[test]

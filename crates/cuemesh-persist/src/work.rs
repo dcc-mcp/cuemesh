@@ -814,7 +814,7 @@ impl WorkStore for SqliteStore {
         query_rows(
             &*self.connection()?,
             &format!(
-                "SELECT {TRIGGER} FROM work_triggers WHERE workspace_id=?1 AND event_type=?2 AND enabled=1 ORDER BY id LIMIT 64"
+                "SELECT {TRIGGER} FROM work_triggers WHERE workspace_id=?1 AND event_type=?2 AND enabled=1 ORDER BY id LIMIT 65"
             ),
             params![workspace, event_type],
             trigger_row,

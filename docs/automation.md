@@ -146,6 +146,8 @@ whose `event_type` matches**. Each delivery is independent and deduplicated by
 | 200 | No enabled trigger matches this event type; nothing was admitted |
 | 409 | `webhook-id` was reused with different bytes for some trigger |
 | 503 | Some delivery failed transiently; retry with the same `webhook-id` — delivered triggers deduplicate and only the failures run |
+| 202 with `failed: true` | Some trigger failed permanently (its bot is gone or its workflow is invalid). Retrying will not help; fix or disable that trigger |
+| 400 | More than 64 enabled triggers match the event type; nothing was delivered |
 | 401 | Missing headers, a stale timestamp (over 300 s), or no signature matches any configured secret |
 
 The body lists `deliveries[]` with each `trigger_id` and either its delivery
