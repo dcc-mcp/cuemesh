@@ -1,0 +1,81 @@
+---
+name: cuemesh-automation
+description: Use when the user asks for a recurring check, a webhook, or a reaction to a file/DCC/Windows event in CueMesh. Creates a bot schedule (minimum 5 seconds, not one hour) or a signed trigger, then verifies the run receipt.
+---
+
+# CueMesh automation
+
+CueMesh owns three trigger kinds. All of them admit work through the existing
+scheduler, so a trigger never executes anything by itself and a restart cannot
+silently drop it.
+
+## Pick the right mechanism first
+
+| The user wants | Create | Never |
+| --- | --- | --- |
+| "every 5 minutes" | A **bot schedule** with `interval_seconds: 300` | A Desktop "built-in automation"; that feature has a one-hour floor and is not CueMesh |
+| "when something calls this URL" | A **trigger** + `/api/v1/work/ingress/{trigger}` | A raw HTTP listener of your own |
+| "when a file is exported / opened" | A trigger for `dcc.file.exported`, posted by the DCC host or the reference watcher | Polling the filesystem with a prompt |
+| "when Windows logs an event" | A trigger for `windows.event.*`, posted by a host-side watcher that owns the privilege | Reading the Event Log from inside CueMesh |
+
+If a user asks for minutes and you find yourself explaining a one-hour minimum,
+you are on the wrong mechanism. CueMesh schedules accept **5 to 31536000**
+seconds.
+
+## Create a five-minute check
+
+1. Find an existing bot for the agent and workflow; create one with
+   `POST /api/v1/bots` if there is none.
+2. Add the schedule:
+
+```http
+POST /api/v1/bots/{bot_id}/schedules
+Content-Type: application/json
+
+{"interval_seconds": 300, "enabled": true}
+```
+
+3. Confirm the next occurrence is roughly five minutes out, then read
+   `GET /api/v1/bots/{bot_id}/runs` for receipts. A long run never overlaps
+   itself; the next occurrence waits.
+
+## Create a webhook or event trigger
+
+```http
+POST /api/v1/workspaces/{workspace}/triggers
+Content-Type: application/json
+
+{"source": "dcc", "event_type": "dcc.file.exported",
+ "bot_id": "bot_123", "secret_env": "CUEMESH_TRIGGER_SECRET", "enabled": true}
+```
+
+The trigger keeps the **name** of an environment variable, never the secret.
+Post an event with the timestamp and an HMAC that covers the raw body:
+
+```http
+POST /api/v1/work/ingress/{trigger_id}
+Content-Type: application/json
+x-cuemesh-timestamp: 1796750000
+x-cuemesh-signature: sha256=<hex HMAC-SHA256(body, secret)>
+
+{"event_id":"export-001","event_type":"dcc.file.exported",
+ "external_id":"shot_010.abc","title":"Maya exported shot_010.abc"}
+```
+
+- Body limit: 32 KiB. Send a summary, not the file.
+- A timestamp outside 300 seconds is refused.
+- A repeated `event_id` returns the original delivery and its `run_id`; retry
+  with the same id instead of inventing a new one.
+- `event_type` mismatch answers `{"matched": false}` and admits nothing.
+- `GET .../triggers/{id}/deliveries` shows what arrived.
+
+## Reporting back
+
+Tell the user three things: which mechanism you created, the exact interval or
+event type, and how they can see receipts. Do not claim an automation exists
+until the create call returned the object and the first scheduled occurrence is
+visible.
+
+A watcher for files and Windows events ships at
+`examples/triggers/watch_and_post.py`; run it on the machine that has the files
+or the event log, and point it at the ingress URL.

@@ -13,6 +13,7 @@ on:
       - 'tests/e2e/a2a.py'
       - 'python/**'
       - 'examples/subscriptions/**'
+      - 'examples/triggers/**'
       - 'rust-toolchain.toml'
       - 'vx.toml'
       - 'vx.lock'
@@ -28,6 +29,7 @@ on:
       - 'tests/e2e/a2a.py'
       - 'python/**'
       - 'examples/subscriptions/**'
+      - 'examples/triggers/**'
       - 'rust-toolchain.toml'
       - 'vx.toml'
       - 'vx.lock'
@@ -63,6 +65,7 @@ jobs:
         run: |
           PYTHONPATH=python vx python -m unittest discover -s python/tests -v
           vx python -m unittest discover -s examples/subscriptions -v
+          vx python -m unittest discover -s examples/triggers -v
           vx python tests/e2e/subscription-flow.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify hybrid node/hub sync across disconnects
         run: vx python tests/e2e/hybrid-sync.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
