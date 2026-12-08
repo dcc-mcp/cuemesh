@@ -1,0 +1,36 @@
+name: Skill contract
+
+on:
+  pull_request:
+    paths:
+      - 'skills/**'
+      - 'scripts/check_skills.py'
+      - 'tests/test_skills_contract.py'
+      - '.github/workflows/skill-contract.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'skills/**'
+      - 'scripts/check_skills.py'
+      - 'tests/test_skills_contract.py'
+      - '.github/workflows/skill-contract.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuemesh-skill-contract-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  skills:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # A shipped skill is agent instructions, so the rules that make it
+      # followable are checked like code. Ubuntu images ship python3.
+      - run: python3 tests/test_skills_contract.py
+      - run: python3 scripts/check_skills.py
