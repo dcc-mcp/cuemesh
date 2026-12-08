@@ -19,8 +19,10 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 ## A five-minute check, end to end
 
 1. Create (or reuse) a bot whose workflow runs the check.
-2. `POST /api/v1/bots/{bot}/schedules` with `{"interval_seconds": 300, "enabled": true}`.
-3. Read receipts at `GET /api/v1/bots/{bot}/runs` and the session events.
+2. `PUT /api/v1/bots/{bot}/schedules/{schedule_id}` with
+   `{"interval_seconds": 300, "enabled": true}`.
+3. Read receipts at `GET /api/v1/runs` (or `GET /api/v1/runs/{id}`);
+   `POST /api/v1/bots/{bot}/runs` starts a run on demand, it does not list them.
 
 The bot's schedule is durable: a restart resumes from `next_run_at_unix`, and a
 long run cannot overlap itself.
@@ -35,17 +37,24 @@ optionally a `bot_id`. It keeps the **name** of an environment variable
 POST /api/v1/work/ingress/{trigger_id}
 Content-Type: application/json
 x-cuemesh-timestamp: 1796750000
-x-cuemesh-signature: sha256=<hex HMAC-SHA256 of the raw body, key = secret>
+x-cuemesh-signature: sha256=<hex HMAC-SHA256("<timestamp>." + raw body)>
 
-{"event_id":"exp-2026-12-09-001","event_type":"dcc.file.exported",
- "external_id":"shot_010.abc","title":"Maya exported shot_010.abc",
- "description":"36 frames, 118 MB"}
+{"event_id":"export-001","event_type":"dcc.file.exported",
+ "external_id":"shot_010.abc","title":"Maya exported shot_010.abc"}
 ```
+
+The signed bytes are `timestamp + "." + body` — not the body alone. That binds
+the signature to the timestamp, so a captured body cannot be replayed under a
+fresh timestamp.
 
 Rules the server enforces:
 
-- the timestamp must be within 300 seconds, and the signature must cover the raw
-  body, so a captured request cannot be replayed later;
+- the timestamp must be within 300 seconds;
+- `event_id` is at most **180 characters**; derive a bounded id rather than a
+  raw path, and include a revision (mtime, size) so a second export of the same
+  path is a new event instead of a duplicate;
+- reusing an `event_id` with different body bytes is a conflict, not an
+  overwrite;
 - a body over **32 KiB** is refused — send a summary and put large data behind a
   path or an artifact;
 - `event_type` must equal the trigger's, otherwise the answer is

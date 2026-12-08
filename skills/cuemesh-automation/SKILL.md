@@ -29,15 +29,16 @@ seconds.
 2. Add the schedule:
 
 ```http
-POST /api/v1/bots/{bot_id}/schedules
+PUT /api/v1/bots/{bot_id}/schedules/{schedule_id}
 Content-Type: application/json
 
 {"interval_seconds": 300, "enabled": true}
 ```
 
 3. Confirm the next occurrence is roughly five minutes out, then read
-   `GET /api/v1/bots/{bot_id}/runs` for receipts. A long run never overlaps
-   itself; the next occurrence waits.
+   `GET /api/v1/runs` (or `GET /api/v1/runs/{id}`) for receipts. A long run never
+   overlaps itself; the next occurrence waits. `POST /api/v1/bots/{bot}/runs`
+   starts a run on demand — it does not list them.
 
 ## Create a webhook or event trigger
 
@@ -56,14 +57,18 @@ Post an event with the timestamp and an HMAC that covers the raw body:
 POST /api/v1/work/ingress/{trigger_id}
 Content-Type: application/json
 x-cuemesh-timestamp: 1796750000
-x-cuemesh-signature: sha256=<hex HMAC-SHA256(body, secret)>
+x-cuemesh-signature: sha256=<hex HMAC-SHA256("<timestamp>." + body)>
 
 {"event_id":"export-001","event_type":"dcc.file.exported",
  "external_id":"shot_010.abc","title":"Maya exported shot_010.abc"}
 ```
 
+The HMAC covers `timestamp + "." + body`, not the body alone.
+
 - Body limit: 32 KiB. Send a summary, not the file.
 - A timestamp outside 300 seconds is refused.
+- `event_id` is at most 180 characters; include a revision (mtime, size) so a
+  rewrite is a new event and a retry of the same bytes is deduplicated.
 - A repeated `event_id` returns the original delivery and its `run_id`; retry
   with the same id instead of inventing a new one.
 - `event_type` mismatch answers `{"matched": false}` and admits nothing.
