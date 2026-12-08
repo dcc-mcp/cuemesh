@@ -9,6 +9,45 @@ pub(super) struct CreateRunRequest {
     /// Schedule a run instead of starting it now; omitted means immediately due.
     #[serde(default)]
     run_after: Option<String>,
+    /// ADR 0006: the run this one was started on behalf of.
+    #[serde(default)]
+    parent_run_id: Option<String>,
+    /// `request_cancel` (default) or `abandon` when the parent is cancelled.
+    #[serde(default)]
+    on_parent_cancel: Option<String>,
+}
+
+/// Validate a parent before admitting the child, so a bad parent never leaves
+/// an orphan run behind.
+pub(super) async fn check_parent(
+    state: &AppState,
+    parent: Option<&str>,
+    policy: Option<&str>,
+) -> Result<Option<(String, String)>, ServerError> {
+    let Some(parent) = parent else {
+        if policy.is_some() {
+            return Err(ServerError::InvalidRequest(
+                "on_parent_cancel requires parent_run_id".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    identifier(parent, "parent_run_id")?;
+    let policy = policy.unwrap_or(cuemesh_persist::REQUEST_CANCEL);
+    if !matches!(
+        policy,
+        cuemesh_persist::REQUEST_CANCEL | cuemesh_persist::ABANDON
+    ) {
+        return Err(ServerError::InvalidRequest(
+            "on_parent_cancel must be request_cancel or abandon".into(),
+        ));
+    }
+    state
+        .store
+        .get_task(parent)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(parent.into()))?;
+    Ok(Some((parent.to_owned(), policy.to_owned())))
 }
 
 pub(super) async fn create_session_run(
@@ -18,6 +57,12 @@ pub(super) async fn create_session_run(
     Json(request): Json<CreateRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let session = ensure_session(&state, &id).await?;
+    let parent = check_parent(
+        &state,
+        request.parent_run_id.as_deref(),
+        request.on_parent_cancel.as_deref(),
+    )
+    .await?;
     let task = enqueue_turn(
         &state,
         &session,
@@ -33,7 +78,18 @@ pub(super) async fn create_session_run(
         },
     )
     .await?;
-    Ok((StatusCode::ACCEPTED, Json(prompt_run(&task))))
+    let mut run = prompt_run(&task);
+    if let Some((parent, policy)) = parent {
+        // Idempotent: a retried admission re-links the same pair; a different
+        // parent for the same idempotency key is a 409.
+        let link = state
+            .store
+            .link_run(&task.id, &parent, &policy, &now())
+            .await?;
+        run["parent_run_id"] = json!(link.parent_run_id);
+        run["on_parent_cancel"] = json!(link.on_parent_cancel);
+    }
+    Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
 pub(super) fn prompt_run(task: &TaskRecord) -> Value {
@@ -420,6 +476,23 @@ pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRec
         .await?
         .ok_or_else(|| ServerError::NotFound(id.into()))?;
     state.pending_run_approvals.cancel_for_run(id).await;
+    // The store cancelled request_cancel descendants in the same transaction;
+    // release any approval prompt they were waiting on as well.
+    let mut stack = vec![id.to_owned()];
+    let mut visited = 0usize;
+    while let Some(parent) = stack.pop() {
+        for link in state.store.run_children(&parent).await? {
+            if link.on_parent_cancel != cuemesh_persist::REQUEST_CANCEL || visited >= 1000 {
+                continue;
+            }
+            visited += 1;
+            state
+                .pending_run_approvals
+                .cancel_for_run(&link.run_id)
+                .await;
+            stack.push(link.run_id);
+        }
+    }
     Ok(task)
 }
 

@@ -520,6 +520,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/events", get(run_events))
+        .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route(
             "/api/v1/runs/{run_id}/approvals/{approval_id}",
@@ -2017,6 +2018,34 @@ async fn get_run(
         .await?
         .ok_or_else(|| ServerError::NotFound(id))?;
     Ok(Json(json!(run)))
+}
+
+/// ADR 0006: a run's parent link and its direct children with their status.
+async fn run_children(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let parent = state.store.run_parent(&id).await?;
+    let mut children = Vec::new();
+    for link in state.store.run_children(&id).await? {
+        let child = state.store.get_task(&link.run_id).await?;
+        children.push(json!({
+            "run_id": link.run_id,
+            "on_parent_cancel": link.on_parent_cancel,
+            "linked_at": link.created_at,
+            "status": child.as_ref().map(|task| task.status.clone()),
+            "agent_id": child.as_ref().map(|task| task.agent_id.clone()),
+            "session_id": child.and_then(|task| task.session_id),
+        }));
+    }
+    Ok(Json(
+        json!({ "run_id": id, "parent": parent, "children": children }),
+    ))
 }
 
 async fn list_approvals(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
@@ -3653,8 +3682,7 @@ async fn agui_run(
             let done = item.event_type == "prompt.completed";
             // Tool calls and interrupts are durable CueMesh events already; project
             // them so a waiting run does not look like a stalled stream.
-            if let Some((kind, fields)) =
-                agui_tool_event(&item.event_type, &item.data, &message_id)
+            if let Some((kind, fields)) = agui_tool_event(&item.event_type, &item.data, &message_id)
             {
                 if !emit(&send, kind, fields).await {
                     return;
@@ -3729,8 +3757,16 @@ async fn agui_run(
 
 /// Project a durable CueMesh event onto the AG-UI event a client can render.
 /// Text streaming stays in the caller because it also tracks accumulated output.
-fn agui_tool_event(event_type: &str, data: &Value, message_id: &str) -> Option<(&'static str, Value)> {
-    let tool_call_id = || data.get("tool_id").and_then(Value::as_str).unwrap_or("tool");
+fn agui_tool_event(
+    event_type: &str,
+    data: &Value,
+    message_id: &str,
+) -> Option<(&'static str, Value)> {
+    let tool_call_id = || {
+        data.get("tool_id")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+    };
     match event_type {
         "prompt.tool.started" => {
             let name = data
@@ -3746,10 +3782,9 @@ fn agui_tool_event(event_type: &str, data: &Value, message_id: &str) -> Option<(
                 }),
             ))
         }
-        "prompt.tool.completed" | "prompt.tool.failed" => Some((
-            "TOOL_CALL_END",
-            json!({ "toolCallId": tool_call_id() }),
-        )),
+        "prompt.tool.completed" | "prompt.tool.failed" => {
+            Some(("TOOL_CALL_END", json!({ "toolCallId": tool_call_id() })))
+        }
         "prompt.approval.requested" => Some((
             "CUSTOM",
             json!({ "name": "cuemesh.approval.requested", "value": data }),

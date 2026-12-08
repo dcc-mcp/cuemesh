@@ -1,0 +1,218 @@
+"""ADR 0006 end to end: event-source fan-out and run lineage through the real binary.
+
+No upstream accounts or network. Runs are scheduled in the future so they stay
+queued; nothing here needs a model to answer.
+"""
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'python'))
+from cuemesh import CueMeshClient, CueMeshError  # noqa: E402
+
+SOURCE_SECRET = 'fanout-secret-' + secrets.token_hex(16)
+TRIGGER_SECRET = 'trigger-secret-' + secrets.token_hex(16)
+
+
+def worker():
+    """An ACP agent that is never prompted in this test; it only has to start."""
+    for line in sys.stdin:
+        rpc = json.loads(line)
+        result = {'initialize': {'protocolVersion': 1, 'agentCapabilities': {}},
+                  'session/new': {'sessionId': 'fanout-fixture'}}.get(rpc['method'], {})
+        print(json.dumps({'jsonrpc': '2.0', 'id': rpc['id'], 'result': result}), flush=True)
+
+
+def eventually(read, predicate, timeout, label):
+    end = time.monotonic() + timeout
+    while True:
+        value = read()
+        if predicate(value):
+            return value
+        if time.monotonic() >= end:
+            raise AssertionError(f'timed out waiting for {label}: {value!r}')
+        time.sleep(0.2)
+
+
+@contextmanager
+def service(exe, home, manifests, token):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('CUEMESH_', 'DCC_MCP_'))}
+    env.update(CUEMESH_HOME=str(home), CUEMESH_TOKEN=token,
+               CUEMESH_WEBHOOK_FANOUT=SOURCE_SECRET, CUEMESH_WEBHOOK_TRIGGER=TRIGGER_SECRET)
+    proc = subprocess.Popen([exe, 'serve', '--mode', 'local', '--dir', manifests, '--bind', '127.0.0.1:0'],
+                            env=env, stdin=subprocess.DEVNULL)
+    record = home / 'run' / 'cuemesh.endpoint.json'
+
+    def endpoint():
+        if proc.poll() is not None:
+            raise AssertionError(f'service exited with {proc.returncode}')
+        try:
+            data = json.loads(record.read_text(encoding='utf-8'))
+            return data['bind'] if data['pid'] == proc.pid else None
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+
+    try:
+        bind = eventually(endpoint, bool, 15, 'endpoint')
+        yield 'http://' + bind, CueMeshClient('http://' + bind, token=token, timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=15)
+
+
+def publish(base, source_id, event_id, event, *, secret=SOURCE_SECRET, stamp=None, extra_signature=''):
+    """Sign exactly as https://www.standardwebhooks.com/ specifies."""
+    body = json.dumps(event, separators=(',', ':')).encode()
+    stamp = str(stamp if stamp is not None else int(time.time()))
+    mac = hmac.new(secret.encode(), f'{event_id}.{stamp}.'.encode() + body, hashlib.sha256).digest()
+    signature = (extra_signature + ' ' if extra_signature else '') + 'v1,' + base64.b64encode(mac).decode()
+    request = urllib.request.Request(
+        f'{base}/api/v1/work/events/{source_id}', data=body, method='POST',
+        headers={'Content-Type': 'application/json', 'webhook-id': event_id,
+                 'webhook-timestamp': stamp, 'webhook-signature': signature})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read() or b'{}')
+    except urllib.error.HTTPError as error:
+        payload = error.read()
+        error.close()
+        return error.code, json.loads(payload or b'{}')
+
+
+def later(seconds):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%S+00:00')
+
+
+def fanout(base, c):
+    ws = 'fanout-studio'
+    c.request('PUT', f'/api/v1/workspaces/{ws}', body={'name': 'Fan-out studio'})
+    review = c.request('POST', f'/api/v1/workspaces/{ws}/triggers', body={
+        'source': 'dcc', 'event_type': 'dcc.file.exported', 'secret_env': 'CUEMESH_WEBHOOK_TRIGGER'})
+    publish_trigger = c.request('POST', f'/api/v1/workspaces/{ws}/triggers', body={
+        'source': 'dcc', 'event_type': 'dcc.file.exported', 'secret_env': 'CUEMESH_WEBHOOK_TRIGGER'})
+    other = c.request('POST', f'/api/v1/workspaces/{ws}/triggers', body={
+        'source': 'dcc', 'event_type': 'dcc.file.opened', 'secret_env': 'CUEMESH_WEBHOOK_TRIGGER'})
+    source = c.request('POST', f'/api/v1/workspaces/{ws}/event-sources',
+                       body={'secret_env': 'CUEMESH_WEBHOOK_FANOUT'})
+    assert source['publish_url'] == f"/api/v1/work/events/{source['id']}", source
+    event = {'event_type': 'dcc.file.exported', 'external_id': 'shot_010.abc',
+             'title': 'Maya exported shot_010.abc'}
+
+    status, first = publish(base, source['id'], 'export-1', event)
+    assert status == 202, (status, first)
+    delivered = {d['trigger_id'] for d in first['deliveries'] if 'delivery' in d}
+    assert delivered == {review['id'], publish_trigger['id']}, first
+    assert other['id'] not in delivered, 'an event fans out only to matching event types'
+
+    # A retry of the same webhook-id returns the same receipts, not new work.
+    status, again = publish(base, source['id'], 'export-1', event)
+    assert status == 202, (status, again)
+    original = {d['trigger_id']: d['delivery']['item_id'] for d in first['deliveries']}
+    retried = {d['trigger_id']: d['delivery']['item_id'] for d in again['deliveries']}
+    assert original == retried, (first, again)
+    for trigger in (review, publish_trigger):
+        items = c.request('GET', f"/api/v1/workspaces/{ws}/triggers/{trigger['id']}/deliveries")['items']
+        assert len(items) == 1, (trigger['id'], items)
+
+    # Same id, different bytes: refused rather than silently overwritten.
+    status, conflict = publish(base, source['id'], 'export-1', {**event, 'title': 'changed'})
+    assert status == 409, (status, conflict)
+
+    # No matching trigger admits nothing.
+    status, none = publish(base, source['id'], 'render-1',
+                           {'event_type': 'dcc.render.finished', 'external_id': 'r1', 'title': 'Render done'})
+    assert (status, none['matched']) == (200, 0), (status, none)
+
+    # Signature checks: wrong secret, stale timestamp, and dual-signing during rotation.
+    assert publish(base, source['id'], 'export-2', event, secret='not-the-secret-' * 3)[0] == 401
+    assert publish(base, source['id'], 'export-2', event, stamp=int(time.time()) - 600)[0] == 401
+    status, rotated = publish(base, source['id'], 'export-2', event, extra_signature='v1,AAAA')
+    assert status == 202, (status, rotated)
+
+    # A disabled source refuses events; the triggers keep their own ingress.
+    c.request('DELETE', f"/api/v1/workspaces/{ws}/event-sources/{source['id']}")
+    assert publish(base, source['id'], 'export-3', event)[0] == 404
+    print('PASS: signed fan-out to matching triggers, dedupe, conflict, signature and rotation checks.', flush=True)
+
+
+def lineage(c):
+    sid = c.create_session('lead')['id']
+
+    def run(content, **extra):
+        return c.request('POST', f'/api/v1/sessions/{sid}/runs',
+                         body={'content': content, 'run_after': later(3600), **extra})
+
+    parent = run('parent')
+    child = run('child', parent_run_id=parent['id'])
+    assert child['parent_run_id'] == parent['id'] and child['on_parent_cancel'] == 'request_cancel', child
+    grandchild = run('grandchild', parent_run_id=child['id'])
+    kept = run('kept', parent_run_id=parent['id'], on_parent_cancel='abandon')
+
+    tree = c.request('GET', f"/api/v1/runs/{parent['id']}/children")
+    assert tree['parent'] is None
+    assert {item['run_id'] for item in tree['children']} == {child['id'], kept['id']}, tree
+    up = c.request('GET', f"/api/v1/runs/{grandchild['id']}/children")
+    assert up['parent']['parent_run_id'] == child['id'], up
+
+    for bad, code in (({'parent_run_id': 'run_missing'}, 404),
+                      ({'on_parent_cancel': 'abandon'}, 400),
+                      ({'parent_run_id': parent['id'], 'on_parent_cancel': 'terminate'}, 400)):
+        try:
+            run('bad', **bad)
+            raise AssertionError(f'accepted {bad}')
+        except CueMeshError as error:
+            assert error.status == code, (bad, error.status)
+
+    c.request('POST', f"/api/v1/runs/{parent['id']}/cancel")
+    statuses = {r['id']: c.run(r['id'])['status'] for r in (parent, child, grandchild, kept)}
+    assert statuses[parent['id']] == 'cancelled', statuses
+    assert statuses[child['id']] == 'cancelled', statuses
+    assert statuses[grandchild['id']] == 'cancelled', statuses
+    assert statuses[kept['id']] == 'queued', statuses
+    print('PASS: lineage links, children view, validation and cascading cancel with abandon.', flush=True)
+
+
+def scenario(exe, root):
+    home, manifest = root / 'home', root / 'manifests'
+    manifest.mkdir()
+    command = [sys.executable, str(Path(__file__).resolve()), '--worker']
+    (manifest / 'cuemesh.json').write_text(json.dumps({
+        'apiVersion': 'cuemesh.dev/v1', 'kind': 'Team', 'metadata': {'name': 'fanout-test'},
+        'agents': [{'id': 'lead', 'type': 'generic',
+                    'entrypoints': {'acp': {'command': command, 'cwd': str(root)}},
+                    'capabilities': {'acp': 'supported', 'sessions': 'supported'}}],
+    }), encoding='utf-8')
+    with service(exe, home, manifest, secrets.token_urlsafe(32)) as (base, c):
+        fanout(base, c)
+        lineage(c)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--binary')
+    parser.add_argument('--worker', action='store_true')
+    args = parser.parse_args()
+    if args.worker:
+        worker()
+        return
+    with tempfile.TemporaryDirectory(prefix='cuemesh-fanout-') as directory:
+        scenario(Path(args.binary).resolve(strict=True), Path(directory))
+
+
+if __name__ == '__main__':
+    main()

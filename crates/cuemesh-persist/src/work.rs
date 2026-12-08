@@ -84,6 +84,17 @@ pub struct Trigger {
     pub enabled: bool,
 }
 
+/// ADR 0006: a workspace credential that authorizes events, not owner actions.
+/// Only the environment variable *name* is stored.
+#[derive(Clone, Debug, Serialize)]
+pub struct EventSource {
+    pub id: String,
+    pub workspace_id: String,
+    #[serde(skip)]
+    pub secret_env: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Delivery {
     pub event_id: String,
@@ -169,6 +180,16 @@ pub trait WorkStore {
     async fn trigger(&self, id: &str) -> Result<Trigger, PersistError>;
     async fn create_trigger(&self, trigger: &Trigger) -> Result<(), PersistError>;
     async fn disable_trigger(&self, workspace: &str, id: &str) -> Result<(), PersistError>;
+    async fn event_sources(&self, workspace: &str) -> Result<Vec<EventSource>, PersistError>;
+    async fn event_source(&self, id: &str) -> Result<EventSource, PersistError>;
+    async fn create_event_source(&self, source: &EventSource) -> Result<(), PersistError>;
+    async fn disable_event_source(&self, workspace: &str, id: &str) -> Result<(), PersistError>;
+    /// Enabled triggers in `workspace` whose event type matches, in a stable order.
+    async fn matching_triggers(
+        &self,
+        workspace: &str,
+        event_type: &str,
+    ) -> Result<Vec<Trigger>, PersistError>;
     async fn deliveries(
         &self,
         workspace: &str,
@@ -424,6 +445,17 @@ fn find_delivery(
         )),
         None => Ok(None),
     }
+}
+
+const EVENT_SOURCE: &str = "id,workspace_id,secret_env,enabled";
+
+fn event_source_row(r: &db::Row<'_, '_>) -> rusqlite::Result<EventSource> {
+    Ok(EventSource {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        secret_env: r.get(2)?,
+        enabled: r.get(3)?,
+    })
 }
 
 fn trigger_at(db: &Connection, id: &str) -> Result<Trigger, PersistError> {
@@ -727,6 +759,66 @@ impl WorkStore for SqliteStore {
         db.execute("INSERT INTO work_triggers(id,workspace_id,source,event_type,bot_id,secret_env) VALUES(?1,?2,?3,?4,?5,?6)",
             params![trigger.id,trigger.workspace_id,trigger.source,trigger.event_type,trigger.bot_id,trigger.secret_env])?;
         Ok(())
+    }
+
+    async fn event_sources(&self, workspace: &str) -> Result<Vec<EventSource>, PersistError> {
+        query_rows(
+            &*self.connection()?,
+            &format!(
+                "SELECT {EVENT_SOURCE} FROM work_event_sources WHERE workspace_id=?1 ORDER BY id"
+            ),
+            [workspace],
+            event_source_row,
+        )
+    }
+
+    async fn event_source(&self, id: &str) -> Result<EventSource, PersistError> {
+        found(
+            self.connection()?
+                .query_row(
+                    &format!("SELECT {EVENT_SOURCE} FROM work_event_sources WHERE id=?1"),
+                    [id],
+                    event_source_row,
+                )
+                .optional()?,
+            id,
+        )
+    }
+
+    async fn create_event_source(&self, source: &EventSource) -> Result<(), PersistError> {
+        let db = self.connection()?;
+        workspace_exists(&db, &source.workspace_id)?;
+        db.execute(
+            "INSERT INTO work_event_sources(id,workspace_id,secret_env) VALUES(?1,?2,?3)",
+            params![source.id, source.workspace_id, source.secret_env],
+        )?;
+        Ok(())
+    }
+
+    async fn disable_event_source(&self, workspace: &str, id: &str) -> Result<(), PersistError> {
+        if self.connection()?.execute(
+            "UPDATE work_event_sources SET enabled=0 WHERE workspace_id=?1 AND id=?2",
+            params![workspace, id],
+        )? == 0
+        {
+            return Err(PersistError::NotFound(id.into()));
+        }
+        Ok(())
+    }
+
+    async fn matching_triggers(
+        &self,
+        workspace: &str,
+        event_type: &str,
+    ) -> Result<Vec<Trigger>, PersistError> {
+        query_rows(
+            &*self.connection()?,
+            &format!(
+                "SELECT {TRIGGER} FROM work_triggers WHERE workspace_id=?1 AND event_type=?2 AND enabled=1 ORDER BY id LIMIT 65"
+            ),
+            params![workspace, event_type],
+            trigger_row,
+        )
     }
 
     async fn disable_trigger(&self, workspace: &str, id: &str) -> Result<(), PersistError> {

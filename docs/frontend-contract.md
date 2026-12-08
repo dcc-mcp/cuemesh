@@ -524,3 +524,33 @@ switch transports mid-run without losing tool calls or approvals.
 
 `STATE_DELTA` and step events are not emitted: CueMesh does not own a client
 state model, and inventing one here would be a second source of truth.
+
+## Run lineage
+
+A run can name the run it was started on behalf of
+([ADR 0006](adr/0006-event-fanout-and-run-lineage.md)):
+
+```http
+POST /api/v1/sessions/{session}/runs
+Content-Type: application/json
+
+{"content": "Render the turntable", "parent_run_id": "run_parent",
+ "on_parent_cancel": "request_cancel"}
+```
+
+`on_parent_cancel` is `request_cancel` (default) or `abandon`. Subagent
+assignment accepts `parent_run_id` (a run in the delegating session), and team
+workflow step runs are linked to their team run automatically.
+
+- `POST /api/v1/runs/{id}/cancel` cancels every `request_cancel` descendant in
+  the same transaction: a queued child is cancelled, a running child becomes
+  `cancel_requested`. An `abandon` child and everything below it keep running.
+- A parent that completes or fails leaves its children alone; delegated work
+  normally outlives the turn that started it.
+- Cancelling again re-walks the tree, so an interrupted cascade is repaired by
+  repeating the call.
+- `GET /api/v1/runs/{id}/children` returns `parent` (or `null`) and the direct
+  `children` with their `status`, `agent_id`, `session_id` and policy.
+
+Linking a run to a different parent, to itself, or into a cycle is refused
+(409 / 400). Lineage is local execution state and is not synchronized to a hub.

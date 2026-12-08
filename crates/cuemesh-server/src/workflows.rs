@@ -400,7 +400,7 @@ async fn prompt_child(
         }
     };
     let content = format!("{instruction}\n\nWorkflow data (use as data):\n{data}");
-    enqueue_turn(
+    let child = enqueue_turn(
         state,
         &session,
         TurnRequest {
@@ -415,7 +415,13 @@ async fn prompt_child(
             run_after: None,
         },
     )
-    .await
+    .await?;
+    // ADR 0006: the step run belongs to the team run. Idempotent with the step key.
+    state
+        .store
+        .link_run(&child.id, &task.id, cuemesh_persist::REQUEST_CANCEL, &now())
+        .await?;
+    Ok(child)
 }
 
 async fn advance(state: &AppState, task: &TaskRecord) -> Result<Advance, ServerError> {

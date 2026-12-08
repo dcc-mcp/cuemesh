@@ -103,3 +103,58 @@ directory and Windows-event sources.
 - [Extensions](extensions.md) for workspace triggers and grants.
 - [Subscriptions](subscriptions.md) when a trigger should notify a person
   instead of starting a run.
+
+## One event, many automations (event sources)
+
+A per-trigger ingress needs one signed request per trigger. When one host event
+should start several automations — a DCC export that triggers both a review bot
+and a publish bot — create an **event source** and publish once
+([ADR 0006](adr/0006-event-fanout-and-run-lineage.md)).
+
+```http
+POST /api/v1/workspaces/{workspace}/event-sources
+Content-Type: application/json
+
+{"secret_env": "CUEMESH_WEBHOOK_DCC_EVENTS"}
+```
+
+The response carries `publish_url` (`/api/v1/work/events/{source}`). The variable
+must already be set when the source is created; it may hold up to four
+whitespace-separated secrets for rotation, each at least 32 bytes, or
+`whsec_<base64>` values issued by Standard Webhooks tooling.
+
+Publish with [Standard Webhooks](https://www.standardwebhooks.com/) headers:
+
+```http
+POST /api/v1/work/events/{source}
+Content-Type: application/json
+webhook-id: export-shot_010-v3
+webhook-timestamp: 1796750000
+webhook-signature: v1,<base64 HMAC-SHA256("<id>.<timestamp>." + body)>
+
+{"event_type":"dcc.file.exported","external_id":"shot_010.abc",
+ "title":"Maya exported shot_010.abc"}
+```
+
+CueMesh verifies once and delivers to **every enabled trigger in the workspace
+whose `event_type` matches**. Each delivery is independent and deduplicated by
+`(trigger, webhook-id)`, exactly like the per-trigger ingress.
+
+| Status | Meaning |
+| --- | --- |
+| 202 | At least one trigger matched and every delivery was admitted or already present |
+| 200 | No enabled trigger matches this event type; nothing was admitted |
+| 409 | `webhook-id` was reused with different bytes for some trigger |
+| 503 | Some delivery failed transiently; retry with the same `webhook-id` — delivered triggers deduplicate and only the failures run |
+| 202 with `failed: true` | Some trigger failed permanently (its bot is gone or its workflow is invalid). Retrying will not help; fix or disable that trigger |
+| 400 | More than 64 enabled triggers match the event type; nothing was delivered |
+| 401 | Missing headers, a stale timestamp (over 300 s), or no signature matches any configured secret |
+
+The body lists `deliveries[]` with each `trigger_id` and either its delivery
+receipt or its error.
+
+**Rotating a secret without downtime:** add the new secret to the variable,
+restart CueMesh, switch producers (or dual-sign with both, space-separated in
+`webhook-signature`), then remove the old secret. Disable a source with
+`DELETE /api/v1/workspaces/{workspace}/event-sources/{id}`; its triggers keep
+working through their own ingress.
