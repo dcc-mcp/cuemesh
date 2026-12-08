@@ -4753,4 +4753,247 @@ agents:
             Some(("chat_id", "oc_test"))
         );
     }
+
+    /// HTTP-level regression for the bounded DCC tool discovery gap. These
+    /// tests drive the real CueMesh routes (list, targeted search, call) against
+    /// a mock Gateway whose first result window omits the target tool, proving
+    /// a client can discover and invoke it without knowing its exact name.
+    mod tool_discovery_http {
+        use super::*;
+        use std::net::SocketAddr;
+        use std::sync::Mutex;
+
+        const TARGET: &str = "blender.9d31f63c.blender_scene__get_scene_info";
+        const CALL_URI: &str = "/api/v1/agents/blender/mcp/dcc-blender/tools/blender.9d31f63c.blender_scene__get_scene_info/call";
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum GatewayMode {
+            Paged,
+            Capped,
+        }
+
+        #[derive(Clone)]
+        struct Fixture {
+            mode: GatewayMode,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        fn fixture_catalog() -> Vec<String> {
+            let mut tools: Vec<String> = (0..150)
+                .map(|i| format!("blender.9d31f63c.blender_scene__tool_{i:03}"))
+                .collect();
+            tools.push(TARGET.to_string());
+            tools
+        }
+
+        async fn mock_instances() -> Json<Value> {
+            Json(json!({"total": 1, "instances": [{
+                "instance_id": "11111111-2222-3333-4444-555555555555",
+                "instance_short": "9d31f63c",
+                "dcc_type": "blender",
+                "status": "available",
+                "stale": false
+            }]}))
+        }
+
+        async fn mock_search(
+            State(fixture): State<Fixture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            let tools = fixture_catalog();
+            let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+            let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let limit = limit.min(100); // mirror the Gateway result-window cap
+            let filtered: Vec<&String> = if query.is_empty() {
+                tools.iter().collect()
+            } else {
+                tools.iter().filter(|tool| tool.contains(query)).collect()
+            };
+            let start = if fixture.mode == GatewayMode::Capped && query.is_empty() {
+                0 // older Gateway ignores offset on the catalog-wide query
+            } else {
+                offset.min(filtered.len())
+            };
+            let page: Vec<Value> = filtered
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|slug| json!({"tool_slug": slug, "summary": "mock tool"}))
+                .collect();
+            let total = if fixture.mode == GatewayMode::Capped && query.is_empty() {
+                page.len()
+            } else {
+                filtered.len()
+            };
+            Json(json!({"total": total, "hits": page}))
+        }
+
+        async fn mock_call(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Json<Value> {
+            let slug = body.get("tool_slug").and_then(Value::as_str).unwrap_or("");
+            fixture.calls.lock().unwrap().push(slug.to_string());
+            Json(json!({
+                "run_id": "mock-run",
+                "success": true,
+                "output": {"success": true, "scene": "Scene"}
+            }))
+        }
+
+        async fn start_gateway(
+            mode: GatewayMode,
+        ) -> (String, Fixture, tokio::task::JoinHandle<()>) {
+            let fixture = Fixture {
+                mode,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            };
+            let app = Router::new()
+                .route("/v1/instances", get(mock_instances))
+                .route("/v1/search", post(mock_search))
+                .route("/v1/call", post(mock_call))
+                .with_state(fixture.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr: SocketAddr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (format!("http://{addr}"), fixture, handle)
+        }
+
+        fn write_manifest(dir: &tempfile::TempDir, gateway_url: &str) {
+            fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                format!(
+                    r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{ name: local }}
+catalogs:
+  mcpServers:
+    - id: dcc-blender
+      name: DCC Blender MCP
+      transport: http
+agents:
+  - id: blender
+    type: dcc-mcp
+    name: Blender DCC
+    entrypoints:
+      mcp:
+        endpoint: {gateway_url}
+        dcc_type: blender
+    mcpServers:
+      items: [{{ ref: dcc-blender }}]
+    capabilities:
+      tools: supported
+      mcp: supported
+"#
+                ),
+            )
+            .unwrap();
+        }
+
+        async fn build_app(gateway_url: &str, dir: &tempfile::TempDir) -> Router {
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            let store = Arc::new(SqliteStore::open_memory().unwrap());
+            store.migrate().await.unwrap();
+            let state = AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+                .unwrap()
+                .with_dcc_mcp_url(gateway_url)
+                .unwrap();
+            router(state)
+        }
+
+        async fn get_json(app: &Router, uri: &str) -> Value {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri} failed");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        async fn post_json(app: &Router, uri: &str, body: Value) -> Value {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "POST {uri} failed");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        fn tool_names(listing: &Value) -> Vec<&str> {
+            listing["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn paged_gateway_http_lists_and_calls_tool_beyond_first_window() {
+            let (url, fixture, handle) = start_gateway(GatewayMode::Paged).await;
+            let dir = tempdir().unwrap();
+            write_manifest(&dir, &url);
+            let app = build_app(&url, &dir).await;
+
+            let listed = get_json(&app, "/api/v1/agents/blender/tools").await;
+            assert_eq!(listed.pointer("/tools/complete"), Some(&json!(true)));
+            let names = tool_names(&listed["tools"]);
+            assert_eq!(names.len(), 151);
+            assert!(names.contains(&TARGET));
+
+            let called = post_json(&app, CALL_URI, json!({})).await;
+            assert_eq!(
+                called.pointer("/result/output/scene"),
+                Some(&json!("Scene"))
+            );
+            assert_eq!(
+                fixture.calls.lock().unwrap().as_slice(),
+                &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn capped_gateway_http_reports_bounded_list_then_searches_and_calls() {
+            let (url, fixture, handle) = start_gateway(GatewayMode::Capped).await;
+            let dir = tempdir().unwrap();
+            write_manifest(&dir, &url);
+            let app = build_app(&url, &dir).await;
+
+            let listed = get_json(&app, "/api/v1/agents/blender/tools").await;
+            assert_eq!(listed.pointer("/tools/complete"), Some(&json!(false)));
+            assert!(!tool_names(&listed["tools"]).contains(&TARGET));
+
+            let found = get_json(&app, "/api/v1/agents/blender/tools/search?q=get_scene").await;
+            assert_eq!(found.pointer("/tools/complete"), Some(&json!(false)));
+            assert!(tool_names(&found["tools"]).contains(&TARGET));
+
+            let called = post_json(&app, CALL_URI, json!({})).await;
+            assert_eq!(
+                called.pointer("/result/output/scene"),
+                Some(&json!("Scene"))
+            );
+            assert_eq!(
+                fixture.calls.lock().unwrap().as_slice(),
+                &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+    }
 }
