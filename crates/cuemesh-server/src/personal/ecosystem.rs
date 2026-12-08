@@ -175,8 +175,25 @@ fn save_binding_policy(base: &FsPath, policy: &DccMcpBindingPolicy) -> Result<()
         .map_err(|e| ServerError::InvalidRequest(format!("save binding policy failed: {e}")))
 }
 
+fn hide_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn find_binary_on_machine(candidates: &[&str]) -> Option<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+        }
+    }
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         search_dirs.push(PathBuf::from(&local_app).join("dcc-mcp").join("bin"));
     }
@@ -209,7 +226,10 @@ fn find_binary_on_machine(candidates: &[&str]) -> Option<PathBuf> {
 }
 
 fn probe_cli_version(bin: &FsPath, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    hide_console_window(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -258,17 +278,17 @@ fn assemble_component_cards(policy: &EcosystemUpdatePolicy) -> Vec<EcosystemComp
         .and_then(|b| probe_cli_version(b, &["--version"]))
         .or_else(|| {
             let cli = dccmcp_bin.as_deref()?;
-            let out = Command::new(cli)
-                .args([
-                    "--no-update-maintenance",
-                    "--output",
-                    "json",
-                    "components",
-                    "status",
-                    "dcc-cua",
-                ])
-                .output()
-                .ok()?;
+            let mut cmd = Command::new(cli);
+            cmd.args([
+                "--no-update-maintenance",
+                "--output",
+                "json",
+                "components",
+                "status",
+                "dcc-cua",
+            ]);
+            hide_console_window(&mut cmd);
+            let out = cmd.output().ok()?;
             let val: Value = serde_json::from_slice(&out.stdout).ok()?;
             val.get("version")
                 .and_then(Value::as_str)
@@ -544,16 +564,16 @@ pub(crate) async fn trigger_ecosystem_upgrade(
 
     if matches!(cid, "dcc-cua" | "dcc-buddy") {
         if let Some(cli) = find_binary_on_machine(&["dccmcp"]) {
-            if let Ok(out) = Command::new(&cli)
-                .args([
-                    "--no-update-maintenance",
-                    "components",
-                    "ensure",
-                    cid,
-                    "--yes",
-                ])
-                .output()
-            {
+            let mut cmd = Command::new(&cli);
+            cmd.args([
+                "--no-update-maintenance",
+                "components",
+                "ensure",
+                cid,
+                "--yes",
+            ]);
+            hide_console_window(&mut cmd);
+            if let Ok(out) = cmd.output() {
                 executed = out.status.success();
                 action_detail = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if action_detail.is_empty() {
@@ -563,7 +583,10 @@ pub(crate) async fn trigger_ecosystem_upgrade(
         }
     } else if cid == "dcc-mcp" {
         if let Some(cli) = find_binary_on_machine(&["dccmcp"]) {
-            if let Ok(out) = Command::new(&cli).args(["--version"]).output() {
+            let mut cmd = Command::new(&cli);
+            cmd.args(["--version"]);
+            hide_console_window(&mut cmd);
+            if let Ok(out) = cmd.output() {
                 executed = out.status.success();
                 action_detail = format!(
                     "Verified dccmcp CLI at {} ({})",
