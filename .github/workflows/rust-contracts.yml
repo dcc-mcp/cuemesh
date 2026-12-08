@@ -10,6 +10,7 @@ on:
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/subscription-flow.py'
       - 'tests/e2e/hybrid-sync.py'
+      - 'tests/e2e/a2a.py'
       - 'python/**'
       - 'examples/subscriptions/**'
       - 'rust-toolchain.toml'
@@ -24,6 +25,7 @@ on:
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/subscription-flow.py'
       - 'tests/e2e/hybrid-sync.py'
+      - 'tests/e2e/a2a.py'
       - 'python/**'
       - 'examples/subscriptions/**'
       - 'rust-toolchain.toml'
@@ -52,10 +54,11 @@ jobs:
           cache: 'false'
       - run: vx lock --check
       - run: vx cargo test --locked --workspace
-      - name: Reopen a killed leader without repeating external work
+      - name: Reopen a killed leader and speak A2A without repeating work
         run: |
           vx cargo build --locked --bin cuemesh
           vx python tests/e2e/leader-restart.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python tests/e2e/a2a.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify subscription clients and relay without external accounts
         run: |
           PYTHONPATH=python vx python -m unittest discover -s python/tests -v

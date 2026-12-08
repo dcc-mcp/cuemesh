@@ -75,10 +75,14 @@ pub(super) async fn prompt(
             return Err(ServerError::InvalidRequest("run stopped".into()));
         }
     }
-    timeout(Duration::from_secs(180), async {
+    let (idle, absolute) = turn_timeouts();
+    let progress = Arc::new(tokio::sync::Notify::new());
+    let turn = async {
         let mut output = String::new();
         loop {
             let value = receive(&mut process).await?;
+            // Any frame, including one for another thread, proves the runtime is alive.
+            progress.notify_one();
             let event = &value["params"];
             if event["threadId"] != thread_id {
                 continue;
@@ -162,9 +166,66 @@ pub(super) async fn prompt(
                 _ => {}
             }
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("Codex turn timed out".into()))?
+    };
+    let quiet = {
+        let progress = progress.clone();
+        async move {
+            loop {
+                match tokio::time::timeout(idle, progress.notified()).await {
+                    Ok(()) => {}
+                    Err(_) => {
+                        return ServerError::Timeout(format!(
+                            "Codex turn produced no output for {}s",
+                            idle.as_secs()
+                        ))
+                    }
+                }
+            }
+        }
+    };
+    let watchdog = async move {
+        tokio::time::timeout(absolute, quiet)
+            .await
+            .unwrap_or_else(|_| {
+                ServerError::Timeout(format!(
+                    "Codex turn exceeded its {}s limit",
+                    absolute.as_secs()
+                ))
+            })
+    };
+    tokio::select! {
+        result = turn => result,
+        error = watchdog => Err(error),
+    }
+}
+
+const DEFAULT_IDLE_LIMIT_MS: u64 = 120_000;
+const DEFAULT_TURN_LIMIT_MS: u64 = 1_800_000;
+
+fn duration_from(name: &str, default_ms: u64, lookup: impl Fn(&str) -> Option<String>) -> Duration {
+    lookup(name)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map_or(Duration::from_millis(default_ms), Duration::from_millis)
+}
+
+/// A turn is limited by silence, not by wall clock: long tool work stays alive as
+/// long as the runtime keeps reporting progress, and the absolute limit only
+/// bounds a runtime that never finishes.
+fn turn_timeouts() -> (Duration, Duration) {
+    let lookup = |name: &str| std::env::var(name).ok();
+    turn_timeouts_from(DEFAULT_IDLE_LIMIT_MS, DEFAULT_TURN_LIMIT_MS, lookup)
+}
+
+fn turn_timeouts_from(
+    idle_ms: u64,
+    absolute_ms: u64,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> (Duration, Duration) {
+    let idle = duration_from("CUEMESH_CODEX_IDLE_TIMEOUT_MS", idle_ms, &lookup);
+    let absolute = duration_from("CUEMESH_CODEX_TIMEOUT_MS", absolute_ms, &lookup);
+    // A silence limit longer than the absolute limit can never fire.
+    (idle.min(absolute), absolute)
 }
 
 fn turn_input(blocks: &Value) -> Result<Vec<Value>, ServerError> {
@@ -591,6 +652,55 @@ pub(super) async fn session_options(
             .await?;
     }
     Ok(json!({"configOptions":projected}))
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_is_bounded_by_silence_not_by_wall_clock() {
+        let (idle, absolute) = turn_timeouts_from(120_000, 1_800_000, |_| None);
+        assert_eq!(idle, Duration::from_secs(120));
+        assert_eq!(absolute, Duration::from_secs(1_800));
+        // 30 minutes of tool work is no longer fatal; three minutes of silence is.
+        assert!(absolute > Duration::from_secs(180));
+    }
+
+    #[test]
+    fn operators_can_raise_both_limits_without_invalidating_one_another() {
+        let (idle, absolute) = turn_timeouts_from(120_000, 1_800_000, |name| match name {
+            "CUEMESH_CODEX_IDLE_TIMEOUT_MS" => Some("300000".into()),
+            "CUEMESH_CODEX_TIMEOUT_MS" => Some("7200000".into()),
+            _ => None,
+        });
+        assert_eq!(
+            (idle, absolute),
+            (Duration::from_secs(300), Duration::from_secs(7200))
+        );
+
+        // A silence limit above the absolute limit is clamped instead of never firing.
+        let (idle, absolute) = turn_timeouts_from(120_000, 1_800_000, |name| match name {
+            "CUEMESH_CODEX_IDLE_TIMEOUT_MS" => Some("999999999".into()),
+            "CUEMESH_CODEX_TIMEOUT_MS" => Some("60000".into()),
+            _ => None,
+        });
+        assert_eq!(
+            (idle, absolute),
+            (Duration::from_secs(60), Duration::from_secs(60))
+        );
+
+        // Garbage and zero fall back to the defaults rather than disabling the guard.
+        let (idle, absolute) = turn_timeouts_from(120_000, 1_800_000, |name| match name {
+            "CUEMESH_CODEX_IDLE_TIMEOUT_MS" => Some("0".into()),
+            "CUEMESH_CODEX_TIMEOUT_MS" => Some("soon".into()),
+            _ => None,
+        });
+        assert_eq!(
+            (idle, absolute),
+            (Duration::from_secs(120), Duration::from_secs(1_800))
+        );
+    }
 }
 
 #[cfg(test)]
