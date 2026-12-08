@@ -93,6 +93,8 @@ reclaimed a task that had already started before termination and completed it
 after the old worker's lease expired. Modifying a staged binary caused the
 supervisor to launch the current binary on the next worker start.
 
+That November run describes the historical retry policy, not permission to resend external work today. The [current restart test and contract](activity-and-recall.md#verify-locally) check both branches: queued work resumes, while an external prompt with a committed dispatch marker and no final receipt requires reconciliation.
+
 ### Verify the management CLI
 
 Start CueMesh with an isolated manifest directory and database. Let the CLI

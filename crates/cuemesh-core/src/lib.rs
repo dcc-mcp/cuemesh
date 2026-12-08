@@ -468,6 +468,18 @@ pub struct TaskRecord {
     pub completed_at: Option<String>,
 }
 
+/// Canonical terminal receipt when a dispatched prompt's external outcome cannot be proven.
+/// This persisted value is also the durable fence against further work in that session.
+pub const RECONCILIATION_REQUIRED_ERROR: &str =
+    "needs_reconciliation: external prompt outcome unconfirmed; inspect before continuing";
+
+impl TaskRecord {
+    pub fn needs_reconciliation(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "cancelled")
+            && self.last_error.as_deref() == Some(RECONCILIATION_REQUIRED_ERROR)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub id: String,

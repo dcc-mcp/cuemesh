@@ -125,7 +125,7 @@ const terminal = (run) => ["completed", "failed", "cancelled"].includes(run.stat
 const psql = (sql) => cli(["exec", database, "psql", "-XAt", "--no-password", "-U", "cuemesh", "-d", "cuemesh", "-c", sql]);
 
 function assertSchemaMigrations() {
-  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{1,2}");
+  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{1,2,3,4,5,6}");
 }
 
 function backendCount(name, predicate = "true") {

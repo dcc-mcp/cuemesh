@@ -45,4 +45,8 @@ Use the same base URL for local and remote CueMesh. Remote calls send the
 provided token as both `Authorization: Bearer` and `x-cuemesh-token` so the
 client matches the backend contract.
 
+For a reopening Desktop or service client, `client.resume_snapshot(session_id)` reads the durable session checkpoint without starting another run. Use `client.feed(before=...)` to page through earlier observations and `client.hot_memories(agent_id, limit=8)` to read a bounded set of explicit notes. Adding a note via `client.remember(...)` and importing a feed observation via `client.append_feed(...)` are intentionally different operations. See the [backend contract](../docs/activity-and-recall.md).
+
+`TerminalCache` adds an explicit private, per-origin/account SQLite cache for subscription views and hot notes. An offline read is labeled stale; the server, not the local file, owns subscriptions and bot checkpoints. See the [offline example and subscription API](../docs/subscriptions.md#offline-terminal-example). This feature does not enable a client or bot in the background.
+
 The optional `wechat` extra adds QR pairing for the [personal WeChat bridge](../docs/wechat.md).

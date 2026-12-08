@@ -10,6 +10,11 @@ type Operation = Box<dyn FnOnce(Result<&RelationalStore, PersistError>) + Send>;
 const MIGRATIONS: &[&str] = &[
     include_str!("postgres/001_initial.sql"),
     include_str!("postgres/002_task_lease_generation.sql"),
+    include_str!("postgres/003_feed_memory.sql"),
+    include_str!("resume.sql"),
+    include_str!("prompt_dispatch.sql"),
+    include_str!("subscriptions.sql"),
+    include_str!("postgres/007_sync.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -195,6 +200,9 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
         ));
     }
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(present as usize) {
+        if index + 1 == 6 {
+            subscription_migration::postgres(&transaction)?;
+        }
         transaction.execute_batch(migration)?;
         transaction.execute(
             "INSERT INTO cuemesh_schema_migrations(version) VALUES (?1)",
@@ -213,6 +221,152 @@ macro_rules! dispatch {
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError> {
+        dispatch!(self, Store::subscriptions)
+    }
+    async fn subscription(&self, id: &str) -> Result<Subscription, PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, Store::subscription, &id)
+    }
+    async fn put_subscription(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        config: SubscriptionConfig,
+    ) -> Result<Subscription, PersistError> {
+        let id = id.to_owned();
+        dispatch!(
+            self,
+            Store::put_subscription,
+            &id,
+            expected_revision,
+            config
+        )
+    }
+    async fn remove_subscription(&self, id: &str, revision: i64) -> Result<(), PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, Store::remove_subscription, &id, revision)
+    }
+    async fn subscription_history(
+        &self,
+        id: &str,
+        revision: i64,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError> {
+        let id = id.to_owned();
+        dispatch!(
+            self,
+            Store::subscription_history,
+            &id,
+            revision,
+            before,
+            limit
+        )
+    }
+    async fn subscription_events(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError> {
+        let id = id.to_owned();
+        let consumer = consumer.to_owned();
+        dispatch!(
+            self,
+            Store::subscription_events,
+            &id,
+            revision,
+            &consumer,
+            after,
+            limit
+        )
+    }
+    async fn subscription_checkpoint(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+    ) -> Result<SubscriptionCheckpoint, PersistError> {
+        let id = id.to_owned();
+        let consumer = consumer.to_owned();
+        dispatch!(
+            self,
+            Store::subscription_checkpoint,
+            &id,
+            revision,
+            &consumer
+        )
+    }
+    async fn ack_subscription(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        seq: i64,
+    ) -> Result<SubscriptionCheckpoint, PersistError> {
+        let id = id.to_owned();
+        let consumer = consumer.to_owned();
+        dispatch!(self, Store::ack_subscription, &id, revision, &consumer, seq)
+    }
+    async fn bootstrap_subscription(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError> {
+        let id = id.to_owned();
+        let consumer = consumer.to_owned();
+        dispatch!(
+            self,
+            Store::bootstrap_subscription,
+            &id,
+            revision,
+            &consumer,
+            limit
+        )
+    }
+    async fn append_feed(&self, entry: NewFeedEntry) -> Result<FeedEntry, PersistError> {
+        dispatch!(self, Store::append_feed, entry)
+    }
+
+    async fn list_feed(
+        &self,
+        agent_id: Option<&str>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<FeedPage, PersistError> {
+        let agent_id = agent_id.map(str::to_owned);
+        dispatch!(self, Store::list_feed, agent_id.as_deref(), before, limit)
+    }
+
+    async fn add_memory(
+        &self,
+        agent_id: &str,
+        memory: NewMemory,
+    ) -> Result<AgentMemory, PersistError> {
+        let agent_id = agent_id.to_owned();
+        dispatch!(self, Store::add_memory, &agent_id, memory)
+    }
+
+    async fn hot_memories(&self, agent_id: &str, limit: usize) -> Result<MemoryPage, PersistError> {
+        let agent_id = agent_id.to_owned();
+        dispatch!(self, Store::hot_memories, &agent_id, limit)
+    }
+
+    async fn memory_revision(&self, agent_id: &str) -> Result<i64, PersistError> {
+        let agent_id = agent_id.to_owned();
+        dispatch!(self, Store::memory_revision, &agent_id)
+    }
+
+    async fn remove_memory(&self, agent_id: &str, id: i64) -> Result<bool, PersistError> {
+        let agent_id = agent_id.to_owned();
+        dispatch!(self, Store::remove_memory, &agent_id, id)
+    }
+
     fn database_backend(&self) -> &'static str {
         "postgresql"
     }
@@ -344,6 +498,30 @@ impl Store for PostgresStore {
         dispatch!(self, Store::session_titles)
     }
 
+    async fn session_resume(&self, id: &str) -> Result<Value, PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, Store::session_resume, &id)
+    }
+
+    async fn reconciliation_receipt(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> Result<Value, PersistError> {
+        let (session, run) = (session.to_owned(), run.to_owned());
+        dispatch!(self, Store::reconciliation_receipt, &session, &run)
+    }
+
+    async fn acknowledge_uncertain(
+        &self,
+        session: &str,
+        run: &str,
+        note: &str,
+    ) -> Result<Value, PersistError> {
+        let (session, run, note) = (session.to_owned(), run.to_owned(), note.to_owned());
+        dispatch!(self, Store::acknowledge_uncertain, &session, &run, &note)
+    }
+
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError> {
         let id = id.to_owned();
         dispatch!(self, Store::get_session, &id)
@@ -388,6 +566,16 @@ impl Store for PostgresStore {
                 .as_ref()
                 .map(|(field0, field1)| (field0.as_str(), field1.as_str()))
         )
+    }
+
+    async fn prepare_prompt_attempt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        let task = task.to_owned();
+        let message = message.to_owned();
+        dispatch!(self, Store::prepare_prompt_attempt, &task, &message)
     }
 
     async fn start_prompt_attempt(
@@ -643,6 +831,105 @@ impl Store for PostgresStore {
 
     fn snapshot_database(&self, _destination: &Path) -> Result<(), PersistError> {
         Err(PersistError::BackupBackend)
+    }
+
+    async fn sync_identity(&self) -> Result<SyncIdentity, PersistError> {
+        dispatch!(self, Store::sync_identity)
+    }
+
+    async fn set_sync_role(
+        &self,
+        role: SyncRole,
+        hub_origin: Option<&str>,
+    ) -> Result<SyncIdentity, PersistError> {
+        let hub_origin = hub_origin.map(str::to_owned);
+        dispatch!(self, Store::set_sync_role, role, hub_origin.as_deref())
+    }
+
+    async fn bind_hub_lineage(&self, hub_lineage: &str) -> Result<(), PersistError> {
+        let hub_lineage = hub_lineage.to_owned();
+        dispatch!(self, Store::bind_hub_lineage, &hub_lineage)
+    }
+
+    async fn outbox_batch(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<SyncRecord>, PersistError> {
+        dispatch!(self, Store::outbox_batch, after, limit)
+    }
+
+    async fn ack_outbox(
+        &self,
+        acked_through: i64,
+        results: &[SyncResult],
+    ) -> Result<(), PersistError> {
+        let results = results.to_owned();
+        dispatch!(self, Store::ack_outbox, acked_through, &results)
+    }
+
+    async fn backfill_step(&self, limit: usize) -> Result<bool, PersistError> {
+        dispatch!(self, Store::backfill_step, limit)
+    }
+
+    async fn hub_apply_push(
+        &self,
+        node_id: &str,
+        records: &[SyncRecord],
+    ) -> Result<SyncPushOutcome, PersistError> {
+        let node_id = node_id.to_owned();
+        let records = records.to_owned();
+        dispatch!(self, Store::hub_apply_push, &node_id, &records)
+    }
+
+    async fn hub_changes(
+        &self,
+        after: i64,
+        limit: usize,
+        exclude_node: &str,
+    ) -> Result<SyncChangePage, PersistError> {
+        let exclude_node = exclude_node.to_owned();
+        dispatch!(self, Store::hub_changes, after, limit, &exclude_node)
+    }
+
+    async fn node_apply_changes(
+        &self,
+        changes: &[SyncChange],
+        next_after: i64,
+    ) -> Result<(), PersistError> {
+        let changes = changes.to_owned();
+        dispatch!(self, Store::node_apply_changes, &changes, next_after)
+    }
+
+    async fn sync_status(&self) -> Result<SyncStatus, PersistError> {
+        dispatch!(self, Store::sync_status)
+    }
+
+    async fn list_conflicts(&self, open_only: bool) -> Result<Vec<SyncConflict>, PersistError> {
+        dispatch!(self, Store::list_conflicts, open_only)
+    }
+
+    async fn resolve_conflict(
+        &self,
+        id: i64,
+        resolution: ConflictResolution,
+    ) -> Result<SyncConflict, PersistError> {
+        dispatch!(self, Store::resolve_conflict, id, resolution)
+    }
+
+    async fn set_sync_error(&self, code: &str) -> Result<(), PersistError> {
+        let code = code.to_owned();
+        dispatch!(self, Store::set_sync_error, &code)
+    }
+
+    async fn set_sync_success(&self, at: &str) -> Result<(), PersistError> {
+        let at = at.to_owned();
+        dispatch!(self, Store::set_sync_success, &at)
+    }
+
+    async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError> {
+        let session_id = session_id.to_owned();
+        dispatch!(self, Store::session_home, &session_id)
     }
 }
 

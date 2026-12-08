@@ -5,7 +5,22 @@ pub(super) const TASK_COLUMNS: &str =
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
     last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation";
 
-pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> db::Result<()> {
+const BLOCKED_BY_PREDECESSOR: &str =
+    "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
+
+pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
+    // Admission and the fence are serialized by the caller's write transaction. Existing
+    // idempotency keys are resolved before this point, so the original receipt stays readable.
+    if let Some(session) = &task.session_id {
+        if connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.session_id=?1
+             AND t.status IN ('failed','cancelled') AND t.last_error=?2
+             AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))",
+            params![session, cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| r.get::<bool>(0),
+        )? {
+            return Err(PersistError::Conflict("session has an unconfirmed prompt outcome; reconcile before submitting new work"));
+        }
+    }
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
@@ -78,6 +93,9 @@ fn task_event(
             "run_id": task.id, "attempt": task.attempts,
             "agent_id": task.agent_id, "status": task.status, "error": task.last_error
         });
+        if task.needs_reconciliation() {
+            data["needs_reconciliation"] = Value::Bool(true);
+        }
         if let Some(context) = &task.context {
             data["context"] = context.clone();
         }
@@ -144,6 +162,7 @@ pub(super) fn write_message(
                 created_at: message.created_at.clone(),
             },
         )?;
+        crate::sync::capture_message(connection, &result)?;
     } else {
         result.seq = connection.query_row(
             "SELECT seq FROM messages WHERE id = ?1 AND session_id = ?2",
@@ -212,17 +231,28 @@ pub(super) fn enqueue(
     Ok((task.clone(), true))
 }
 
-pub(super) fn start(
+pub(super) fn stage_attempt(
     connection: &mut Connection,
     task: &TaskRecord,
     message: &MessageRecord,
+    dispatch: bool,
 ) -> Result<bool, PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if active_task(&transaction, task, &message.created_at)?.as_deref() != Some("running") {
         return Ok(false);
     }
+    if task.session_id.as_deref() != Some(message.session_id.as_str()) {
+        return Err(PersistError::Conflict(
+            "prompt message belongs to another session",
+        ));
+    }
+    if started(&transaction, task)? {
+        return Ok(false); // A repeated start is not permission to invoke the runtime again.
+    }
     write_message(&transaction, message, Some(task))?;
-    task_event(&transaction, task, "prompt.started", &message.created_at)?;
+    if dispatch {
+        task_event(&transaction, task, "prompt.started", &message.created_at)?;
+    }
     transaction.commit()?;
     Ok(true)
 }
@@ -243,6 +273,11 @@ pub(super) fn finish(
         task.last_error = None;
         task.completed_at = Some(task.updated_at.clone());
     }
+    if matches!(task.status.as_str(), "retry_wait" | "failed" | "cancelled")
+        && started(&transaction, &task)?
+    {
+        mark_uncertain(&mut task);
+    }
     if task.status == "completed" {
         if let Some(output) = output {
             write_message(&transaction, output, Some(&task))?;
@@ -251,13 +286,7 @@ pub(super) fn finish(
             write_usage(&transaction, usage)?;
         }
     }
-    update_finished(&transaction, &task)?;
-    task_event(
-        &transaction,
-        &task,
-        terminal_event(&task.status),
-        &task.updated_at,
-    )?;
+    settle(&transaction, &task)?;
     transaction.commit()?;
     Ok(true)
 }
@@ -288,8 +317,10 @@ pub(super) fn cancel(
             task.completed_at = Some(at.into());
             task.lease_until = None;
             task.lease_owner = None;
-            update_finished(&transaction, &task)?;
-            task_event(&transaction, &task, "prompt.cancelled", at)?;
+            if started(&transaction, &task)? {
+                mark_uncertain(&mut task);
+            }
+            settle(&transaction, &task)?;
         }
         _ => {}
     }
@@ -298,20 +329,50 @@ pub(super) fn cancel(
 }
 
 pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize, PersistError> {
-    let mut statement = connection.prepare(&format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE status IN ('running', 'cancel_requested')
-         AND (lease_until IS NULL OR lease_until <= ?1)"
-    ))?;
+    // Older versions could persist retry_wait after a send. Do not let an upgrade
+    // replay such work. An earlier attempt (not just the latest claimed one) could
+    // have crossed dispatch. Look up this run in the partial dispatch-event index.
+    let mut statement = connection.prepare(
+        "SELECT id FROM tasks WHERE (status IN ('running', 'cancel_requested')
+         AND (lease_until IS NULL OR lease_until <= ?1)) OR (status IN ('retry_wait','queued') AND attempts>0 AND kind<>'team'
+         AND EXISTS(SELECT 1 FROM events WHERE event_type='prompt.started' AND session_id=tasks.session_id
+                    AND json_extract(data_json,'$.run_id')=tasks.id))"
+    )?;
     let expired = statement
-        .query_map([at], task_from_row)?
+        .query_map([at], |r| r.get::<String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    for mut task in expired.iter().cloned() {
+    let mut count = 0;
+    for id in expired {
+        // An earlier uncertain run in this same transaction may have settled a
+        // dependent. Never apply a transition from a stale materialized task row.
+        let Some(mut task) = task_by_id(connection, &id)? else {
+            continue;
+        };
+        if !matches!(
+            task.status.as_str(),
+            "running" | "cancel_requested" | "retry_wait" | "queued"
+        ) {
+            continue;
+        }
+        count += 1;
         task.updated_at = at.into();
         task.run_after = at.into();
-        if task.status == "cancel_requested" {
+        if started(connection, &task)? {
+            mark_uncertain(&mut task);
+        } else if task.status == "cancel_requested" {
             task.status = "cancelled".into();
             task.last_error = None;
         } else {
+            // A default single-attempt prompt that never reached dispatch gets ONE
+            // replacement claim. Generation (never decremented) keeps this bounded
+            // and fences stale workers even if attempt/owner are reused.
+            if task.kind == "prompt"
+                && task.max_attempts == 1
+                && task.attempts == 1
+                && task.lease_generation == 1
+            {
+                task.attempts = 0;
+            }
             task.status = if task.attempts >= task.max_attempts {
                 "failed"
             } else {
@@ -321,27 +382,80 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
             task.last_error = Some("task worker lease expired".into());
         }
         task.completed_at = (task.status != "retry_wait").then(|| at.to_string());
-        update_finished(connection, &task)?;
-        task_event(connection, &task, terminal_event(&task.status), at)?;
+        settle(connection, &task)?;
     }
-    Ok(expired.len())
+    Ok(count)
+}
+
+fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+    if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
+        return Ok(false);
+    }
+    connection.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.started' AND json_extract(data_json,'$.run_id')=?2)", params![task.session_id,task.id], |row| row.get(0))
+}
+
+fn mark_uncertain(task: &mut TaskRecord) {
+    task.status = if matches!(task.status.as_str(), "cancel_requested" | "cancelled") {
+        "cancelled"
+    } else {
+        "failed"
+    }
+    .into();
+    task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    task.completed_at = Some(task.updated_at.clone());
+}
+
+fn settle(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
+    update_finished(connection, task)?;
+    task_event(
+        connection,
+        task,
+        terminal_event(&task.status),
+        &task.updated_at,
+    )?;
+    if task.needs_reconciliation() {
+        // Nothing already queued in the same transcript may act on a missing outcome.
+        // Legacy retry_wait attempts WITH a dispatch marker must receive their own
+        // uncertain receipt, not a misleading claim that they were never sent.
+        loop {
+            let pending = connection.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE session_id=?1
+                AND status IN ('queued','retry_wait') AND NOT EXISTS(SELECT 1 FROM events WHERE
+                event_type='prompt.started' AND session_id=tasks.session_id AND json_extract(data_json,'$.run_id')=tasks.id) LIMIT 16"))?
+                .query_map(params![task.session_id],task_from_row)?.collect::<Result<Vec<_>,_>>()?;
+            if pending.is_empty() {
+                break;
+            }
+            for mut dependent in pending {
+                dependent.status = "cancelled".into();
+                dependent.last_error = Some(BLOCKED_BY_PREDECESSOR.into());
+                dependent.updated_at = task.updated_at.clone();
+                dependent.completed_at = Some(task.updated_at.clone());
+                update_finished(connection, &dependent)?;
+                task_event(connection, &dependent, "prompt.cancelled", &task.updated_at)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn update_finished(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
-         completed_at = ?5, lease_until = NULL, lease_owner = NULL WHERE id = ?6",
+         completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7 WHERE id = ?6",
         params![
             task.status,
             task.run_after,
             task.last_error,
             task.updated_at,
             task.completed_at,
-            task.id
+            task.id,
+            task.attempts
         ],
     )?;
     if task.completed_at.is_some() {
         work::finish_run(connection, task)?;
+        crate::feed::project_terminal(connection, task)?;
+        crate::sync::capture_run(connection, &task.id)?;
     }
     Ok(())
 }
@@ -385,6 +499,7 @@ pub(super) fn import(
         "INSERT INTO sessions(id, agent_id, status, created_at, updated_at, closed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![session.id, session.agent_id, session.status, session.created_at, session.updated_at, session.closed_at],
     )?;
+    crate::sync::capture_session(&transaction, &session.id)?;
     for message in messages {
         write_message(&transaction, message, None)?;
     }

@@ -19,8 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urljoin
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 JsonObject = dict[str, Any]
@@ -56,6 +56,16 @@ class CueMeshError(RuntimeError):
         self.payload = payload
 
 
+class _NoStore(CueMeshError):
+    """This representation must not be persisted, including by TerminalCache."""
+
+
+def _check_cache_policy(headers: Any) -> None:
+    for field in headers.get_all("Cache-Control", []):
+        if any(directive.strip().lower() == "no-store" for directive in field.split(",")):
+            raise _NoStore("CueMesh forbids storing this response")
+
+
 @dataclass(frozen=True)
 class SseEvent:
     """One server-sent event from a CueMesh session or AG-UI stream."""
@@ -69,9 +79,15 @@ class CueMeshClient:
     """Synchronous client for one CueMesh instance."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:7474", *, token: str | None = None, timeout: float = 30.0) -> None:
+        parsed = urlsplit(base_url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment):
+            raise ValueError("base_url must be an HTTP(S) service URL without credentials, query, or fragment")
         self.base_url = base_url.rstrip("/") + "/"
         self.token = token
         self.timeout = timeout
+        # urllib normally forwards custom headers on redirects. Never forward an owner token.
+        self._opener = build_opener(_NoRedirect())
 
     @classmethod
     def discover(cls, *, home: Path | None = None, token: str | None = None, timeout: float = 30.0) -> CueMeshClient:
@@ -116,20 +132,40 @@ class CueMeshClient:
         accept: str = "application/json",
         if_match: int | None = None,
         idempotency_key: str | None = None,
+        max_bytes: int | None = None,
+        for_cache: bool = False,
     ) -> Any:
-        """Call an arbitrary CueMesh JSON endpoint."""
+        """Call a JSON endpoint. `for_cache` rejects an explicit no-store response."""
 
-        url = urljoin(self.base_url, path.lstrip("/"))
+        result, _, _ = self._exchange(method, path, body=body, query=query, accept=accept,
+                                      if_match=if_match, idempotency_key=idempotency_key, max_bytes=max_bytes, for_cache=for_cache)
+        return result
+
+    def _url(self, path: str, query: Mapping[str, Any] | None) -> str:
+        if path.startswith("//") or urlsplit(path.lstrip("/")).scheme or "\\" in path:
+            raise ValueError("path must be service-relative")
+        url = self.base_url + path.lstrip("/")
         if query:
-            encoded = urlencode(
-                [(key, value) for key, value in query.items() if value is not None]
-            )
+            encoded = urlencode([(key, value) for key, value in query.items() if value is not None])
             if encoded:
-                url = f"{url}?{encoded}"
+                url += "?" + encoded
+        return url
+
+    def _exchange(
+        self, method: str, path: str, *, body: Mapping[str, Any] | list[Any] | None = None,
+        query: Mapping[str, Any] | None = None, accept: str = "application/json",
+        if_match: int | None = None, if_none_match: str | None = None, idempotency_key: str | None = None,
+        max_bytes: int | None = None, for_cache: bool = False,
+    ) -> tuple[Any, int, str | None]:
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+            raise ValueError("max_bytes must be non-negative")
+        url = self._url(path, query)
         payload = None
         headers = {"Accept": accept}
         if if_match is not None:
             headers["If-Match"] = f'"{if_match}"'
+        if if_none_match is not None:
+            headers["If-None-Match"] = if_none_match
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         if self.token:
@@ -140,13 +176,26 @@ class CueMeshClient:
             headers["Content-Type"] = "application/json"
         request = Request(url, data=payload, headers=headers, method=method.upper())
         try:
-            with urlopen(request, timeout=self.timeout) as response:
-                return self._decode(response.read(), response.headers.get("Content-Type"))
+            with self._opener.open(request, timeout=self.timeout) as response:
+                if for_cache:
+                    _check_cache_policy(response.headers)
+                raw = response.read() if max_bytes is None else response.read(max_bytes + 1)
+                if max_bytes is not None and len(raw) > max_bytes:
+                    raise CueMeshError("CueMesh response exceeds size limit", status=response.status)
+                return self._decode(raw, response.headers.get("Content-Type")), response.status, response.headers.get("ETag")
         except HTTPError as error:
-            raw = error.read()
-            payload = self._decode(raw, error.headers.get("Content-Type"))
-            message = payload.get("error", error.reason) if isinstance(payload, dict) else error.reason
-            raise CueMeshError(str(message), status=error.code, payload=payload) from error
+            with error:
+                if error.code == 304 and if_none_match is not None:
+                    if for_cache:
+                        _check_cache_policy(error.headers)
+                    return None, 304, error.headers.get("ETag")
+                # Preserve the status even when the error body is empty, HTML, or malformed.
+                try:
+                    payload = self._decode(error.read(65536), error.headers.get("Content-Type"))
+                except (CueMeshError, UnicodeError, OSError):
+                    payload = None
+                message = payload.get("error", error.reason) if isinstance(payload, dict) else error.reason
+                raise CueMeshError(str(message), status=error.code, payload=payload) from error
         except URLError as error:
             raise CueMeshError(f"CueMesh request failed: {error.reason}") from error
         except OSError as error:
@@ -297,6 +346,100 @@ class CueMeshClient:
     def scheduler(self) -> Any:
         return self.request("GET", "/api/v1/scheduler")
 
+    def resume_snapshot(self, session_id: str) -> Any:
+        """Read the last committed session checkpoint. This never starts or retries a run."""
+        return self.request("GET", f"/api/v1/sessions/{quote(session_id, safe='')}/resume")
+
+    def feed(self, *, agent_id: str | None = None, before: int | None = None, limit: int = 50) -> Any:
+        """Read one newest-first page from the durable feed, without contacting its sources."""
+        return self.request("GET", "/api/v1/feed", query={"agent_id": agent_id, "before": before, "limit": limit})
+
+    def append_feed(self, *, source: str, event_key: str, kind: str, title: str,
+                    body: str = "", agent_id: str | None = None, style: str | None = None) -> Any:
+        payload = {"source": source, "event_key": event_key, "kind": kind, "title": title,
+                   "body": body, "agent_id": agent_id}
+        if style is not None:
+            payload["style"] = style
+        return self.request("POST", "/api/v1/feed", body=payload)
+
+    def sync_status(self) -> Any:
+        """Read this instance's hybrid-sync role, queue depth and last error. Never triggers a sync."""
+        return self.request("GET", "/api/v1/sync/status")
+
+    def sync_conflicts(self, *, open: bool | None = True) -> Any:
+        return self.request("GET", "/api/v1/sync/conflicts",
+                            query={"open": None if open is None else str(open).lower()})
+
+    def resolve_sync_conflict(self, conflict_id: int | str, resolution: str) -> Any:
+        if resolution not in ("keep_server", "keep_local", "acknowledge"):
+            raise ValueError("resolution must be keep_server, keep_local or acknowledge")
+        return self.request("POST", f"/api/v1/sync/conflicts/{quote(str(conflict_id), safe='')}",
+                            body={"resolution": resolution})
+
+    def subscriptions(self) -> Any:
+        return self.request("GET", "/api/v1/subscriptions")
+
+    def subscription(self, subscription_id: str, *, for_cache: bool = False) -> Any:
+        return self.request("GET", f"/api/v1/subscriptions/{quote(subscription_id, safe='')}",
+                            max_bytes=64 * 1024, for_cache=for_cache)
+
+    def save_subscription(self, subscription_id: str, *, filter: Mapping[str, Any], view: str = "timeline",
+                          label: str | None = None, active: bool = True, expected_revision: int | None = None) -> Any:
+        body = {"filter": dict(filter), "view": view, "label": label, "active": active}
+        if expected_revision is not None:
+            body["expected_revision"] = expected_revision
+        return self.request("PUT", f"/api/v1/subscriptions/{quote(subscription_id, safe='')}", body=body)
+
+    def delete_subscription(self, subscription_id: str, *, revision: int) -> None:
+        self.request("DELETE", f"/api/v1/subscriptions/{quote(subscription_id, safe='')}", query={"revision": revision})
+
+    def subscription_history(self, subscription_id: str, *, before: str | None = None,
+                             revision: int | None = None, limit: int = 50, for_cache: bool = False) -> Any:
+        return self.request("GET", f"/api/v1/subscriptions/{quote(subscription_id, safe='')}/history",
+                            query={"before": before, "revision": revision, "limit": limit},
+                            max_bytes=4 * 1024 * 1024, for_cache=for_cache)
+
+    def subscription_events(self, subscription_id: str, consumer: str, *, after: str | None = None,
+                            revision: int | None = None, limit: int = 50, for_cache: bool = False) -> Any:
+        """Read one ascending page. A read offers events; it does not acknowledge them."""
+        path = f"/api/v1/subscriptions/{quote(subscription_id, safe='')}/consumers/{quote(consumer, safe='')}/events"
+        return self.request("GET", path, query={"after": after, "revision": revision, "limit": limit},
+                            max_bytes=4 * 1024 * 1024, for_cache=for_cache)
+
+    def subscription_stream(self, subscription_id: str, consumer: str, *, revision: int,
+                            after: str | None = None, last_event_id: str | None = None) -> Iterator[SseEvent]:
+        """One SSE connection; never automatically reconnect or acknowledge received events."""
+        path = f"/api/v1/subscriptions/{quote(subscription_id, safe='')}/consumers/{quote(consumer, safe='')}/stream"
+        yield from self._sse_request("GET", path, query={"revision": revision, "after": after},
+                                     last_event_id=last_event_id)
+
+    def bootstrap_subscription(self, subscription_id: str, consumer: str, *, revision: int, limit: int = 50) -> Any:
+        """Owner only: deliberately seed an unused consumer at the current snapshot, skipping its backlog."""
+        path = f"/api/v1/subscriptions/{quote(subscription_id, safe='')}/consumers/{quote(consumer, safe='')}/bootstrap"
+        return self.request("POST", path, body={"revision": revision, "limit": limit}, max_bytes=4 * 1024 * 1024)
+
+    def subscription_checkpoint(self, subscription_id: str, consumer: str, *, revision: int | None = None) -> Any:
+        path = f"/api/v1/subscriptions/{quote(subscription_id, safe='')}/consumers/{quote(consumer, safe='')}/checkpoint"
+        return self.request("GET", path, query={"revision": revision})
+
+    def acknowledge_subscription(self, subscription_id: str, consumer: str, *, revision: int, seq: int) -> Any:
+        path = f"/api/v1/subscriptions/{quote(subscription_id, safe='')}/consumers/{quote(consumer, safe='')}/checkpoint"
+        return self.request("PUT", path, body={"revision": revision, "seq": seq})
+
+    def remember(self, agent_id: str, content: str, *, source: str, event_key: str, priority: int = 0) -> Any:
+        return self.request("POST", f"/api/v1/agents/{quote(agent_id, safe='')}/memory",
+                            body={"source": source, "event_key": event_key, "content": content, "priority": priority})
+
+    def hot_memories(self, agent_id: str, *, limit: int = 16) -> Any:
+        return self.request("GET", f"/api/v1/agents/{quote(agent_id, safe='')}/memory/hot", query={"limit": limit})
+
+    def _conditional_hot_memories(self, agent_id: str, limit: int, tag: str | None) -> tuple[Any, int, str | None]:
+        return self._exchange("GET", f"/api/v1/agents/{quote(agent_id, safe='')}/memory/hot",
+                              query={"limit": limit}, if_none_match=tag, max_bytes=1024 * 1024, for_cache=True)
+
+    def forget_memory(self, agent_id: str, memory_id: int) -> None:
+        self.request("DELETE", f"/api/v1/agents/{quote(agent_id, safe='')}/memory/{int(memory_id)}")
+
     def inbox(
         self, *, view: str | None = None, kind: str | None = None,
         agent_id: str | None = None, limit: int | None = None, cursor: str | None = None,
@@ -405,13 +548,12 @@ class CueMeshClient:
         *,
         body: Mapping[str, Any] | None = None,
         query: Mapping[str, Any] | None = None,
+        last_event_id: str | None = None,
     ) -> Iterator[SseEvent]:
-        url = urljoin(self.base_url, path.lstrip("/"))
-        if query:
-            encoded = urlencode([(key, value) for key, value in query.items() if value is not None])
-            if encoded:
-                url = f"{url}?{encoded}"
+        url = self._url(path, query)
         headers = {"Accept": "text/event-stream"}
+        if last_event_id is not None:
+            headers["Last-Event-ID"] = last_event_id
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
             headers["x-cuemesh-token"] = self.token
@@ -420,12 +562,15 @@ class CueMeshClient:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
-            with urlopen(Request(url, data=data, headers=headers, method=method), timeout=self.timeout) as response:
+            with self._opener.open(Request(url, data=data, headers=headers, method=method), timeout=self.timeout) as response:
                 yield from _parse_sse(response)
         except HTTPError as error:
-            raw = error.read()
-            payload = self._decode(raw, error.headers.get("Content-Type"))
-            raise CueMeshError(str(payload), status=error.code, payload=payload) from error
+            with error:
+                try:
+                    payload = self._decode(error.read(65536), error.headers.get("Content-Type"))
+                except (CueMeshError, UnicodeError, OSError):
+                    payload = None
+                raise CueMeshError(str(payload or error.reason), status=error.code, payload=payload) from error
         except URLError as error:
             raise CueMeshError(f"CueMesh stream failed: {error.reason}") from error
         except OSError as error:

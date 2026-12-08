@@ -7,6 +7,8 @@ Web, desktop, and other clients.
 See [Inbox, settings and backups](inbox-and-settings.md) for inbox SSE,
 provider checks, connections, devices, history migration, and backup restore.
 
+For reopening the last committed session, opt-in leader recall, and durable activity pages, see [activity and recall](activity-and-recall.md). For instance discovery and supported operations, see the [integration API](integration-api.md). For shared saved views, subscription history, SSE replay, scoped bot access and offline SDK caches, see [subscriptions](subscriptions.md).
+
 ## Connect
 
 The frontend starts with these requests.

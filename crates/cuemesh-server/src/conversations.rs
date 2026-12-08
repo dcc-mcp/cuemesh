@@ -40,6 +40,10 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "attempts": task.attempts, "max_attempts": task.max_attempts,
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at, "error": task.last_error,
+        // This run's original outcome is immutable. GET session /resume reports
+        // whether an unacknowledged outcome still fences further work now.
+        "original_outcome_unconfirmed": task.needs_reconciliation(),
+        "needs_reconciliation": task.needs_reconciliation(),
         "options": task.options_json.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok())
     });
     if let Some(context) = &task.context {
@@ -190,6 +194,7 @@ pub(super) async fn enqueue_turn(
 ) -> Result<TaskRecord, ServerError> {
     validate_prompt(request.content)?;
     validate_context(request.context.as_ref())?;
+    sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, request.context.as_ref()).await?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
@@ -493,6 +498,7 @@ async fn work_attempt(
     state: &AppState,
     task: &TaskRecord,
 ) -> Result<(Option<MessageRecord>, UsageRecord), ServerError> {
+    integrations::check_task_target(state, task)?;
     let session_id = task
         .session_id
         .as_deref()
@@ -500,12 +506,12 @@ async fn work_attempt(
     let mut user = message_record(session_id, "user", &task.prompt);
     user.context = task.context.clone();
     user.id = format!("msg_{}_user", task.id);
-    if !state.store.start_prompt_attempt(task, &user).await? {
+    if !state.store.prepare_prompt_attempt(task, &user).await? {
         return Err(ServerError::InvalidRequest(
             "run stopped before dispatch".into(),
         ));
     }
-    let mut execution = Box::pin(prompt_acp_session(state, task, session_id, &user.id));
+    let mut execution = Box::pin(prompt_acp_session(state, task, session_id, &user));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;

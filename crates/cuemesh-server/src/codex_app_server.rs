@@ -14,6 +14,7 @@ pub(super) async fn prompt(
     instructions: Option<&str>,
     blocks: &Value,
     sink: DeltaSink<'_>,
+    user: &MessageRecord,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
     let mut process = initialize(entry).await?;
@@ -47,6 +48,8 @@ pub(super) async fn prompt(
             turn_params["effort"] = json!(effort);
         }
     }
+    // An ephemeral thread without a turn is preflight, not a submitted prompt.
+    sink.mark_dispatch(user).await?;
     let turn = exchange(&mut process, 3, "turn/start", turn_params).await?;
     let turn_id = turn["turn"]["id"].as_str().ok_or_else(invalid_response)?;
     if thread["model"].is_string() {
@@ -431,6 +434,58 @@ pub(super) async fn session_options(
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_native_input_preserves_preflight_retry() {
+        let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let session = new_session("test-agent");
+        store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id":"native-input", "agent_id":"test-agent", "session_id":session.id,
+            "source":"fixture", "kind":"prompt", "prompt":"test", "status":"queued", "attempts":0,
+            "max_attempts":2, "run_after":at, "created_at":at, "updated_at":at
+        }))
+        .unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        let mut claim = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = conversations::message_record(&session.id, "user", "test");
+        assert!(store.prepare_prompt_attempt(&claim, &user).await.unwrap());
+        let entry = serde_json::from_value(json!({"command":["unused-codex-test"]})).unwrap();
+        let error = prompt(
+            None,
+            &entry,
+            None,
+            &json!([{"type":"unsupported"}]),
+            DeltaSink {
+                store: &store,
+                task: &claim,
+            },
+            &user,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("requires text"));
+        claim.status = "retry_wait".into();
+        claim.updated_at = now();
+        claim.last_error = Some(error.to_string());
+        store.finish_claimed_task(&claim, None, None).await.unwrap();
+        assert_eq!(
+            store.get_task(&claim.id).await.unwrap().unwrap().status,
+            "retry_wait"
+        );
+        assert!(!store
+            .event_page(&session.id, Some(&claim.id), -1)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "prompt.started"));
+    }
 
     #[test]
     fn turn_input_wraps_validated_images_without_paths_or_external_urls() {

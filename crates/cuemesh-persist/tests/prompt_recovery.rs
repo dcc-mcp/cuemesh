@@ -1,0 +1,450 @@
+//! The external journal is intentionally outside the store: a runtime can act and
+//! disappear before returning text, usage, or any provider-side receipt to CueMesh.
+use cuemesh_core::{MessageRecord, SessionRecord, TaskRecord};
+use cuemesh_persist::{PersistError, PostgresStore, SqliteStore, Store};
+use serde_json::json;
+use std::path::Path;
+
+const START: &str = "2011-01-01T00:00:00Z";
+const LIVE: &str = "2011-01-01T00:00:05Z";
+const EXPIRE: &str = "2011-01-01T00:01:00Z";
+const LATER: &str = "2011-01-01T00:02:00Z";
+const END: &str = "2011-01-01T00:03:00Z";
+
+fn task(id: &str, session: &str) -> TaskRecord {
+    serde_json::from_value(json!({"id":id,"agent_id":"recovery-agent","kind":"prompt","source":"test","session_id":session,"prompt":"perform the test action","status":"queued","attempts":0,"max_attempts":3,"run_after":START,"created_at":START,"updated_at":START})).unwrap()
+}
+
+async fn session(store: &dyn Store, id: &str) {
+    store
+        .upsert_session(&SessionRecord {
+            id: id.into(),
+            agent_id: "recovery-agent".into(),
+            status: "open".into(),
+            created_at: START.into(),
+            updated_at: START.into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+}
+
+fn msg(task: &TaskRecord, at: &str) -> MessageRecord {
+    MessageRecord {
+        id: format!("msg_{}_user", task.id),
+        session_id: task.session_id.clone().unwrap(),
+        role: "user".into(),
+        content: task.prompt.clone(),
+        context: None,
+        seq: 0,
+        created_at: at.into(),
+    }
+}
+
+async fn claim(store: &dyn Store, at: &str, expires: &str) -> TaskRecord {
+    store
+        .claim_next_task(at, expires, "same-worker-name")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn seed(store: &dyn Store, external: &Path) -> (TaskRecord, TaskRecord) {
+    session(store, "crash-session").await;
+    session(store, "healthy-session").await;
+    store
+        .enqueue_task(
+            &task("a-crash", "crash-session"),
+            Some(("original", "fingerprint")),
+        )
+        .await
+        .unwrap();
+    let original = claim(store, START, EXPIRE).await;
+    assert_eq!(original.id, "a-crash");
+    store
+        .enqueue_task(&task("b-dependent", "crash-session"), None)
+        .await
+        .unwrap();
+    store
+        .enqueue_task(&task("c-healthy", "healthy-session"), None)
+        .await
+        .unwrap();
+    let healthy = claim(store, START, LATER).await;
+    assert_eq!(healthy.id, "c-healthy");
+    assert!(store
+        .prepare_prompt_attempt(&original, &msg(&original, START))
+        .await
+        .unwrap());
+    assert!(store
+        .start_prompt_attempt(&original, &msg(&original, START))
+        .await
+        .unwrap());
+    assert!(!store
+        .start_prompt_attempt(&original, &msg(&original, START))
+        .await
+        .unwrap());
+    std::fs::write(external, "one external effect; no receipt").unwrap();
+    (original, healthy)
+}
+
+async fn verify_restart(
+    store: &dyn Store,
+    external: &Path,
+    mut original: TaskRecord,
+    mut healthy: TaskRecord,
+) {
+    assert_eq!(store.recover_running_tasks(LIVE).await.unwrap(), 0);
+    assert!(store
+        .claim_next_task(LIVE, END, "other-worker")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(store.recover_running_tasks(EXPIRE).await.unwrap(), 1);
+    assert_eq!(store.recover_running_tasks(EXPIRE).await.unwrap(), 0);
+    let result = store.get_task(&original.id).await.unwrap().unwrap();
+    assert!(result.needs_reconciliation());
+    assert_eq!((result.status.as_str(), result.attempts), ("failed", 1));
+    assert_eq!((result.lease_owner, result.lease_until), (None, None));
+    let dependent = store.get_task("b-dependent").await.unwrap().unwrap();
+    assert_eq!(dependent.status, "cancelled");
+    assert!(dependent
+        .last_error
+        .unwrap()
+        .starts_with("blocked_by_uncertain_predecessor:"));
+    assert_eq!(store.list_messages("crash-session").await.unwrap().len(), 1);
+    assert!(store
+        .list_usage()
+        .await
+        .unwrap()
+        .iter()
+        .all(|u| u.session_id.as_deref() != Some("crash-session")));
+    let events = store
+        .event_page("crash-session", Some(&original.id), -1)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "prompt.started")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == "prompt.failed" && e.data["needs_reconciliation"] == true)
+            .count(),
+        1
+    );
+    assert!(!store
+        .renew_task_lease(&original, EXPIRE, END)
+        .await
+        .unwrap());
+    original.status = "completed".into();
+    original.updated_at = EXPIRE.into();
+    original.completed_at = Some(EXPIRE.into());
+    assert!(!store
+        .finish_claimed_task(&original, None, None)
+        .await
+        .unwrap());
+    assert!(!store
+        .start_prompt_attempt(&original, &msg(&original, EXPIRE))
+        .await
+        .unwrap());
+    assert!(store.renew_task_lease(&healthy, EXPIRE, END).await.unwrap());
+    healthy.status = "completed".into();
+    healthy.updated_at = EXPIRE.into();
+    healthy.completed_at = Some(EXPIRE.into());
+    assert!(store
+        .finish_claimed_task(&healthy, None, None)
+        .await
+        .unwrap());
+    assert_eq!(
+        std::fs::read_to_string(external).unwrap(),
+        "one external effect; no receipt"
+    );
+    assert!(store
+        .claim_next_task(EXPIRE, END, "other")
+        .await
+        .unwrap()
+        .is_none());
+    let fresh = task("d-new", "crash-session");
+    assert!(matches!(
+        store.enqueue_task(&fresh, None).await,
+        Err(PersistError::Conflict(_))
+    ));
+    let (replay, inserted) = store
+        .enqueue_task(&fresh, Some(("original", "fingerprint")))
+        .await
+        .unwrap();
+    assert!(!inserted && replay.id == original.id && replay.needs_reconciliation());
+    store
+        .acknowledge_uncertain(
+            "crash-session",
+            &original.id,
+            "Verified the single external effect and stopped the old worker.",
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .claim_next_task(EXPIRE, END, "other")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.get_task("b-dependent").await.unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert!(store
+        .get_task(&original.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .needs_reconciliation());
+    assert!(store.enqueue_task(&fresh, None).await.unwrap().1);
+    assert_eq!(claim(store, EXPIRE, END).await.id, fresh.id);
+}
+
+#[tokio::test]
+async fn sqlite_uncertain_prompt_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queue.sqlite");
+    let external = dir.path().join("external-effect");
+    let first = SqliteStore::open(&db).unwrap();
+    first.migrate().await.unwrap();
+    let (original, healthy) = seed(&first, &external).await;
+    drop(first);
+    let reopened = SqliteStore::open(&db).unwrap();
+    reopened.migrate().await.unwrap();
+    verify_restart(&reopened, &external, original, healthy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated disposable PostgreSQL database"]
+async fn postgres_uncertain_prompt_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let external = dir.path().join("external-effect");
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let first = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
+    first.migrate().await.unwrap();
+    let (original, healthy) = seed(&first, &external).await;
+    drop(first);
+    let reopened = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
+    reopened.migrate().await.unwrap();
+    verify_restart(&reopened, &external, original, healthy).await;
+}
+
+#[tokio::test]
+async fn prepared_single_attempt_reclaims_once_and_fences_previous_generation() {
+    let db = SqliteStore::open_memory().unwrap();
+    db.migrate().await.unwrap();
+    session(&db, "preflight").await;
+    let mut initial = task("setup", "preflight");
+    initial.max_attempts = 1;
+    db.enqueue_task(&initial, None).await.unwrap();
+    let first = claim(&db, START, EXPIRE).await;
+    assert!(db
+        .prepare_prompt_attempt(&first, &msg(&first, START))
+        .await
+        .unwrap());
+    let second = claim(&db, EXPIRE, LATER).await;
+    assert_eq!(first.attempts, second.attempts);
+    assert_eq!(first.lease_owner, second.lease_owner);
+    assert_eq!(first.lease_generation + 1, second.lease_generation);
+    assert!(!db
+        .start_prompt_attempt(&first, &msg(&first, EXPIRE))
+        .await
+        .unwrap());
+    assert!(db
+        .prepare_prompt_attempt(&second, &msg(&second, EXPIRE))
+        .await
+        .unwrap());
+    assert_eq!(db.list_messages("preflight").await.unwrap().len(), 1);
+    assert!(db
+        .claim_next_task(LATER, END, "third")
+        .await
+        .unwrap()
+        .is_none());
+    let final_task = db.get_task(&initial.id).await.unwrap().unwrap();
+    assert_eq!(final_task.status, "failed");
+    assert!(!final_task.needs_reconciliation());
+}
+
+#[tokio::test]
+async fn only_known_preflight_errors_retry_and_cancellation_is_not_remote_confirmation() {
+    for cancel in [false, true] {
+        let db = SqliteStore::open_memory().unwrap();
+        db.migrate().await.unwrap();
+        session(&db, "s").await;
+        db.enqueue_task(&task("run", "s"), None).await.unwrap();
+        let mut first = claim(&db, START, EXPIRE).await;
+        assert!(db
+            .prepare_prompt_attempt(&first, &msg(&first, START))
+            .await
+            .unwrap());
+        first.status = "retry_wait".into();
+        first.last_error = Some("preflight unavailable".into());
+        first.updated_at = LIVE.into();
+        first.run_after = EXPIRE.into();
+        assert!(db.finish_claimed_task(&first, None, None).await.unwrap());
+        assert_eq!(
+            db.get_task("run").await.unwrap().unwrap().last_error,
+            first.last_error
+        );
+        let mut next = claim(&db, EXPIRE, END).await;
+        assert!(db
+            .start_prompt_attempt(&next, &msg(&next, EXPIRE))
+            .await
+            .unwrap());
+        if cancel {
+            db.cancel_task(&next.id, LATER).await.unwrap();
+        }
+        next.status = "retry_wait".into();
+        next.updated_at = LATER.into();
+        next.last_error = Some("connection lost after send".into());
+        assert!(db.finish_claimed_task(&next, None, None).await.unwrap());
+        let result = db.get_task("run").await.unwrap().unwrap();
+        assert!(result.needs_reconciliation());
+        assert_eq!(result.status, if cancel { "cancelled" } else { "failed" });
+        assert_eq!(result.attempts, 2);
+        assert!(db
+            .claim_next_task(LATER, END, "other")
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn legacy_retry_wait_with_started_event_is_not_replayed_on_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("legacy.sqlite");
+    let db = SqliteStore::open(&file).unwrap();
+    db.migrate().await.unwrap();
+    session(&db, "s").await;
+    db.enqueue_task(&task("legacy", "s"), None).await.unwrap();
+    let first = claim(&db, START, EXPIRE).await;
+    assert!(db
+        .start_prompt_attempt(&first, &msg(&first, START))
+        .await
+        .unwrap());
+    drop(db);
+    // Simulate the previous release's error handler after the provider accepted work.
+    let legacy = rusqlite::Connection::open(&file).unwrap();
+    legacy.execute("UPDATE tasks SET status='retry_wait', lease_until=NULL, lease_owner=NULL, run_after=?1 WHERE id='legacy'",[END]).unwrap();
+    drop(legacy);
+    let db = SqliteStore::open(&file).unwrap();
+    db.migrate().await.unwrap();
+    assert!(db
+        .claim_next_task(EXPIRE, LATER, "peer")
+        .await
+        .unwrap()
+        .is_none());
+    let after = db.get_task("legacy").await.unwrap().unwrap();
+    assert!(after.needs_reconciliation());
+    assert_eq!(after.attempts, 1);
+}
+
+#[tokio::test]
+async fn reclaimed_team_preserves_checkpoint_and_does_not_recreate_uncertain_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("team.sqlite");
+    let db = SqliteStore::open(&file).unwrap();
+    db.migrate().await.unwrap();
+    let mut team = task("team", "unused");
+    team.kind = "team".into();
+    team.session_id = None;
+    team.context = Some(json!({"instance_id":"demo"}));
+    db.enqueue_task(&team, None).await.unwrap();
+    let claim_team = claim(&db, START, EXPIRE).await;
+    session(&db, "child-session").await;
+    db.enqueue_task(&task("child", "child-session"), Some(("step", "fp")))
+        .await
+        .unwrap();
+    let child = claim(&db, START, EXPIRE).await;
+    let checkpoint = json!({"active":true,"child_run":"child","results":[{"id":"earlier"}]});
+    assert_eq!(
+        db.checkpoint_team_task(&claim_team, START, 0, checkpoint.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(db
+        .start_prompt_attempt(&child, &msg(&child, START))
+        .await
+        .unwrap());
+    drop(db);
+    let db = SqliteStore::open(&file).unwrap();
+    db.migrate().await.unwrap();
+    let resumed = claim(&db, EXPIRE, LATER).await;
+    assert_eq!(resumed.id, team.id);
+    assert_ne!(resumed.lease_generation, claim_team.lease_generation);
+    assert_eq!(db.settings("team-run:team").await.unwrap(), (1, checkpoint));
+    let (known, created) = db
+        .enqueue_task(&task("different-id", "child-session"), Some(("step", "fp")))
+        .await
+        .unwrap();
+    assert!(!created && known.id == child.id && known.needs_reconciliation());
+    assert!(db
+        .claim_next_task(EXPIRE, LATER, "other")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn prior_dispatch_survives_upgrade_with_second_claim_not_yet_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prior-attempt.sqlite");
+    let db = SqliteStore::open(&file).unwrap();
+    db.migrate().await.unwrap();
+    session(&db, "s").await;
+    db.enqueue_task(&task("old-runtime-job", "s"), None)
+        .await
+        .unwrap();
+    let first = claim(&db, START, EXPIRE).await;
+    assert!(db
+        .start_prompt_attempt(&first, &msg(&first, START))
+        .await
+        .unwrap());
+    drop(db);
+    // The old scheduler retried a lost response and claimed attempt #2. It crashed
+    // before writing that attempt's prompt.started. There is only the first receipt.
+    let legacy = rusqlite::Connection::open(&file).unwrap();
+    legacy.execute("UPDATE tasks SET attempts=2,lease_generation=2,lease_until=?1 WHERE id='old-runtime-job'",[LATER]).unwrap();
+    drop(legacy);
+    let db = SqliteStore::open(&file).unwrap();
+    db.migrate().await.unwrap();
+    let second = db.get_task(&first.id).await.unwrap().unwrap();
+    assert_eq!(db.recover_running_tasks(LIVE).await.unwrap(), 0);
+    assert!(db
+        .claim_next_task(EXPIRE, LATER, "peer")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.get_task(&first.id).await.unwrap().unwrap().status,
+        "running"
+    );
+    assert!(!db
+        .start_prompt_attempt(&second, &msg(&second, EXPIRE))
+        .await
+        .unwrap());
+    assert!(db
+        .claim_next_task(LATER, END, "peer")
+        .await
+        .unwrap()
+        .is_none());
+    let result = db.get_task(&first.id).await.unwrap().unwrap();
+    assert_eq!(result.attempts, 2);
+    assert!(result.needs_reconciliation());
+    assert_eq!(
+        db.event_page("s", Some(&first.id), -1)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == "prompt.started")
+            .count(),
+        1
+    );
+}
