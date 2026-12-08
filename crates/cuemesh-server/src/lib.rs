@@ -1738,6 +1738,21 @@ struct DeltaSink<'a> {
 }
 
 impl DeltaSink<'_> {
+    /// Stage the user message and its `prompt.started` marker as the last durable
+    /// write before a transport send, so failing to start a runtime is not
+    /// mistaken for an outcome we can no longer confirm.
+    async fn arm_dispatch(&self) -> Result<(), ServerError> {
+        let session = self
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let mut user = conversations::message_record(session, "user", &self.task.prompt);
+        user.context = self.task.context.clone();
+        user.id = format!("msg_{}_user", self.task.id);
+        self.mark_dispatch(&user).await
+    }
+
     /// Freshly fence the claim after potentially slow preflight, immediately before a prompt send.
     async fn mark_dispatch(self, user: &MessageRecord) -> Result<(), ServerError> {
         let mut marker = user.clone();
@@ -1926,7 +1941,6 @@ async fn prompt_acp_session(
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300_000);
-    sink.mark_dispatch(user).await?;
     let response = acp_request_inner(
         state,
         agent_id,
@@ -2249,6 +2263,13 @@ async fn acp_request_inner(
         }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     } else {
+        // The runtime is running now. Record the dispatch as the last durable
+        // write before the prompt bytes, so a crash here is genuinely uncertain.
+        if request.method == "session/prompt" {
+            if let Some(sink) = delta_sink {
+                sink.arm_dispatch().await?;
+            }
+        }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     };
     drop(process_guard);
@@ -2300,6 +2321,11 @@ async fn claude_cli_request(
             let prompt = claude_cli_blocks(&request.params)?;
             let mut process =
                 spawn_agent_process(entrypoint, instructions, mcp_config, run_options).await?;
+            // The CLI is running now: stage the dispatch immediately before the
+            // prompt write. A failing spawn above stays retryable, not uncertain.
+            if let Some(sink) = delta_sink {
+                sink.arm_dispatch().await?;
+            }
             let output = claude_cli_send_prompt(
                 &mut process,
                 &prompt,

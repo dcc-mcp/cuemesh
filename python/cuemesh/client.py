@@ -47,6 +47,15 @@ def _discovery_records(home: Path) -> Iterator[tuple[str, int | None]]:
     yield "http://127.0.0.1:7474", None
 
 
+def _is_loopback(hostname: str) -> bool:
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
 class CueMeshError(RuntimeError):
     """An HTTP or protocol error returned by CueMesh."""
 
@@ -87,7 +96,10 @@ class CueMeshClient:
         self.token = token
         self.timeout = timeout
         # urllib normally forwards custom headers on redirects. Never forward an owner token.
-        self._opener = build_opener(_NoRedirect())
+        # Loopback is contacted directly: build_opener drops an empty ProxyHandler, so the
+        # opener has no proxy support and an environment proxy never sees the owner token.
+        self._opener = build_opener(*(ProxyHandler({}), _NoRedirect()) if _is_loopback(parsed.hostname)
+                                    else (_NoRedirect(),))
 
     @classmethod
     def discover(cls, *, home: Path | None = None, token: str | None = None, timeout: float = 30.0) -> CueMeshClient:

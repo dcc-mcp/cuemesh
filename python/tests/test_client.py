@@ -2,6 +2,7 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import ProxyHandler
 
 from cuemesh import CueMeshClient, SseEvent
 
@@ -86,6 +87,18 @@ class ClientTests(unittest.TestCase):
             send.assert_called_with("POST", "/api/v1/sync/conflicts/7", body={"resolution": "keep_local"})
         with self.assertRaises(ValueError):
             self.client.resolve_sync_conflict(7, "overwrite")
+
+    def test_loopback_clients_bypass_environment_proxies(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"http_proxy": "http://proxy.example:3128",
+                                       "https_proxy": "http://proxy.example:3128"}):
+            local = CueMeshClient("http://127.0.0.1:7474", token="owner")
+            remote = CueMeshClient("https://cuemesh.example.com", token="owner")
+        local_proxy = [h for h in local._opener.handlers if isinstance(h, ProxyHandler)]
+        remote_proxy = next(h for h in remote._opener.handlers if isinstance(h, ProxyHandler))
+        # build_opener drops proxy support entirely when given an empty handler.
+        self.assertEqual(local_proxy, [])
+        self.assertIn("http", remote_proxy.proxies)
 
     def test_sse_parser_shape(self):
         self.assertIsInstance(SseEvent("done", {"ok": True}), SseEvent)

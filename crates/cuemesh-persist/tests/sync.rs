@@ -583,6 +583,36 @@ async fn contract(hub: &dyn Store, dir: &Path) {
 }
 
 #[tokio::test]
+async fn the_widest_legal_feed_key_still_fits_the_hub_bound() {
+    // A review flagged that a 256-byte event key could expand past the hub's
+    // 1,024-byte record key bound. It cannot: serde_json writes UTF-8 as-is
+    // instead of \u-escaping it, so the widest legal agent, source and event key
+    // together stay well inside the bound. Pin that headroom, because raising any
+    // field limit silently starts queueing records the hub will reject forever.
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(dir.path(), "keys").await;
+    let widest = |bytes: usize| "键".repeat(bytes / 3);
+    node.append_feed(NewFeedEntry {
+        agent_id: Some(widest(255)),
+        source: widest(126),
+        event_key: widest(255),
+        kind: "note".into(),
+        style: None,
+        title: "Widest legal key".into(),
+        body: String::new(),
+    })
+    .await
+    .unwrap();
+    let records = node.outbox_batch(0, 10).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].key.len() <= 1024,
+        "natural key grew to {} bytes",
+        records[0].key.len()
+    );
+}
+
+#[tokio::test]
 async fn sqlite_sync_contract() {
     let dir = tempfile::tempdir().unwrap();
     let hub = SqliteStore::open(&dir.path().join("hub.db")).unwrap();

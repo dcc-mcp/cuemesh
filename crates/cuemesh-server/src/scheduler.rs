@@ -77,8 +77,10 @@ pub(super) fn start(state: &AppState) {
                     fault = Some(Fault::ScheduleDispatch);
                 }
                 personal::tick_scheduler(&state).await;
-                let lease_until = timestamp_after_seconds(LEASE_SECONDS);
                 while lanes.available_permits() > 0 {
+                    // Each claim carries its own deadline: a claim that waited on
+                    // a database lock must not shorten the next run's lease.
+                    let lease_until = timestamp_after_seconds(LEASE_SECONDS);
                     let task = match state
                         .store
                         .claim_next_task(&tick, &lease_until, &state.instance_id)

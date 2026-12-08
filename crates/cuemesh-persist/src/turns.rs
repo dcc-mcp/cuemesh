@@ -12,13 +12,10 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
     // Admission and the fence are serialized by the caller's write transaction. Existing
     // idempotency keys are resolved before this point, so the original receipt stays readable.
     if let Some(session) = &task.session_id {
-        if connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.session_id=?1
-             AND t.status IN ('failed','cancelled') AND t.last_error=?2
-             AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))",
-            params![session, cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| r.get::<bool>(0),
-        )? {
-            return Err(PersistError::Conflict("session has an unconfirmed prompt outcome; reconcile before submitting new work"));
+        if session_fenced(connection, session)? {
+            return Err(PersistError::Conflict(
+                "session has an unconfirmed prompt outcome; reconcile before submitting new work",
+            ));
         }
     }
     connection.execute(
@@ -231,6 +228,14 @@ pub(super) fn enqueue(
     Ok((task.clone(), true))
 }
 
+fn session_fenced(connection: &Connection, session: &str) -> Result<bool, PersistError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.session_id=?1\n         AND t.status IN ('failed','cancelled') AND t.last_error=?2\n         AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))",
+        params![session, cuemesh_core::RECONCILIATION_REQUIRED_ERROR],
+        |r| r.get::<bool>(0),
+    )?)
+}
+
 pub(super) fn stage_attempt(
     connection: &mut Connection,
     task: &TaskRecord,
@@ -248,6 +253,14 @@ pub(super) fn stage_attempt(
     }
     if started(&transaction, task)? {
         return Ok(false); // A repeated start is not permission to invoke the runtime again.
+    }
+    // A claim can outlive another run in the same session becoming uncertain, so
+    // recheck here: a fenced session must not stage or dispatch a new prompt even
+    // though this run still holds a valid lease.
+    if let Some(session) = task.session_id.as_deref() {
+        if session_fenced(&transaction, session)? {
+            return Ok(false);
+        }
     }
     write_message(&transaction, message, Some(task))?;
     if dispatch {
