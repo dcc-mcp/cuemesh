@@ -1,8 +1,8 @@
-# ADR 0004: Local node, central hub synchronization
+# ADR 0005: Local node, central hub synchronization
 
 - **Status:** Accepted for implementation.
 - **Date:** 2026-12-08
-- **Scope:** A Desktop/workstation CueMesh (the **node**, SQLite) keeps working offline and exchanges data with a central CueMesh service (the **hub**, PostgreSQL or SQLite) over HTTPS. Builds on [ADR 0003](0003-recovery.md) and the [subscription API](../subscriptions.md).
+- **Scope:** A Desktop/workstation CueMesh (the **node**, SQLite) keeps working offline and exchanges data with a central CueMesh service (the **hub**, PostgreSQL or SQLite) over HTTPS. Builds on [ADR 0004](0004-recovery.md) and the [subscription API](../subscriptions.md).
 
 ## Decision
 

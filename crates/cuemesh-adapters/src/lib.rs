@@ -520,6 +520,234 @@ impl DccMcpAdapter {
         })
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Discover and invoke a Gateway-owned or DCC-owned capability by name
+    /// (for example `artefact_publication__list` or `artefact_publication__read`
+    /// under `dcc_type = Some("gateway")`).
+    pub async fn call_discovered_capability(
+        &self,
+        dcc_type: Option<&str>,
+        capability: &str,
+        arguments: &Value,
+    ) -> Result<Value, AdapterError> {
+        let slug = if capability.split('.').count() >= 3 {
+            capability.to_string()
+        } else {
+            let search = self
+                .gateway_json(
+                    &self.base_url,
+                    reqwest::Method::POST,
+                    "/v1/search",
+                    Some(json!({
+                        "query": capability,
+                        "dcc_type": dcc_type,
+                        "limit": 10,
+                        "loaded_only": false,
+                        "response_format": "json"
+                    })),
+                )
+                .await?;
+            search
+                .get("hits")
+                .and_then(Value::as_array)
+                .and_then(|hits| {
+                    hits.iter().find_map(|hit| {
+                        hit.get("target_tool_slug")
+                            .or_else(|| hit.get("tool_slug"))
+                            .or_else(|| hit.get("slug"))
+                            .and_then(Value::as_str)
+                            .filter(|candidate| {
+                                candidate.ends_with(&format!(".{capability}"))
+                                    || *candidate == capability
+                            })
+                    })
+                })
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    AdapterError::Unsupported(format!(
+                        "DCC-MCP capability was not found: {capability}"
+                    ))
+                })?
+        };
+        self.call_gateway_tool(&self.base_url, &slug, arguments)
+            .await
+    }
+
+    /// Stream an immutable publication file from a `dcc-mcp-core#3069` Gateway
+    /// `/reviews/{id}/{version}/{name}` endpoint so single-port CueMesh HTTP/mobile
+    /// clients never need direct port `:9765` access or hit `frame-ancestors 'none'`.
+    pub async fn fetch_gateway_review_file(
+        &self,
+        id: &str,
+        version: i64,
+        name: &str,
+    ) -> Result<(String, Vec<u8>), AdapterError> {
+        let trimmed = name.trim_start_matches('/');
+        let url = format!("{}/reviews/{id}/{version}/{trimmed}", self.base_url);
+        let response = self.client.get(url).send().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP review fetch failed: {error}"))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AdapterError::Failed(format!(
+                "DCC-MCP review returned {status}"
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|val| val.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = response.bytes().await.map_err(|error| {
+            AdapterError::Failed(format!("DCC-MCP review body read failed: {error}"))
+        })?;
+        Ok((content_type, bytes.to_vec()))
+    }
+
+    /// Page through the Gateway search index until every resolvable row is
+    /// collected or the index stops reporting more results.
+    ///
+    /// The Gateway caps a single `/v1/search` response at `MAX_LIMIT` (100)
+    /// hits regardless of the requested `limit`, and the reported `total` is
+    /// the size of the current page, not of the whole catalog. Following
+    /// `offset` therefore cannot extend a page on such a Gateway. This helper
+    /// returns the collected hits together with whether the listing is known
+    /// to be complete, so callers can present a bounded result honestly and
+    /// offer targeted discovery instead of silently claiming a full inventory.
+    async fn discover_tools(
+        &self,
+        base_url: &str,
+        dcc_type: Option<&str>,
+    ) -> Result<(Vec<Value>, bool), AdapterError> {
+        const PAGE_SIZE: u32 = 100;
+        const MAX_PAGES: u32 = 100; // safety cap: at most 10,000 tools per agent
+
+        let mut hits: Vec<Value> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut offset: u32 = 0;
+        for _ in 0..MAX_PAGES {
+            let search = self
+                .gateway_json(
+                    base_url,
+                    reqwest::Method::POST,
+                    "/v1/search",
+                    Some(json!({
+                        "query": "",
+                        "dcc_type": dcc_type,
+                        "limit": PAGE_SIZE,
+                        "offset": offset,
+                        "loaded_only": false,
+                        "response_format": "json"
+                    })),
+                )
+                .await?;
+            // An absent or non-array `hits` is a malformed Gateway response,
+            // not an empty page. Treating it as empty would let a broken
+            // response masquerade as a complete inventory (`complete: true`).
+            let page = search
+                .get("hits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    AdapterError::Failed("DCC-MCP search response has no hits array".to_string())
+                })?;
+            let page = page.clone();
+            let page_len = page.len() as u32;
+            if page_len == 0 {
+                // A valid empty array is the only proof of exhaustion.
+                return Ok((hits, true));
+            }
+            let mut added = 0usize;
+            for hit in page {
+                let slug = hit
+                    .get("tool_slug")
+                    .or_else(|| hit.get("slug"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if seen.insert(slug) {
+                    hits.push(hit);
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                // The Gateway ignored `offset` (older versions cap a single
+                // page and cannot enumerate further). Stop and report a
+                // bounded result instead of looping over the same window.
+                return Ok((hits, false));
+            }
+            if page_len < PAGE_SIZE {
+                // A short page marks the end of the index.
+                return Ok((hits, true));
+            }
+            offset = offset.saturating_add(page_len);
+        }
+        // Reached the safety cap without an empty tail: we cannot claim a
+        // complete inventory. Bounded results are still returned for use.
+        Ok((hits, false))
+    }
+
+    /// Targeted discovery: search the Gateway catalog by a keyword or partial
+    /// name and return the matching callable tools. Used when the Gateway
+    /// cannot enumerate its whole catalog so a client can still find a tool
+    /// beyond the default result window without knowing its exact name.
+    async fn search_tools_impl(
+        &self,
+        agent: &AgentManifest,
+        query: &str,
+    ) -> Result<ResourceList<ToolView>, AdapterError> {
+        let base_url = self.endpoint_for(agent);
+        let search = self
+            .gateway_json(
+                &base_url,
+                reqwest::Method::POST,
+                "/v1/search",
+                Some(json!({
+                    "query": query,
+                    "dcc_type": Self::dcc_type(agent),
+                    "limit": 100,
+                    "loaded_only": false,
+                    "response_format": "json"
+                })),
+            )
+            .await?;
+        let tools = search
+            .get("hits")
+            .and_then(Value::as_array)
+            .map(|hits| {
+                hits.iter()
+                    .filter_map(|hit| {
+                        let name = hit
+                            .get("tool_slug")
+                            .or_else(|| hit.get("slug"))
+                            .and_then(Value::as_str)?;
+                        if Self::dcc_type(agent)
+                            .is_some_and(|dcc| name.split('.').next() != Some(dcc))
+                        {
+                            return None;
+                        }
+                        let description = hit
+                            .get("summary")
+                            .or_else(|| hit.get("description"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        Some(ToolView {
+                            name: name.to_string(),
+                            description,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(ResourceList::supported_bounded(
+            tools,
+            "keyword search returns a bounded subset of the tool catalog",
+        ))
+    }
+
     async fn gateway_json(
         &self,
         base_url: &str,
@@ -955,49 +1183,46 @@ impl Adapter for DccMcpAdapter {
                 "DCC-MCP gateway has no live DCC instance",
             ));
         }
-        let search = self
-            .gateway_json(
-                &base_url,
-                reqwest::Method::POST,
-                "/v1/search",
-                Some(json!({
-                    "query": "",
-                    "dcc_type": Self::dcc_type(agent),
-                    "limit": 200,
-                    "loaded_only": false,
-                    "response_format": "json"
-                })),
-            )
+        let (hits, complete) = self
+            .discover_tools(&base_url, Self::dcc_type(agent))
             .await?;
-        let tools = search
-            .get("hits")
-            .and_then(Value::as_array)
-            .map(|hits| {
-                hits.iter()
-                    .filter_map(|hit| {
-                        let name = hit
-                            .get("tool_slug")
-                            .or_else(|| hit.get("slug"))
-                            .and_then(Value::as_str)?;
-                        if Self::dcc_type(agent)
-                            .is_some_and(|dcc| name.split('.').next() != Some(dcc))
-                        {
-                            return None;
-                        }
-                        let description = hit
-                            .get("summary")
-                            .or_else(|| hit.get("description"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        Some(ToolView {
-                            name: name.to_string(),
-                            description,
-                        })
-                    })
-                    .collect::<Vec<_>>()
+        let tools = hits
+            .iter()
+            .filter_map(|hit| {
+                let name = hit
+                    .get("tool_slug")
+                    .or_else(|| hit.get("slug"))
+                    .and_then(Value::as_str)?;
+                if Self::dcc_type(agent).is_some_and(|dcc| name.split('.').next() != Some(dcc)) {
+                    return None;
+                }
+                let description = hit
+                    .get("summary")
+                    .or_else(|| hit.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some(ToolView {
+                    name: name.to_string(),
+                    description,
+                })
             })
-            .unwrap_or_default();
-        Ok(ResourceList::supported(tools))
+            .collect::<Vec<_>>();
+        if complete {
+            Ok(ResourceList::supported_complete(tools))
+        } else {
+            Ok(ResourceList::supported_bounded(
+                tools,
+                "the Gateway cannot enumerate the full tool catalog; use a targeted search to find tools beyond this window",
+            ))
+        }
+    }
+
+    async fn search_tools(
+        &self,
+        agent: &AgentManifest,
+        query: &str,
+    ) -> Result<ResourceList<ToolView>, AdapterError> {
+        self.search_tools_impl(agent, query).await
     }
 
     async fn invoke_skill(
@@ -1227,5 +1452,251 @@ mod tests {
             Some("blender-scene".to_string())
         );
         assert_eq!(skill_name_from_tool_slug("invalid"), None);
+    }
+
+    /// Regression for the Gateway bounded-result discovery gap: a callable
+    /// tool sits beyond the first 100-hit window and must still be discoverable
+    /// and callable through CueMesh.
+    ///
+    /// Two mock Gateway modes are exercised:
+    /// - `paged`: caps each page at 100 hits but honours `offset` (the fixed
+    ///   path: CueMesh follows the pages and reports a complete inventory).
+    /// - `capped`: caps at 100 hits and ignores `offset` (older Gateway:
+    ///   CueMesh must report a bounded result and find the tool via a targeted
+    ///   search, then call it by name).
+    mod discovery {
+        use crate::{Adapter, DccMcpAdapter};
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use cuemesh_manifest::{AgentManifest, BindingList, Capabilities, Entrypoint};
+        use serde_json::{json, Value};
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+
+        const TARGET: &str = "blender.9d31f63c.blender_scene__get_scene_info";
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum GatewayMode {
+            Paged,
+            Capped,
+            MalformedHits,
+        }
+
+        #[derive(Clone)]
+        struct Fixture {
+            mode: GatewayMode,
+            // tool_slug -> call count, to prove the target was invoked.
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        fn catalog() -> Vec<String> {
+            let mut tools: Vec<String> = (0..150)
+                .map(|i| format!("blender.9d31f63c.blender_scene__tool_{i:03}"))
+                .collect();
+            // Callable tool deliberately placed beyond the first 100-hit window.
+            tools.push(TARGET.to_string());
+            tools
+        }
+
+        fn agent(base_url: &str) -> AgentManifest {
+            let mut entrypoint = Entrypoint {
+                endpoint: Some(base_url.to_string()),
+                ..Entrypoint::default()
+            };
+            entrypoint.extra.insert("dcc_type".into(), json!("blender"));
+            let mut entrypoints = std::collections::BTreeMap::new();
+            entrypoints.insert("mcp".into(), entrypoint);
+            AgentManifest {
+                id: "blender-dcc".into(),
+                agent_type: cuemesh_manifest::AgentType::DccMcp,
+                entrypoints,
+                skills: BindingList {
+                    policy: cuemesh_manifest::BindingPolicy::Discover,
+                    items: Vec::new(),
+                },
+                capabilities: Capabilities {
+                    tools: cuemesh_manifest::Capability::Supported,
+                    ..Capabilities::default()
+                },
+                ..AgentManifest::default()
+            }
+        }
+
+        async fn start(mode: GatewayMode) -> (String, Fixture, tokio::task::JoinHandle<()>) {
+            let fixture = Fixture {
+                mode,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            };
+            let app = Router::new()
+                .route("/v1/instances", get(instances))
+                .route("/v1/search", post(search))
+                .route("/v1/call", post(call))
+                .with_state(fixture.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr: SocketAddr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (format!("http://{addr}"), fixture, handle)
+        }
+
+        async fn instances() -> Json<Value> {
+            Json(json!({"total": 1, "instances": [{
+                "instance_id": "11111111-2222-3333-4444-555555555555",
+                "instance_short": "9d31f63c",
+                "dcc_type": "blender",
+                "status": "available",
+                "stale": false
+            }]}))
+        }
+
+        async fn search(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Json<Value> {
+            // A malformed Gateway response must be reported as an error, never
+            // treated as an empty tail and turned into `complete: true`.
+            if fixture.mode == GatewayMode::MalformedHits {
+                return Json(json!({"total": 0, "hits": null}));
+            }
+            let tools = catalog();
+            let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+            let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let limit = limit.min(100); // mirror Gateway MAX_LIMIT
+
+            // Targeted (keyword) search: narrow by substring and never paginate.
+            let filtered: Vec<&String> = if query.is_empty() {
+                tools.iter().collect()
+            } else {
+                tools.iter().filter(|tool| tool.contains(query)).collect()
+            };
+            let start = if fixture.mode == GatewayMode::Capped && query.is_empty() {
+                // Older Gateway ignores offset for the empty inventory query.
+                0
+            } else {
+                offset.min(filtered.len())
+            };
+            let page: Vec<Value> = filtered
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|slug| json!({"tool_slug": slug, "summary": "mock tool"}))
+                .collect();
+            let total = if fixture.mode == GatewayMode::Capped && query.is_empty() {
+                page.len()
+            } else {
+                filtered.len()
+            };
+            Json(json!({"total": total, "hits": page}))
+        }
+
+        async fn call(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Json<Value> {
+            let slug = body.get("tool_slug").and_then(Value::as_str).unwrap_or("");
+            fixture.calls.lock().unwrap().push(slug.to_string());
+            Json(json!({
+                "run_id": "mock-run",
+                "success": true,
+                "output": {"success": true, "scene": "Scene"}
+            }))
+        }
+
+        #[tokio::test]
+        async fn paged_gateway_discovers_and_calls_tool_beyond_first_window() {
+            let (url, fixture, handle) = start(GatewayMode::Paged).await;
+            let adapter = DccMcpAdapter::new(&url).unwrap();
+            let agent = agent(&url);
+
+            let tools = adapter.list_tools(&agent, "all").await.unwrap();
+            assert_eq!(
+                tools.complete,
+                Some(true),
+                "full catalog must be enumerated"
+            );
+            let names: Vec<&str> = tools
+                .items
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect();
+            assert_eq!(names.len(), 151);
+            assert!(
+                names.contains(&TARGET),
+                "tool beyond the first window must be discoverable"
+            );
+
+            // Known tool still callable by name after discovery.
+            let result = adapter
+                .call_tool(&agent, "all", TARGET, json!({}))
+                .await
+                .unwrap();
+            assert_eq!(result.result["output"]["scene"], "Scene");
+            assert_eq!(
+                fixture.calls.lock().unwrap().as_slice(),
+                &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn capped_gateway_reports_bounded_result_and_targeted_search_finds_tool() {
+            let (url, fixture, handle) = start(GatewayMode::Capped).await;
+            let adapter = DccMcpAdapter::new(&url).unwrap();
+            let agent = agent(&url);
+
+            // The Gateway cannot enumerate beyond its window: CueMesh must say so.
+            let listed = adapter.list_tools(&agent, "all").await.unwrap();
+            assert_eq!(listed.complete, Some(false));
+            assert!(listed
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot enumerate"));
+            assert!(
+                !listed.items.unwrap().iter().any(|tool| tool.name == TARGET),
+                "the bounded window legitimately omits the tool"
+            );
+
+            // Targeted discovery, no exact name required.
+            let found = adapter.search_tools(&agent, "get_scene").await.unwrap();
+            assert_eq!(found.complete, Some(false));
+            let names: Vec<&str> = found
+                .items
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect();
+            assert!(
+                names.contains(&TARGET),
+                "targeted search must surface the tool beyond the window"
+            );
+
+            // Calling by name still works.
+            adapter
+                .call_tool(&agent, "all", TARGET, json!({}))
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.calls.lock().unwrap().as_slice(),
+                &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn malformed_hits_is_an_error_not_a_complete_inventory() {
+            let (url, _fixture, handle) = start(GatewayMode::MalformedHits).await;
+            let adapter = DccMcpAdapter::new(&url).unwrap();
+            let agent = agent(&url);
+
+            // `hits: null` is malformed: it must never be reported as an empty
+            // (complete) inventory. The caller receives an adapter error.
+            let result = adapter.list_tools(&agent, "all").await;
+            assert!(
+                result.is_err(),
+                "a non-array hits field must surface as an error"
+            );
+            handle.abort();
+        }
     }
 }

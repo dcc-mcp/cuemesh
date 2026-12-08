@@ -56,7 +56,7 @@ they must not hold a database connection for a provider turn. MCP Apps and the
 existing plugin catalog keep their manifest, authorization and installation
 contracts. Session-option registration grants no tool or account access.
 
-For external work, see the [leader gateway design review](adr/0002-leader-gateway.md).
+For external work, see the [leader gateway design review](adr/0003-leader-gateway.md).
 It compares Multica v0.14.1's Plugin reads and preconfigured Autopilot trigger
 with Jules and Devin sessions, and separates each provider's capabilities from
 what CueMesh can safely expose. Remote job dispatch does not belong in the

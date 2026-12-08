@@ -1,8 +1,8 @@
-# ADR 0003: Protect state before resuming work
+# ADR 0004: Protect state before resuming work
 
 - **Status:** Design and implementation review. The baseline below describes CueMesh `c87505f`. See the [implemented owner snapshot, prompt fence and reconciliation contract](../activity-and-recall.md#desktop-restart-sequence). Provider-native reattachment, immutable full-input snapshots and backup-restore quarantine below remain design requirements, not shipped guarantees.
 - **Date:** 2026-12-08
-- **Scope:** A disconnected client, restarted worker or restored leader database. Applies to local turns and [external work](0002-leader-gateway.md).
+- **Scope:** A disconnected client, restarted worker or restored leader database. Applies to local turns and [external work](0003-leader-gateway.md).
 
 **Decision:** Recover the last confirmed state first. Starting another agent turn is a separate decision. For example, if a provider accepted a task but CueMesh lost the reply, a replacement worker should restore the user's request and show *outcome unknown*, not silently submit another task. An honest pause is better than duplicate work or a misleading success.
 

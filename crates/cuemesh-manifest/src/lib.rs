@@ -132,6 +132,10 @@ pub struct SkillCatalogEntry {
     pub source: Option<String>,
     #[serde(default)]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guidance: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -707,6 +711,10 @@ fn merge_catalogs(target: &mut Catalogs, incoming: Catalogs) -> Result<(), Compo
                 &entry.id,
                 "workspace",
             )?;
+            merge_optional(&mut existing.prompt_guidance, entry.prompt_guidance);
+            for (key, value) in entry.extra {
+                existing.extra.insert(key, value);
+            }
         } else {
             target.skills.push(entry);
         }

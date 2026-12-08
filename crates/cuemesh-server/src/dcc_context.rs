@@ -214,7 +214,11 @@ pub(super) async fn capture(
     let instance = InstanceView::from_gateway(target).ok_or_else(|| {
         ServerError::BadGateway("DCC-MCP response has no instance identity".into())
     })?;
-    let mut attrs = json!({ "gateway_session": instance.id, "display_id": instance.label });
+    let mut attrs = json!({
+        "gateway_session": instance.id,
+        "dcc_lock": instance.id,
+        "display_id": instance.label,
+    });
     if let Some(version) = instance.version {
         attrs["version"] = json!(version);
     }

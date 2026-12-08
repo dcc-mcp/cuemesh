@@ -1,4 +1,4 @@
-# ADR 0002: A leader gateway for local and external agents
+# ADR 0003: A leader gateway for local and external agents
 
 - **Status:** Proposed; not an announcement of live provider connections.
 - **Date:** 2026-12-08
@@ -40,7 +40,7 @@ The entries below describe **upstream** capabilities. A provider supporting an o
 
 Before shared hosting, include the CueMesh tenant/workspace and provider connection in unique keys, indexes, cursors and authorization checks. Repeated upstream IDs, agent names or provider names across connections must not collide. Pass only a compact task brief, allowed source refs and selected context to the chosen agent. Limit items, bytes and pages per pass; persist checkpoints. If a provider cannot bound a transcript safely, skip it and offer an authorized detail link. Do not load full histories or store raw payloads, internal reasoning, credentials or secret URLs in feeds, memory or logs.
 
-For the recovery order, observed-context rules, and crash tests, see [ADR 0003: Protect state before resuming work](0003-recovery.md).
+For the recovery order, observed-context rules, and crash tests, see [ADR 0004: Protect state before resuming work](0004-recovery.md).
 
 ## Enablement gates
 

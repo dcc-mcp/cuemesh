@@ -1,4 +1,4 @@
--- ADR 0004 hybrid sync (SQLite; idempotent). PostgreSQL migration 007 mirrors it.
+-- ADR 0005 hybrid sync (SQLite; idempotent). PostgreSQL migration 007 mirrors it.
 -- The node_id is generated once per database lineage (a copied file keeps it).
 CREATE TABLE IF NOT EXISTS sync_identity (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

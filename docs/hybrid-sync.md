@@ -1,6 +1,6 @@
 # Hybrid deployment: local nodes and a central hub
 
-Each workstation runs its own CueMesh with a local SQLite database (a **node**). A central CueMesh with PostgreSQL (the **hub**) collects their records and distributes shared configuration. Nodes keep working when the hub is unreachable; changes queue locally and upload when the connection returns. Design and exact rules: [ADR 0004](adr/0004-hybrid-sync.md).
+Each workstation runs its own CueMesh with a local SQLite database (a **node**). A central CueMesh with PostgreSQL (the **hub**) collects their records and distributes shared configuration. Nodes keep working when the hub is unreachable; changes queue locally and upload when the connection returns. Design and exact rules: [ADR 0005](adr/0005-hybrid-sync.md).
 
 | Choose | Database | Use when |
 |---|---|---|

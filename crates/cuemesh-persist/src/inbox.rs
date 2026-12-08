@@ -46,6 +46,7 @@ pub(super) fn page(
            AND (CAST(?4 AS BIGINT) IS NULL OR (pinned, activity_revision) < (?4, ?5))
          ORDER BY pinned DESC, activity_revision DESC LIMIT ?6",
     )?;
+    let limit = i64::try_from(filter.limit.saturating_add(1)).unwrap_or(i64::MAX);
     let records = query.query_map(
         params![
             filter.view.as_deref().unwrap_or("all"),
@@ -53,7 +54,7 @@ pub(super) fn page(
             filter.agent_id,
             pinned,
             before,
-            filter.limit + 1
+            limit
         ],
         decode,
     )?;

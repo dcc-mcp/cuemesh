@@ -1,5 +1,6 @@
 mod admission;
 mod agent_env;
+pub mod artifacts;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -9,6 +10,7 @@ pub use backups::restore_backup;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod federation;
 mod feishu;
 mod images;
 mod inbox;
@@ -17,7 +19,10 @@ mod leader_recall;
 mod manifest_changes;
 mod mcp_apps;
 mod multica_feed;
+mod personal;
 mod plugins;
+pub mod relay;
+mod run_approvals;
 mod run_options;
 mod runtime_discovery;
 mod runtime_options;
@@ -26,6 +31,7 @@ mod session_runtime;
 mod settings;
 mod studio;
 mod studio_mcp;
+mod subagents;
 mod subscriptions;
 mod sync;
 mod web_chat;
@@ -88,6 +94,7 @@ pub struct AppState {
     pub monica_adapter: Arc<dyn Adapter>,
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
+    pub(crate) web_dir: Option<std::path::PathBuf>,
     registry_client: reqwest::Client,
     mcp_apps: Arc<mcp_apps::Apps>,
     acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
@@ -101,6 +108,16 @@ pub struct AppState {
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     sync: sync::SyncRuntime,
+    artifact_store_cache: Arc<std::sync::OnceLock<artifacts::store::ArtifactStore>>,
+    artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
+    artifact_runtime_txs:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
+    pub(crate) mobile_pair_tickets: Arc<Mutex<HashMap<String, web_chat::MobilePairTicket>>>,
+    pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
+    pub(crate) relay_hub: relay::hub::RelayHub,
+    pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
+    pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
+    pub(crate) subagent_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +185,18 @@ impl AppState {
         self
     }
 
+    pub fn with_web_directory(mut self, directory: std::path::PathBuf) -> Self {
+        if directory.join("index.html").is_file() {
+            self.web_dir = Some(directory);
+        }
+        self
+    }
+
+    pub fn with_dcc_mcp_url(mut self, base_url: impl Into<String>) -> Result<Self, AdapterError> {
+        self.dcc_mcp_adapter = Arc::new(DccMcpAdapter::new(base_url)?);
+        Ok(self)
+    }
+
     pub fn with_local_runtime_defaults(mut self, workspace: std::path::PathBuf) -> Self {
         let mut set = self.directory.set().clone();
         set.team
@@ -214,6 +243,7 @@ impl AppState {
         }
         let sync = sync::SyncRuntime::from_env().map_err(AdapterError::Failed)?;
         let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
+        let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
             directory: Arc::new(directory),
             store,
@@ -234,6 +264,7 @@ impl AppState {
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
             backup_dir: None,
             manifest_dir: None,
+            web_dir: None,
             registry_client: reqwest::Client::new(),
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -247,7 +278,61 @@ impl AppState {
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
             sync,
+            artifact_store_cache: Arc::new(std::sync::OnceLock::new()),
+            artifact_events_tx,
+            artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
+            paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
+            relay_hub: relay::hub::RelayHub::default(),
+            relay_runtime: relay::connector::RelayRuntimeState::default(),
+            pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            subagent_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub(crate) async fn relay_active_public_base(&self) -> Option<String> {
+        self.relay_runtime.active_public_base().await
+    }
+
+    pub fn artifact_store(
+        &self,
+    ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
+        if let Some(existing) = self.artifact_store_cache.get() {
+            return Ok(existing.clone());
+        }
+        let store = artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?;
+        let _ = self.artifact_store_cache.set(store.clone());
+        Ok(store)
+    }
+
+    pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
+        let _ = self.artifact_events_tx.send(payload);
+    }
+
+    pub(crate) fn subscribe_artifact_events(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.artifact_events_tx.subscribe()
+    }
+
+    pub(crate) fn broadcast_artifact_runtime_event(&self, artifact_id: &str, payload: Value) {
+        if let Ok(guard) = self.artifact_runtime_txs.lock() {
+            if let Some(tx) = guard.get(artifact_id) {
+                let _ = tx.send(payload);
+            }
+        }
+    }
+
+    pub(crate) fn subscribe_artifact_runtime_events(
+        &self,
+        artifact_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<Value> {
+        let mut guard = self
+            .artifact_runtime_txs
+            .lock()
+            .expect("artifact runtime channels lock");
+        let tx = guard
+            .entry(artifact_id.to_string())
+            .or_insert_with(|| tokio::sync::broadcast::channel(128).0);
+        tx.subscribe()
     }
 
     fn adapter_for(&self, agent_type: AgentType) -> Arc<dyn Adapter> {
@@ -368,6 +453,7 @@ pub fn router(state: AppState) -> Router {
             post(call_mcp_tool),
         )
         .route("/api/v1/agents/{id}/tools", get(list_tools))
+        .route("/api/v1/agents/{id}/tools/search", get(search_tools))
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
@@ -383,12 +469,27 @@ pub fn router(state: AppState) -> Router {
             get(dcc_context::skills).post(dcc_context::load_skill),
         )
         .route("/api/v1/sessions/{id}/runs", post(create_session_run))
+        .route("/api/v1/sessions/{id}/fork", post(subagents::fork_session))
+        .route(
+            "/api/v1/sessions/{id}/subagents",
+            get(subagents::get_state).post(subagents::start_proposal),
+        )
+        .route(
+            "/api/v1/sessions/{id}/subagents/assign",
+            post(subagents::assign),
+        )
         .route(
             "/api/v1/sessions/{id}/acp-options",
             get(session_runtime::get_options).put(session_runtime::set_option),
         )
         .route("/api/v1/sessions/{id}", get(get_session))
         .merge(mcp_apps::routes(state.clone()))
+        .merge(personal::routes())
+        .merge(federation::routes())
+        .merge(artifacts::protected_routes())
+        .merge(relay::protected_routes())
+        .route("/api/v1/web-auth/pair", post(web_chat::create_mobile_pair))
+        .route("/api/v1/web-auth/network", get(web_chat::network_status))
         .route("/api/v1/sessions/{id}/images", post(images::upload))
         .route("/api/v1/sessions/{id}/images/{image_id}", get(images::get))
         .route(
@@ -420,9 +521,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        .route(
+            "/api/v1/runs/{run_id}/approvals/{approval_id}",
+            post(run_approvals::decide),
+        )
         .route("/api/v1/approvals", get(list_approvals))
         .route("/api/v1/approvals/{id}", post(decide_approval))
         .route("/api/v1/plugins/search", get(plugins::search_plugins))
+        .route(
+            "/api/v1/plugins/installed",
+            get(plugins::list_installed).post(plugins::register_installed),
+        )
         .route(
             "/api/v1/agents/{id}/plugins/{plugin_id}",
             post(plugins::set_agent_plugin),
@@ -445,6 +554,12 @@ pub fn router(state: AppState) -> Router {
                 .post(web_chat::sign_in)
                 .delete(web_chat::sign_out),
         )
+        .route(
+            "/api/v1/web-auth/pair/redeem",
+            get(web_chat::redeem_mobile_pair),
+        )
+        .merge(artifacts::sandbox_and_viewer_routes())
+        .merge(relay::public_routes())
         .merge(work::router())
         .fallback(get(web_chat::static_file))
         // A relay credential must never fall through to a tokenless local owner
@@ -482,18 +597,35 @@ fn cors_layer(origins: &admission::Origins) -> CorsLayer {
             header::IF_MATCH,
             header::IF_NONE_MATCH,
             http::HeaderName::from_static("x-cuemesh-token"),
+            http::HeaderName::from_static("x-cuemesh-agent-uid"),
+            http::HeaderName::from_static("x-cuemesh-node-id"),
+            http::HeaderName::from_static("x-cuemesh-node-label"),
+            http::HeaderName::from_static("x-cuemesh-hostname"),
+            http::HeaderName::from_static("x-cuemesh-relay-origin"),
+            http::HeaderName::from_static("x-cuemesh-artifact-token"),
+            http::HeaderName::from_static("x-cuemesh-timestamp"),
+            http::HeaderName::from_static("x-cuemesh-signature"),
             http::HeaderName::from_static("last-event-id"),
             http::HeaderName::from_static("idempotency-key"),
         ]);
     match origins {
         admission::Origins::Any => layer.allow_origin(tower_http::cors::Any),
-        admission::Origins::Listed(origins) if origins.is_empty() => layer,
-        admission::Origins::Listed(origins) => {
-            let headers = origins
-                .iter()
-                .filter_map(|origin| http::HeaderValue::from_str(origin).ok())
-                .collect::<Vec<_>>();
-            layer.allow_origin(headers)
+        admission::Origins::Listed(listed) => {
+            let listed = listed.clone();
+            layer
+                .allow_credentials(true)
+                .allow_origin(tower_http::cors::AllowOrigin::predicate(
+                    move |origin: &http::HeaderValue, _parts: &http::request::Parts| {
+                        let Ok(text) = origin.to_str() else {
+                            return false;
+                        };
+                        let clean = text.trim().trim_end_matches('/');
+                        admission::is_loopback_origin(clean)
+                            || listed
+                                .iter()
+                                .any(|item| item.trim_end_matches('/').eq_ignore_ascii_case(clean))
+                    },
+                ))
         }
     }
 }
@@ -524,6 +656,7 @@ where
         .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
     scheduler::start(&state);
     start_wecom_connectors(&state);
+    relay::connector::start_relay_connector(&state);
     let (stop, stopping) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
@@ -550,12 +683,15 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     if request.method() == http::Method::POST
-        && request.uri().path() == "/api/v1/channels/feishu/events"
+        && (request.uri().path() == "/api/v1/channels/feishu/events"
+            || (request.uri().path().contains("/sync/replica/")
+                && headers.contains_key("x-cuemesh-signature")))
     {
         return next.run(request).await;
     }
     if state.token.is_none()
         || has_api_token(&state, &headers)
+        || has_sse_query_token(&state, &request)
         || (request.uri().path().starts_with("/api/v1/")
             && web_chat::browser_authorized(&state, &headers))
     {
@@ -584,6 +720,26 @@ fn has_api_token(state: &AppState, headers: &HeaderMap) -> bool {
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "))
             .is_some_and(matches)
+}
+
+fn has_sse_query_token(state: &AppState, request: &Request<axum::body::Body>) -> bool {
+    use subtle::ConstantTimeEq;
+
+    if request.method() != http::Method::GET || !request.uri().path().ends_with("/events") {
+        return false;
+    }
+    let Some(token) = state.token.as_deref() else {
+        return false;
+    };
+    let Some(query) = request.uri().query() else {
+        return false;
+    };
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(key, value)| {
+            key == "access_token" && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
+        })
 }
 
 #[derive(Debug, Error)]
@@ -808,10 +964,9 @@ async fn local_runtime_discovery(state: &AppState) -> Option<runtime_discovery::
 async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
     let discovery = local_runtime_discovery(&state).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
-    let runtimes = state
-        .directory
-        .set()
-        .team
+    let directory = custom_agents::directory(&state).await?;
+    let runtimes = directory
+        .team()
         .agents
         .iter()
         .map(|agent| {
@@ -858,7 +1013,8 @@ async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, Ser
                 "name": agent.name,
                 "provider": agent.provider,
                 "model": agent.model,
-                "entrypoints": entrypoints
+                "entrypoints": entrypoints,
+                "subagents": subagents::runtime_capabilities(agent)
             })
         })
         .collect::<Vec<_>>();
@@ -1065,12 +1221,17 @@ async fn list_skills(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
+    let prompt_guidance = subagents::prompt_guidance_ids(&directory, &id)?;
     let declared = directory.skills(&id)?;
     let skills = state
         .adapter_for(agent.agent_type)
         .list_skills(agent, declared)
         .await?;
-    Ok(Json(json!({ "agent_id": id, "skills": skills })))
+    Ok(Json(json!({
+        "agent_id": id,
+        "skills": skills,
+        "prompt_guidance": prompt_guidance
+    })))
 }
 
 async fn get_skill(
@@ -1318,6 +1479,35 @@ async fn list_tools(
     Ok(Json(json!({ "agent_id": id, "tools": tools })))
 }
 
+#[derive(Deserialize)]
+struct ToolSearchQuery {
+    q: String,
+}
+
+/// Targeted tool discovery. Lets a client find a callable tool beyond the
+/// Gateway default result window without knowing its exact name.
+async fn search_tools(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<ToolSearchQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let query = params.q.trim();
+    if query.is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "a non-empty tool search query is required".into(),
+        ));
+    }
+    let directory = custom_agents::for_agent(&state, &id).await?;
+    let agent = directory.agent(&id)?;
+    let tools = state
+        .adapter_for(agent.agent_type)
+        .search_tools(agent, query)
+        .await?;
+    Ok(Json(
+        json!({ "agent_id": id, "query": query, "tools": tools }),
+    ))
+}
+
 fn mcp_result_failed(result: &Value) -> bool {
     let tool_result = result.get("result").unwrap_or(result);
     tool_result.get("isError").and_then(Value::as_bool) == Some(true)
@@ -1544,6 +1734,7 @@ fn timestamp_after_seconds(seconds: i64) -> String {
 struct DeltaSink<'a> {
     store: &'a dyn Store,
     task: &'a TaskRecord,
+    approvals: &'a run_approvals::PendingRunApprovals,
 }
 
 impl DeltaSink<'_> {
@@ -1602,7 +1793,8 @@ async fn prompt_acp_session(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-    let runtime = state.runtime_sessions.get(session_id).await;
+    let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
+    let runtime = state.runtime_sessions.get(runtime_key).await;
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
     let upstream = if native_codex {
@@ -1610,7 +1802,7 @@ async fn prompt_acp_session(
     } else {
         Some(
             runtime
-                .connect(state, agent, session_id, entrypoint)
+                .connect(state, agent, runtime_key, entrypoint)
                 .await?,
         )
     };
@@ -1623,10 +1815,27 @@ async fn prompt_acp_session(
             .position(|message| message.id == user_message_id)
             .map(|position| &messages[..position])
             .unwrap_or(&messages);
+        let (windowed_history, personal_mem_block, ctx_receipt) =
+            personal::compile_turn_context(state, agent_id, history, &task.prompt);
+        let ctx_event = event(
+            session_id,
+            "personal.context.assembled",
+            json!({
+                "run_id": task.id,
+                "receipt": ctx_receipt,
+            }),
+        );
+        let _ = state.store.append_prompt_delta(task, &ctx_event).await;
         if is_claude_cli(entrypoint) {
-            let mut blocks = claude_prompt_blocks(history, &task.prompt);
+            let mut blocks = claude_prompt_blocks(windowed_history, &task.prompt);
+            if let Some(mem_block) = personal_mem_block {
+                if let Some(items) = blocks.as_array_mut() {
+                    items.insert(0, json!({"type": "text", "text": mem_block}));
+                }
+            }
             let receipt = if entrypoint.extra.contains_key("studio_dcc_agent") {
-                studio::history_receipt(state, history, agent_id, task.context.as_ref()).await?
+                studio::history_receipt(state, windowed_history, agent_id, task.context.as_ref())
+                    .await?
             } else {
                 None
             };
@@ -1637,10 +1846,32 @@ async fn prompt_acp_session(
             }
             blocks
         } else {
-            json!([{ "type": "text", "text": prompt_with_history(history, &task.prompt) }])
+            let mut text = prompt_with_history(windowed_history, &task.prompt);
+            if let Some(mem_block) = personal_mem_block {
+                text = format!("{mem_block}\n\n{text}");
+            }
+            json!([{ "type": "text", "text": text }])
         }
     } else {
-        json!([{ "type": "text", "text": task.prompt }])
+        let (_, personal_mem_block, ctx_receipt) =
+            personal::compile_turn_context(state, agent_id, &[], &task.prompt);
+        let ctx_event = event(
+            session_id,
+            "personal.context.assembled",
+            json!({
+                "run_id": task.id,
+                "receipt": ctx_receipt,
+            }),
+        );
+        let _ = state.store.append_prompt_delta(task, &ctx_event).await;
+        if let Some(mem_block) = personal_mem_block {
+            json!([
+                { "type": "text", "text": mem_block },
+                { "type": "text", "text": task.prompt }
+            ])
+        } else {
+            json!([{ "type": "text", "text": task.prompt }])
+        }
     };
     leader_recall::attach(state, entrypoint, task, &mut prompt).await?;
     if entrypoint.extra.contains_key("studio_dcc_agent") && receipt.is_none() {
@@ -1675,6 +1906,7 @@ async fn prompt_acp_session(
     let sink = DeltaSink {
         store: state.store.as_ref(),
         task,
+        approvals: &state.pending_run_approvals,
     };
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
@@ -1690,6 +1922,10 @@ async fn prompt_acp_session(
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
     };
+    let acp_timeout_ms = std::env::var("CUEMESH_CLAUDE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300_000);
     sink.mark_dispatch(user).await?;
     let response = acp_request_inner(
         state,
@@ -1698,7 +1934,7 @@ async fn prompt_acp_session(
             method: "session/prompt".into(),
             params: json!({ "sessionId": upstream, "prompt": prompt }),
             id: json!(format!("cuemesh-{}-{}", task.id, task.attempts)),
-            timeout_ms: Some(120_000),
+            timeout_ms: Some(acp_timeout_ms),
         },
         Some(sink),
         Some(session_id),
@@ -1849,14 +2085,31 @@ async fn acp_request_inner(
                 || r#"{"mcpServers":{}}"#.to_owned(),
                 studio_mcp::Connection::config,
             ))
-        } else if request.method == "session/prompt" {
-            let overrides = state.store.plugin_overrides(id).await?;
-            plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
-                runtime_discovery::is_automatic(entrypoint)
-                    .then(|| r#"{"mcpServers":{}}"#.to_owned())
-            })
         } else {
-            None
+            let selected_skills = run_options
+                .as_ref()
+                .and_then(|opts| opts.skill_ids.as_deref());
+            let session_scope = delta_sink
+                .and_then(|sink| sink.task.session_id.as_deref())
+                .or(scope);
+            instructions = subagents::augment_claude_instructions(
+                state,
+                &directory,
+                agent,
+                session_scope,
+                selected_skills,
+                instructions,
+            )
+            .await?;
+            if request.method == "session/prompt" {
+                let overrides = state.store.plugin_overrides(id).await?;
+                plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
+                    runtime_discovery::is_automatic(entrypoint)
+                        .then(|| r#"{"mcpServers":{}}"#.to_owned())
+                })
+            } else {
+                None
+            }
         };
         return claude_cli_request(
             entrypoint,
@@ -2138,7 +2391,7 @@ fn prompt_context(context: &Value) -> Value {
             data.insert(key.into(), value.clone());
         }
     }
-    let attrs: serde_json::Map<_, _> = fields
+    let mut attrs: serde_json::Map<_, _> = fields
         .iter()
         .filter_map(|key| {
             context
@@ -2147,6 +2400,13 @@ fn prompt_context(context: &Value) -> Value {
                 .map(|value| ((*key).to_owned(), value.clone()))
         })
         .collect();
+    if let Some(raw_attrs) = context.get("attrs").and_then(Value::as_object) {
+        for extra_key in ["turn_context", "dcc_refs", "feed_refs", "skill_chips"] {
+            if let Some(val) = raw_attrs.get(extra_key) {
+                attrs.insert(extra_key.to_owned(), val.clone());
+            }
+        }
+    }
     if !attrs.is_empty() {
         data.insert("attrs".into(), Value::Object(attrs));
     }
@@ -2199,6 +2459,7 @@ async fn spawn_agent_process(
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
     let mut process = runtime_discovery::runtime_command(program);
     agent_env::withhold_service_environment(&mut process);
+    agent_env::augment_dccmcp_path(&mut process);
     process.args(&command[1..]);
     if let Some(config) = mcp_config {
         process.args(["--strict-mcp-config", "--mcp-config", config]);
@@ -2241,13 +2502,22 @@ async fn spawn_agent_process(
             process.args(["--permission-mode", permission_mode]);
         }
         if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
-            process.args([
-                "--append-system-prompt",
-                &format!(
-                    "[CueMesh custom instructions]\n{}\n[End CueMesh custom instructions]",
-                    instructions
-                ),
-            ]);
+            let slim = entrypoint
+                .extra
+                .get("slim_system_prompt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if slim {
+                process.args(["--system-prompt", instructions]);
+            } else {
+                process.args([
+                    "--append-system-prompt",
+                    &format!(
+                        "[CueMesh custom instructions]\n{}\n[End CueMesh custom instructions]",
+                        instructions
+                    ),
+                ]);
+            }
         }
     }
     process
@@ -2339,8 +2609,11 @@ async fn claude_cli_send_prompt(
 
     timeout(Duration::from_millis(timeout_ms), async {
         let mut assistant_text = String::new();
+        let mut subturn_text = String::new();
         let mut model = None;
         let mut streamed = false;
+        let mut streamed_thinking = false;
+        let mut active_tool_ids: Vec<String> = Vec::new();
         loop {
             let mut response_line = String::new();
             let read = process
@@ -2359,24 +2632,126 @@ async fn claude_cli_send_prompt(
                 serde_json::from_str::<Value>(response_line.trim()).map_err(|error| {
                     ServerError::InvalidRequest(format!("Claude CLI response is not JSON: {error}"))
                 })?;
+
+            // 1. Real-time native extended thinking deltas (`thinking_delta`)
+            if let Some(thinking_delta) = claude_thinking_delta(&response) {
+                streamed_thinking = true;
+                emit_thought_delta(delta_sink, thinking_delta, "thinking").await?;
+            }
+
+            // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
+            //    so the main reply bubble stays clean until the final post-tool answer!
+            if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
+                if !subturn_text.trim().is_empty() {
+                    emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                    subturn_text.clear();
+                }
+                if !active_tool_ids.iter().any(|id| id == tool_id) {
+                    active_tool_ids.push(tool_id.to_owned());
+                }
+                emit_tool_event(
+                    delta_sink,
+                    "prompt.tool.started",
+                    tool_id,
+                    tool_name,
+                    &format_tool_label(tool_name, None),
+                    "running",
+                )
+                .await?;
+            }
+
+            // 3. Real-time assistant text deltas
             if let Some(delta) = claude_text_delta(&response) {
                 streamed = true;
                 assistant_text.push_str(delta);
+                subturn_text.push_str(delta);
                 emit_prompt_delta(delta_sink, delta).await?;
             }
+
             let kind = response.get("type").and_then(Value::as_str);
             if kind == Some("assistant") {
                 if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str) {
                     model = Some(actual.to_owned());
                 }
+                // Extract complete tool_use input summaries or unstreamed thinking blocks if present
+                if let Some(items) = response
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                {
+                    let has_tool_use = items
+                        .iter()
+                        .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
+                    if has_tool_use && !subturn_text.trim().is_empty() {
+                        emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                        subturn_text.clear();
+                    }
+                    for it in items {
+                        match it.get("type").and_then(Value::as_str) {
+                            Some("tool_use") => {
+                                let tid = it.get("id").and_then(Value::as_str).unwrap_or("tool");
+                                let tname =
+                                    it.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let summary = summarize_tool_input(it.get("input"));
+                                let label = format_tool_label(tname, summary.as_deref());
+                                let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
+                                    "prompt.tool.updated"
+                                } else {
+                                    active_tool_ids.push(tid.to_owned());
+                                    "prompt.tool.started"
+                                };
+                                emit_tool_event(
+                                    delta_sink, event_kind, tid, tname, &label, "running",
+                                )
+                                .await?;
+                            }
+                            Some("thinking") if !streamed_thinking => {
+                                if let Some(th) = it.get("thinking").and_then(Value::as_str) {
+                                    emit_thought_delta(delta_sink, th, "thinking").await?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if !streamed {
                     let previous_len = assistant_text.len();
                     collect_claude_assistant_text(&response, &mut assistant_text);
                     if assistant_text.len() > previous_len {
-                        emit_prompt_delta(delta_sink, &assistant_text[previous_len..]).await?;
+                        let chunk = &assistant_text[previous_len..];
+                        subturn_text.push_str(chunk);
+                        emit_prompt_delta(delta_sink, chunk).await?;
                     }
                 }
             }
+
+            // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
+            if kind == Some("user") {
+                if let Some(items) = response
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                {
+                    for it in items {
+                        if it.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let tid = it
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let is_err =
+                                it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            emit_tool_event(
+                                delta_sink,
+                                "prompt.tool.completed",
+                                tid,
+                                "",
+                                "",
+                                if is_err { "failed" } else { "done" },
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+
             if kind != Some("result") {
                 continue;
             }
@@ -2396,7 +2771,13 @@ async fn claude_cli_send_prompt(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|value| !value.is_empty())
-                .unwrap_or(assistant_text);
+                .unwrap_or_else(|| {
+                    if !subturn_text.trim().is_empty() {
+                        subturn_text
+                    } else {
+                        assistant_text
+                    }
+                });
             let usage = response.get("usage");
             let tokens = |name| {
                 usage
@@ -2442,6 +2823,172 @@ fn claude_text_delta(response: &Value) -> Option<&str> {
     response
         .pointer("/event/delta/text")
         .and_then(Value::as_str)
+}
+
+fn claude_thinking_delta(response: &Value) -> Option<&str> {
+    if response.get("type").and_then(Value::as_str)? != "stream_event"
+        || response.pointer("/event/type").and_then(Value::as_str)? != "content_block_delta"
+        || response
+            .pointer("/event/delta/type")
+            .and_then(Value::as_str)?
+            != "thinking_delta"
+    {
+        return None;
+    }
+    response
+        .pointer("/event/delta/thinking")
+        .and_then(Value::as_str)
+}
+
+fn claude_tool_use_start(response: &Value) -> Option<(&str, &str)> {
+    if response.get("type").and_then(Value::as_str)? != "stream_event"
+        || response.pointer("/event/type").and_then(Value::as_str)? != "content_block_start"
+        || response
+            .pointer("/event/content_block/type")
+            .and_then(Value::as_str)?
+            != "tool_use"
+    {
+        return None;
+    }
+    let id = response
+        .pointer("/event/content_block/id")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let name = response
+        .pointer("/event/content_block/name")
+        .and_then(Value::as_str)?;
+    Some((id, name))
+}
+
+pub(crate) fn format_tool_label(raw_name: &str, arg_summary: Option<&str>) -> String {
+    let clean = raw_name
+        .strip_prefix("mcp__")
+        .map(|rest| {
+            if let Some((srv, tool)) = rest.split_once("__") {
+                format!("{srv} · {tool}")
+            } else {
+                rest.to_string()
+            }
+        })
+        .unwrap_or_else(|| raw_name.to_string());
+    match arg_summary.filter(|s| !s.trim().is_empty()) {
+        Some(arg) => format!("{clean} ({arg})"),
+        None => clean,
+    }
+}
+
+pub(crate) fn summarize_tool_input(input: Option<&Value>) -> Option<String> {
+    let obj = input?.as_object()?;
+    for key in [
+        "dcc_app",
+        "dcc",
+        "target",
+        "query",
+        "path",
+        "url",
+        "command",
+        "skill_name",
+        "action",
+        "reply_language",
+    ] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let clipped: String = trimmed.chars().take(48).collect();
+                return Some(format!("{key}={clipped}"));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn emit_thought_delta(
+    sink: Option<DeltaSink<'_>>,
+    delta: &str,
+    kind: &str,
+) -> Result<(), ServerError> {
+    if let Some(sink) = sink.filter(|_| !delta.is_empty()) {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let ev = event(
+            session,
+            "prompt.thought.delta",
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "delta": redact_secrets(delta),
+                "kind": kind,
+                "status": "running",
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn emit_reply_promote_to_thought(
+    sink: Option<DeltaSink<'_>>,
+    promoted_text: &str,
+) -> Result<(), ServerError> {
+    if let Some(sink) = sink.filter(|_| !promoted_text.trim().is_empty()) {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let ev = event(
+            session,
+            "prompt.reply.promote_to_thought",
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "delta": redact_secrets(promoted_text.trim()),
+                "status": "running",
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn emit_tool_event(
+    sink: Option<DeltaSink<'_>>,
+    event_type: &str,
+    tool_id: &str,
+    tool_name: &str,
+    title: &str,
+    status: &str,
+) -> Result<(), ServerError> {
+    if let Some(sink) = sink {
+        let session = sink
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let ev = event(
+            session,
+            event_type,
+            json!({
+                "run_id": sink.task.id,
+                "attempt": sink.task.attempts,
+                "tool_id": tool_id,
+                "tool_name": tool_name,
+                "title": redact_secrets(title),
+                "status": status,
+            }),
+        );
+        if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+            return Err(ServerError::InvalidRequest("run stopped".into()));
+        }
+    }
+    Ok(())
 }
 
 async fn emit_prompt_delta(sink: Option<DeltaSink<'_>>, delta: &str) -> Result<(), ServerError> {
@@ -2563,6 +3110,7 @@ async fn acp_send_request(
                         process,
                         &response,
                         for_session && request["method"] == "session/prompt",
+                        delta_sink,
                     )
                     .await?;
                 }
@@ -2627,13 +3175,25 @@ async fn acp_reply_to_agent(
     process: &mut AcpProcess,
     request: &Value,
     matching_prompt: bool,
+    delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<(), ServerError> {
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let response = if method == "session/request_permission" {
-        let outcome = if matching_prompt && process.allow_implicit_permission {
+        let explicit = if matching_prompt {
+            if let Some(sink) = delta_sink {
+                run_approvals::request_acp_permission(sink, &request["params"]).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let outcome = if let Some(explicit) = explicit {
+            explicit
+        } else if matching_prompt && process.allow_implicit_permission {
             json!({"outcome":"selected", "optionId":"approve_for_session"})
         } else {
             json!({"outcome":"cancelled"})
@@ -4215,5 +4775,326 @@ agents:
             feishu_receive_target(&payload),
             Some(("chat_id", "oc_test"))
         );
+    }
+
+    /// HTTP-level regression for the bounded DCC tool discovery gap. These
+    /// tests drive the real CueMesh routes (list, targeted search, call) against
+    /// a mock Gateway whose first result window omits the target tool, proving
+    /// a client can discover and invoke it without knowing its exact name.
+    mod tool_discovery_http {
+        use super::*;
+        use std::net::SocketAddr;
+        use std::sync::Mutex;
+
+        const TARGET: &str = "blender.9d31f63c.blender_scene__get_scene_info";
+        const CALL_URI: &str = "/api/v1/agents/blender/mcp/dcc-blender/tools/blender.9d31f63c.blender_scene__get_scene_info/call";
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum GatewayMode {
+            Paged,
+            Capped,
+            MalformedHits,
+        }
+
+        #[derive(Clone)]
+        struct Fixture {
+            mode: GatewayMode,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        fn fixture_catalog() -> Vec<String> {
+            let mut tools: Vec<String> = (0..150)
+                .map(|i| format!("blender.9d31f63c.blender_scene__tool_{i:03}"))
+                .collect();
+            tools.push(TARGET.to_string());
+            tools
+        }
+
+        async fn mock_instances() -> Json<Value> {
+            Json(json!({"total": 1, "instances": [{
+                "instance_id": "11111111-2222-3333-4444-555555555555",
+                "instance_short": "9d31f63c",
+                "dcc_type": "blender",
+                "status": "available",
+                "stale": false
+            }]}))
+        }
+
+        async fn mock_search(
+            State(fixture): State<Fixture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            // A malformed Gateway page must never be reported as a complete
+            // inventory through the public HTTP route.
+            if fixture.mode == GatewayMode::MalformedHits {
+                return Json(json!({"total": 0, "hits": null}));
+            }
+            let tools = fixture_catalog();
+            let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+            let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let limit = limit.min(100); // mirror the Gateway result-window cap
+            let filtered: Vec<&String> = if query.is_empty() {
+                tools.iter().collect()
+            } else {
+                tools.iter().filter(|tool| tool.contains(query)).collect()
+            };
+            let start = if fixture.mode == GatewayMode::Capped && query.is_empty() {
+                0 // older Gateway ignores offset on the catalog-wide query
+            } else {
+                offset.min(filtered.len())
+            };
+            let page: Vec<Value> = filtered
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|slug| json!({"tool_slug": slug, "summary": "mock tool"}))
+                .collect();
+            let total = if fixture.mode == GatewayMode::Capped && query.is_empty() {
+                page.len()
+            } else {
+                filtered.len()
+            };
+            Json(json!({"total": total, "hits": page}))
+        }
+
+        async fn mock_call(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Json<Value> {
+            let slug = body.get("tool_slug").and_then(Value::as_str).unwrap_or("");
+            fixture.calls.lock().unwrap().push(slug.to_string());
+            Json(json!({
+                "run_id": "mock-run",
+                "success": true,
+                "output": {"success": true, "scene": "Scene"}
+            }))
+        }
+
+        async fn start_gateway(
+            mode: GatewayMode,
+        ) -> (String, Fixture, tokio::task::JoinHandle<()>) {
+            let fixture = Fixture {
+                mode,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            };
+            let app = Router::new()
+                .route("/v1/instances", get(mock_instances))
+                .route("/v1/search", post(mock_search))
+                .route("/v1/call", post(mock_call))
+                .with_state(fixture.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr: SocketAddr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (format!("http://{addr}"), fixture, handle)
+        }
+
+        fn write_manifest(dir: &tempfile::TempDir, gateway_url: &str) {
+            fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                format!(
+                    r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{ name: local }}
+catalogs:
+  mcpServers:
+    - id: dcc-blender
+      name: DCC Blender MCP
+      transport: http
+agents:
+  - id: blender
+    type: dcc-mcp
+    name: Blender DCC
+    entrypoints:
+      mcp:
+        endpoint: {gateway_url}
+        dcc_type: blender
+    mcpServers:
+      items: [{{ ref: dcc-blender }}]
+    capabilities:
+      tools: supported
+      mcp: supported
+"#
+                ),
+            )
+            .unwrap();
+        }
+
+        async fn build_app(gateway_url: &str, dir: &tempfile::TempDir) -> Router {
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            let store = Arc::new(SqliteStore::open_memory().unwrap());
+            store.migrate().await.unwrap();
+            let state = AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+                .unwrap()
+                .with_dcc_mcp_url(gateway_url)
+                .unwrap();
+            router(state)
+        }
+
+        async fn get_json(app: &Router, uri: &str) -> Value {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri} failed");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        /// Raw GET for cases that assert a non-success status.
+        async fn get_raw(app: &Router, uri: &str) -> (StatusCode, Value) {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        async fn post_json(app: &Router, uri: &str, body: Value) -> Value {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "POST {uri} failed");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        fn tool_names(listing: &Value) -> Vec<&str> {
+            listing["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn paged_gateway_http_lists_and_calls_tool_beyond_first_window() {
+            let (url, fixture, handle) = start_gateway(GatewayMode::Paged).await;
+            let dir = tempdir().unwrap();
+            write_manifest(&dir, &url);
+            let app = build_app(&url, &dir).await;
+
+            let listed = get_json(&app, "/api/v1/agents/blender/tools").await;
+            assert_eq!(listed.pointer("/tools/complete"), Some(&json!(true)));
+            let names = tool_names(&listed["tools"]);
+            assert_eq!(names.len(), 151);
+            assert!(names.contains(&TARGET));
+
+            let called = post_json(&app, CALL_URI, json!({})).await;
+            assert_eq!(
+                called.pointer("/result/output/scene"),
+                Some(&json!("Scene"))
+            );
+            assert_eq!(
+                fixture.calls.lock().unwrap().as_slice(),
+                &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+
+        #[tokio::test]
+        async fn capped_gateway_http_reports_bounded_list_then_searches_and_calls() {
+            let (url, fixture, handle) = start_gateway(GatewayMode::Capped).await;
+            let dir = tempdir().unwrap();
+            write_manifest(&dir, &url);
+            let app = build_app(&url, &dir).await;
+
+            let listed = get_json(&app, "/api/v1/agents/blender/tools").await;
+            assert_eq!(listed.pointer("/tools/complete"), Some(&json!(false)));
+            assert!(!tool_names(&listed["tools"]).contains(&TARGET));
+
+            let found = get_json(&app, "/api/v1/agents/blender/tools/search?q=get_scene").await;
+            assert_eq!(found.pointer("/tools/complete"), Some(&json!(false)));
+            assert!(tool_names(&found["tools"]).contains(&TARGET));
+
+            let called = post_json(&app, CALL_URI, json!({})).await;
+            assert_eq!(
+                called.pointer("/result/output/scene"),
+                Some(&json!("Scene"))
+            );
+            assert_eq!(
+                fixture.calls.lock().unwrap().as_slice(),
+                &[TARGET.to_string()]
+            );
+            handle.abort();
+        }
+
+        /// A Gateway page with a non-array `hits` must surface as an error
+        /// through the public route, never as `complete: true`.
+        #[tokio::test]
+        async fn malformed_hits_http_does_not_claim_complete_inventory() {
+            let (url, _fixture, handle) = start_gateway(GatewayMode::MalformedHits).await;
+            let dir = tempdir().unwrap();
+            write_manifest(&dir, &url);
+            let app = build_app(&url, &dir).await;
+
+            let (status, body) = get_raw(&app, "/api/v1/agents/blender/tools").await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "a malformed Gateway page must fail instead of returning a listing"
+            );
+            assert!(body.get("error").is_some());
+            assert!(body.get("tools").is_none());
+            handle.abort();
+        }
+
+        /// An adapter without a search implementation (e.g. Monica) must
+        /// report `unsupported`, not a successful search with zero matches.
+        #[tokio::test]
+        async fn unsupported_agent_search_http_reports_unsupported() {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+agents:
+  - id: monica
+    type: monica
+    name: Monica
+    capabilities:
+      tools: supported
+"#,
+            )
+            .unwrap();
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            let store = Arc::new(SqliteStore::open_memory().unwrap());
+            store.migrate().await.unwrap();
+            let app =
+                router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
+
+            let found = get_json(&app, "/api/v1/agents/monica/tools/search?q=anything").await;
+            assert_eq!(
+                found.pointer("/tools/status"),
+                Some(&json!("unsupported")),
+                "a non-searching adapter must report unsupported"
+            );
+            assert!(
+                found.pointer("/tools/items").is_none(),
+                "unsupported search must not return an empty items array"
+            );
+        }
     }
 }

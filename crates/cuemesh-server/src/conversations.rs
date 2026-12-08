@@ -6,6 +6,9 @@ pub(super) struct CreateRunRequest {
     context: Option<Value>,
     #[serde(default)]
     options: run_options::RunOptions,
+    /// Schedule a run instead of starting it now; omitted means immediately due.
+    #[serde(default)]
+    run_after: Option<String>,
 }
 
 pub(super) async fn create_session_run(
@@ -26,7 +29,7 @@ pub(super) async fn create_session_run(
             options: request.options,
             thread_id: None,
             max_attempts: 1,
-            run_after: None,
+            run_after: request.run_after,
         },
     )
     .await?;
@@ -187,15 +190,40 @@ pub(super) struct TurnRequest<'a> {
     pub run_after: Option<String>,
 }
 
+/// Give every DCC turn a stable host key so the claim query can serialize
+/// turns that mutate the same host even when they use different thread lanes.
+/// An explicit `dcc_lock` wins; otherwise fall back to the gateway session id.
+pub(super) fn with_dcc_lock(context: Option<Value>) -> Option<Value> {
+    let mut context = context?;
+    if context["kind"] != "dcc" {
+        return Some(context);
+    }
+    let Some(attrs) = context.get_mut("attrs").and_then(Value::as_object_mut) else {
+        return Some(context);
+    };
+    if attrs.contains_key("dcc_lock") {
+        return Some(context);
+    }
+    if let Some(session) = attrs
+        .get("gateway_session")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        attrs.insert("dcc_lock".into(), json!(session));
+    }
+    Some(context)
+}
+
 pub(super) async fn enqueue_turn(
     state: &AppState,
     session: &SessionRecord,
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
+    let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
-    validate_context(request.context.as_ref())?;
+    validate_context(context.as_ref())?;
     sync::ensure_session_home(state, &session.id).await?;
-    images::validate_reference(state, &session.id, request.context.as_ref()).await?;
+    images::validate_reference(state, &session.id, context.as_ref()).await?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
@@ -207,7 +235,10 @@ pub(super) async fn enqueue_turn(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-    let options_json = request.options.encode(entrypoint)?;
+    let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
+    let options_json = request
+        .options
+        .encode_with_skills(entrypoint, &allowed_skills)?;
     let timestamp = now();
     let scheduled = request
         .run_after
@@ -224,7 +255,7 @@ pub(super) async fn enqueue_turn(
     if let Some(options) = &options_json {
         input.push(json!(options));
     }
-    if let Some(context) = &request.context {
+    if let Some(context) = &context {
         input.push(json!({ "context": context }));
     }
     let fingerprint = digest(&json!(input));
@@ -239,7 +270,7 @@ pub(super) async fn enqueue_turn(
         execution_dir: entrypoint_cwd(entrypoint),
         prompt: redact_secrets(request.content),
         options_json,
-        context: request.context,
+        context,
         status: "queued".into(),
         attempts: 0,
         max_attempts: request.max_attempts,
@@ -383,11 +414,13 @@ pub(super) async fn cancel_run(
 }
 
 pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRecord, ServerError> {
-    state
+    let task = state
         .store
         .cancel_task(id, &now())
         .await?
-        .ok_or_else(|| ServerError::NotFound(id.into()))
+        .ok_or_else(|| ServerError::NotFound(id.into()))?;
+    state.pending_run_approvals.cancel_for_run(id).await;
+    Ok(task)
 }
 
 pub(super) fn terminal(status: &str) -> bool {
@@ -449,7 +482,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         }
         Err(error) => {
             if let Some(session_id) = task.session_id.as_deref() {
-                discard_upstream(state, &task.agent_id, session_id).await;
+                let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
+                discard_upstream(state, &task.agent_id, runtime_key).await;
             }
             task.last_error = Some(redact_secrets(&error.to_string()));
             if task.attempts < task.max_attempts {
@@ -468,6 +502,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         .await;
     if let Err(error) = &committed {
         eprintln!("CueMesh could not persist run completion: {error}");
+    } else {
+        personal::record_turn_diary(state, &task, output.as_ref());
     }
     let completed = matches!(committed, Ok(true))
         && state
@@ -477,9 +513,13 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .ok()
             .flatten()
             .is_some_and(|current| current.status == "completed");
+    if completed {
+        subagents::on_task_completed(state, &task, output.as_ref()).await;
+    }
     if usage.is_some() && !completed {
         if let Some(session) = task.session_id.as_deref() {
-            discard_upstream(state, &task.agent_id, session).await;
+            let runtime_key = task.thread_id.as_deref().unwrap_or(session);
+            discard_upstream(state, &task.agent_id, runtime_key).await;
         }
     }
 }
@@ -683,4 +723,40 @@ fn sse(
         })
     }))
     .keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dcc_lock_defaults_to_the_gateway_session() {
+        let context = with_dcc_lock(Some(json!({
+            "kind": "dcc", "app": "maya",
+            "attrs": {"gateway_session": "maya-session", "scene": "shot"}
+        })))
+        .unwrap();
+        assert_eq!(context["attrs"]["dcc_lock"], "maya-session");
+        assert_eq!(context["attrs"]["gateway_session"], "maya-session");
+        assert_eq!(context["attrs"]["scene"], "shot");
+    }
+
+    #[test]
+    fn dcc_lock_keeps_an_explicit_host_key() {
+        let context = with_dcc_lock(Some(json!({
+            "kind": "dcc", "app": "blender",
+            "attrs": {"gateway_session": "blender-session", "dcc_lock": "shared-host"}
+        })))
+        .unwrap();
+        assert_eq!(context["attrs"]["dcc_lock"], "shared-host");
+    }
+
+    #[test]
+    fn dcc_lock_leaves_non_dcc_and_attachmentless_contexts_untouched() {
+        assert!(with_dcc_lock(None).is_none());
+        let other = json!({"kind": "channel", "attrs": {"gateway_session": "x"}});
+        assert_eq!(with_dcc_lock(Some(other.clone())).unwrap(), other);
+        let bare = json!({"kind": "dcc", "app": "maya"});
+        assert_eq!(with_dcc_lock(Some(bare.clone())).unwrap(), bare);
+    }
 }

@@ -21,9 +21,12 @@ cuemesh-manifest = { path = "../cuemesh-manifest" }
 cuemesh-persist = { path = "../cuemesh-persist" }
 futures-util.workspace = true
 http.workspace = true
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 hmac.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -33,6 +36,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
+tower = { version = "0.5", features = ["util"] }
 tower-http.workspace = true
 uuid.workspace = true
 

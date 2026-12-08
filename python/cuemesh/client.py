@@ -283,10 +283,14 @@ class CueMeshClient:
             body={"agent_id": agent_id, "messages": messages, "source": source, "external_id": external_id},
         )
 
-    def create_run(self, session_id: str, content: str, *, idempotency_key: str | None = None) -> Any:
+    def create_run(self, session_id: str, content: str, *, idempotency_key: str | None = None,
+                   run_after: str | None = None) -> Any:
+        body: dict[str, Any] = {"content": content}
+        if run_after is not None:
+            body["run_after"] = run_after
         return self.request(
             "POST", f"/api/v1/sessions/{session_id}/runs",
-            body={"content": content}, idempotency_key=idempotency_key,
+            body=body, idempotency_key=idempotency_key,
         )
 
     def run(self, run_id: str) -> Any:

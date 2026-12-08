@@ -1,4 +1,4 @@
--- ADR 0004 hybrid sync. Mirrors sync.sql; identity allocation is native here.
+-- ADR 0005 hybrid sync. Mirrors sync.sql; identity allocation is native here.
 CREATE TABLE sync_identity (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     node_id TEXT NOT NULL,

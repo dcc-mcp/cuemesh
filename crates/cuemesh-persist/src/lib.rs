@@ -17,6 +17,7 @@ pub use sync::{
 
 use rusqlite::OptionalExtension as _;
 mod inbox;
+pub mod memory_fts;
 mod postgres_store;
 mod reconciliation;
 mod resume;
@@ -290,7 +291,7 @@ pub trait Store: work::WorkStore + Send + Sync {
         platform_event_id: &str,
     ) -> Result<bool, PersistError>;
 
-    // ADR 0004 hybrid sync. Pure storage; the HTTP layer owns transport.
+    // ADR 0005 hybrid sync. Pure storage; the HTTP layer owns transport.
     async fn sync_identity(&self) -> Result<SyncIdentity, PersistError>;
     async fn set_sync_role(
         &self,
@@ -332,6 +333,21 @@ pub trait Store: work::WorkStore + Send + Sync {
     async fn set_sync_error(&self, code: &str) -> Result<(), PersistError>;
     async fn set_sync_success(&self, at: &str) -> Result<(), PersistError>;
     async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError>;
+
+    async fn search_messages_fts(
+        &self,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<cuemesh_core::mesh::MemorySearchHit>, PersistError>;
+    async fn read_message_window(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        to_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, PersistError>;
+    async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError>;
 }
 
 #[derive(Clone)]
@@ -796,6 +812,7 @@ impl Store for RelationalStore {
         migration.execute_batch(include_str!("resume.sql"))?;
         migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
         migration.execute_batch(include_str!("sync.sql"))?;
+        memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
         subscription_migration::sqlite(&db)?;
         Ok(())
@@ -1085,9 +1102,18 @@ impl Store for RelationalStore {
                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
                     AND t.status IN ('failed','cancelled') AND t.last_error=?2
                     AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE blocker.session_id = ready.session_id
+                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
                     AND (blocker.status IN ('running', 'cancel_requested') OR
                         (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
+                AND NOT EXISTS (SELECT 1 FROM tasks AS dcc_owner
+                    WHERE COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
+                                  json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session')) IS NOT NULL
+                    AND COALESCE(json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.dcc_lock'),
+                                 json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.gateway_session'))
+                        = COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
+                                   json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session'))
+                    AND (dcc_owner.status IN ('running', 'cancel_requested') OR
+                        (dcc_owner.status IN ('queued', 'retry_wait') AND (dcc_owner.created_at, dcc_owner.id) < (ready.created_at, ready.id))))
                 AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
                     AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
                     AND (owner.status IN ('running', 'cancel_requested') OR
@@ -1449,6 +1475,32 @@ impl Store for RelationalStore {
     }
     async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError> {
         sync::session_home(&*self.connection()?, session_id)
+    }
+
+    async fn search_messages_fts(
+        &self,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<cuemesh_core::mesh::MemorySearchHit>, PersistError> {
+        let connection = self.connection()?;
+        memory_fts::search_messages_fts(&connection, session_id, query, limit)
+    }
+
+    async fn read_message_window(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        to_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, PersistError> {
+        let connection = self.connection()?;
+        memory_fts::read_message_window(&connection, session_id, from_seq, to_seq, limit)
+    }
+
+    async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError> {
+        let connection = self.connection()?;
+        memory_fts::query_memory_readonly(&connection, sql, limit)
     }
 }
 
@@ -1835,5 +1887,180 @@ mod tests {
             peer.get_task(&completed.id).await.unwrap().unwrap().status,
             "completed"
         );
+    }
+
+    #[tokio::test]
+    async fn dcc_lock_serializes_same_host_and_allows_distinct_hosts_in_sqlite() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("dcc-lock.db")).unwrap();
+        store.migrate().await.unwrap();
+        verify_dcc_lock_serialization(&store).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database"]
+    async fn dcc_lock_serializes_same_host_and_allows_distinct_hosts_in_postgres() {
+        let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN")
+            .expect("set a fresh disposable test database");
+        let store = PostgresStore::open(&dsn).await.unwrap();
+        store.migrate().await.unwrap();
+        verify_dcc_lock_serialization(&store).await;
+    }
+
+    async fn verify_dcc_lock_serialization(store: &dyn Store) {
+        let start = "2026-01-01T00:00:00Z";
+        let expires = "2026-01-01T00:01:00Z";
+        store
+            .upsert_session(&SessionRecord {
+                id: "session".into(),
+                agent_id: "agent".into(),
+                status: "open".into(),
+                created_at: start.into(),
+                updated_at: start.into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+
+        fn dcc_task(id: &str, attrs: Value, created_at: &str, at: &str) -> TaskRecord {
+            TaskRecord {
+                id: id.into(),
+                session_id: Some("session".into()),
+                agent_id: "agent".into(),
+                kind: "prompt".into(),
+                source: "test".into(),
+                thread_id: Some(id.into()),
+                worker_id: None,
+                execution_dir: None,
+                prompt: "edit scene".into(),
+                options_json: None,
+                context: Some(attrs),
+                status: "queued".into(),
+                attempts: 0,
+                max_attempts: 3,
+                run_after: at.into(),
+                lease_until: None,
+                lease_owner: None,
+                lease_generation: 0,
+                last_error: None,
+                created_at: created_at.into(),
+                updated_at: at.into(),
+                completed_at: None,
+            }
+        }
+
+        // Legacy tasks carry only gateway_session: the effective lock falls
+        // back to it so same-host lanes still serialize.
+        let legacy = [
+            (
+                "dcc-0",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-a"}}),
+                "2026-01-01T00:00:01Z",
+            ),
+            (
+                "dcc-1",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-a"}}),
+                "2026-01-01T00:00:02Z",
+            ),
+            (
+                "dcc-2",
+                serde_json::json!({"kind":"dcc","app":"blender","attrs":{"gateway_session":"blender-a"}}),
+                "2026-01-01T00:00:03Z",
+            ),
+        ];
+        for (id, attrs, created) in legacy {
+            store
+                .enqueue_task(&dcc_task(id, attrs, created, start), None)
+                .await
+                .unwrap();
+        }
+        let first = store
+            .claim_next_task(start, expires, "worker-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, "dcc-0");
+        let parallel = store
+            .claim_next_task(start, expires, "worker-b")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parallel.id, "dcc-2");
+        assert!(store
+            .claim_next_task(start, expires, "worker-c")
+            .await
+            .unwrap()
+            .is_none());
+        let mut completed = first.clone();
+        completed.status = "completed".into();
+        completed.updated_at = start.into();
+        completed.completed_at = Some(start.into());
+        assert!(store
+            .finish_claimed_task(&completed, None, None)
+            .await
+            .unwrap());
+        let resumed = store
+            .claim_next_task(start, expires, "worker-c")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, "dcc-1");
+
+        // Explicit nested dcc_lock: two different hosts/lanes with the same
+        // lock must not both claim, while a different lock runs in parallel.
+        let explicit = [
+            (
+                "dcc-3",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-x","dcc_lock":"host-x"}}),
+                "2026-01-01T00:00:11Z",
+            ),
+            (
+                "dcc-4",
+                serde_json::json!({"kind":"dcc","app":"blender","attrs":{"gateway_session":"blender-y","dcc_lock":"host-x"}}),
+                "2026-01-01T00:00:12Z",
+            ),
+            (
+                "dcc-5",
+                serde_json::json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-z","dcc_lock":"host-z"}}),
+                "2026-01-01T00:00:13Z",
+            ),
+        ];
+        for (id, attrs, created) in explicit {
+            store
+                .enqueue_task(&dcc_task(id, attrs, created, start), None)
+                .await
+                .unwrap();
+        }
+        let owner = store
+            .claim_next_task(start, expires, "worker-d")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.id, "dcc-3");
+        let different_lock = store
+            .claim_next_task(start, expires, "worker-e")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(different_lock.id, "dcc-5");
+        assert!(store
+            .claim_next_task(start, expires, "worker-f")
+            .await
+            .unwrap()
+            .is_none());
+        let mut owner_done = owner.clone();
+        owner_done.status = "completed".into();
+        owner_done.updated_at = start.into();
+        owner_done.completed_at = Some(start.into());
+        assert!(store
+            .finish_claimed_task(&owner_done, None, None)
+            .await
+            .unwrap());
+        let same_lock = store
+            .claim_next_task(start, expires, "worker-f")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_lock.id, "dcc-4");
     }
 }

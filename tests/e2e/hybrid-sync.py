@@ -1,4 +1,4 @@
-"""Native two-process hybrid sync test (ADR 0004); no upstream accounts, DSNs or network.
+"""Native two-process hybrid sync test (ADR 0005); no upstream accounts, DSNs or network.
 
 python tests/e2e/hybrid-sync.py --binary /path/to/cuemesh
 

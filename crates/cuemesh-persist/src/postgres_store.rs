@@ -829,6 +829,46 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn search_messages_fts(
+        &self,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<cuemesh_core::mesh::MemorySearchHit>, PersistError> {
+        let session_id = session_id.map(str::to_owned);
+        let query = query.to_owned();
+        dispatch!(
+            self,
+            Store::search_messages_fts,
+            session_id.as_deref(),
+            &query,
+            limit
+        )
+    }
+
+    async fn read_message_window(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        to_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, PersistError> {
+        let session_id = session_id.to_owned();
+        dispatch!(
+            self,
+            Store::read_message_window,
+            &session_id,
+            from_seq,
+            to_seq,
+            limit
+        )
+    }
+
+    async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError> {
+        let sql = sql.to_owned();
+        dispatch!(self, Store::query_memory_readonly, &sql, limit)
+    }
+
     fn snapshot_database(&self, _destination: &Path) -> Result<(), PersistError> {
         Err(PersistError::BackupBackend)
     }

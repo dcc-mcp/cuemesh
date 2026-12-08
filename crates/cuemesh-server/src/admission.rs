@@ -170,6 +170,21 @@ fn is_loopback_name(name: &str) -> bool {
         || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(uri) = origin.trim().trim_end_matches('/').parse::<Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    is_loopback_name(
+        authority
+            .host()
+            .to_ascii_lowercase()
+            .trim_matches(['[', ']']),
+    )
+}
+
 fn rejected(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
@@ -197,7 +212,12 @@ pub(crate) async fn admit(
     let same_origin = headers
         .get("sec-fetch-site")
         .is_some_and(|site| site == "same-origin");
-    if let Some(origin) = headers.get(header::ORIGIN).filter(|_| !same_origin) {
+    let sandboxed_artifact_runtime = request.uri().path().contains("/api/v1/artifact-runtime/")
+        && headers.get(header::ORIGIN).is_some_and(|v| v == "null");
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .filter(|_| !same_origin && !sandboxed_artifact_runtime)
+    {
         let admitted = origin
             .to_str()
             .is_ok_and(|origin| admission.admits_origin(origin, host));

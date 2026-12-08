@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RunOptions {
-    model: Option<String>,
-    effort: Option<String>,
-    tier: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) skill_ids: Option<Vec<String>>,
 }
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
@@ -108,11 +110,16 @@ pub(super) async fn get(
 }
 
 impl RunOptions {
-    pub(super) fn encode(
+    pub(super) fn encode_with_skills(
         &self,
         entrypoint: &cuemesh_manifest::Entrypoint,
+        allowed_skill_ids: &[String],
     ) -> Result<Option<String>, ServerError> {
-        if self.model.is_none() && self.effort.is_none() && self.tier.is_none() {
+        if self.model.is_none()
+            && self.effort.is_none()
+            && self.tier.is_none()
+            && self.skill_ids.is_none()
+        {
             return Ok(None);
         }
         let models = allowed_models(entrypoint);
@@ -137,6 +144,26 @@ impl RunOptions {
             return Err(ServerError::InvalidRequest(
                 "Model, effort or tier is unavailable for this agent".into(),
             ));
+        }
+        if let Some(skill_ids) = &self.skill_ids {
+            if skill_ids.len() > 16 {
+                return Err(ServerError::InvalidRequest(
+                    "Run skill_ids must contain at most 16 entries".into(),
+                ));
+            }
+            let mut seen = HashSet::new();
+            for skill_id in skill_ids {
+                if skill_id.is_empty()
+                    || skill_id.trim() != skill_id
+                    || skill_id.chars().any(char::is_control)
+                    || !seen.insert(skill_id.as_str())
+                    || !allowed_skill_ids.iter().any(|allowed| allowed == skill_id)
+                {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "Skill guidance '{skill_id}' is unavailable for this agent"
+                    )));
+                }
+            }
         }
         Ok(Some(json!(self).to_string()))
     }

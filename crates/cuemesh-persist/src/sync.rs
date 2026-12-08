@@ -1,4 +1,4 @@
-//! ADR 0004 hybrid node/hub synchronization storage. Capture runs inside the
+//! ADR 0005 hybrid node/hub synchronization storage. Capture runs inside the
 //! caller's business transaction; nothing here performs network I/O. Execution
 //! state (leases, attempts, dispatch markers, queues) is never captured.
 #[cfg(test)]

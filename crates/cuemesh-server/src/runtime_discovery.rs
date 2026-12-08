@@ -502,21 +502,65 @@ pub(super) fn find_claude_command(program: &str) -> Option<PathBuf> {
     find_command(program)
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct ClaudeSettings {
-    #[serde(rename = "modelPicker")]
-    model_picker: ClaudeModelPicker,
+    #[serde(default, rename = "modelPicker")]
+    model_picker: Option<ClaudeModelPicker>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct ClaudeModelPicker {
+    #[serde(default)]
     options: Vec<ClaudeModel>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 pub(super) struct ClaudeModel {
     pub model: String,
     pub label: Option<String>,
+}
+
+/// Stable CLI aliases that Claude Code always accepts, plus the current
+/// flagship IDs. These keep previously saved selections usable when the local
+/// picker omits them.
+const CANONICAL_CLAUDE_MODELS: [(&str, &str); 6] = [
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+    ("claude-opus-4-6", "Claude Opus 4.6"),
+    ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+    ("sonnet", "Sonnet (Default Alias)"),
+    ("opus", "Opus (Default Alias)"),
+    ("haiku", "Haiku (Fast Alias)"),
+];
+
+/// Read the model list from Claude Code's local model picker.
+///
+/// The model allowlist must reflect the actual picker catalog (or models
+/// explicitly declared in the agent manifest), never capability overrides.
+/// `CLAUDE_CODE_MODEL_CAPABILITIES` is an upstream variable that *overrides
+/// capabilities* for a model pattern (`pattern=cap1,-cap2`, wildcards allowed);
+/// its keys are not model IDs and may name retired models, so they must not be
+/// treated as selectable models.
+fn models_from_settings_bytes(bytes: &[u8]) -> Vec<ClaudeModel> {
+    let mut out: Vec<ClaudeModel> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(settings) = serde_json::from_slice::<ClaudeSettings>(bytes) {
+        if let Some(picker) = settings.model_picker {
+            for opt in picker.options {
+                if seen.insert(opt.model.clone()) {
+                    out.push(opt);
+                }
+            }
+        }
+    }
+    for (id, label) in CANONICAL_CLAUDE_MODELS {
+        if seen.insert(id.to_string()) {
+            out.push(ClaudeModel {
+                model: id.to_string(),
+                label: Some(label.to_string()),
+            });
+        }
+    }
+    out
 }
 
 pub(super) fn claude_models() -> Vec<ClaudeModel> {
@@ -529,7 +573,7 @@ pub(super) fn claude_models() -> Vec<ClaudeModel> {
         });
     let Some(file) = config.and_then(|path| std::fs::File::open(path.join("settings.json")).ok())
     else {
-        return Vec::new();
+        return models_from_settings_bytes(&[]);
     };
     const MAX_BYTES: usize = 1024 * 1024;
     let mut bytes = Vec::new();
@@ -539,11 +583,9 @@ pub(super) fn claude_models() -> Vec<ClaudeModel> {
         .is_err()
         || bytes.len() > MAX_BYTES
     {
-        return Vec::new();
+        return models_from_settings_bytes(&[]);
     }
-    serde_json::from_slice::<ClaudeSettings>(&bytes)
-        .map(|settings| settings.model_picker.options)
-        .unwrap_or_default()
+    models_from_settings_bytes(&bytes)
 }
 
 fn executable(path: &Path) -> bool {
@@ -565,6 +607,47 @@ fn executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capability_overrides_do_not_widen_the_model_catalog() {
+        // CLAUDE_CODE_MODEL_CAPABILITIES overrides capabilities by pattern;
+        // its keys are NOT model IDs. A retired model mentioned only there
+        // must not appear in the catalog or pass run-option validation.
+        let bytes = br#"{
+            "modelPicker": { "options": [
+                {"model": "claude-sonnet-4-6", "label": "Sonnet"},
+                {"model": "custom-live-model", "label": "Custom"}
+            ]},
+            "env": {
+                "CLAUDE_CODE_MODEL_CAPABILITIES": "retired-model-=;claude-opus-5-5=vertex_fast_mode"
+            }
+        }"#;
+        let models = models_from_settings_bytes(bytes);
+        let ids: Vec<_> = models.iter().map(|item| item.model.as_str()).collect();
+        assert!(ids.contains(&"custom-live-model"));
+        assert!(ids.contains(&"claude-sonnet-4-6"));
+        assert!(
+            !ids.iter()
+                .any(|id| id.contains("retired") || id.contains("claude-opus-5-5")),
+            "capability patterns must not become selectable models: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn model_catalog_uses_picker_options_and_canonical_aliases() {
+        let bytes = br#"{
+            "modelPicker": { "options": [{"model": "picker-only", "label": "Picker"}] }
+        }"#;
+        let models = models_from_settings_bytes(bytes);
+        let ids: Vec<_> = models.iter().map(|item| item.model.as_str()).collect();
+        assert_eq!(ids[0], "picker-only");
+        for (id, _) in CANONICAL_CLAUDE_MODELS {
+            assert!(ids.contains(&id), "missing canonical alias {id}");
+        }
+        // No duplicate entries.
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+    }
 
     #[test]
     fn picks_only_ready_runtimes_in_product_order() {

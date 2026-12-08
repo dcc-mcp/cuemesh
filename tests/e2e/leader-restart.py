@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'python'))
@@ -50,6 +51,10 @@ def worker(journal):
         else:
             raise ValueError(method)
         print(json.dumps({'jsonrpc':'2.0','id':rpc['id'],'result':result}), flush=True)
+
+
+def in_seconds(seconds):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%S+00:00')
 
 
 def eventually(read, predicate, timeout):
@@ -109,7 +114,12 @@ def scenario(exe, root):
         run = c.request('POST','/api/v1/tasks',body=req,idempotency_key='crash')['id']
         eventually(lambda: journal.read_text() if journal.exists() else '', lambda v:v=='effect\n',15)
         assert c.run(run)['status'] == 'running'
-        pending = c.create_run(safe_session, 'CONTINUE-AFTER-RESTART', idempotency_key='continuation')['id']
+        # Independent sessions run in parallel lanes now, so a due-now turn would
+        # start immediately. Scheduling it a few seconds out keeps it genuinely
+        # queued when the process dies, and only a web run gets leader recall.
+        scheduled = in_seconds(8)
+        pending = c.create_run(safe_session, 'CONTINUE-AFTER-RESTART',
+                               idempotency_key='continuation', run_after=scheduled)['id']
         assert c.run(pending)['status'] == 'queued'
         dependent = c.create_run(sid, 'Waiting for predecessor', idempotency_key='dependent')['id']
         proc.kill()  # process crash after effect, before any completion receipt
@@ -124,8 +134,10 @@ def scenario(exe, root):
         assert any(e['event_key']=='observation' for e in c.feed()['items'])
         assert c.hot_memories('lead')['items'][0]['id'] == note['id']
         assert c.request('POST','/api/v1/tasks',body=req,idempotency_key='crash')['id'] == run
-        assert c.wait_for_run(pending, timeout=15)['output'] == 'note-present+history-present'
-        assert c.create_run(safe_session, 'CONTINUE-AFTER-RESTART', idempotency_key='continuation')['id'] == pending
+        resumed = c.wait_for_run(pending, timeout=15)
+        assert resumed['output'] == 'note-present+history-present', resumed
+        assert c.create_run(safe_session, 'CONTINUE-AFTER-RESTART',
+                            idempotency_key='continuation', run_after=scheduled)['id'] == pending
         # There could be another live worker on this database. Never steal a live lease.
         final = eventually(lambda:c.run(run), lambda r:r['status'] in ('failed','completed','cancelled'),145)
         assert final['status'] == 'failed' and final['attempts'] == 1, final

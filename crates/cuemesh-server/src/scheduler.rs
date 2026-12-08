@@ -4,6 +4,10 @@ use super::*;
 
 const LEASE_SECONDS: i64 = 120;
 
+/// Independent queued tasks may run in parallel lanes; a lane keeps its permit
+/// for the whole task so a completed lane wakes the loop for the next claim.
+const MAX_CONCURRENT_LANES: usize = 6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 enum Fault {
     #[serde(rename = "recovery_failed")]
@@ -54,6 +58,7 @@ pub(super) async fn get(State(state): State<AppState>) -> Json<Value> {
 
 pub(super) fn start(state: &AppState) {
     let state = state.clone();
+    let lanes = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LANES));
     tokio::spawn(async move {
         let mut recovered = false;
         loop {
@@ -61,36 +66,51 @@ pub(super) fn start(state: &AppState) {
             if !recovered {
                 recovered = state.store.recover_running_tasks(&tick).await.is_ok();
             }
-            let (fault, task) = if recovered {
+            let mut fault = None;
+            if recovered {
                 // A bot schedule failure should be visible but must not starve
                 // independent queued work. A failed claim takes precedence.
-                let schedule_fault = bots::dispatch_due(&state, Utc::now().timestamp())
+                if bots::dispatch_due(&state, Utc::now().timestamp())
                     .await
-                    .err()
-                    .map(|_| Fault::ScheduleDispatch);
-                match state
-                    .store
-                    .claim_next_task(
-                        &tick,
-                        &timestamp_after_seconds(LEASE_SECONDS),
-                        &state.instance_id,
-                    )
-                    .await
+                    .is_err()
                 {
-                    Ok(task) => (schedule_fault, task),
-                    Err(_) => (Some(Fault::Claim), None),
+                    fault = Some(Fault::ScheduleDispatch);
+                }
+                personal::tick_scheduler(&state).await;
+                let lease_until = timestamp_after_seconds(LEASE_SECONDS);
+                while lanes.available_permits() > 0 {
+                    let task = match state
+                        .store
+                        .claim_next_task(&tick, &lease_until, &state.instance_id)
+                        .await
+                    {
+                        Ok(task) => task,
+                        Err(_) => {
+                            fault = Some(Fault::Claim);
+                            None
+                        }
+                    };
+                    let Some(task) = task else { break };
+                    // The permit is released only when the lane finishes, so the
+                    // loop stops claiming once every lane is busy.
+                    let Ok(permit) = lanes.clone().try_acquire_owned() else {
+                        break;
+                    };
+                    let lane_state = state.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        execute_task(&lane_state, task).await;
+                        lane_state.scheduler_notify.notify_one();
+                    });
                 }
             } else {
-                (Some(Fault::Recovery), None)
-            };
+                fault = Some(Fault::Recovery);
+            }
             if state.scheduler_health.lock().await.observe(tick, fault) {
                 match fault {
                     Some(code) => eprintln!("CueMesh scheduler degraded: {code:?}"),
                     None => eprintln!("CueMesh scheduler recovered"),
                 }
-            }
-            if let Some(task) = task {
-                execute_task(&state, task).await;
             }
             tokio::select! {
                 _ = state.scheduler_notify.notified() => {}

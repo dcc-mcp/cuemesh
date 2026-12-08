@@ -1,0 +1,159 @@
+use serde::{Deserialize, Serialize};
+
+pub const MEMORY_MAX_LINES: usize = 200;
+pub const MEMORY_MAX_BYTES: usize = 24 * 1024;
+pub const TAIL_WINDOW_MESSAGES: usize = 18;
+pub const TAIL_WINDOW_MAX_BYTES: usize = 28 * 1024;
+pub const RECALL_MAX_CHARS: usize = 6_500;
+pub const IDLE_EPISODE_GAP_SECONDS: i64 = 30 * 60;
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+
+pub(crate) fn default_personal_source() -> String {
+    "desktop".to_string()
+}
+
+pub(crate) fn default_trigger_kind() -> String {
+    "idle".to_string()
+}
+
+pub(crate) fn default_pending_status() -> String {
+    "pending".to_string()
+}
+
+pub(crate) fn default_normal_priority() -> String {
+    "normal".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodeSummary {
+    pub id: String,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub created_at: String,
+    pub reason: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryGauge {
+    pub lines: usize,
+    pub max_lines: usize,
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub pct: u8,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopicMeta {
+    pub name: String,
+    pub path: String,
+    pub title: String,
+    pub description: String,
+    pub bytes: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextAssemblyReceipt {
+    pub identity_bytes: usize,
+    pub soul_bytes: usize,
+    pub memory_lines: usize,
+    pub memory_bytes: usize,
+    pub topics_indexed: usize,
+    pub recalled_passages: usize,
+    pub episodes_injected: usize,
+    pub tail_messages: usize,
+    pub tail_bytes: usize,
+    pub idle_compacted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalScheduleItem {
+    pub id: String,
+    pub name: String,
+    pub schedule_expr: String,
+    pub prompt: String,
+    pub target_dcc: Option<String>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub last_run_at: Option<String>,
+    pub last_run_id: Option<String>,
+    pub last_minute_key: Option<String>,
+    pub run_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProactiveConfig {
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_on_delta: bool,
+    #[serde(default = "default_true")]
+    pub silent_when_ok: bool,
+    pub interval_minutes: u64,
+    pub quiet_start_hour: Option<u8>,
+    pub quiet_end_hour: Option<u8>,
+    pub last_pulse_at: Option<String>,
+    pub last_run_id: Option<String>,
+    #[serde(default)]
+    pub last_delta: Option<String>,
+    pub pulse_count: u64,
+    #[serde(default)]
+    pub silent_ok_count: u64,
+}
+
+impl Default for ProactiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_on_delta: true,
+            silent_when_ok: true,
+            interval_minutes: 30,
+            quiet_start_hour: Some(23),
+            quiet_end_hour: Some(8),
+            last_pulse_at: None,
+            last_run_id: None,
+            last_delta: None,
+            pulse_count: 0,
+            silent_ok_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomousTaskItem {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    #[serde(default = "default_trigger_kind")]
+    pub trigger_kind: String,
+    #[serde(default = "default_pending_status")]
+    pub status: String,
+    #[serde(default = "default_normal_priority")]
+    pub priority: String,
+    #[serde(default)]
+    pub origin_node_id: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub due_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub last_run_id: Option<String>,
+    #[serde(default)]
+    pub last_result: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorldSensorState {
+    pub checked_at: String,
+    pub live_dcc_signature: String,
+    pub live_dcc_count: usize,
+    pub memory_lines: usize,
+    pub pending_autonomy_tasks: usize,
+    pub last_delta: Option<String>,
+    pub silent_heartbeat_count: u64,
+}

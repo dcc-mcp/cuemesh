@@ -1,4 +1,4 @@
-//! ADR 0004 storage contract. The hub is SQLite (always) or PostgreSQL (opt-in,
+//! ADR 0005 storage contract. The hub is SQLite (always) or PostgreSQL (opt-in,
 //! `CUEMESH_TEST_POSTGRES_DSN`); nodes are temporary SQLite files. Identifiers are
 //! unique per run so the PostgreSQL contract may run against a shared database.
 use cuemesh_core::{MessageRecord, SessionRecord, TaskRecord, UsageRecord};

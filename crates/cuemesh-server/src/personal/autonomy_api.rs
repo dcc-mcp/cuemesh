@@ -1,0 +1,360 @@
+use super::lanes::ensure_personal_session;
+use super::scheduler::{dispatch_autonomy_task_inner, dispatch_proactive_pulse_inner};
+use super::types::*;
+use super::workspace::*;
+use crate::{enqueue_turn, now, AppState, ServerError, TurnRequest};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs;
+use uuid::Uuid;
+
+pub(crate) async fn list_personal_schedules(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    ensure_workspace_dirs(&root)?;
+    Ok(Json(json!({ "schedules": load_schedules(&root) })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SavePersonalScheduleRequest {
+    id: Option<String>,
+    name: String,
+    schedule_expr: String,
+    prompt: String,
+    target_dcc: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+pub(crate) async fn save_personal_schedule(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<SavePersonalScheduleRequest>,
+) -> Result<Json<Value>, ServerError> {
+    if req.schedule_expr.split_whitespace().count() != 5 {
+        return Err(ServerError::InvalidRequest(
+            "schedule_expr must be a standard 5-field cron expression".into(),
+        ));
+    }
+    let root = workspace_root(&state, &agent_id);
+    ensure_workspace_dirs(&root)?;
+    let mut items = load_schedules(&root);
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("sched_{}", Uuid::new_v4().simple()));
+    if let Some(existing) = items.iter_mut().find(|s| s.id == id) {
+        existing.name = req.name.trim().to_string();
+        existing.schedule_expr = req.schedule_expr.trim().to_string();
+        existing.prompt = req.prompt.trim().to_string();
+        existing.target_dcc = req.target_dcc;
+        existing.enabled = req.enabled;
+    } else {
+        items.insert(
+            0,
+            PersonalScheduleItem {
+                id: id.clone(),
+                name: req.name.trim().to_string(),
+                schedule_expr: req.schedule_expr.trim().to_string(),
+                prompt: req.prompt.trim().to_string(),
+                target_dcc: req.target_dcc,
+                enabled: req.enabled,
+                created_at: now(),
+                last_run_at: None,
+                last_run_id: None,
+                last_minute_key: None,
+                run_count: 0,
+            },
+        );
+    }
+    save_schedules(&root, &items)?;
+    state.scheduler_notify.notify_one();
+    append_trace_event(
+        &root,
+        "scheduler",
+        "schedule.saved",
+        &format!(
+            "Saved native CueMesh schedule '{}' ({})",
+            req.name, req.schedule_expr
+        ),
+        json!({ "id": id, "schedule_expr": req.schedule_expr }),
+    );
+    Ok(Json(json!({ "ok": true, "schedules": items })))
+}
+
+pub(crate) async fn run_personal_schedule_now(
+    State(state): State<AppState>,
+    Path((agent_id, sched_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    let mut items = load_schedules(&root);
+    let Some(sched) = items.iter_mut().find(|s| s.id == sched_id) else {
+        return Err(ServerError::NotFound(sched_id));
+    };
+    let session = ensure_personal_session(&state, &agent_id).await?;
+    let prompt = format!(
+        "[Scheduled Task · {} ({})]\n{}",
+        sched.name, sched.schedule_expr, sched.prompt
+    );
+    let task = enqueue_turn(
+        &state,
+        &session,
+        TurnRequest {
+            content: &prompt,
+            context: Some(
+                json!({ "kind": "runtime", "app": "schedule", "attrs": { "schedule_id": sched.id } }),
+            ),
+            source: "schedule",
+            key: None,
+            options: Default::default(),
+            thread_id: None,
+            max_attempts: 1,
+            run_after: None,
+        },
+    )
+    .await?;
+    sched.last_run_at = Some(now());
+    sched.last_run_id = Some(task.id.clone());
+    sched.run_count += 1;
+    let sched_name = sched.name.clone();
+    save_schedules(&root, &items)?;
+    append_trace_event(
+        &root,
+        "scheduler",
+        "schedule.manual_run",
+        &format!(
+            "Manually triggered schedule '{}' -> run {}",
+            sched_name, task.id
+        ),
+        json!({ "schedule_id": sched_id, "run_id": task.id }),
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "run_id": task.id,
+        "session_id": session.id,
+        "schedules": items
+    })))
+}
+
+pub(crate) async fn delete_personal_schedule(
+    State(state): State<AppState>,
+    Path((agent_id, sched_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    let mut items = load_schedules(&root);
+    items.retain(|s| s.id != sched_id);
+    save_schedules(&root, &items)?;
+    Ok(Json(json!({ "ok": true, "schedules": items })))
+}
+
+pub(crate) async fn list_autonomy_tasks(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    ensure_workspace_dirs(&root)?;
+    Ok(Json(json!({
+        "tasks": load_autonomy_tasks(&root),
+        "sensor_state": load_sensor_state(&root),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SaveAutonomyTaskRequest {
+    id: Option<String>,
+    title: String,
+    goal: String,
+    trigger_kind: Option<String>,
+    status: Option<String>,
+    priority: Option<String>,
+    due_at: Option<String>,
+}
+
+pub(crate) async fn save_autonomy_task(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<SaveAutonomyTaskRequest>,
+) -> Result<Json<Value>, ServerError> {
+    if req.title.trim().is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "autonomy task title cannot be empty".into(),
+        ));
+    }
+    let root = workspace_root(&state, &agent_id);
+    ensure_workspace_dirs(&root)?;
+    let (node_id, _) = crate::federation::local_node_identity(&state, &agent_id);
+    let mut items = load_autonomy_tasks(&root);
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("auto_{}", &Uuid::new_v4().simple().to_string()[..10]));
+    if let Some(existing) = items.iter_mut().find(|t| t.id == id) {
+        existing.title = req.title.trim().to_string();
+        existing.goal = req.goal.trim().to_string();
+        if let Some(tk) = req.trigger_kind {
+            existing.trigger_kind = tk;
+        }
+        if let Some(st) = req.status {
+            if st == "completed" && existing.completed_at.is_none() {
+                existing.completed_at = Some(now());
+            }
+            existing.status = st;
+        }
+        if let Some(pr) = req.priority {
+            existing.priority = pr;
+        }
+        if req.due_at.is_some() {
+            existing.due_at = req.due_at;
+        }
+    } else {
+        items.insert(
+            0,
+            AutonomousTaskItem {
+                id: id.clone(),
+                title: req.title.trim().to_string(),
+                goal: if req.goal.trim().is_empty() {
+                    req.title.trim().to_string()
+                } else {
+                    req.goal.trim().to_string()
+                },
+                trigger_kind: req.trigger_kind.unwrap_or_else(default_trigger_kind),
+                status: req.status.unwrap_or_else(default_pending_status),
+                priority: req.priority.unwrap_or_else(default_normal_priority),
+                origin_node_id: node_id,
+                created_at: now(),
+                due_at: req.due_at,
+                completed_at: None,
+                last_run_id: None,
+                last_result: None,
+            },
+        );
+    }
+    save_autonomy_tasks(&root, &items)?;
+    append_trace_event(
+        &root,
+        "autonomy",
+        "autonomy.task_saved",
+        &format!("Saved autonomous task '{}'", req.title.trim()),
+        json!({ "id": id, "title": req.title.trim() }),
+    );
+    Ok(Json(json!({ "ok": true, "tasks": items })))
+}
+
+pub(crate) async fn run_autonomy_task_now(
+    State(state): State<AppState>,
+    Path((agent_id, task_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    let run_task = dispatch_autonomy_task_inner(&state, &agent_id, &task_id).await?;
+    let root = workspace_root(&state, &agent_id);
+    Ok(Json(json!({
+        "ok": true,
+        "run_id": run_task.id,
+        "session_id": run_task.session_id,
+        "tasks": load_autonomy_tasks(&root),
+    })))
+}
+
+pub(crate) async fn delete_autonomy_task(
+    State(state): State<AppState>,
+    Path((agent_id, task_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    let mut items = load_autonomy_tasks(&root);
+    items.retain(|t| t.id != task_id);
+    save_autonomy_tasks(&root, &items)?;
+    Ok(Json(json!({ "ok": true, "tasks": items })))
+}
+
+pub(crate) async fn get_proactive_config(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    ensure_workspace_dirs(&root)?;
+    Ok(Json(json!({
+        "proactive": load_proactive_config(&root),
+        "sensor_state": load_sensor_state(&root),
+        "heartbeat_md": fs::read_to_string(root.join("HEARTBEAT.md")).unwrap_or_default(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PutProactiveRequest {
+    enabled: Option<bool>,
+    auto_on_delta: Option<bool>,
+    silent_when_ok: Option<bool>,
+    interval_minutes: Option<u64>,
+    quiet_start_hour: Option<u8>,
+    quiet_end_hour: Option<u8>,
+}
+
+pub(crate) async fn put_proactive_config(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<PutProactiveRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let root = workspace_root(&state, &agent_id);
+    ensure_workspace_dirs(&root)?;
+    let mut cfg = load_proactive_config(&root);
+    if let Some(en) = req.enabled {
+        cfg.enabled = en;
+    }
+    if let Some(ad) = req.auto_on_delta {
+        cfg.auto_on_delta = ad;
+    }
+    if let Some(sw) = req.silent_when_ok {
+        cfg.silent_when_ok = sw;
+    }
+    if let Some(iv) = req.interval_minutes {
+        cfg.interval_minutes = iv.clamp(5, 1440);
+    }
+    if req.quiet_start_hour.is_some() {
+        cfg.quiet_start_hour = req.quiet_start_hour;
+    }
+    if req.quiet_end_hour.is_some() {
+        cfg.quiet_end_hour = req.quiet_end_hour;
+    }
+    save_proactive_config(&root, &cfg)?;
+    append_trace_event(
+        &root,
+        "proactive",
+        "proactive.config_updated",
+        &format!(
+            "Updated proactive heartbeat: enabled={}, auto_on_delta={}, silent_when_ok={}, interval={}m",
+            cfg.enabled, cfg.auto_on_delta, cfg.silent_when_ok, cfg.interval_minutes
+        ),
+        serde_json::to_value(&cfg).unwrap_or(Value::Null),
+    );
+    Ok(Json(json!({ "ok": true, "proactive": cfg })))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PulseRequest {
+    reason: Option<String>,
+}
+
+pub(crate) async fn trigger_proactive_pulse(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    body: Option<Json<PulseRequest>>,
+) -> Result<(StatusCode, Json<Value>), ServerError> {
+    let reason = body
+        .and_then(|b| b.0.reason)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "manual_check_in".to_string());
+    let task = dispatch_proactive_pulse_inner(&state, &agent_id, &reason).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "run_id": task.id,
+            "session_id": task.session_id,
+            "status": task.status,
+        })),
+    ))
+}

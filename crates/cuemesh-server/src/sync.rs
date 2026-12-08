@@ -1,4 +1,4 @@
-//! Hybrid node/hub synchronization (ADR 0004).
+//! Hybrid node/hub synchronization (ADR 0005).
 //!
 //! A node always commits to its own database first; a background loop later
 //! exchanges self-contained records with the hub's CueMesh API using a node
@@ -95,7 +95,7 @@ pub(crate) async fn wake_on_write(
 }
 
 /// A hub archives node sessions but never runs or extends them: a task runs
-/// where it was created (ADR 0004, task ownership).
+/// where it was created (ADR 0005, task ownership).
 pub(crate) async fn ensure_session_home(
     state: &AppState,
     session_id: &str,
