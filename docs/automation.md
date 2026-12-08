@@ -18,11 +18,16 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 
 ## A five-minute check, end to end
 
-1. Create (or reuse) a bot whose workflow runs the check.
+1. Create (or reuse) a bot whose workflow runs the check with
+   `PUT /api/v1/bots/{bot}`.
 2. `PUT /api/v1/bots/{bot}/schedules/{schedule_id}` with
    `{"interval_seconds": 300, "enabled": true}`.
 3. Read receipts at `GET /api/v1/runs` (or `GET /api/v1/runs/{id}`);
    `POST /api/v1/bots/{bot}/runs` starts a run on demand, it does not list them.
+
+If the previous run is still active when the next occurrence is due, the
+occurrence is **skipped**, not queued: the schedule advances and waits for the
+following interval. Elapsed intervals after downtime coalesce into one.
 
 The bot's schedule is durable: a restart resumes from `next_run_at_unix`, and a
 long run cannot overlap itself.
@@ -31,7 +36,11 @@ long run cannot overlap itself.
 
 A trigger is bound to a workspace and declares `source`, `event_type`, and
 optionally a `bot_id`. It keeps the **name** of an environment variable
-(`secret_env`), never the secret.
+(`secret_env`), never the secret. The name must start with `CUEMESH_WEBHOOK_`
+and the variable must hold at least 32 bytes **when the trigger is created** —
+the server validates it immediately, so a missing secret fails the call instead
+of the first delivery. A new trigger starts enabled; disable it with
+`DELETE /api/v1/workspaces/{workspace}/triggers/{id}`.
 
 ```http
 POST /api/v1/work/ingress/{trigger_id}

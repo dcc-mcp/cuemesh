@@ -24,8 +24,8 @@ seconds.
 
 ## Create a five-minute check
 
-1. Find an existing bot for the agent and workflow; create one with
-   `POST /api/v1/bots` if there is none.
+1. Find an existing bot for the agent and workflow; create or update one with
+   `PUT /api/v1/bots/{bot_id}`.
 2. Add the schedule:
 
 ```http
@@ -36,9 +36,10 @@ Content-Type: application/json
 ```
 
 3. Confirm the next occurrence is roughly five minutes out, then read
-   `GET /api/v1/runs` (or `GET /api/v1/runs/{id}`) for receipts. A long run never
-   overlaps itself; the next occurrence waits. `POST /api/v1/bots/{bot}/runs`
-   starts a run on demand — it does not list them.
+   `GET /api/v1/runs` (or `GET /api/v1/runs/{id}`) for receipts.
+   `POST /api/v1/bots/{bot}/runs` starts a run on demand — it does not list them.
+   If the previous run is still active when the next occurrence is due, that
+   occurrence is **skipped** and the schedule advances; it is not queued.
 
 ## Create a webhook or event trigger
 
@@ -47,10 +48,12 @@ POST /api/v1/workspaces/{workspace}/triggers
 Content-Type: application/json
 
 {"source": "dcc", "event_type": "dcc.file.exported",
- "bot_id": "bot_123", "secret_env": "CUEMESH_TRIGGER_SECRET", "enabled": true}
+ "bot_id": "bot_123", "secret_env": "CUEMESH_WEBHOOK_DCC"}
 ```
 
-The trigger keeps the **name** of an environment variable, never the secret.
+`secret_env` must start with `CUEMESH_WEBHOOK_` and the variable must already
+hold at least 32 bytes when the trigger is created. A new trigger starts
+enabled; `DELETE /api/v1/workspaces/{workspace}/triggers/{id}` disables it.
 Post an event with the timestamp and an HMAC that covers the raw body:
 
 ```http
@@ -77,9 +80,10 @@ The HMAC covers `timestamp + "." + body`, not the body alone.
 ## Reporting back
 
 Tell the user three things: which mechanism you created, the exact interval or
-event type, and how they can see receipts. Do not claim an automation exists
-until the create call returned the object and the first scheduled occurrence is
-visible.
+event type, and how they can see results. Do not claim a schedule exists until
+the schedule call returned and the first occurrence is visible; for a trigger,
+confirm by reading `GET .../triggers/{id}/deliveries` after a real event, or say
+plainly that it is configured and waiting for the first event.
 
 A watcher for files and Windows events ships at
 `examples/triggers/watch_and_post.py`; run it on the machine that has the files
