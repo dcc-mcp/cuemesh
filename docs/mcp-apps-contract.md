@@ -49,3 +49,16 @@ ACP transcripts contain no verifiable tool origin for attaching an App.
 
 - [MCP Apps specification](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
 - [Official AppBridge](https://apps.extensions.modelcontextprotocol.io/api/documents/Overview.html)
+
+## Boundaries CueMesh enforces
+
+- **Only manifest-declared servers exist.** `GET /api/v1/sessions/{id}/mcp-apps`
+  lists the Streamable HTTP servers declared on the session's agent; there is no
+  discovery against arbitrary URLs, so a prompt cannot introduce a new one.
+- **Every reply is capped at 2 MiB**, including the resource that becomes the
+  App document. A server that streams past the cap is refused before the body is
+  parsed, so a client never receives a truncated HTML document it would render.
+- **App lifetime is 20 minutes** and bound to a session. After that the App is
+  gone and a client must reopen it from the tool result.
+- **CueMesh does not render.** It returns the resource and relays App-visible
+  tool calls; the host owns the iframe sandbox, the CSP and the approval prompt.

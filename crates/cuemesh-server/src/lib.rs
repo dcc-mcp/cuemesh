@@ -762,6 +762,8 @@ pub enum ServerError {
     InvalidRequest(String),
     #[error("runtime timed out: {0}")]
     Timeout(String),
+    #[error("not available: {0}")]
+    Unavailable(String),
     #[error("needs reconciliation: {0}")]
     ReconciliationRequired(String),
     #[error("{0}")]
@@ -787,6 +789,7 @@ impl IntoResponse for ServerError {
                 StatusCode::BAD_REQUEST
             }
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::ReconciliationRequired(_) => StatusCode::CONFLICT,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
@@ -3566,6 +3569,10 @@ struct AguiRequest {
     run_id: Option<String>,
     #[serde(default)]
     messages: Vec<AguiMessage>,
+    /// Resume a dropped stream: replay events after this cursor, including the
+    /// tool calls and approvals the client has not seen yet.
+    #[serde(default)]
+    after: Option<i64>,
 }
 
 async fn agui_run(
@@ -3608,7 +3615,12 @@ async fn agui_run(
         "threadId": request.thread_id.unwrap_or_else(|| session.id.clone()),
         "runId": request.run_id.unwrap_or_else(|| task.id.clone())
     });
-    let mut events = subscribe(state.clone(), session.id.clone(), Some(task.id.clone()), -1);
+    let mut events = subscribe(
+        state.clone(),
+        session.id.clone(),
+        Some(task.id.clone()),
+        request.after.unwrap_or(-1),
+    );
     let (send, receive) = mpsc::channel(32);
     tokio::spawn(async move {
         async fn emit(
@@ -3639,6 +3651,16 @@ async fn agui_run(
                 return;
             };
             let done = item.event_type == "prompt.completed";
+            // Tool calls and interrupts are durable CueMesh events already; project
+            // them so a waiting run does not look like a stalled stream.
+            if let Some((kind, fields)) =
+                agui_tool_event(&item.event_type, &item.data, &message_id)
+            {
+                if !emit(&send, kind, fields).await {
+                    return;
+                }
+                continue;
+            }
             let delta = match item.event_type.as_str() {
                 "prompt.delta" => item
                     .data
@@ -3703,6 +3725,41 @@ async fn agui_run(
         Sse::new(tokio_stream::wrappers::ReceiverStream::new(receive))
             .keep_alive(KeepAlive::default()),
     )
+}
+
+/// Project a durable CueMesh event onto the AG-UI event a client can render.
+/// Text streaming stays in the caller because it also tracks accumulated output.
+fn agui_tool_event(event_type: &str, data: &Value, message_id: &str) -> Option<(&'static str, Value)> {
+    let tool_call_id = || data.get("tool_id").and_then(Value::as_str).unwrap_or("tool");
+    match event_type {
+        "prompt.tool.started" => {
+            let name = data
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| data.get("tool_name").and_then(Value::as_str))
+                .unwrap_or("tool");
+            Some((
+                "TOOL_CALL_START",
+                json!({
+                    "toolCallId": tool_call_id(), "toolCallName": name,
+                    "parentMessageId": message_id
+                }),
+            ))
+        }
+        "prompt.tool.completed" | "prompt.tool.failed" => Some((
+            "TOOL_CALL_END",
+            json!({ "toolCallId": tool_call_id() }),
+        )),
+        "prompt.approval.requested" => Some((
+            "CUSTOM",
+            json!({ "name": "cuemesh.approval.requested", "value": data }),
+        )),
+        "prompt.approval.resolved" => Some((
+            "CUSTOM",
+            json!({ "name": "cuemesh.approval.resolved", "value": data }),
+        )),
+        _ => None,
+    }
 }
 
 fn agui_event(kind: &str, mut fields: Value) -> Event {
@@ -4761,6 +4818,39 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[test]
+    fn tool_calls_and_approvals_reach_agui_clients() {
+        let start = agui_tool_event(
+            "prompt.tool.started",
+            &json!({"tool_id": "t1", "tool_name": "bash", "title": "Bash: ls"}),
+            "msg_1",
+        )
+        .expect("a tool start must be projected");
+        assert_eq!(start.0, "TOOL_CALL_START");
+        assert_eq!(start.1["toolCallId"], json!("t1"));
+        // The human label wins over the raw tool name.
+        assert_eq!(start.1["toolCallName"], json!("Bash: ls"));
+        assert_eq!(start.1["parentMessageId"], json!("msg_1"));
+
+        let end = agui_tool_event("prompt.tool.failed", &json!({"tool_id": "t1"}), "msg_1")
+            .expect("a failed tool must close its call");
+        assert_eq!(end.0, "TOOL_CALL_END");
+        assert_eq!(end.1["toolCallId"], json!("t1"));
+
+        let approval = agui_tool_event(
+            "prompt.approval.requested",
+            &json!({"approval_id": "a1", "title": "Run the script?"}),
+            "msg_1",
+        )
+        .expect("an approval is an interrupt the client can render");
+        assert_eq!(approval.0, "CUSTOM");
+        assert_eq!(approval.1["name"], json!("cuemesh.approval.requested"));
+        assert_eq!(approval.1["value"]["approval_id"], json!("a1"));
+
+        // Text streaming and unrelated events stay in the caller's text path.
+        assert!(agui_tool_event("prompt.delta", &json!({"delta": "hi"}), "msg_1").is_none());
+    }
 
     #[tokio::test]
     async fn a_runtime_timeout_and_a_fence_are_not_reported_as_bad_requests() {

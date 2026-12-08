@@ -219,6 +219,25 @@ pub struct TeamManifest {
     pub agents: Vec<AgentManifest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<TeamWorkflow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<GatewayManifest>,
+}
+
+/// A model gateway CueMesh may read a catalog from. The manifest carries the
+/// address and the name of an environment variable; it never carries the secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayManifest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Base URL of an OpenAI-compatible gateway, for example https://gw.example/v1
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// Optional allowlist of model identifiers the caller may select.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +429,8 @@ struct TeamDocument {
     agents: Vec<AgentDocument>,
     #[serde(default)]
     workflows: Vec<TeamWorkflow>,
+    #[serde(default)]
+    gateways: Vec<GatewayManifest>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -594,6 +615,47 @@ fn validate_document(path: &Path, document: &TeamDocument) -> Result<(), Compose
             }
         }
     }
+    for gateway in &document.gateways {
+        validate_gateway(path, gateway)?;
+    }
+    Ok(())
+}
+
+fn validate_gateway(path: &Path, gateway: &GatewayManifest) -> Result<(), ComposeError> {
+    let invalid = |message: &str| ComposeError::InvalidDocument {
+        path: path.display().to_string(),
+        message: format!("gateway {}: {message}", gateway.id),
+    };
+    if gateway.id.is_empty()
+        || gateway.id.len() > 64
+        || !gateway
+            .id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+    {
+        return Err(invalid("id must be 1-64 lowercase letters, digits, - or _"));
+    }
+    let base = gateway.base_url.trim();
+    let rest = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .ok_or_else(|| invalid("base_url must start with https:// or http://"))?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || base.chars().any(char::is_whitespace) {
+        return Err(invalid(
+            "base_url must be an absolute URL without credentials",
+        ));
+    }
+    if let Some(variable) = &gateway.token_env {
+        if variable.is_empty()
+            || variable.len() > 128
+            || !variable
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(invalid("token_env must be an environment variable name"));
+        }
+    }
     Ok(())
 }
 
@@ -607,6 +669,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
     let mut channels = Vec::<Channel>::new();
     let mut agents = Vec::<AgentManifest>::new();
     let mut workflows = Vec::<TeamWorkflow>::new();
+    let mut gateways = Vec::<GatewayManifest>::new();
     let mut records = Vec::new();
     let mut file_ids = HashSet::new();
 
@@ -629,6 +692,15 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
         }
         if document.metadata.description.is_some() {
             metadata.description = document.metadata.description.clone();
+        }
+        for gateway in document.gateways {
+            if gateways.iter().any(|existing| existing.id == gateway.id) {
+                return Err(ComposeError::DuplicateCueMeshId(format!(
+                    "gateway {}",
+                    gateway.id
+                )));
+            }
+            gateways.push(gateway);
         }
 
         let agent_ids = document
@@ -687,6 +759,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
             channels,
             agents,
             workflows,
+            gateways,
         },
         files: records,
     })
@@ -1075,6 +1148,69 @@ agents: [{ id: one, type: generic }]
         assert_eq!(
             set.agent("one").unwrap().capabilities.skills,
             Capability::Unknown
+        );
+    }
+    #[test]
+    fn gateways_are_declared_without_secrets_and_merged_by_id() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio
+gateways:
+  - id: magpie
+    base_url: https://gateway.example/v1
+    token_env: MAGPIE_TOKEN
+    models: ["gpt-5-codex"]
+"#,
+        )
+        .unwrap();
+        let set = ManifestSet::load(dir.path()).unwrap();
+        assert_eq!(set.team.gateways.len(), 1);
+        assert_eq!(set.team.gateways[0].id, "magpie");
+        assert!(set.team.gateways[0].token_env.is_some());
+    }
+
+    #[test]
+    fn a_gateway_url_cannot_carry_credentials() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+gateways:
+  - id: magpie
+    base_url: https://user:secret@gateway.example/v1
+"#,
+        )
+        .unwrap();
+        let error = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("without credentials"), "{error}");
+    }
+
+    #[test]
+    fn a_gateway_token_must_be_an_environment_variable_name() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+gateways:
+  - id: magpie
+    base_url: https://gateway.example/v1
+    token_env: sk-live-abcdef
+"#,
+        )
+        .unwrap();
+        let error = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("environment variable name"),
+            "{error}"
         );
     }
 }
