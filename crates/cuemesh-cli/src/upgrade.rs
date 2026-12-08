@@ -94,6 +94,19 @@ fn stage_for_swap(source: &Path, active: &Path, sha256: &str) -> io::Result<Path
         .prefix("cuemesh-swap-")
         .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(parent)?;
+    #[cfg(windows)]
+    {
+        // The staged file becomes the installed binary after the rename. Keep
+        // the existing installation's access rights so other authorized
+        // accounts and service users can still launch it after an upgrade.
+        // A fresh install has no binary yet, so fall back to owner-only.
+        if active.exists() {
+            crate::endpoint::copy_file_dacl(active, staged.path())?;
+        } else {
+            crate::endpoint::restrict(staged.path())?;
+        }
+    }
+    #[cfg(not(windows))]
     crate::endpoint::restrict(staged.path())?;
     let mut binary = File::open(source)?;
     io::copy(&mut binary, &mut staged)?;

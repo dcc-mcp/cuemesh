@@ -109,6 +109,79 @@ pub(crate) fn restrict(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+/// Read the DACL-bearing self-relative security descriptor of `path`.
+#[cfg(windows)]
+pub(crate) fn file_dacl_descriptor(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::{GetFileSecurityW, DACL_SECURITY_INFORMATION};
+
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if ok == 0 && io::Error::last_os_error().raw_os_error() != Some(122) {
+        // 122 = ERROR_INSUFFICIENT_BUFFER, expected from the size probe.
+        return Err(io::Error::last_os_error());
+    }
+    if needed == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "file has no security descriptor",
+        ));
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            buffer.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buffer.truncate(needed as usize);
+    Ok(buffer)
+}
+
+/// Apply a self-relative security descriptor's DACL to `path`.
+#[cfg(windows)]
+pub(crate) fn set_file_dacl(path: &Path, descriptor: &[u8]) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION};
+
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let ok = unsafe {
+        SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            descriptor.as_ptr() as *mut _,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Copy `from`'s DACL to `to`, preserving every account that can access `from`.
+#[cfg(windows)]
+pub(crate) fn copy_file_dacl(from: &Path, to: &Path) -> io::Result<()> {
+    let descriptor = file_dacl_descriptor(from)?;
+    set_file_dacl(to, &descriptor)
+}
+
 #[cfg(windows)]
 pub(crate) fn restrict(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -145,5 +218,53 @@ pub(crate) fn restrict(path: &Path) -> io::Result<()> {
         };
         LocalFree(descriptor);
         result
+    }
+}
+
+#[cfg(all(test, windows))]
+mod security_tests {
+    use super::*;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[test]
+    fn copy_file_dacl_preserves_the_source_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("active.exe");
+        let staged = tmp.path().join("staged.exe");
+        fs::write(&active, b"installed").unwrap();
+        fs::write(&staged, b"staged").unwrap();
+
+        // Give the "active binary" a permissive DACL that includes Users,
+        // simulating an existing shared installation other accounts can run.
+        let sddl: Vec<_> = "D:(A;;FX;;;WD)".encode_utf16().chain([0]).collect();
+        let mut descriptor = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                windows_sys::Win32::Security::SetFileSecurityW(
+                    active.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>().as_ptr(),
+                    windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
+                    descriptor,
+                )
+            },
+            1
+        );
+        unsafe { windows_sys::Win32::Foundation::LocalFree(descriptor) };
+
+        let before = file_dacl_descriptor(&active).unwrap();
+        copy_file_dacl(&active, &staged).unwrap();
+        let after = file_dacl_descriptor(&staged).unwrap();
+        assert_eq!(before, after, "staged binary must keep the active binary's DACL");
     }
 }
