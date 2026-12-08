@@ -372,17 +372,23 @@ pub(super) fn runtime_command(program: &str) -> Command {
         find_command(program)
     };
     #[cfg(windows)]
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(windows)]
     if let Some(executable) = &executable {
         if matches!(
             executable.extension().and_then(|ext| ext.to_str()),
             Some("cmd" | "bat")
         ) {
-            if let Some(command) = npm_runtime_command(program, executable) {
+            if let Some(mut command) = npm_runtime_command(program, executable) {
+                command.creation_flags(CREATE_NO_WINDOW);
                 return command;
             }
         }
     }
-    Command::new(executable.unwrap_or_else(|| program.into()))
+    let mut command = Command::new(executable.unwrap_or_else(|| program.into()));
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
 }
 
 #[cfg(windows)]
