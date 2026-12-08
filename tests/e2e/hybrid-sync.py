@@ -184,9 +184,12 @@ def write_grants(path, rows):
     os.replace(pending, path)
 
 
-def feed_entry(key, agent='lead', source='node', title=None):
+def feed_entry(key, agent='lead', source='node', title=None, padding=0):
+    body = 'body of ' + key
+    if padding:
+        body += ' ' + 'x' * padding
     return {'source': source, 'agent_id': agent, 'kind': 'note', 'style': 'brief',
-            'event_key': key, 'title': title or key, 'body': 'body of ' + key}
+            'event_key': key, 'title': title or key, 'body': body}
 
 
 def all_feed(t):
@@ -335,22 +338,24 @@ def run_phases(hub, node, nodes_file, node_token):
     # Build a backlog (grant withheld) so the hub kill lands mid-upload, not after a drained queue.
     write_grants(nodes_file, [])
     eventually(lambda: status(n)['last_error_code'], lambda c: c == 'unauthorized', 20, 'paused upload')
-    burst_a = [f'burst-a-{i:03}' for i in range(400)]
+    # 1 KiB bodies keep the backlog larger than one 1 MiB push batch, so a kill
+    # below lands between batches even when the machine drains quickly.
+    burst_a = [f'burst-a-{i:03}' for i in range(1200)]
     for key in burst_a:
-        n.call('POST', API + '/feed', feed_entry(key))
+        n.call('POST', API + '/feed', feed_entry(key, padding=1000))
     for i in range(5):
         h.call('POST', API + '/feed', feed_entry(f'hub-b1-{i}', source='hub'))
     backlog = status(n)
-    assert backlog['pending'] >= 400, backlog
+    assert backlog['pending'] >= 1200, backlog
     write_grants(nodes_file, grant)
     mid = eventually(lambda: status(n), lambda s: s['pushed_through'] > backlog['pushed_through'], 30,
                      'first acknowledged batch of the backlog')
     hub.kill()
     print(f'  hub killed with node pending={mid["pending"]} pushed_through={mid["pushed_through"]}', flush=True)
     assert mid['pending'] > 0, 'hub kill did not land mid-upload; enlarge the backlog'
-    burst_c = [f'burst-c-{i:03}' for i in range(250)]
+    burst_c = [f'burst-c-{i:03}' for i in range(1200)]
     for key in burst_c:
-        n.call('POST', API + '/feed', feed_entry(key))
+        n.call('POST', API + '/feed', feed_entry(key, padding=1000))
     offline_mid = status(n)
     assert offline_mid['pending'] > 0, offline_mid
     h = hub.start()
