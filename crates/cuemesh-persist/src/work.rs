@@ -375,6 +375,7 @@ fn add_item(
     let session_id = if let Some(session) = item.session {
         db.execute("INSERT INTO sessions(id,agent_id,status,created_at,updated_at,closed_at) VALUES(?1,?2,?3,?4,?5,?6)",
             params![session.id,session.agent_id,session.status,session.created_at,session.updated_at,session.closed_at])?;
+        crate::sync::capture_session(db, &session.id)?;
         Some(session.id)
     } else {
         if let Some(id) = &item.session_id {

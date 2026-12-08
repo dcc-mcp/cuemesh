@@ -87,6 +87,10 @@ self-hosted integrations, mount a directory of your own manifests at
 See the [real environment checks](docs/real-e2e.md) for the local Desktop
 handshake and provider-specific checks.
 
+### Integration gateway and personal agent state
+
+Web and Desktop clients can use the [integration catalog](docs/integration-api.md) to discover configured operations rather than guessing what a provider supports. The [activity, recall and session recovery APIs](docs/activity-and-recall.md) let clients reopen saved state and render the same durable feed without contacting an upstream agent. Use [subscriptions and terminal caches](docs/subscriptions.md) to share a saved view across devices or let a scoped consumer follow it. For workstations that must keep working offline against a central server, see [hybrid local/hub sync](docs/hybrid-sync.md). These are single-owner APIs; workspace grants are not an authorization model for a shared personal feed.
+
 ### External task services
 
 [Multica](https://github.com/multica-ai/multica) is an optional upstream task
@@ -286,8 +290,7 @@ new events. A run stream closes after the run reaches a terminal state.
 Use `POST /api/v1/sessions/import` to bring existing conversations into CueMesh.
 
 Create a durable prompt task through the backend with `POST /api/v1/tasks`.
-Tasks are stored in the configured database, claimed with a lease, retried with backoff, and
-returned to retryable state when the service starts again.
+Tasks are persisted and claimed with a renewable lease. On restart the UI can read the last committed state immediately. Queued work can proceed; another worker's unexpired lease is respected. A prompt that crossed the dispatch marker but lost its final receipt is **not** replayed. Its session requires [explicit reconciliation](docs/activity-and-recall.md#desktop-restart-sequence) before new work may proceed.
 
 Run the local supervisor when the process itself should be restarted after an
 exit.

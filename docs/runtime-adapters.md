@@ -56,14 +56,8 @@ they must not hold a database connection for a provider turn. MCP Apps and the
 existing plugin catalog keep their manifest, authorization and installation
 contracts. Session-option registration grants no tool or account access.
 
-An external task service such as [Multica](https://github.com/multica-ai/multica)
-needs its own versioned adapter and tenant/host grants. Its
-[public v1 rollout ledger](https://github.com/multica-ai/multica/blob/1fe02b80bda83e8fdc26d20c9c332d7520900a70/server/pkg/publicapi/v1/README.md)
-distinguishes deployed issue/comment reads and content writes from planned
-issue creation, transitions, agents and task/run slices. Its App API and CLI
-are separate compatibility surfaces. Before enabling dispatch, pin the
-upstream contract, durably map a CueMesh request key to the upstream task/run,
-and prove duplicate delivery, ambiguous timeouts, progress replay, revocation
-and restart against an isolated fixture. Do not assume that accepting an
-`Idempotency-Key` makes an operation durably idempotent. This slice performs no
-external dispatch or account connection.
+For external work, see the [leader gateway design review](adr/0003-leader-gateway.md).
+It compares Multica v0.14.1's Plugin reads and preconfigured Autopilot trigger
+with Jules and Devin sessions, and separates each provider's capabilities from
+what CueMesh can safely expose. Remote job dispatch does not belong in the
+session-options registry.

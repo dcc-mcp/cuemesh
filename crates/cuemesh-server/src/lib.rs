@@ -5,6 +5,7 @@ mod backups;
 mod bots;
 mod codebuddy_acp;
 mod codex_app_server;
+mod collaboration;
 pub use backups::restore_backup;
 mod conversations;
 mod custom_agents;
@@ -13,8 +14,11 @@ mod federation;
 mod feishu;
 mod images;
 mod inbox;
+mod integrations;
+mod leader_recall;
 mod manifest_changes;
 mod mcp_apps;
+mod multica_feed;
 mod personal;
 mod plugins;
 pub mod relay;
@@ -22,11 +26,14 @@ mod run_approvals;
 mod run_options;
 mod runtime_discovery;
 mod runtime_options;
+mod scheduler;
 mod session_runtime;
 mod settings;
 mod studio;
 mod studio_mcp;
 mod subagents;
+mod subscriptions;
+mod sync;
 mod web_chat;
 mod work;
 mod workflows;
@@ -80,6 +87,8 @@ pub struct AppState {
     started_at: String,
     owner_pid: Option<u32>,
     web_session_key: Uuid,
+    subscription_grants_file: Option<std::path::PathBuf>,
+    subscription_stream_slots: Arc<tokio::sync::Semaphore>,
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
     pub monica_adapter: Arc<dyn Adapter>,
@@ -90,13 +99,15 @@ pub struct AppState {
     mcp_apps: Arc<mcp_apps::Apps>,
     acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
+    hot_memory: Arc<leader_recall::HotCache>,
     runtime_sessions: session_runtime::Sessions,
     runtime_options: runtime_options::Registry,
     codex_catalogs: codex_app_server::Catalogs,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
     wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
     scheduler_notify: Arc<Notify>,
-    scheduler_last_tick: Arc<Mutex<Option<String>>>,
+    scheduler_health: Arc<Mutex<scheduler::Health>>,
+    sync: sync::SyncRuntime,
     artifact_store_cache: Arc<std::sync::OnceLock<artifacts::store::ArtifactStore>>,
     artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
     artifact_runtime_txs:
@@ -214,6 +225,23 @@ impl AppState {
         bind: impl Into<String>,
         token: Option<String>,
     ) -> Result<Self, AdapterError> {
+        if token
+            .as_deref()
+            .is_some_and(|t| t.starts_with(subscriptions::RELAY_PREFIX))
+        {
+            return Err(AdapterError::Failed(
+                "the cm_sub_ prefix is reserved for subscription relays".into(),
+            ));
+        }
+        if token
+            .as_deref()
+            .is_some_and(|t| t.starts_with(sync::NODE_PREFIX))
+        {
+            return Err(AdapterError::Failed(
+                "the cm_node_ prefix is reserved for sync node credentials".into(),
+            ));
+        }
+        let sync = sync::SyncRuntime::from_env().map_err(AdapterError::Failed)?;
         let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
         let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
         Ok(Self {
@@ -226,6 +254,11 @@ impl AppState {
             started_at: now(),
             owner_pid: None,
             web_session_key: Uuid::new_v4(),
+            subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
+                .map(Into::into),
+            subscription_stream_slots: Arc::new(tokio::sync::Semaphore::new(
+                subscriptions::MAX_STREAMS,
+            )),
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
@@ -236,13 +269,15 @@ impl AppState {
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             local_discovery: None,
+            hot_memory: Default::default(),
             runtime_sessions: session_runtime::Sessions::default(),
             runtime_options: runtime_options::Registry::default(),
             codex_catalogs: codex_app_server::Catalogs::default(),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
             wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),
             scheduler_notify: Arc::new(Notify::new()),
-            scheduler_last_tick: Arc::new(Mutex::new(None)),
+            scheduler_health: Default::default(),
+            sync,
             artifact_store_cache: Arc::new(std::sync::OnceLock::new()),
             artifact_events_tx,
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -317,6 +352,16 @@ pub fn router(state: AppState) -> Router {
         admission::Admission::from_env(&state.bind, state.token.is_some(), origins.clone());
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
+        .merge(
+            collaboration::routes()
+                .merge(integrations::routes())
+                .merge(multica_feed::routes())
+                .merge(sync::owner_routes())
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    collaboration::require_instance_owner,
+                )),
+        )
         .route("/api/v1/inbox", get(inbox::list))
         .route("/api/v1/backups", get(backups::list).post(backups::create))
         .route("/api/v1/backups/{id}", get(backups::download))
@@ -463,7 +508,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
-        .route("/api/v1/scheduler", get(get_scheduler))
+        .route("/api/v1/scheduler", get(scheduler::get))
         .route("/api/v1/bots", get(bots::list))
         .route("/api/v1/bots/{id}", get(bots::get).put(bots::save))
         .route("/api/v1/bots/{id}/runs", post(bots::start))
@@ -517,6 +562,18 @@ pub fn router(state: AppState) -> Router {
         .merge(relay::public_routes())
         .merge(work::router())
         .fallback(get(web_chat::static_file))
+        // A relay credential must never fall through to a tokenless local owner
+        // or a browser session on an unrelated route (including work/web-auth).
+        .layer(middleware::from_fn(subscriptions::reject_relay_credentials))
+        .merge(subscriptions::routes(&state))
+        // A node credential grants only the hub sync routes merged below; it
+        // never reaches owner, relay-consumer, work or browser routes.
+        .layer(middleware::from_fn(sync::reject_node_credentials))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            sync::wake_on_write,
+        ))
+        .merge(sync::hub_routes(&state))
         .layer(middleware::from_fn_with_state(admission, admission::admit))
         .layer(cors_layer(&origins))
         .with_state(state)
@@ -538,6 +595,7 @@ fn cors_layer(origins: &admission::Origins) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::IF_MATCH,
+            header::IF_NONE_MATCH,
             http::HeaderName::from_static("x-cuemesh-token"),
             http::HeaderName::from_static("x-cuemesh-agent-uid"),
             http::HeaderName::from_static("x-cuemesh-node-id"),
@@ -593,7 +651,10 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    start_scheduler(&state);
+    sync::start(&state)
+        .await
+        .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
+    scheduler::start(&state);
     start_wecom_connectors(&state);
     relay::connector::start_relay_connector(&state);
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -718,7 +779,9 @@ impl IntoResponse for ServerError {
             Self::Adapter(AdapterError::NotImplemented(_))
             | Self::Adapter(AdapterError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
             Self::Adapter(AdapterError::AuthorizationRequired(_)) => StatusCode::FORBIDDEN,
-            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidRequest(_) | Self::Persist(PersistError::InvalidInput(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
             Self::Persist(PersistError::BackupBackend) => StatusCode::NOT_IMPLEMENTED,
@@ -1556,6 +1619,7 @@ async fn post_message(
         ));
     }
     let session = ensure_session(&state, &id).await?;
+    sync::ensure_session_home(&state, &session.id).await?;
     let role = request.role.as_deref().unwrap_or("user");
     if !matches!(role, "user" | "assistant") {
         return Err(ServerError::InvalidRequest(
@@ -1596,6 +1660,11 @@ async fn create_task(
     headers: HeaderMap,
     Json(request): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskRecord>), ServerError> {
+    // These routes assign provenance themselves. Generic jobs must never opt
+    // into a leader's private recall or appear in the integration receipt API.
+    if matches!(request.source.as_deref(), Some("web" | "integration")) {
+        return Err(ServerError::InvalidRequest("reserved task source".into()));
+    }
     let session = if let Some(session_id) = request.session_id {
         ensure_session(&state, &session_id).await?
     } else {
@@ -1657,70 +1726,6 @@ async fn cancel_task(
     Ok(Json(request_cancel(&state, &id).await?))
 }
 
-async fn get_scheduler(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "product": "CueMesh",
-        "status": "running",
-        "mode": state.mode,
-        "instance_id": state.instance_id,
-        "last_tick": state.scheduler_last_tick.lock().await.clone(),
-        "recovery": "reclaim_expired_task_leases",
-        "worker_model": "lease-per-instance",
-        "task_lineage": ["source", "thread_id", "worker_id", "execution_dir"],
-        "lease": "sqlite",
-        "lease_seconds": 120
-    }))
-}
-
-const MAX_CONCURRENT_SCHEDULER_LANES: usize = 6;
-
-fn start_scheduler(state: &AppState) {
-    let state = state.clone();
-    let lane_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SCHEDULER_LANES));
-    tokio::spawn(async move {
-        let startup_time = now();
-        let _ = state.store.recover_running_tasks(&startup_time).await;
-        loop {
-            let tick = now();
-            *state.scheduler_last_tick.lock().await = Some(tick.clone());
-            if let Err(error) = bots::dispatch_due(&state, Utc::now().timestamp()).await {
-                eprintln!(
-                    "CueMesh could not dispatch bot schedules: {}",
-                    redact_secrets(&error.to_string())
-                );
-            }
-            personal::tick_scheduler(&state).await;
-
-            while lane_permits.available_permits() > 0 {
-                let lease_until = timestamp_after_seconds(120);
-                let Ok(Some(task)) = state
-                    .store
-                    .claim_next_task(&tick, &lease_until, &state.instance_id)
-                    .await
-                else {
-                    break;
-                };
-                if let Ok(permit) = lane_permits.clone().try_acquire_owned() {
-                    let worker_state = state.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        execute_task(&worker_state, task).await;
-                        worker_state.scheduler_notify.notify_one();
-                    });
-                } else {
-                    execute_task(&state, task).await;
-                    break;
-                }
-            }
-
-            tokio::select! {
-                _ = state.scheduler_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
-        }
-    });
-}
-
 fn timestamp_after_seconds(seconds: i64) -> String {
     (Utc::now() + ChronoDuration::seconds(seconds)).to_rfc3339()
 }
@@ -1732,12 +1737,27 @@ struct DeltaSink<'a> {
     approvals: &'a run_approvals::PendingRunApprovals,
 }
 
+impl DeltaSink<'_> {
+    /// Freshly fence the claim after potentially slow preflight, immediately before a prompt send.
+    async fn mark_dispatch(self, user: &MessageRecord) -> Result<(), ServerError> {
+        let mut marker = user.clone();
+        marker.created_at = now();
+        if !self.store.start_prompt_attempt(self.task, &marker).await? {
+            return Err(ServerError::InvalidRequest(
+                "run stopped before dispatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 async fn prompt_acp_session(
     state: &AppState,
     task: &TaskRecord,
     session_id: &str,
-    user_message_id: &str,
+    user: &MessageRecord,
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
+    let user_message_id = user.id.as_str();
     let receipt = if let Some(context) =
         task.context.as_ref().filter(|value| value["kind"] == "dcc")
     {
@@ -1853,6 +1873,7 @@ async fn prompt_acp_session(
             json!([{ "type": "text", "text": task.prompt }])
         }
     };
+    leader_recall::attach(state, entrypoint, task, &mut prompt).await?;
     if entrypoint.extra.contains_key("studio_dcc_agent") && receipt.is_none() {
         let targets = studio::available_targets(state).await;
         if let Some(blocks) = prompt.as_array_mut() {
@@ -1896,6 +1917,7 @@ async fn prompt_acp_session(
             instructions.as_deref(),
             &prompt,
             sink,
+            user,
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
@@ -1904,6 +1926,7 @@ async fn prompt_acp_session(
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300_000);
+    sink.mark_dispatch(user).await?;
     let response = acp_request_inner(
         state,
         agent_id,

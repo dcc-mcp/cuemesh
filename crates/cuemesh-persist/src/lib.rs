@@ -1,11 +1,26 @@
 pub mod backup;
 mod bots;
 mod db;
+mod feed;
+mod subscription_migration;
+mod subscriptions;
+mod sync;
+pub use feed::{AgentMemory, FeedEntry, FeedPage, MemoryPage, NewFeedEntry, NewMemory};
+pub use subscriptions::{
+    Subscription, SubscriptionCheckpoint, SubscriptionConfig, SubscriptionFilter, SubscriptionPage,
+    SubscriptionView,
+};
+pub use sync::{
+    ConflictResolution, SyncChange, SyncChangePage, SyncConflict, SyncIdentity, SyncPushOutcome,
+    SyncRecord, SyncResult, SyncRole, SyncStatus, MAX_CHANGE_PAGE_BYTES,
+};
 
 use rusqlite::OptionalExtension as _;
 mod inbox;
 pub mod memory_fts;
 mod postgres_store;
+mod reconciliation;
+mod resume;
 mod turns;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
@@ -49,6 +64,8 @@ pub enum PersistError {
     NotFound(String),
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("{0}")]
+    InvalidInput(&'static str),
     #[error("database lock poisoned")]
     LockPoisoned,
 }
@@ -64,6 +81,65 @@ pub trait Store: work::WorkStore + Send + Sync {
     }
 
     async fn migrate(&self) -> Result<(), PersistError>;
+    async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError>;
+    async fn subscription(&self, id: &str) -> Result<Subscription, PersistError>;
+    async fn put_subscription(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        config: SubscriptionConfig,
+    ) -> Result<Subscription, PersistError>;
+    async fn remove_subscription(&self, id: &str, revision: i64) -> Result<(), PersistError>;
+    async fn subscription_history(
+        &self,
+        id: &str,
+        revision: i64,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError>;
+    async fn subscription_events(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError>;
+    async fn subscription_checkpoint(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+    ) -> Result<SubscriptionCheckpoint, PersistError>;
+    async fn ack_subscription(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        seq: i64,
+    ) -> Result<SubscriptionCheckpoint, PersistError>;
+    async fn bootstrap_subscription(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError>;
+    async fn append_feed(&self, entry: NewFeedEntry) -> Result<FeedEntry, PersistError>;
+    async fn list_feed(
+        &self,
+        agent_id: Option<&str>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<FeedPage, PersistError>;
+    async fn add_memory(
+        &self,
+        agent_id: &str,
+        memory: NewMemory,
+    ) -> Result<AgentMemory, PersistError>;
+    async fn hot_memories(&self, agent_id: &str, limit: usize) -> Result<MemoryPage, PersistError>;
+    async fn memory_revision(&self, agent_id: &str) -> Result<i64, PersistError>;
+    async fn remove_memory(&self, agent_id: &str, id: i64) -> Result<bool, PersistError>;
     async fn bots(&self) -> Result<Vec<Bot>, PersistError>;
     async fn bot(&self, id: &str) -> Result<Bot, PersistError>;
     async fn save_bot(&self, bot: &Bot) -> Result<Bot, PersistError>;
@@ -103,6 +179,15 @@ pub trait Store: work::WorkStore + Send + Sync {
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError>;
     async fn session_titles(&self) -> Result<BTreeMap<String, String>, PersistError>;
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError>;
+    async fn session_resume(&self, id: &str) -> Result<Value, PersistError>;
+    async fn reconciliation_receipt(&self, session: &str, run: &str)
+        -> Result<Value, PersistError>;
+    async fn acknowledge_uncertain(
+        &self,
+        session: &str,
+        run: &str,
+        note: &str,
+    ) -> Result<Value, PersistError>;
     async fn bind_channel_session(
         &self,
         channel_id: &str,
@@ -115,6 +200,12 @@ pub trait Store: work::WorkStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// Stage the transcript before local preflight. This is not a dispatch receipt.
+    async fn prepare_prompt_attempt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError>;
     async fn start_prompt_attempt(
         &self,
         task: &TaskRecord,
@@ -199,6 +290,50 @@ pub trait Store: work::WorkStore + Send + Sync {
         channel_id: &str,
         platform_event_id: &str,
     ) -> Result<bool, PersistError>;
+
+    // ADR 0005 hybrid sync. Pure storage; the HTTP layer owns transport.
+    async fn sync_identity(&self) -> Result<SyncIdentity, PersistError>;
+    async fn set_sync_role(
+        &self,
+        role: SyncRole,
+        hub_origin: Option<&str>,
+    ) -> Result<SyncIdentity, PersistError>;
+    async fn bind_hub_lineage(&self, hub_lineage: &str) -> Result<(), PersistError>;
+    async fn outbox_batch(&self, after: i64, limit: usize)
+        -> Result<Vec<SyncRecord>, PersistError>;
+    async fn ack_outbox(
+        &self,
+        acked_through: i64,
+        results: &[SyncResult],
+    ) -> Result<(), PersistError>;
+    async fn backfill_step(&self, limit: usize) -> Result<bool, PersistError>;
+    async fn hub_apply_push(
+        &self,
+        node_id: &str,
+        records: &[SyncRecord],
+    ) -> Result<SyncPushOutcome, PersistError>;
+    async fn hub_changes(
+        &self,
+        after: i64,
+        limit: usize,
+        exclude_node: &str,
+    ) -> Result<SyncChangePage, PersistError>;
+    async fn node_apply_changes(
+        &self,
+        changes: &[SyncChange],
+        next_after: i64,
+    ) -> Result<(), PersistError>;
+    async fn sync_status(&self) -> Result<SyncStatus, PersistError>;
+    async fn list_conflicts(&self, open_only: bool) -> Result<Vec<SyncConflict>, PersistError>;
+    async fn resolve_conflict(
+        &self,
+        id: i64,
+        resolution: ConflictResolution,
+    ) -> Result<SyncConflict, PersistError>;
+    async fn set_sync_error(&self, code: &str) -> Result<(), PersistError>;
+    async fn set_sync_success(&self, at: &str) -> Result<(), PersistError>;
+    async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError>;
+
     async fn search_messages_fts(
         &self,
         session_id: Option<&str>,
@@ -230,7 +365,9 @@ impl RelationalStore {
         }
         let connection = rusqlite::Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // A committed dispatch receipt must survive loss of power, not just a process
+        // crash. NORMAL can lose a WAL commit after the runtime has already acted.
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
         })
@@ -295,6 +432,101 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 
 #[async_trait]
 impl Store for RelationalStore {
+    async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError> {
+        subscriptions::list(&*self.connection()?)
+    }
+    async fn subscription(&self, id: &str) -> Result<Subscription, PersistError> {
+        subscriptions::get(&*self.connection()?, id)
+    }
+    async fn put_subscription(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        config: SubscriptionConfig,
+    ) -> Result<Subscription, PersistError> {
+        subscriptions::put(&*self.connection()?, id, expected_revision, config)
+    }
+    async fn remove_subscription(&self, id: &str, revision: i64) -> Result<(), PersistError> {
+        subscriptions::remove(&*self.connection()?, id, revision)
+    }
+    async fn subscription_history(
+        &self,
+        id: &str,
+        revision: i64,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError> {
+        subscriptions::history(&*self.connection()?, id, revision, before, limit)
+    }
+    async fn subscription_events(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError> {
+        subscriptions::events(&*self.connection()?, id, revision, consumer, after, limit)
+    }
+    async fn subscription_checkpoint(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+    ) -> Result<SubscriptionCheckpoint, PersistError> {
+        subscriptions::checkpoint(&*self.connection()?, id, revision, consumer)
+    }
+    async fn ack_subscription(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        seq: i64,
+    ) -> Result<SubscriptionCheckpoint, PersistError> {
+        subscriptions::ack(&*self.connection()?, id, revision, consumer, seq)
+    }
+    async fn bootstrap_subscription(
+        &self,
+        id: &str,
+        revision: i64,
+        consumer: &str,
+        limit: usize,
+    ) -> Result<SubscriptionPage, PersistError> {
+        subscriptions::bootstrap(&*self.connection()?, id, revision, consumer, limit)
+    }
+    async fn append_feed(&self, entry: NewFeedEntry) -> Result<FeedEntry, PersistError> {
+        feed::append(&*self.connection()?, entry)
+    }
+
+    async fn list_feed(
+        &self,
+        agent_id: Option<&str>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<FeedPage, PersistError> {
+        feed::list(&*self.connection()?, agent_id, before, limit)
+    }
+
+    async fn add_memory(
+        &self,
+        agent_id: &str,
+        memory: NewMemory,
+    ) -> Result<AgentMemory, PersistError> {
+        feed::add_memory(&*self.connection()?, agent_id, memory)
+    }
+
+    async fn hot_memories(&self, agent_id: &str, limit: usize) -> Result<MemoryPage, PersistError> {
+        feed::hot(&*self.connection()?, agent_id, limit)
+    }
+
+    async fn memory_revision(&self, agent_id: &str) -> Result<i64, PersistError> {
+        feed::revision(&*self.connection()?, agent_id)
+    }
+
+    async fn remove_memory(&self, agent_id: &str, id: i64) -> Result<bool, PersistError> {
+        feed::remove_memory(&*self.connection()?, agent_id, id)
+    }
+
     async fn bots(&self) -> Result<Vec<Bot>, PersistError> {
         bots::list(&*self.connection()?)
     }
@@ -576,8 +808,13 @@ impl Store for RelationalStore {
         inbox::migrate(&migration)?;
         bots::migrate(&migration)?;
         migration.execute_batch(include_str!("work.sql"))?;
+        migration.execute_batch(include_str!("feed.sql"))?;
+        migration.execute_batch(include_str!("resume.sql"))?;
+        migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
+        migration.execute_batch(include_str!("sync.sql"))?;
         memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
+        subscription_migration::sqlite(&db)?;
         Ok(())
     }
 
@@ -610,10 +847,13 @@ impl Store for RelationalStore {
 
     async fn upsert_session(&self, session: &SessionRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
-        connection.execute(
+        let transaction = connection.begin(true)?;
+        transaction.execute(
             "INSERT INTO sessions(id, agent_id, status, created_at, updated_at, closed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id, status=excluded.status, updated_at=excluded.updated_at, closed_at=excluded.closed_at",
             params![session.id, session.agent_id, session.status, session.created_at, session.updated_at, session.closed_at],
         )?;
+        sync::capture_session(&transaction, &session.id)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -642,6 +882,27 @@ impl Store for RelationalStore {
             .into_iter()
             .filter_map(|(id, title)| title.map(|title| (id, title)))
             .collect())
+    }
+
+    async fn session_resume(&self, id: &str) -> Result<Value, PersistError> {
+        resume::snapshot(&*self.connection()?, id)
+    }
+
+    async fn reconciliation_receipt(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> Result<Value, PersistError> {
+        reconciliation::get(&*self.connection()?, session, run)
+    }
+
+    async fn acknowledge_uncertain(
+        &self,
+        session: &str,
+        run: &str,
+        note: &str,
+    ) -> Result<Value, PersistError> {
+        reconciliation::acknowledge(&*self.connection()?, session, run, note)
     }
 
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError> {
@@ -691,6 +952,7 @@ impl Store for RelationalStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![channel_id, conversation_id, session.agent_id, session.id],
         )?;
+        sync::capture_session(&transaction, &session.id)?;
         transaction.commit()?;
         Ok((session.clone(), true))
     }
@@ -703,12 +965,20 @@ impl Store for RelationalStore {
         turns::enqueue(&mut *self.connection()?, task, idempotency)
     }
 
+    async fn prepare_prompt_attempt(
+        &self,
+        task: &TaskRecord,
+        message: &MessageRecord,
+    ) -> Result<bool, PersistError> {
+        turns::stage_attempt(&mut *self.connection()?, task, message, false)
+    }
+
     async fn start_prompt_attempt(
         &self,
         task: &TaskRecord,
         message: &MessageRecord,
     ) -> Result<bool, PersistError> {
-        turns::start(&mut *self.connection()?, task, message)
+        turns::stage_attempt(&mut *self.connection()?, task, message, true)
     }
 
     async fn append_prompt_delta(
@@ -787,7 +1057,11 @@ impl Store for RelationalStore {
     }
 
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
-        write_usage(&*self.connection()?, usage)
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        write_usage(&transaction, usage)?;
+        transaction.commit()?;
+        Ok(())
     }
     async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError> {
         let connection = self.connection()?;
@@ -825,6 +1099,9 @@ impl Store for RelationalStore {
         let task = transaction
             .query_row(
                 &format!("SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
+                AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
+                    AND t.status IN ('failed','cancelled') AND t.last_error=?2
+                    AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
                 AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
                     AND (blocker.status IN ('running', 'cancel_requested') OR
                         (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
@@ -842,7 +1119,7 @@ impl Store for RelationalStore {
                     AND (owner.status IN ('running', 'cancel_requested') OR
                         (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))
                 ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"),
-                [now],
+                params![now, cuemesh_core::RECONCILIATION_REQUIRED_ERROR],
                 task_from_row,
             )
             .optional()?;
@@ -1125,6 +1402,81 @@ impl Store for RelationalStore {
         Ok(changed == 1)
     }
 
+    async fn sync_identity(&self) -> Result<SyncIdentity, PersistError> {
+        sync::identity(&*self.connection()?)
+    }
+    async fn set_sync_role(
+        &self,
+        role: SyncRole,
+        hub_origin: Option<&str>,
+    ) -> Result<SyncIdentity, PersistError> {
+        sync::set_role(&*self.connection()?, role, hub_origin)
+    }
+    async fn bind_hub_lineage(&self, hub_lineage: &str) -> Result<(), PersistError> {
+        sync::bind_hub_lineage(&*self.connection()?, hub_lineage)
+    }
+    async fn outbox_batch(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<SyncRecord>, PersistError> {
+        sync::outbox_batch(&*self.connection()?, after, limit)
+    }
+    async fn ack_outbox(
+        &self,
+        acked_through: i64,
+        results: &[SyncResult],
+    ) -> Result<(), PersistError> {
+        sync::ack_outbox(&*self.connection()?, acked_through, results)
+    }
+    async fn backfill_step(&self, limit: usize) -> Result<bool, PersistError> {
+        sync::backfill_step(&*self.connection()?, limit)
+    }
+    async fn hub_apply_push(
+        &self,
+        node_id: &str,
+        records: &[SyncRecord],
+    ) -> Result<SyncPushOutcome, PersistError> {
+        sync::hub_apply_push(&*self.connection()?, node_id, records)
+    }
+    async fn hub_changes(
+        &self,
+        after: i64,
+        limit: usize,
+        exclude_node: &str,
+    ) -> Result<SyncChangePage, PersistError> {
+        sync::hub_changes(&*self.connection()?, after, limit, exclude_node)
+    }
+    async fn node_apply_changes(
+        &self,
+        changes: &[SyncChange],
+        next_after: i64,
+    ) -> Result<(), PersistError> {
+        sync::node_apply_changes(&*self.connection()?, changes, next_after)
+    }
+    async fn sync_status(&self) -> Result<SyncStatus, PersistError> {
+        sync::status(&*self.connection()?)
+    }
+    async fn list_conflicts(&self, open_only: bool) -> Result<Vec<SyncConflict>, PersistError> {
+        sync::list_conflicts(&*self.connection()?, open_only)
+    }
+    async fn resolve_conflict(
+        &self,
+        id: i64,
+        resolution: ConflictResolution,
+    ) -> Result<SyncConflict, PersistError> {
+        sync::resolve_conflict(&*self.connection()?, id, resolution)
+    }
+    async fn set_sync_error(&self, code: &str) -> Result<(), PersistError> {
+        sync::set_error(&*self.connection()?, code)
+    }
+    async fn set_sync_success(&self, at: &str) -> Result<(), PersistError> {
+        sync::set_success(&*self.connection()?, at)
+    }
+    async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError> {
+        sync::session_home(&*self.connection()?, session_id)
+    }
+
     async fn search_messages_fts(
         &self,
         session_id: Option<&str>,
@@ -1201,6 +1553,7 @@ fn write_usage(connection: &Connection, usage: &UsageRecord) -> Result<(), Persi
                 usage.created_at,
             ],
         )?;
+    sync::capture_usage(connection, usage)?;
     Ok(())
 }
 
@@ -1239,6 +1592,28 @@ fn read_events(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn every_file_connection_uses_full_wal_durability() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("durable.sqlite");
+        for _ in 0..2 {
+            let store = SqliteStore::open(&path).unwrap();
+            let connection = store.connection().unwrap();
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA journal_mode", [0i64; 0], |r| r.get::<String>(0))
+                    .unwrap(),
+                "wal"
+            );
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA synchronous", [0i64; 0], |r| r.get::<i64>(0))
+                    .unwrap(),
+                2
+            );
+        }
+    }
 
     #[tokio::test]
     async fn migrates_and_remembers_channel_events_idempotently() {

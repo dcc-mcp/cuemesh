@@ -22,7 +22,12 @@ const SERVICE_VARIABLES: [&str; 10] = [
     "DCC_MCP_DESKTOP_CUEMESH_TOKEN",
 ];
 
-const SERVICE_PREFIXES: [&str; 1] = ["CUEMESH_WEBHOOK_"];
+const SERVICE_PREFIXES: [&str; 4] = [
+    "CUEMESH_WEBHOOK_",
+    "CUEMESH_MULTICA_",
+    "CUEMESH_SUBSCRIPTION_",
+    "CUEMESH_SYNC_",
+];
 
 fn withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
@@ -191,6 +196,13 @@ mod tests {
             "cuemesh_database_url",
             "CUEMESH_OWNER_PID",
             "CUEMESH_WEBHOOK_GITHUB",
+            "CUEMESH_MULTICA_INSTANCES",
+            "cuemesh_multica_token_studio",
+            "CUEMESH_SUBSCRIPTION_GRANTS_FILE",
+            "cuemesh_subscription_relay_token",
+            "CUEMESH_SYNC_NODE_TOKEN",
+            "CUEMESH_SYNC_HUB_URL",
+            "cuemesh_sync_nodes_file",
             "DCC_MCP_DESKTOP_CUEMESH_TOKEN",
         ] {
             assert!(withheld(name), "{name}");

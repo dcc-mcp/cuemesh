@@ -57,6 +57,36 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(task["thread_id"], "thread-1")
         self.assertEqual(Handler.calls[-1][2], "Bearer test-token")
 
+    def test_activity_and_memory_contracts(self):
+        from unittest.mock import patch
+        with patch.object(self.client, "request", return_value={}) as send:
+            self.client.resume_snapshot("session #1")
+            send.assert_called_with("GET", "/api/v1/sessions/session%20%231/resume")
+            self.client.feed(agent_id="leader", before=42)
+            send.assert_called_with("GET", "/api/v1/feed", query={"agent_id": "leader", "before": 42, "limit": 50})
+            self.client.append_feed(source="example", event_key="i-1", kind="issue", title="Read report")
+            send.assert_called_with("POST", "/api/v1/feed", body={"source": "example", "event_key": "i-1",
+                                    "kind": "issue", "title": "Read report", "body": "", "agent_id": None})
+            self.client.remember("my leader", "Use cm", source="owner", event_key="preference")
+            send.assert_called_with("POST", "/api/v1/agents/my%20leader/memory", body={"source": "owner",
+                                    "event_key": "preference", "content": "Use cm", "priority": 0})
+            self.client.hot_memories("my leader", limit=4)
+            send.assert_called_with("GET", "/api/v1/agents/my%20leader/memory/hot", query={"limit": 4})
+            self.client.forget_memory("my leader", 3)
+            send.assert_called_with("DELETE", "/api/v1/agents/my%20leader/memory/3")
+
+    def test_sync_status_and_conflict_contracts(self):
+        from unittest.mock import patch
+        with patch.object(self.client, "request", return_value={}) as send:
+            self.client.sync_status()
+            send.assert_called_with("GET", "/api/v1/sync/status")
+            self.client.sync_conflicts()
+            send.assert_called_with("GET", "/api/v1/sync/conflicts", query={"open": "true"})
+            self.client.resolve_sync_conflict(7, "keep_local")
+            send.assert_called_with("POST", "/api/v1/sync/conflicts/7", body={"resolution": "keep_local"})
+        with self.assertRaises(ValueError):
+            self.client.resolve_sync_conflict(7, "overwrite")
+
     def test_sse_parser_shape(self):
         self.assertIsInstance(SseEvent("done", {"ok": True}), SseEvent)
 

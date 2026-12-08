@@ -7,6 +7,8 @@ Web, desktop, and other clients.
 See [Inbox, settings and backups](inbox-and-settings.md) for inbox SSE,
 provider checks, connections, devices, history migration, and backup restore.
 
+For reopening the last committed session, opt-in leader recall, and durable activity pages, see [activity and recall](activity-and-recall.md). For instance discovery and supported operations, see the [integration API](integration-api.md). For shared saved views, subscription history, SSE replay, scoped bot access and offline SDK caches, see [subscriptions](subscriptions.md).
+
 ## Connect
 
 The frontend starts with these requests.
@@ -159,6 +161,8 @@ Run submission returns HTTP 202 and a durable run ID. Send an
 `Idempotency-Key` to safely repeat a submission within the same session.
 Reusing a key with a different request returns HTTP 409. Runs are executed
 one at a time per session, including across workers sharing the database.
+An optional RFC3339 `run_after` schedules the run instead of starting it now;
+it stays `queued` until it is due and is claimed by any worker after that.
 
 `GET /api/v1/agents/{id}/run-options` provides the available `models`, `tiers`,
 `efforts`, optional `model_labels`, and the `fast_models` allowlist. A Claude

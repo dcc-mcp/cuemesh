@@ -1,5 +1,7 @@
 # PostgreSQL persistence
 
+To give offline workstations their own local SQLite database while a PostgreSQL-backed hub aggregates and distributes data, see [hybrid local/hub sync](hybrid-sync.md). Point workstations at the hub's HTTPS API, never directly at this database.
+
 CueMesh uses SQLite in its configured home by default. Set `CUEMESH_DATABASE_URL`
 (or pass `--database`) to a `postgresql://` or `postgres://` URI to use a
 separate PostgreSQL database. A PostgreSQL startup verifies the connection and
@@ -75,9 +77,12 @@ two claimers select different queued rows for the same session before either
 running state is visible. Reads use independent connections. A burst of
 writers can occupy the whole pool waiting on the schema lock, so larger pools
 can improve read overlap while write throughput remains bounded by lock hold
-time. Task leases and fencing provide recovery after expiry. Engine or provider
-side effects still need their own idempotency where a worker can fail after
-acting. Keep service clocks synchronized for schedules and lease expirations.
+time. An expired lease fences the old worker's database writes; it does not
+prove a provider stopped. A prompt that expired before its dispatch marker
+can still follow its retry policy. After `prompt.started`, an unconfirmed
+outcome [requires reconciliation](activity-and-recall.md#desktop-restart-sequence)
+instead of automatic re-dispatch. Other external side effects still need their
+own idempotency. Keep service clocks synchronized for lease expiry and schedules.
 
 Per-instance runtime files and Cuefiles stay on disk. Coordinate those files
 and upstream integrations separately if you run several instances. The queue
@@ -113,5 +118,4 @@ Stop existing CueMesh processes for the database before enabling the lease
 generation migration. Start the new version against the same database. Each
 claim gets a new generation, including a deferred task reclaimed by the same
 worker. Only the current claim can renew, checkpoint or finish the task. Existing
-tasks keep their IDs, status and retry counts. Upgrading any database does not
-replay an external action whose outcome was already unknown.
+tasks keep their IDs. An old failed/cancelled terminal receipt is **not** proof that the provider took no action. Before re-enabling a legacy workspace, inspect historical failed/cancelled prompts that crossed `prompt.started` and compare them with actual upstream receipts. This migration does not retroactively reconcile historical operations. Do not run old and new scheduler versions against this database at the same time.

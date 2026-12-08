@@ -7,6 +7,11 @@ on:
       - '.github/workflows/rust-contracts.yml'
       - 'Cargo.*'
       - 'crates/**'
+      - 'tests/e2e/leader-restart.py'
+      - 'tests/e2e/subscription-flow.py'
+      - 'tests/e2e/hybrid-sync.py'
+      - 'python/**'
+      - 'examples/subscriptions/**'
       - 'rust-toolchain.toml'
       - 'vx.toml'
       - 'vx.lock'
@@ -16,6 +21,11 @@ on:
       - '.github/workflows/rust-contracts.yml'
       - 'Cargo.*'
       - 'crates/**'
+      - 'tests/e2e/leader-restart.py'
+      - 'tests/e2e/subscription-flow.py'
+      - 'tests/e2e/hybrid-sync.py'
+      - 'python/**'
+      - 'examples/subscriptions/**'
       - 'rust-toolchain.toml'
       - 'vx.toml'
       - 'vx.lock'
@@ -30,7 +40,7 @@ concurrency:
 jobs:
   rust-contracts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,3 +52,14 @@ jobs:
           cache: 'false'
       - run: vx lock --check
       - run: vx cargo test --locked --workspace
+      - name: Reopen a killed leader without repeating external work
+        run: |
+          vx cargo build --locked --bin cuemesh
+          vx python tests/e2e/leader-restart.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+      - name: Verify subscription clients and relay without external accounts
+        run: |
+          PYTHONPATH=python vx python -m unittest discover -s python/tests -v
+          vx python -m unittest discover -s examples/subscriptions -v
+          vx python tests/e2e/subscription-flow.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+      - name: Verify hybrid node/hub sync across disconnects
+        run: vx python tests/e2e/hybrid-sync.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
