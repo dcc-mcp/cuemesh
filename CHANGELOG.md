@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/dcc-mcp/cuemesh/compare/v0.4.0...v0.5.0) (2026-12-08)
+
+
+### Features
+
+* **core:** add ADR 0002 and pluggable mesh, memory, E2EE, and multi-platform seams ([#31](https://github.com/dcc-mcp/cuemesh/issues/31)) ([9377174](https://github.com/dcc-mcp/cuemesh/commit/93771744494ed531e65221ba6e1605600e5af3e1))
+* **memory:** add SQLite FTS5 index, closed-loop MCP/HTTP memory tools, and L0 provenance ([#32](https://github.com/dcc-mcp/cuemesh/issues/32)) ([6f8af09](https://github.com/dcc-mcp/cuemesh/commit/6f8af0931b14a427eb8b3235f460fd74b87232a2))
+* **mesh:** add multi-tenant Cloud Relay hub, live node registry, and parallel cross-machine dispatch ([#33](https://github.com/dcc-mcp/cuemesh/issues/33)) ([502f472](https://github.com/dcc-mcp/cuemesh/commit/502f4721571759762c724d0b24f0c7e77dd3a824))
+* **server:** support embedded desktop hosting, rusqlite 0.39, and loopback CORS ([#35](https://github.com/dcc-mcp/cuemesh/issues/35)) ([02634ac](https://github.com/dcc-mcp/cuemesh/commit/02634acb005dc67006a2e798b9aa341e782e4785))
+* **sync:** add watermark-based L2 event log replication over Cloud Relay with auto FTS5 indexing ([#34](https://github.com/dcc-mcp/cuemesh/issues/34)) ([f1fca31](https://github.com/dcc-mcp/cuemesh/commit/f1fca31cdc10f6e2fa7a3352f4e6810981af40ae))
+
 ## [0.4.0](https://github.com/dcc-mcp/cuemesh/compare/v0.3.0...v0.4.0) (2026-12-07)
 
 
