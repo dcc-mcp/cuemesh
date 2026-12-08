@@ -34,3 +34,41 @@ Follow `run_url` for results and `events_url` for the canonical per-run SSE stre
 A pending task is bound to the agent ID on this service. At execution, CueMesh rechecks that the agent is still an eligible local runtime; removal, capability revocation, or switching to an endpoint fails that run before sending the prompt. This does not pin an executable or command digest: changing one local command to another under the same ID is operator reconfiguration. Use separate IDs when replacement should not inherit queued work. Admission uses source `integration`; a source label is not an authentication credential.
 
 [Multica issue import](multica-feed.md) is a separate `issues.import` capability; the `multica-` prefix is reserved. A collision with a local agent hides both bindings from discovery and blocks dispatch through that ID. A Multica instance does **not** expose local task submission. This API does not implement Jules or Devin task dispatch, external run cancellation, or a generic upstream passthrough.
+
+## Model gateways
+
+A team manifest may declare model gateways. Listing one means **configured**,
+exactly like a local runtime: CueMesh never contacts the gateway during
+discovery, and never stores its credential.
+
+```yaml
+apiVersion: cuemesh.dev/v1
+kind: Team
+gateways:
+  - id: magpie
+    name: Magpie
+    base_url: https://gateway.example/v1
+    token_env: MAGPIE_TOKEN
+    models: ["gpt-5-codex", "claude-opus-4-1"]   # optional allowlist
+```
+
+| Rule | Reason |
+| --- | --- |
+| `token_env` names an environment variable | The secret stays in the deployment environment. A manifest with a literal key is a leak in a file that gets copied and committed. |
+| `base_url` must be absolute http(s) with no credentials in the authority | A URL with `user:pass@` is a credential in a manifest by another name. |
+| `models` is optional | Without it the catalog is whatever the gateway returns; with it, the caller only sees models the operator approved. |
+
+`GET /api/v1/integrations/{id}/models` returns the gateway's OpenAI-compatible
+`/v1/models` document, filtered by `models` when declared, cached for 30
+seconds, capped at 1 MiB, with redirects disabled and a 10 s timeout. Errors:
+
+| Status | Meaning |
+| --- | --- |
+| 503 | The gateway is configured but its token variable is missing or empty |
+| 502 | The gateway is unreachable, returned a non-2xx status, or sent a body that is not a catalog |
+| 404 | No such integration |
+
+`chat.completions` is deliberately **not** proxied. CueMesh admits work to a
+runtime and records where the tokens went; a generic completion proxy would be
+a second, unaudited model path. When a runtime needs gateway models, the runtime
+calls the gateway with its own credential, and CueMesh still owns the run.

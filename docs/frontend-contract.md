@@ -501,3 +501,26 @@ Calendar configuration takes `enabled` and
 times and uses the earlier instant for a repeated local time. It persists
 the next occurrence, coalesces missed occurrences, and skips dispatch when
 the preceding run for that schedule is active.
+
+## Tool calls, approvals and resuming
+
+CueMesh already records tool activity and approval requests durably, so the
+AG-UI stream projects them instead of leaving a client to guess:
+
+| CueMesh event | AG-UI event |
+| --- | --- |
+| `prompt.tool.started` | `TOOL_CALL_START` with `toolCallId`, `toolCallName`, `parentMessageId` |
+| `prompt.tool.completed`, `prompt.tool.failed` | `TOOL_CALL_END` |
+| `prompt.approval.requested` | `CUSTOM` with `name: "cuemesh.approval.requested"` and the approval payload as `value` |
+| `prompt.approval.resolved` | `CUSTOM` with `name: "cuemesh.approval.resolved"` |
+
+A run that is waiting for approval therefore looks like a tool call plus an
+interrupt a client can render, not like a stalled stream. The approval decision
+itself goes through the approvals API; the stream only reports it.
+
+Send `after` on `POST /agui` to resume a dropped stream from an event cursor.
+The cursor is the same one `GET /api/v1/runs/{id}/events` uses, so a client can
+switch transports mid-run without losing tool calls or approvals.
+
+`STATE_DELTA` and step events are not emitted: CueMesh does not own a client
+state model, and inventing one here would be a second source of truth.

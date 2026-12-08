@@ -1,7 +1,8 @@
 //! Owner API: project configured instances onto a small operation catalog. Never
 //! infer availability from PATH, resolve credentials, or contact a runtime here.
 use super::*;
-use cuemesh_manifest::AgentManifest;
+use cuemesh_manifest::{AgentManifest, GatewayManifest};
+use std::time::Instant;
 
 const SOURCE: &str = "integration";
 
@@ -11,6 +12,126 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/{id}", get(detail))
         .route("/api/v1/integrations/{id}/tasks", post(submit))
         .route("/api/v1/integrations/{id}/tasks/{task}", get(task))
+        .route("/api/v1/integrations/{id}/models", get(models))
+}
+
+/// Model gateways are read from the manifest but never contacted at discovery:
+/// listing a gateway means "configured", exactly like a local runtime.
+fn gateway_metadata(gateway: &GatewayManifest) -> Value {
+    json!({
+        "id": gateway.id,
+        "kind": "model-gateway",
+        "name": gateway.name.as_deref().unwrap_or(&gateway.id),
+        "capabilities": ["models.list"],
+        "base_url": gateway.base_url,
+        "token_required": gateway.token_env.is_some(),
+        "models": gateway.models
+    })
+}
+
+fn gateway<'a>(state: &'a AppState, id: &str) -> Result<&'a GatewayManifest, ServerError> {
+    state
+        .directory
+        .team()
+        .gateways
+        .iter()
+        .find(|gateway| gateway.id == id)
+        .ok_or_else(|| ServerError::NotFound(id.into()))
+}
+
+/// A short cache keeps a UI that polls the catalog from hammering the gateway,
+/// while a model added upstream still appears within half a minute.
+const MODELS_CACHE: Duration = Duration::from_secs(30);
+const MAX_MODELS_BYTES: usize = 1024 * 1024;
+
+fn models_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, (Instant, Value)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn catalog(gateway: &GatewayManifest, body: &[u8]) -> Result<Value, ServerError> {
+    if body.len() > MAX_MODELS_BYTES {
+        return Err(ServerError::BadGateway(
+            "model gateway catalog is too large".into(),
+        ));
+    }
+    let mut catalog: Value = serde_json::from_slice(body)
+        .map_err(|_| ServerError::BadGateway("model gateway did not return JSON".into()))?;
+    let Some(items) = catalog.get_mut("data").and_then(Value::as_array_mut) else {
+        return Err(ServerError::BadGateway(
+            "model gateway catalog has no data list".into(),
+        ));
+    };
+    if !gateway.models.is_empty() {
+        items.retain(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| gateway.models.iter().any(|allowed| allowed == id))
+        });
+    }
+    Ok(catalog)
+}
+
+/// One client for every gateway read: no redirects (a gateway must not pivot the
+/// token to another origin) and a bounded timeout, built once.
+fn gateway_client() -> Result<&'static reqwest::Client, ServerError> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(|| ServerError::Unavailable("http client unavailable".into()))
+}
+
+async fn models(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let gateway = gateway(&state, &id)?;
+    if let Some((at, cached)) = models_cache().lock().await.get(&id) {
+        if at.elapsed() < MODELS_CACHE {
+            return Ok(Json(cached.clone()));
+        }
+    }
+    let mut request = gateway_client()?
+        .get(format!("{}/models", gateway.base_url.trim_end_matches('/')))
+        .header("accept", "application/json");
+    if let Some(variable) = &gateway.token_env {
+        let token = std::env::var(variable).map_err(|_| {
+            // Never echo the variable's value; naming the missing variable is
+            // enough for an operator to fix the deployment.
+            ServerError::Unavailable(format!("model gateway token is not configured: {variable}"))
+        })?;
+        if token.trim().is_empty() {
+            return Err(ServerError::Unavailable(format!(
+                "model gateway token is empty: {variable}"
+            )));
+        }
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.map_err(|_| {
+        ServerError::BadGateway(format!("model gateway is unreachable: {}", gateway.id))
+    })?;
+    if !response.status().is_success() {
+        return Err(ServerError::BadGateway(format!(
+            "model gateway returned {}",
+            response.status().as_u16()
+        )));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|_| ServerError::BadGateway("model gateway sent an unreadable body".into()))?;
+    let catalog = catalog(gateway, &body)?;
+    let mut cache = models_cache().lock().await;
+    cache.insert(id, (Instant::now(), catalog.clone()));
+    Ok(Json(catalog))
 }
 
 fn native(agent: &AgentManifest) -> bool {
@@ -80,6 +201,7 @@ async fn list(State(state): State<AppState>) -> Result<Json<Value>, ServerError>
         .map(metadata)
         .collect();
     instances.extend(external_instances(&state)?);
+    instances.extend(state.directory.team().gateways.iter().map(gateway_metadata));
     Ok(Json(json!({"integrations": instances})))
 }
 
@@ -93,6 +215,15 @@ async fn detail(
             .find(|instance| instance["id"] == id)
             .map(Json)
             .ok_or(ServerError::NotFound(id));
+    }
+    if let Some(gateway) = state
+        .directory
+        .team()
+        .gateways
+        .iter()
+        .find(|gateway| gateway.id == id)
+    {
+        return Ok(Json(gateway_metadata(gateway)));
     }
     Ok(Json(metadata(native_instance(&state, &id)?)))
 }
@@ -409,5 +540,48 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(canonical["id"], id);
         assert_eq!(canonical["source"], SOURCE);
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+
+    fn gateway(models: &[&str]) -> GatewayManifest {
+        GatewayManifest {
+            id: "magpie".into(),
+            name: None,
+            base_url: "https://gateway.example/v1".into(),
+            token_env: None,
+            models: models.iter().map(|model| model.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn an_allowlist_hides_every_other_catalog_entry() {
+        let body = br#"{"object":"list","data":[{"id":"a"},{"id":"b"},{"id":"c"}]}"#;
+        let catalog = catalog(&gateway(&["a", "c"]), body).unwrap();
+        let ids: Vec<_> = catalog["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[test]
+    fn a_catalog_without_a_data_list_is_a_bad_gateway_not_an_empty_success() {
+        let error = catalog(&gateway(&[]), br#"{"object":"list"}"#).unwrap_err();
+        assert!(matches!(error, ServerError::BadGateway(_)), "{error:?}");
+        let error = catalog(&gateway(&[]), b"not json").unwrap_err();
+        assert!(matches!(error, ServerError::BadGateway(_)), "{error:?}");
+    }
+
+    #[test]
+    fn an_oversized_catalog_is_refused_before_it_is_parsed() {
+        let body = vec![b' '; MAX_MODELS_BYTES + 1];
+        let error = catalog(&gateway(&[]), &body).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 }
