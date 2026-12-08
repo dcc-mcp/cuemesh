@@ -1,0 +1,87 @@
+# Automation: schedules, webhooks and host events
+
+CueMesh already owns three trigger kinds. All of them admit work through the
+same path — a **bot** produces a task, an **event trigger** produces a work item
+and optionally dispatches a bot — so a trigger can never run anything by itself.
+
+| Kind | Created with | Fires when |
+| --- | --- | --- |
+| Schedule | `POST /api/v1/bots/{id}/schedules` | A time expression is due. `interval_seconds` accepts **5 to 31536000**, or a calendar with an IANA timezone and ISO weekdays. |
+| Webhook / event | `POST /api/v1/workspaces/{workspace}/triggers` | Something posts to `/api/v1/work/ingress/{trigger}`. |
+| Host event (file export, DCC event, Windows event) | The same trigger | A host-side watcher posts to the same ingress with the matching `event_type`. |
+
+> [!IMPORTANT]
+> A five-minute check belongs here. A Desktop "built-in automation" with a
+> one-hour floor is a different feature; CueMesh schedules start at 5 seconds.
+> If an agent reports that a short interval is impossible, it did not create a
+> CueMesh bot schedule.
+
+## A five-minute check, end to end
+
+1. Create (or reuse) a bot whose workflow runs the check.
+2. `POST /api/v1/bots/{bot}/schedules` with `{"interval_seconds": 300, "enabled": true}`.
+3. Read receipts at `GET /api/v1/bots/{bot}/runs` and the session events.
+
+The bot's schedule is durable: a restart resumes from `next_run_at_unix`, and a
+long run cannot overlap itself.
+
+## Webhooks and host events
+
+A trigger is bound to a workspace and declares `source`, `event_type`, and
+optionally a `bot_id`. It keeps the **name** of an environment variable
+(`secret_env`), never the secret.
+
+```http
+POST /api/v1/work/ingress/{trigger_id}
+Content-Type: application/json
+x-cuemesh-timestamp: 1796750000
+x-cuemesh-signature: sha256=<hex HMAC-SHA256 of the raw body, key = secret>
+
+{"event_id":"exp-2026-12-09-001","event_type":"dcc.file.exported",
+ "external_id":"shot_010.abc","title":"Maya exported shot_010.abc",
+ "description":"36 frames, 118 MB"}
+```
+
+Rules the server enforces:
+
+- the timestamp must be within 300 seconds, and the signature must cover the raw
+  body, so a captured request cannot be replayed later;
+- a body over **32 KiB** is refused — send a summary and put large data behind a
+  path or an artifact;
+- `event_type` must equal the trigger's, otherwise the answer is
+  `200 {"matched": false}` and nothing is admitted;
+- a repeated `event_id` returns `202` with the **original** delivery and its
+  `run_id`, so a watcher may retry safely;
+- every accepted event becomes a durable work item in the trigger's workspace,
+  visible with `GET .../triggers/{id}/deliveries`.
+
+### Event vocabulary
+
+`event_type` is a free string; these names keep producers and triggers in sync:
+
+| Family | Examples |
+| --- | --- |
+| DCC file lifecycle | `dcc.file.opened`, `dcc.file.saved`, `dcc.file.exported`, `dcc.file.imported` |
+| DCC scene | `dcc.scene.changed`, `dcc.selection.changed`, `dcc.render.finished` |
+| DCC host | `dcc.instance.online`, `dcc.instance.offline` |
+| Desktop / OS | `host.file.created`, `host.file.changed`, `host.window.focused`, `host.idle` |
+| Windows | `windows.event.4624` (logon), `windows.event.4663` (object access), `windows.process.started` |
+
+A DCC host (Maya, Houdini, Blender) is the best place to emit `dcc.*`: it knows
+the scene, the selection and the export result, and it already has a CueMesh
+gateway to call.
+
+## What CueMesh does not do
+
+It does not read the Windows Event Log, watch a directory, or hook an OS
+notifier itself. Those need a process on the host with the right privileges, and
+a desktop app should not silently acquire them. The contract is the ingress
+endpoint; `examples/triggers/watch_and_post.py` is a reference watcher for
+directory and Windows-event sources.
+
+## Related
+
+- [Frontend contract](frontend-contract.md) for bot and schedule fields.
+- [Extensions](extensions.md) for workspace triggers and grants.
+- [Subscriptions](subscriptions.md) when a trigger should notify a person
+  instead of starting a run.
