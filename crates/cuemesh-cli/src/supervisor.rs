@@ -127,7 +127,9 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
     let _lock = InstanceLock::acquire(&lock)
         .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
     let executable = std::env::current_exe()?;
-    let _ = sidecarkit::AtomicBinarySwap::cleanup_old(&executable);
+    // Serialize with `upgrade swap`: cleanup must never delete the `.old`
+    // backup a concurrent swap still needs for rollback.
+    upgrade::cleanup_old_if_idle(&executable);
     let supervisor = std::process::id();
     let mut state = SupervisorState {
         product: "CueMesh".into(),
