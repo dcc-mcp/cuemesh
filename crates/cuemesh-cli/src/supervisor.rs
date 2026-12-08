@@ -35,33 +35,37 @@ pub struct SuperviseArgs {
     pub state_file: PathBuf,
 }
 
-/// Exponential restart delay that resets after a stable run.
+/// Exponential restart delay backed by [`sidecarkit::GuardianState`] that
+/// resets after a stable run (`STABLE_UPTIME`).
 pub struct Backoff {
-    initial: Duration,
+    state: sidecarkit::GuardianState,
     max: Duration,
-    failures: u32,
 }
 
 impl Backoff {
     pub fn new(initial: Duration, max: Duration) -> Self {
+        let clamped_max = max.max(initial);
+        let config = sidecarkit::GuardianConfig {
+            initial_backoff: initial,
+            max_backoff: clamped_max,
+            stable_reset_duration: STABLE_UPTIME,
+            // CueMesh supervises long-running local services; keep circuit open threshold high
+            // while preserving exact doubling backoff & stable-uptime reset semantics.
+            max_rapid_restarts: usize::MAX,
+            rapid_window: STABLE_UPTIME,
+        };
         Self {
-            initial,
-            max: max.max(initial),
-            failures: 0,
+            state: sidecarkit::GuardianState::new(config),
+            max: clamped_max,
         }
     }
 
     /// The delay before restarting a worker that ran for `uptime`.
     pub fn next(&mut self, uptime: Duration) -> Duration {
-        if uptime >= STABLE_UPTIME {
-            self.failures = 0;
+        match self.state.on_child_exit(Some(1), uptime, Instant::now()) {
+            sidecarkit::RestartDecision::Restart { delay, .. } => delay,
+            _ => self.max,
         }
-        let delay = self
-            .initial
-            .saturating_mul(1 << self.failures.min(16))
-            .min(self.max);
-        self.failures = self.failures.saturating_add(1);
-        delay
     }
 }
 
@@ -123,6 +127,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
     let _lock = InstanceLock::acquire(&lock)
         .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
     let executable = std::env::current_exe()?;
+    let _ = sidecarkit::AtomicBinarySwap::cleanup_old(&executable);
     let supervisor = std::process::id();
     let mut state = SupervisorState {
         product: "CueMesh".into(),
@@ -195,6 +200,13 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         if candidate.is_some() && !ready {
             eprintln!("CueMesh upgrade exited before publishing a ready endpoint");
             rejected = candidate;
+        }
+        if status.code() == Some(sidecarkit::EXIT_EVICTED) {
+            eprintln!(
+                "CueMesh serve exited with EXIT_EVICTED ({}); stopping supervisor without restart",
+                sidecarkit::EXIT_EVICTED
+            );
+            break;
         }
         let fatal = Failure::from_exit_code(status.code(), "CueMesh serve stopped");
         let delay = if fatal.is_some() {

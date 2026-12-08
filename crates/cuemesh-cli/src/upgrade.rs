@@ -17,6 +17,13 @@ pub enum Command {
         #[arg(long)]
         manifest: PathBuf,
     },
+    /// Verify SHA-256 and atomically swap the active binary in place (creates `.old` backup).
+    Swap {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -53,9 +60,36 @@ fn candidate_path(directory: &Path, digest: &str) -> PathBuf {
 }
 
 pub fn run(command: Command, directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if let Command::Swap { manifest, target } = command {
+        let release: Release = serde_json::from_slice(&fs::read(&manifest)?)?;
+        if !valid_digest(&release.sha256) {
+            return Err("upgrade manifest sha256 must contain 64 hexadecimal digits".into());
+        }
+        let source = manifest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(release.binary);
+        let active = match target {
+            Some(path) => path,
+            None => std::env::current_exe()?,
+        };
+        let receipt =
+            sidecarkit::AtomicBinarySwap::apply_staged(&active, &source, &release.sha256)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "swapped": true,
+                "active_path": receipt.active_path,
+                "backup_path": receipt.backup_path,
+                "sha256": receipt.verified_sha256,
+            })
+        );
+        return Ok(());
+    }
     let (manifest, apply) = match command {
         Command::Check { manifest } => (manifest, false),
         Command::Apply { manifest } => (manifest, true),
+        Command::Swap { .. } => unreachable!(),
     };
     let release: Release = serde_json::from_slice(&fs::read(&manifest)?)?;
     if !valid_digest(&release.sha256) {
