@@ -25,22 +25,41 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_DESCRIPTION = 4000
+MAX_EVENT_ID = 180
+# A file must look identical across two scans before it is reported, and an
+# unchanged file is never reported twice.
+SETTLE_SECONDS = 1.0
 
 
 def sign(secret: str, timestamp: int, body: bytes) -> str:
-    mac = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return f"sha256={mac}"
+    """What `crates/cuemesh-server/src/work.rs` verifies: the HMAC covers the
+    timestamp header, a period, and the raw body, so a captured body cannot be
+    replayed under another timestamp."""
+    message = str(timestamp).encode("utf-8") + b"." + body
+    return f"sha256={hmac.new(secret.encode('utf-8'), message, hashlib.sha256).hexdigest()}"
+
+
+def event_id_for(event_type: str, external_id: str, revision: str | None) -> str:
+    """A bounded, stable id. `revision` distinguishes a rewritten source (a second
+    export of the same path is a new event); without it the id is the source."""
+    if revision is None:
+        candidate = f"{event_type}:{external_id}"
+    else:
+        digest = hashlib.sha256(f"{external_id}|{revision}".encode("utf-8")).hexdigest()
+        candidate = f"{event_type}:{digest[:48]}"
+    if len(candidate) <= MAX_EVENT_ID:
+        return candidate
+    # The ingress accepts at most 180 characters; keep the type readable.
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+    return f"{event_type[:60]}:{digest[:48]}"
 
 
 def envelope(event_type: str, external_id: str, title: str, description: str = "",
-             event_id: str | None = None) -> dict:
-    """The body the ingress validates. `event_id` is the dedupe key: derive it
-    from the source when the source has a stable identity, so a retry after a
-    timeout does not admit a second run."""
+             event_id: str | None = None, revision: str | None = None) -> dict:
     return {
-        "event_id": event_id or f"{event_type}:{external_id}",
+        "event_id": event_id or event_id_for(event_type, external_id, revision),
         "event_type": event_type,
-        "external_id": external_id,
+        "external_id": external_id[:240],
         "title": title[:180],
         "description": description[:MAX_DESCRIPTION],
     }
@@ -65,54 +84,96 @@ def post(url: str, secret: str, event: dict, *, timeout: float = 10.0) -> dict:
         return json.loads(response.read(65536) or b"{}")
 
 
-def watched_files(root: Path, reported: dict[str, float]) -> list[Path]:
-    """Files that settled since they were last reported.
+def revision_of(path: Path) -> str | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return f"{stat.st_mtime_ns}:{stat.st_size}"
 
-    A file is reported once it stops changing for one scan, so a writer still
-    streaming an export does not produce a half-written event, and an unchanged
-    file is not reported twice.
+
+def settled_files(
+    root: Path,
+    pending: dict[str, str],
+    reported: dict[str, str],
+) -> list[tuple[Path, str]]:
+    """Files whose revision is unchanged since the previous scan and has not been
+    delivered yet.
+
+    `pending` remembers the revision seen last scan, so a writer still streaming
+    an export is only reported once it stops changing. `reported` is updated by
+    the caller **after** a successful post, so a failed delivery is retried with
+    the same event id instead of being lost.
     """
     now = time.time()
-    settled: list[Path] = []
+    settled: list[tuple[Path, str]] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
+        revision = revision_of(path)
+        if revision is None:
+            continue
+        key = str(path)
+        previous = pending.get(key)
+        pending[key] = revision
+        if previous != revision:
+            continue  # still changing, or seen for the first time
         try:
-            mtime = path.stat().st_mtime
+            if now - path.stat().st_mtime < SETTLE_SECONDS:
+                continue
         except OSError:
             continue
-        if now - mtime < 1.0:
+        if reported.get(key) == revision:
             continue
-        if reported.get(str(path), float("-inf")) >= mtime:
-            continue
-        reported[str(path)] = mtime
-        settled.append(path)
+        settled.append((path, revision))
     return settled
 
 
-def windows_events(code: int, limit: int = 5) -> list[dict]:
-    """Recent Windows events with this ID, via the shipped PowerShell.
+def _parse_time(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        # PowerShell's ConvertTo-Json renders dates as "/Date(ms)/" in some hosts.
+        text = str(value)
+        if text.startswith("/Date("):
+            millis = int(text[6:].split(")")[0].split("+")[0].split("-")[0])
+            return datetime.fromtimestamp(millis / 1000, timezone.utc)
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
-    Returns an empty list when the host cannot read the log (not Windows, or
-    insufficient rights) instead of pretending there was nothing to see.
+
+def windows_events(code: int, since: datetime | None = None, limit: int = 200) -> list[dict]:
+    """Windows events with this id, oldest first, read through the shipped PowerShell.
+
+    `since` bounds the query so a watcher that was offline catches up instead of
+    only seeing the newest handful. An unreadable log yields an empty list rather
+    than pretending there was nothing to see.
     """
+    start = ""
+    if since is not None:
+        start = f";StartTime=[datetime]::Parse('{since.astimezone(timezone.utc).isoformat()}')"
     query = (
-        f"Get-WinEvent -FilterHashtable @{{LogName='Security';Id={code}}} -MaxEvents {limit} "
-        "-ErrorAction Stop | Select-Object TimeCreated,Id,ProviderName,"
+        f"Get-WinEvent -FilterHashtable @{{LogName='Security';Id={code}{start}}} "
+        f"-MaxEvents {limit} -ErrorAction Stop | Sort-Object TimeCreated | Select-Object "
+        "TimeCreated,Id,ProviderName,"
         "@{n='Message';e={$_.Message.Substring(0,[Math]::Min(400,$_.Message.Length))}} | "
         "ConvertTo-Json -Compress"
     )
     try:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
         return []
     if result.returncode != 0 or not result.stdout.strip():
         return []
     parsed = json.loads(result.stdout)
-    return parsed if isinstance(parsed, list) else [parsed]
+    records = parsed if isinstance(parsed, list) else [parsed]
+    return [record for record in records if _parse_time(record.get("TimeCreated")) is not None]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -134,35 +195,43 @@ def main(argv: list[str] | None = None) -> int:
         print("choose --dir or --windows-event", file=sys.stderr)
         return 2
 
-    seen: dict[str, float] = {}
-    posted_events: set[str] = set()
+    pending: dict[str, str] = {}
+    reported: dict[str, str] = {}
+    watermark: datetime | None = None
+    delivered_windows: set[str] = set()
     while True:
         try:
             if args.dir:
-                for path in watched_files(args.dir, seen):
+                for path, revision in settled_files(args.dir, pending, reported):
                     stat = path.stat()
                     event = envelope(
                         args.event_type,
                         str(path),
                         f"{path.name} changed",
-                        f"size={stat.st_size} mtime={datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()}",
+                        f"size={stat.st_size} mtime="
+                        f"{datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()}",
+                        revision=revision,
                     )
                     print(json.dumps(post(args.url, secret, event)))
+                    # Only now is the revision delivered; a failure keeps it pending
+                    # and the same event id is retried on the next scan.
+                    reported[str(path)] = revision
             if args.windows_event is not None:
-                for record in windows_events(args.windows_event):
-                    marker = f"{record.get('TimeCreated')}:{record.get('Id')}"
-                    if marker in posted_events:
+                for record in windows_events(args.windows_event, watermark):
+                    created = _parse_time(record.get("TimeCreated"))
+                    marker = f"{created.isoformat()}:{record.get('Id')}"
+                    if marker in delivered_windows:
                         continue
-                    posted_events.add(marker)
                     event = envelope(
                         args.event_type, marker,
-                        f"Windows event {record.get('Id')} from {record.get('ProviderName', 'unknown')}",
+                        f"Windows event {record.get('Id')} from "
+                        f"{record.get('ProviderName', 'unknown')}",
                         record.get("Message", ""),
                     )
                     print(json.dumps(post(args.url, secret, event)))
+                    delivered_windows.add(marker)
+                    watermark = created if watermark is None or created > watermark else watermark
         except (urllib.error.URLError, ValueError, OSError) as error:
-            # A failed post is retried with the same event_id, so the server
-            # deduplicates instead of admitting a second run.
             print(f"post failed: {error}", file=sys.stderr)
         if args.once:
             return 0

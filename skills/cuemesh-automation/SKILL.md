@@ -24,20 +24,22 @@ seconds.
 
 ## Create a five-minute check
 
-1. Find an existing bot for the agent and workflow; create one with
-   `POST /api/v1/bots` if there is none.
+1. Find an existing bot for the agent and workflow; create or update one with
+   `PUT /api/v1/bots/{bot_id}`.
 2. Add the schedule:
 
 ```http
-POST /api/v1/bots/{bot_id}/schedules
+PUT /api/v1/bots/{bot_id}/schedules/{schedule_id}
 Content-Type: application/json
 
 {"interval_seconds": 300, "enabled": true}
 ```
 
 3. Confirm the next occurrence is roughly five minutes out, then read
-   `GET /api/v1/bots/{bot_id}/runs` for receipts. A long run never overlaps
-   itself; the next occurrence waits.
+   `GET /api/v1/runs` (or `GET /api/v1/runs/{id}`) for receipts.
+   `POST /api/v1/bots/{bot}/runs` starts a run on demand — it does not list them.
+   If the previous run is still active when the next occurrence is due, that
+   occurrence is **skipped** and the schedule advances; it is not queued.
 
 ## Create a webhook or event trigger
 
@@ -46,24 +48,30 @@ POST /api/v1/workspaces/{workspace}/triggers
 Content-Type: application/json
 
 {"source": "dcc", "event_type": "dcc.file.exported",
- "bot_id": "bot_123", "secret_env": "CUEMESH_TRIGGER_SECRET", "enabled": true}
+ "bot_id": "bot_123", "secret_env": "CUEMESH_WEBHOOK_DCC"}
 ```
 
-The trigger keeps the **name** of an environment variable, never the secret.
+`secret_env` must start with `CUEMESH_WEBHOOK_` and the variable must already
+hold at least 32 bytes when the trigger is created. A new trigger starts
+enabled; `DELETE /api/v1/workspaces/{workspace}/triggers/{id}` disables it.
 Post an event with the timestamp and an HMAC that covers the raw body:
 
 ```http
 POST /api/v1/work/ingress/{trigger_id}
 Content-Type: application/json
 x-cuemesh-timestamp: 1796750000
-x-cuemesh-signature: sha256=<hex HMAC-SHA256(body, secret)>
+x-cuemesh-signature: sha256=<hex HMAC-SHA256("<timestamp>." + body)>
 
 {"event_id":"export-001","event_type":"dcc.file.exported",
  "external_id":"shot_010.abc","title":"Maya exported shot_010.abc"}
 ```
 
+The HMAC covers `timestamp + "." + body`, not the body alone.
+
 - Body limit: 32 KiB. Send a summary, not the file.
 - A timestamp outside 300 seconds is refused.
+- `event_id` is at most 180 characters; include a revision (mtime, size) so a
+  rewrite is a new event and a retry of the same bytes is deduplicated.
 - A repeated `event_id` returns the original delivery and its `run_id`; retry
   with the same id instead of inventing a new one.
 - `event_type` mismatch answers `{"matched": false}` and admits nothing.
@@ -72,9 +80,10 @@ x-cuemesh-signature: sha256=<hex HMAC-SHA256(body, secret)>
 ## Reporting back
 
 Tell the user three things: which mechanism you created, the exact interval or
-event type, and how they can see receipts. Do not claim an automation exists
-until the create call returned the object and the first scheduled occurrence is
-visible.
+event type, and how they can see results. Do not claim a schedule exists until
+the schedule call returned and the first occurrence is visible; for a trigger,
+confirm by reading `GET .../triggers/{id}/deliveries` after a real event, or say
+plainly that it is configured and waiting for the first event.
 
 A watcher for files and Windows events ships at
 `examples/triggers/watch_and_post.py`; run it on the machine that has the files
