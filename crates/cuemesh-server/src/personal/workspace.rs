@@ -485,20 +485,23 @@ fn token_boundary_ok(line: &str, start: usize, end: usize, token: &str) -> bool 
     prev_ok && next_ok
 }
 
-pub fn replace_self_name_in_prose(text: &str, old_names: &[String], new_name: &str) -> String {
-    let clean_new = new_name.trim();
-    if clean_new.is_empty() || old_names.is_empty() {
+/// Rewrites standalone old-name tokens in prose while leaving `protected_name`
+/// verbatim. `replacement` is emitted for each matched old name, which keeps the
+/// stale-reference check able to protect the freshly written target name.
+fn replace_name_tokens(
+    text: &str,
+    old_names: &[String],
+    protected_name: &str,
+    replacement: &str,
+) -> String {
+    let clean_protected = protected_name.trim();
+    if clean_protected.is_empty() || old_names.is_empty() {
         return text.to_string();
     }
-    let new_low = clean_new.to_ascii_lowercase();
     let mut targets: Vec<String> = old_names
         .iter()
         .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && !s.eq_ignore_ascii_case(clean_new)
-                && !new_low.contains(&s.to_ascii_lowercase())
-        })
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(clean_protected))
         .collect();
     targets.sort_by(|a, b| b.len().cmp(&a.len()));
     targets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -549,11 +552,11 @@ pub fn replace_self_name_in_prose(text: &str, old_names: &[String], new_name: &s
                 i = end;
                 continue;
             }
-            if starts_with_ci(rest, clean_new)
-                && token_boundary_ok(line, i, i + clean_new.len(), clean_new)
+            if starts_with_ci(rest, clean_protected)
+                && token_boundary_ok(line, i, i + clean_protected.len(), clean_protected)
             {
-                out.push_str(&line[i..i + clean_new.len()]);
-                i += clean_new.len();
+                out.push_str(&line[i..i + clean_protected.len()]);
+                i += clean_protected.len();
                 continue;
             }
             let mut matched = None;
@@ -566,7 +569,7 @@ pub fn replace_self_name_in_prose(text: &str, old_names: &[String], new_name: &s
                 }
             }
             if let Some(end) = matched {
-                out.push_str(clean_new);
+                out.push_str(replacement);
                 i = end;
             } else {
                 let ch = rest.chars().next().unwrap();
@@ -577,6 +580,10 @@ pub fn replace_self_name_in_prose(text: &str, old_names: &[String], new_name: &s
         out_lines.push(out);
     }
     out_lines.join("\n")
+}
+
+pub fn replace_self_name_in_prose(text: &str, old_names: &[String], new_name: &str) -> String {
+    replace_name_tokens(text, old_names, new_name, new_name.trim())
 }
 
 pub fn parse_identity_name(identity_md: &str) -> String {
@@ -719,7 +726,7 @@ pub fn sync_identity_across_memory(
     let stale_refs = [&verify_id, &verify_soul, &verify_mem, &verify_hb]
         .iter()
         .map(|doc| {
-            replace_self_name_in_prose(doc, &old_names, sentinel)
+            replace_name_tokens(doc, &old_names, &target_name, sentinel)
                 .matches(sentinel)
                 .count()
         })

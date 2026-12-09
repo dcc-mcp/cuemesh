@@ -4,7 +4,7 @@ use super::scheduler::matches_cron_5field;
 use super::types::MEMORY_MAX_LINES;
 use super::workspace::{
     append_memory_fact, atomic_write, ensure_workspace_dirs, parse_identity_name,
-    sync_identity_across_memory, DEFAULT_PERSONAL_NAME,
+    replace_self_name_in_prose, sync_identity_across_memory, DEFAULT_PERSONAL_NAME,
 };
 use chrono::TimeZone;
 use serde_json::json;
@@ -124,6 +124,55 @@ fn personal_identity_defaults_to_dcc_buddy_and_cascades_rename_across_memory() {
     let mem2 = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
     assert!(!mem2.contains("Studio Buddy"));
     assert_eq!(mem2.matches("[identity]").count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_replaces_old_name_that_is_a_prefix_of_the_new_name() {
+    // "Nova" is a standalone old name that is contained in "Nova Studio"; it
+    // must still be rewritten, while existing "Nova Studio" text stays intact.
+    let old = vec!["Nova".to_string()];
+    let text = "Nova leads the team. Nova Studio owns the runway. `Nova` is code.\n```\nNova\n```\n";
+    let rewritten = replace_self_name_in_prose(text, &old, "Nova Studio");
+    assert_eq!(
+        rewritten,
+        "Nova Studio leads the team. Nova Studio owns the runway. `Nova` is code.\n```\nNova\n```\n"
+    );
+}
+
+#[test]
+fn identity_sync_replaces_old_name_contained_in_new_name_across_memory() {
+    let dir = std::env::temp_dir().join(format!(
+        "cuemesh_identity_prefix_test_{}",
+        Uuid::new_v4().simple()
+    ));
+    ensure_workspace_dirs(&dir).unwrap();
+    atomic_write(
+        &dir.join("IDENTITY.md"),
+        "# IDENTITY.md\n\n- **Name**: Nova\n",
+    )
+    .unwrap();
+    atomic_write(
+        &dir.join("MEMORY.md"),
+        "# MEMORY.md\n\n## Facts\n- Nova helps with rigging.\n",
+    )
+    .unwrap();
+    atomic_write(
+        &dir.join("memory").join("notes.md"),
+        "# Notes\n\nNova and Nova Studio collaborate.\n",
+    )
+    .unwrap();
+
+    let (synced_name, report) = sync_identity_across_memory(&dir, "Nova Studio").unwrap();
+    assert_eq!(synced_name, "Nova Studio");
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["stale_references_remaining"], 0);
+
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(mem.contains("Nova Studio helps with rigging."));
+    let topic = fs::read_to_string(dir.join("memory").join("notes.md")).unwrap();
+    assert!(topic.contains("Nova Studio and Nova Studio collaborate."));
 
     let _ = fs::remove_dir_all(&dir);
 }
