@@ -216,6 +216,21 @@ def goals(c):
         except CueMeshError as error:
             assert error.status in (code, 400, 422), (bad, error.status)
 
+    # The goal is part of the idempotency fingerprint: a replay must match it.
+    keyed = {'content': 'keyed', 'run_after': later(3600), 'goal': {'max_runs': 2}}
+    first = c.request('POST', f'/api/v1/sessions/{sid}/runs', body=keyed, idempotency_key='goal-key')
+    again = c.request('POST', f'/api/v1/sessions/{sid}/runs', body=keyed, idempotency_key='goal-key')
+    assert again['id'] == first['id'] and again['goal']['max_runs'] == 2, again
+    for changed in ({'max_runs': 3}, None):
+        body = {k: v for k, v in keyed.items() if k != 'goal'}
+        if changed:
+            body['goal'] = changed
+        try:
+            c.request('POST', f'/api/v1/sessions/{sid}/runs', body=body, idempotency_key='goal-key')
+            raise AssertionError(f'replay with goal {changed} was accepted')
+        except CueMeshError as error:
+            assert error.status == 409, (changed, error.status)
+
     # A tree whose deadline has passed admits nothing: the first claim refuses it.
     late_sid = c.create_session('lead')['id']
     late = c.request('POST', f'/api/v1/sessions/{late_sid}/runs', body={

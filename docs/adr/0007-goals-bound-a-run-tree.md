@@ -44,9 +44,18 @@ of the root it reaches by walking `run_lineage` upward (bounded, cycle-safe).
   dispatched: it becomes `cancelled` with `last_error = goal_limit:<which>`, and
   the goal becomes `exhausted` with the same reason. This runs in the claim
   transaction, so two workers cannot both slip under the limit.
-- **On exhaustion, the tree is wound down** using ADR 0006's cancel: queued
-  runs in the tree are cancelled and running ones become `cancel_requested`.
-  `abandon` subtrees are not touched — they were declared independent.
+- **On exhaustion, the tree is wound down**: runs reached through
+  `request_cancel` edges that have not started are cancelled. Running runs are
+  *not* sent `cancel_requested`, because a worker treats that as an abort and
+  would discard the turn's output and usage. `abandon` subtrees are not
+  touched — they were declared independent.
+- **Counting is complete and monotonic.** The tree is aggregated with one
+  recursive query, never a bounded walk, so no run escapes the budget. A run is
+  admitted once it has been claimed (`lease_generation > 0`), which a team
+  run's deferral does not rewind.
+- **A goal is created with its run.** `POST .../runs` with `goal` stores both in
+  one transaction, so the first claim is already bounded, and the goal is part
+  of the idempotency fingerprint.
 - **Running work is never killed mid-flight.** As in Pydantic AI, a limit is
   checked at the boundary between steps, not inside one. A run that is already
   executing finishes its current turn; its usage counts and the next claim

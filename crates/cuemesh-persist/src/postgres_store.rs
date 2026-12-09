@@ -570,6 +570,29 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn enqueue_bounded_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+        objective: &str,
+        limits: &GoalLimits,
+    ) -> Result<(TaskRecord, bool), PersistError> {
+        let task = task.to_owned();
+        let idempotency =
+            idempotency.map(|(field0, field1)| (field0.to_owned(), field1.to_owned()));
+        let (objective, limits) = (objective.to_owned(), limits.to_owned());
+        dispatch!(
+            self,
+            Store::enqueue_bounded_task,
+            &task,
+            idempotency
+                .as_ref()
+                .map(|(field0, field1)| (field0.as_str(), field1.as_str())),
+            &objective,
+            &limits
+        )
+    }
+
     async fn prepare_prompt_attempt(
         &self,
         task: &TaskRecord,

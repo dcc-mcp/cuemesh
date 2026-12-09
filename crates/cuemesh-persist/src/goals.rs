@@ -93,24 +93,12 @@ pub(super) fn root_of(db: &Connection, run: &str) -> Result<String, PersistError
     Ok(current)
 }
 
-/// Every run in the tree rooted at `root`, through all edges (a goal bounds the
+/// Every run in the tree rooted at `?1`, through all edges (a goal bounds the
 /// whole tree, including `abandon` subtrees: abandon is about cancellation, not
-/// about who pays).
-pub(super) fn tree(db: &Connection, root: &str) -> Result<Vec<String>, PersistError> {
-    let mut seen = HashSet::from([root.to_owned()]);
-    let mut ordered = vec![root.to_owned()];
-    let mut stack = vec![root.to_owned()];
-    while let Some(parent) = stack.pop() {
-        for child in crate::lineage::children(db, &parent)? {
-            if ordered.len() >= crate::lineage::MAX_TREE || !seen.insert(child.run_id.clone()) {
-                continue;
-            }
-            ordered.push(child.run_id.clone());
-            stack.push(child.run_id);
-        }
-    }
-    Ok(ordered)
-}
+/// about who pays). Never truncated: a budget computed from part of a tree would
+/// let the omitted runs through. `UNION` terminates on a malformed cycle.
+const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT CAST(?1 AS TEXT)
+    UNION SELECT l.run_id FROM run_lineage l JOIN tree ON l.parent_run_id = tree.id)";
 
 pub(super) fn goal(db: &Connection, root: &str) -> Result<Option<Goal>, PersistError> {
     Ok(db
@@ -122,38 +110,34 @@ pub(super) fn goal(db: &Connection, root: &str) -> Result<Option<Goal>, PersistE
         .optional()?)
 }
 
-pub(super) fn usage(db: &Connection, runs: &[String]) -> Result<GoalUsage, PersistError> {
-    let mut total = GoalUsage::default();
-    let mut sessions = HashSet::new();
-    for run in runs {
-        let row: Option<(i64, Option<String>)> = db
-            .query_row(
-                "SELECT attempts, session_id FROM tasks WHERE id=?1",
-                params![run],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((attempts, session)) = row else {
-            continue;
-        };
-        if attempts > 0 {
-            total.runs += 1;
-        }
-        if let Some(session) = session {
-            sessions.insert(session);
-        }
-    }
-    for session in sessions {
-        let (tokens, cost): (i64, i64) = db.query_row(
-            "SELECT COALESCE(SUM(input_tokens + output_tokens),0), COALESCE(SUM(cost_micros),0)
-             FROM usage_records WHERE session_id=?1",
-            params![session],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        total.total_tokens += tokens;
-        total.cost_micros += cost;
-    }
-    Ok(total)
+pub(super) fn usage(db: &Connection, root: &str) -> Result<GoalUsage, PersistError> {
+    // Admission history, not the retry counter: a deferred team run gives its
+    // attempt back, but it was admitted and has been paid for. Every claim
+    // advances `lease_generation` and nothing rewinds it.
+    let runs: i64 = db.query_row(
+        &format!(
+            "{TREE} SELECT COUNT(*) FROM tasks WHERE id IN (SELECT id FROM tree)
+             AND (attempts > 0 OR lease_generation > 0)"
+        ),
+        params![root],
+        |r| r.get(0),
+    )?;
+    // PostgreSQL's SUM(bigint) is NUMERIC; cast so both backends read an integer.
+    let (total_tokens, cost_micros): (i64, i64) = db.query_row(
+        &format!(
+            "{TREE} SELECT CAST(COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(u.cost_micros), 0) AS BIGINT)
+             FROM usage_records u WHERE u.session_id IN
+                 (SELECT t.session_id FROM tasks t WHERE t.id IN (SELECT id FROM tree))"
+        ),
+        params![root],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(GoalUsage {
+        runs,
+        total_tokens,
+        cost_micros,
+    })
 }
 
 /// The first limit that admitting one more run would cross, if any.
@@ -193,6 +177,17 @@ pub(super) fn exceeded(goal: &Goal, used: &GoalUsage, now: &str) -> Option<&'sta
     None
 }
 
+/// Everything about a goal that can be checked before touching the database.
+pub(super) fn check(objective: &str, limits: &GoalLimits) -> Result<(), PersistError> {
+    validate(limits)?;
+    if objective.chars().count() > 2000 {
+        return Err(PersistError::InvalidInput(
+            "goal objective is at most 2000 characters",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn set(
     db: &Connection,
     root: &str,
@@ -200,13 +195,21 @@ pub(super) fn set(
     limits: &GoalLimits,
     at: &str,
 ) -> Result<Goal, PersistError> {
-    validate(limits)?;
-    if objective.chars().count() > 2000 {
-        return Err(PersistError::InvalidInput(
-            "goal objective is at most 2000 characters",
-        ));
-    }
+    check(objective, limits)?;
     let tx = db.begin(true)?;
+    let goal = insert(&tx, root, objective, limits, at)?;
+    tx.commit()?;
+    Ok(goal)
+}
+
+/// Attach a goal inside the caller's transaction (`check` first).
+pub(super) fn insert(
+    tx: &Connection,
+    root: &str,
+    objective: &str,
+    limits: &GoalLimits,
+    at: &str,
+) -> Result<Goal, PersistError> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",
         params![root],
@@ -215,12 +218,12 @@ pub(super) fn set(
     if !exists {
         return Err(PersistError::NotFound(root.into()));
     }
-    if crate::lineage::parent(&tx, root)?.is_some() {
+    if crate::lineage::parent(tx, root)?.is_some() {
         return Err(PersistError::InvalidInput(
             "a goal belongs to the root of a run tree, not to a child run",
         ));
     }
-    if let Some(existing) = goal(&tx, root)? {
+    if let Some(existing) = goal(tx, root)? {
         if existing.objective == objective && existing.limits == *limits {
             return Ok(existing);
         }
@@ -239,9 +242,7 @@ pub(super) fn set(
             at
         ],
     )?;
-    let created = goal(&tx, root)?.ok_or_else(|| PersistError::NotFound(root.into()))?;
-    tx.commit()?;
-    Ok(created)
+    goal(tx, root)?.ok_or_else(|| PersistError::NotFound(root.into()))
 }
 
 pub(super) fn exhaust(
@@ -268,8 +269,7 @@ pub(super) fn enforce(
     let Some(goal) = goal(db, &root)? else {
         return Ok(None);
     };
-    let runs = tree(db, &root)?;
-    let used = usage(db, &runs)?;
+    let used = usage(db, &root)?;
     let Some(reason) = exceeded(&goal, &used, at) else {
         return Ok(None);
     };

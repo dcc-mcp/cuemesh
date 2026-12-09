@@ -192,8 +192,152 @@ async fn a_running_run_is_never_killed_by_a_limit() {
         .await
         .unwrap()
         .is_none());
-    // The executing run is asked to stop cooperatively, not terminated.
-    assert_eq!(status(&store, &running.id).await, "cancel_requested");
+    // The executing run is left alone: no cancel request that would make its
+    // worker abort, and its output and usage are kept when it finishes.
+    assert_eq!(status(&store, &running.id).await, "running");
+    let other = if running.id == "root" {
+        "child"
+    } else {
+        "root"
+    };
+    assert_eq!(status(&store, other).await, "cancelled");
+    let mut done = running.clone();
+    done.status = "completed".into();
+    done.updated_at = LATER.into();
+    done.completed_at = Some(LATER.into());
+    let usage = UsageRecord {
+        id: "usage_running".into(),
+        session_id: done.session_id.clone(),
+        agent_id: "goal-agent".into(),
+        provider: "test".into(),
+        model: "test".into(),
+        source: "prompt".into(),
+        input_tokens: 42,
+        output_tokens: 0,
+        input_bytes: 0,
+        output_bytes: 0,
+        cost_micros: 0,
+        created_at: LATER.into(),
+    };
+    assert!(store
+        .finish_claimed_task(&done, None, Some(&usage))
+        .await
+        .unwrap());
+    assert_eq!(status(&store, &running.id).await, "completed");
+    let (goal, used) = store.goal_for_run("root").await.unwrap().unwrap();
+    assert_eq!(goal.status, "exhausted");
+    assert_eq!(
+        used.total_tokens, 42,
+        "the finished turn's usage is recorded"
+    );
+}
+
+#[tokio::test]
+async fn usage_covers_a_tree_larger_than_one_walk() {
+    // A budget read from part of a tree would let the omitted runs through.
+    let store = store(&["root"]).await;
+    let children = 1001;
+    for n in 0..children {
+        let mut child = task("root");
+        child.id = format!("wide_{n}");
+        child.status = "completed".into();
+        child.attempts = 1;
+        child.lease_generation = 1;
+        store.upsert_task(&child).await.unwrap();
+        store
+            .link_run(&child.id, "root", REQUEST_CANCEL, START)
+            .await
+            .unwrap();
+    }
+    store
+        .set_goal("root", "", &limits(Some(5000), None, None), START)
+        .await
+        .unwrap();
+    let (_, used) = store.goal_for_run("root").await.unwrap().unwrap();
+    assert_eq!(used.runs, children);
+}
+
+#[tokio::test]
+async fn a_deferred_team_run_still_counts_as_admitted() {
+    // Deferral gives the attempt back; it does not give the budget back.
+    // Claim order is (run_after, created_at, id): "lead" sorts before "worker".
+    let store = store(&["lead", "worker"]).await;
+    let mut team = task("lead");
+    team.kind = "team".into();
+    store.upsert_task(&team).await.unwrap();
+    store
+        .link_run("worker", "lead", REQUEST_CANCEL, START)
+        .await
+        .unwrap();
+    store
+        .set_goal("lead", "", &limits(Some(1), None, None), START)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, "lead");
+    assert!(store
+        .defer_team_task(&claimed, LATER, AFTER_DEADLINE)
+        .await
+        .unwrap());
+    assert_eq!(store.get_task("lead").await.unwrap().unwrap().attempts, 0);
+    let (_, used) = store.goal_for_run("lead").await.unwrap().unwrap();
+    assert_eq!(used.runs, 1);
+    // The child would be a second admitted run.
+    assert!(store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(status(&store, "worker").await, "cancelled");
+}
+
+#[tokio::test]
+async fn a_run_and_its_goal_are_admitted_together() {
+    let store = store(&[]).await;
+    store
+        .upsert_session(&SessionRecord {
+            id: "ses_bounded".into(),
+            agent_id: "goal-agent".into(),
+            status: "open".into(),
+            created_at: START.into(),
+            updated_at: START.into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    // An invalid goal admits nothing: no unbounded run is left queued.
+    assert!(matches!(
+        store
+            .enqueue_bounded_task(&task("bounded"), None, "", &limits(Some(0), None, None))
+            .await
+            .unwrap_err(),
+        PersistError::InvalidInput(_)
+    ));
+    assert!(store.get_task("bounded").await.unwrap().is_none());
+    // A valid goal is visible as soon as the run is.
+    let past = limits(None, None, Some("2011-01-01T00:01:00Z"));
+    store
+        .enqueue_bounded_task(&task("bounded"), Some(("k", "fp")), "late", &past)
+        .await
+        .unwrap();
+    // A replay with the same key and fingerprint is the same admission.
+    let (_, created) = store
+        .enqueue_bounded_task(&task("bounded"), Some(("k", "fp")), "late", &past)
+        .await
+        .unwrap();
+    assert!(!created);
+    // So the very first claim already sees the deadline.
+    assert!(store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .is_none());
+    let refused = store.get_task("bounded").await.unwrap().unwrap();
+    assert_eq!(refused.last_error.as_deref(), Some("goal_limit:deadline"));
 }
 
 #[tokio::test]

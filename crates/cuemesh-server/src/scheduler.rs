@@ -83,7 +83,9 @@ pub(super) fn start(state: &AppState) {
                     let lease_until = timestamp_after_seconds(LEASE_SECONDS);
                     let task = match state
                         .store
-                        .claim_next_task(&tick, &lease_until, &state.instance_id)
+                        // The claim's own clock, not the tick's: schedule dispatch and
+                        // earlier claims can run past a goal deadline in between.
+                        .claim_next_task(&now(), &lease_until, &state.instance_id)
                         .await
                     {
                         Ok(task) => task,

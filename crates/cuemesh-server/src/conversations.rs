@@ -80,7 +80,7 @@ pub(super) async fn create_session_run(
             "a goal belongs to the root run; omit parent_run_id or set the goal on the root".into(),
         ));
     }
-    let task = enqueue_turn(
+    let task = enqueue_bounded_turn(
         &state,
         &session,
         TurnRequest {
@@ -93,6 +93,7 @@ pub(super) async fn create_session_run(
             max_attempts: 1,
             run_after: request.run_after,
         },
+        request.goal.as_ref(),
     )
     .await?;
     let mut run = prompt_run(&task);
@@ -106,13 +107,11 @@ pub(super) async fn create_session_run(
         run["parent_run_id"] = json!(link.parent_run_id);
         run["on_parent_cancel"] = json!(link.on_parent_cancel);
     }
-    if let Some(goal) = request.goal {
-        // Idempotent with the run's idempotency key: the same goal is a no-op.
-        let goal = state
-            .store
-            .set_goal(&task.id, &goal.objective, &goal.limits, &now())
-            .await?;
-        run["goal"] = json!(goal);
+    if request.goal.is_some() {
+        // Stored with the run in one transaction; read back for the receipt.
+        if let Some((goal, _)) = state.store.goal_for_run(&task.id).await? {
+            run["goal"] = json!(goal);
+        }
     }
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
@@ -300,6 +299,18 @@ pub(super) async fn enqueue_turn(
     session: &SessionRecord,
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
+    enqueue_bounded_turn(state, session, request, None).await
+}
+
+/// ADR 0007: with `goal`, the run and its goal are created together, and the
+/// goal is part of the idempotency fingerprint so a retry that adds, drops or
+/// changes it is a different request (409), not a silent replay.
+pub(super) async fn enqueue_bounded_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    goal: Option<&RunGoal>,
+) -> Result<TaskRecord, ServerError> {
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
@@ -339,6 +350,10 @@ pub(super) async fn enqueue_turn(
     if let Some(context) = &context {
         input.push(json!({ "context": context }));
     }
+    if let Some(goal) = goal {
+        // Absent goals add nothing, so fingerprints of existing keys are unchanged.
+        input.push(json!({ "goal": { "objective": goal.objective, "limits": goal.limits } }));
+    }
     let fingerprint = digest(&json!(input));
     let task = TaskRecord {
         id: format!("run_{}", Uuid::new_v4().simple()),
@@ -364,10 +379,16 @@ pub(super) async fn enqueue_turn(
         updated_at: timestamp,
         completed_at: None,
     };
-    let (task, _) = state
-        .store
-        .enqueue_task(&task, request.key.map(|key| (key, fingerprint.as_str())))
-        .await?;
+    let idempotency = request.key.map(|key| (key, fingerprint.as_str()));
+    let (task, _) = match goal {
+        Some(goal) => {
+            state
+                .store
+                .enqueue_bounded_task(&task, idempotency, &goal.objective, &goal.limits)
+                .await?
+        }
+        None => state.store.enqueue_task(&task, idempotency).await?,
+    };
     state.scheduler_notify.notify_one();
     Ok(task)
 }

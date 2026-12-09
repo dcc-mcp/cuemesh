@@ -204,6 +204,14 @@ pub trait Store: work::WorkStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// ADR 0007: admit a root run and its goal in one transaction.
+    async fn enqueue_bounded_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+        objective: &str,
+        limits: &GoalLimits,
+    ) -> Result<(TaskRecord, bool), PersistError>;
     /// Stage the transcript before local preflight. This is not a dispatch receipt.
     async fn prepare_prompt_attempt(
         &self,
@@ -988,7 +996,22 @@ impl Store for RelationalStore {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError> {
-        turns::enqueue(&mut *self.connection()?, task, idempotency)
+        turns::enqueue(&mut *self.connection()?, task, idempotency, None)
+    }
+
+    async fn enqueue_bounded_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+        objective: &str,
+        limits: &GoalLimits,
+    ) -> Result<(TaskRecord, bool), PersistError> {
+        turns::enqueue(
+            &mut *self.connection()?,
+            task,
+            idempotency,
+            Some((objective, limits)),
+        )
     }
 
     async fn prepare_prompt_attempt(
@@ -1061,7 +1084,7 @@ impl Store for RelationalStore {
         let Some(goal) = goals::goal(&db, &root)? else {
             return Ok(None);
         };
-        let used = goals::usage(&db, &goals::tree(&db, &root)?)?;
+        let used = goals::usage(&db, &root)?;
         Ok(Some((goal, used)))
     }
 

@@ -586,10 +586,14 @@ PUT /api/v1/runs/{root}/goal
   reached a limit is never dispatched: it ends `cancelled` with
   `error = "goal_limit:<limit>"`, and the goal becomes `exhausted` with
   `stop_reason`.
-- **The tree is wound down** with the same cancel as `POST /runs/{id}/cancel`:
-  queued runs are cancelled, running runs become `cancel_requested`.
-- **A run already executing is never killed by a limit.** It finishes its turn;
-  the overshoot is at most the work already in flight.
+- **The tree is wound down**: runs that have not started (through
+  `request_cancel` edges) are cancelled.
+- **A run already executing is never stopped by a limit.** It stays `running`,
+  finishes its turn, and its output and usage are kept; the overshoot is at most
+  the work already in flight. Anything it delegates afterwards is refused.
+- A run created with `goal` is stored together with its goal, so even the first
+  claim is bounded. The goal is part of the `Idempotency-Key` fingerprint:
+  retrying the same key with a different or missing goal is 409.
 - `abandon` subtrees survive a *cancel*, but still count against the goal.
 - `GET /api/v1/runs/{id}/goal` works for any run in the tree and returns `goal`,
   `used` and `remaining` per declared limit, so a leader can check its budget

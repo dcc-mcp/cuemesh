@@ -192,11 +192,18 @@ pub(super) fn active_task(
         .optional()
 }
 
+/// Admit `task`, and with `goal` attach a goal to it in the same transaction:
+/// a run that becomes claimable must already carry its budget, and a goal that
+/// cannot be stored must not leave an unbounded run behind.
 pub(super) fn enqueue(
     connection: &mut Connection,
     task: &TaskRecord,
     idempotency: Option<(&str, &str)>,
+    goal: Option<(&str, &crate::goals::GoalLimits)>,
 ) -> Result<(TaskRecord, bool), PersistError> {
+    if let Some((objective, limits)) = goal {
+        crate::goals::check(objective, limits)?;
+    }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((key, fingerprint)) = idempotency {
         let existing = transaction.query_row(
@@ -222,6 +229,9 @@ pub(super) fn enqueue(
         )?;
     } else {
         insert_task(&transaction, task)?;
+    }
+    if let Some((objective, limits)) = goal {
+        crate::goals::insert(&transaction, &task.id, objective, limits, &task.created_at)?;
     }
     task_event(&transaction, task, "prompt.queued", &task.created_at)?;
     transaction.commit()?;
@@ -323,8 +333,10 @@ pub(super) fn cancel(
     Ok(Some(task))
 }
 
-/// ADR 0007: refuse `task` because its tree reached a goal limit, then wind the
-/// tree down with ADR 0006's cancel so no further run in it is dispatched.
+/// ADR 0007: refuse `task` because its tree reached a goal limit, then cancel
+/// the tree's runs that have not started. A run that is executing is left alone:
+/// it finishes its turn and its output and usage are kept. Anything it starts
+/// later is refused at claim, because the goal is no longer active.
 pub(super) fn stop_for_goal(
     transaction: &Connection,
     task: &TaskRecord,
@@ -340,9 +352,13 @@ pub(super) fn stop_for_goal(
     refused.lease_owner = None;
     settle(transaction, &refused)?;
     let root = crate::goals::root_of(transaction, &task.id)?;
-    cancel_one(transaction, &root, at)?;
-    for child in crate::lineage::cancellable_descendants(transaction, &root)? {
-        cancel_one(transaction, &child, at)?;
+    let descendants = crate::lineage::cancellable_descendants(transaction, &root)?;
+    for id in std::iter::once(root).chain(descendants) {
+        let waiting = task_by_id(transaction, &id)?
+            .is_some_and(|run| matches!(run.status.as_str(), "queued" | "retry_wait"));
+        if waiting {
+            cancel_one(transaction, &id, at)?;
+        }
     }
     Ok(())
 }

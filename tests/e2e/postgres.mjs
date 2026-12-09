@@ -170,6 +170,20 @@ async function readyDatabase() {
   }, (value) => value !== null, "PostgreSQL");
 }
 
+// ADR 0007 on PostgreSQL: usage sums must decode (SUM(bigint) is NUMERIC there).
+async function checkGoal(a, b) {
+  const session = await request(a, "/sessions", { method: "POST", body: { agent_id: "fixture" } });
+  const runAfter = new Date(Date.now() + 3600000).toISOString();
+  const root = await request(a, "/sessions/" + session.id + "/runs", {
+    method: "POST", status: 202,
+    body: { content: "bounded", run_after: runAfter, goal: { max_runs: 2, max_total_tokens: 1000 } },
+  });
+  const view = await request(b, "/runs/" + root.id + "/goal");
+  assert.deepEqual(view.used, { runs: 0, total_tokens: 0, cost_micros: 0 });
+  assert.deepEqual(view.remaining, { runs: 2, total_tokens: 1000, cost_micros: null });
+  await request(a, "/runs/" + root.id + "/cancel", { method: "POST" });
+}
+
 async function checkWork(a, b) {
   const workspace = "/workspaces/postgres-fixture";
   await request(a, workspace, { method: "PUT", body: { name: "PostgreSQL fixture" } });
@@ -291,6 +305,7 @@ try {
   assert.equal(pinned.pinned, true);
   await request(b, inboxItem, { ...edit, status: 412 });
   const work = await checkWork(a, b);
+  await checkGoal(a, b);
   console.log("Inbox, signed webhook deduplication, and Work revision checks passed");
 
   cli(["stop", appA, appB]);
