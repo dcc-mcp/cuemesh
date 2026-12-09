@@ -120,6 +120,7 @@ Content-Type: application/json
 | --- | --- |
 | `GET /api/v1/personal/{agent}/watchers` | List watchers and last-run receipts |
 | `POST /api/v1/personal/{agent}/watchers` | Create or update a watcher |
+| `PATCH /api/v1/personal/{agent}/watchers/{id}` | Enable or disable a watcher (`{"enabled": false}`) |
 | `DELETE /api/v1/personal/{agent}/watchers/{id}` | Remove a watcher |
 | `POST /api/v1/personal/{agent}/watchers/{id}/run` | Run once on demand |
 | `GET /api/v1/personal/{agent}/watchers/{id}/events` | Read the bounded event log |

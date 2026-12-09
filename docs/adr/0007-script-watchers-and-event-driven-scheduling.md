@@ -83,6 +83,28 @@ the token cost this ADR removes.
 - The script is trusted local code. CueMesh bounds its output and runtime but
   does not sandbox it; operators must supply a safe working directory and env.
 
+## Remaining scope (explicit)
+
+This ADR delivers the first vertical slice. The following are deliberately
+**not** implemented here and remain follow-up work, stated so the acceptance
+criteria are unambiguous:
+
+- **Full event-bus integration.** Emitted events are recorded in the bounded
+  per-watcher JSONL log and, when `wake_agent` is set, enqueue a deduplicated
+  Personal Agent turn. Publishing them through the signed event-source fan-out
+  of [ADR 0006](0006-event-fanout-and-run-lineage.md) as additional producers
+  is a separate step; the wake path already exercises the same scheduler.
+- **Deterministic prioritization engine.** Mix-score ranking, critical-path
+  priority and anti-starvation aging are supplied as a compact prompt to the
+  woken Personal Agent, which decides using its own durable task state. A
+  scoring subsystem in the scheduler is out of scope.
+- **Cross-watcher global scope locks and conflict-aware throttling.** These
+  remain in the agent's decision prompt; the per-watcher single-flight guard
+  only prevents one watcher from overlapping itself.
+- **Desktop client linkage.** The HTTP contract is stable and the Python
+  client exposes mount/start/stop/run/trace methods, but an actual
+  `dcc-mcp-desktop` UI integration demo is not part of this change.
+
 ## Not decided here
 
 A generalized `wake_agent` rule engine (mix-score scheduling, aging factors,

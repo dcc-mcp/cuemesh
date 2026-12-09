@@ -141,7 +141,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/personal/{id}/watchers/{watcher_id}",
-            axum::routing::delete(watcher_api::delete_watcher),
+            delete(watcher_api::delete_watcher).patch(watcher_api::set_watcher_enabled),
         )
         .route(
             "/api/v1/personal/{id}/watchers/{watcher_id}/run",

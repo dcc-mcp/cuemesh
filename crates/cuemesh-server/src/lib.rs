@@ -5580,6 +5580,19 @@ agents:
             .await;
             assert_eq!(validated["ok"], json!(true));
 
+            let disabled = json_response(
+                &app,
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/personal/agent/watchers/{watcher_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(disabled["ok"], json!(true));
+            assert_eq!(disabled["watcher"]["enabled"], json!(false));
+
             let deleted = json_response(
                 &app,
                 Request::builder()

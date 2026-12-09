@@ -385,6 +385,13 @@ class CueMeshClient:
             body["id"] = watcher_id
         return self.request("POST", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers", body=body)
 
+    def set_watcher_enabled(self, agent_id: str, watcher_id: str, enabled: bool) -> Any:
+        return self.request(
+            "PATCH",
+            f"/api/v1/personal/{quote(agent_id, safe='')}/watchers/{quote(watcher_id, safe='')}",
+            body={"enabled": enabled},
+        )
+
     def delete_watcher(self, agent_id: str, watcher_id: str) -> Any:
         return self.request("DELETE", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers/{quote(watcher_id, safe='')}")
 

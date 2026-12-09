@@ -90,8 +90,25 @@ pub(crate) async fn delete_watcher(
     State(state): State<AppState>,
     Path((agent_id, watcher_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
-    script_watcher::delete_watcher(&state, &agent_id, &watcher_id)?;
+    script_watcher::delete_watcher(&state, &agent_id, &watcher_id).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct EnabledRequest {
+    enabled: bool,
+}
+
+pub(crate) async fn set_watcher_enabled(
+    State(state): State<AppState>,
+    Path((agent_id, watcher_id)): Path<(String, String)>,
+    Json(req): Json<EnabledRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let item = script_watcher::set_watcher_enabled(
+        &state, &agent_id, &watcher_id, req.enabled,
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "watcher": item })))
 }
 
 pub(crate) async fn run_watcher(

@@ -30,6 +30,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
 
+    def do_PATCH(self):
+        Handler.calls.append((self.command, self.path, self.headers.get("Authorization")))
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_DELETE(self):
         Handler.calls.append((self.command, self.path, self.headers.get("Authorization")))
         self.send_response(200)
@@ -73,6 +82,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(saved["name"], "PR poll")
         self.assertEqual(saved["wake_agent"], True)
         self.assertIn("/api/v1/personal/agent/watchers", Handler.calls[-1][1])
+        disabled = self.client.set_watcher_enabled("agent", "watch_1", False)
+        self.assertIn("/watchers/watch_1", Handler.calls[-1][1])
         self.client.delete_watcher("agent", "watch_1")
         self.assertIn("/watchers/watch_1", Handler.calls[-1][1])
         self.client.run_watcher("agent", "watch_1")

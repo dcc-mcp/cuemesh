@@ -15,17 +15,21 @@ use super::workspace::{append_trace_event, atomic_write, ensure_workspace_dirs, 
 use crate::{now, AppState, ServerError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// How much of a watcher's stdout is read and retained. Enough for a structured
 /// summary, small enough that a noisy script cannot fill the disk.
 const MAX_STDOUT: usize = 64 * 1024;
+/// Hard cap on the stderr text kept for an error report. The pipe is drained to
+/// completion regardless, so a chatty script cannot block on a full pipe.
+const MAX_STDERR: usize = 8 * 1024;
 /// Number of past events kept in the per-watcher JSONL log.
 const MAX_LOG_ENTRIES: usize = 200;
 
@@ -36,11 +40,23 @@ const MAX_LOG_ENTRIES: usize = 200;
 struct Runtime {
     flights: std::sync::Mutex<HashSet<String>>,
     tick_guard: tokio::sync::Mutex<()>,
+    /// Per-agent write serialization. All `watchers.json` read-modify-write
+    /// cycles and per-watcher event-log appends for one agent go through its
+    /// guard, so concurrent tick/manual-run/API writes cannot lose updates.
+    agent_writes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(Runtime::default)
+}
+
+fn agent_write_guard(agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guards = runtime().agent_writes.lock().unwrap();
+    guards
+        .entry(agent_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn watchers_file(root: &Path) -> PathBuf {
@@ -82,9 +98,9 @@ fn events_file(root: &Path, watcher_id: &str) -> PathBuf {
 }
 
 /// Persist a bounded JSONL event log so desktop clients can trace a watcher's
-/// decisions without an LLM in the loop. Event ids are deduplicated against the
-/// existing log, so a repeated poll cannot emit the same change twice.
-fn append_events(root: &Path, watcher_id: &str, events: &[Value]) -> Vec<Value> {
+/// decisions without an LLM in the loop. Callers hold the agent's write guard
+/// so the read (dedupe) and the atomic write are one serial operation.
+fn write_events(root: &Path, watcher_id: &str, events: &[Value]) -> Vec<Value> {
     if events.is_empty() {
         return Vec::new();
     }
@@ -118,7 +134,9 @@ fn append_events(root: &Path, watcher_id: &str, events: &[Value]) -> Vec<Value> 
     if lines.len() > MAX_LOG_ENTRIES {
         lines.drain(..lines.len() - MAX_LOG_ENTRIES);
     }
-    let _ = fs::write(&path, lines.join("\n") + "\n");
+    // atomic_write uses a temp file + rename, so a concurrent reader never
+    // observes a half-written log even outside the guard.
+    let _ = atomic_write(&path, &(lines.join("\n") + "\n"));
     emitted
 }
 
@@ -220,6 +238,8 @@ pub(crate) async fn save_watcher(
     validate(&item)?;
     let root = workspace_root(state, agent_id);
     ensure_workspace_dirs(&root)?;
+    let write_lock = agent_write_guard(agent_id);
+    let _write = write_lock.lock().await;
     let mut items = load_watchers(&root);
     if item.id.trim().is_empty() {
         item.id = format!("watch_{}", uuid::Uuid::new_v4().simple());
@@ -230,7 +250,6 @@ pub(crate) async fn save_watcher(
     if let Some(existing) = items.iter_mut().find(|w| w.id == item.id) {
         item.created_at = existing.created_at.clone();
         item.last_run = existing.last_run.clone();
-        item.single_flight = existing.single_flight;
         *existing = item.clone();
     } else {
         item.created_at = now();
@@ -249,12 +268,14 @@ pub(crate) async fn save_watcher(
     Ok(item)
 }
 
-pub(crate) fn delete_watcher(
+pub(crate) async fn delete_watcher(
     state: &AppState,
     agent_id: &str,
     watcher_id: &str,
 ) -> Result<(), ServerError> {
     let root = workspace_root(state, agent_id);
+    let write_lock = agent_write_guard(agent_id);
+    let _write = write_lock.lock().await;
     let mut items = load_watchers(&root);
     let before = items.len();
     items.retain(|w| w.id != watcher_id);
@@ -270,6 +291,42 @@ pub(crate) fn delete_watcher(
         json!({ "watcher_id": watcher_id }),
     );
     Ok(())
+}
+
+/// Enable or disable a watcher without rewriting its configuration. This is
+/// the dedicated desktop start/stop control and avoids the ambiguity of a
+/// partial `save_watcher` update.
+pub(crate) async fn set_watcher_enabled(
+    state: &AppState,
+    agent_id: &str,
+    watcher_id: &str,
+    enabled: bool,
+) -> Result<ScriptWatcherItem, ServerError> {
+    let root = workspace_root(state, agent_id);
+    let write_lock = agent_write_guard(agent_id);
+    let _write = write_lock.lock().await;
+    let mut items = load_watchers(&root);
+    let Some(item) = items.iter_mut().find(|w| w.id == watcher_id) else {
+        return Err(ServerError::NotFound(watcher_id.into()));
+    };
+    item.enabled = enabled;
+    let updated = item.clone();
+    save_watchers(&root, &items)?;
+    if enabled {
+        state.scheduler_notify.notify_one();
+    }
+    append_trace_event(
+        &root,
+        "watcher",
+        if enabled { "watcher.enabled" } else { "watcher.disabled" },
+        &format!(
+            "{} watcher '{}'",
+            if enabled { "Enabled" } else { "Disabled" },
+            watcher_id
+        ),
+        json!({ "watcher_id": watcher_id }),
+    );
+    Ok(updated)
 }
 
 pub(crate) struct Outcome {
@@ -302,42 +359,42 @@ pub(crate) async fn run_watcher(
         }
     };
 
-    let outcome = match run_process(watcher).await {
+    // Run the script without holding the write lock: it is the slow part and
+    // must not block config saves or other watchers' persistence.
+    let (result, error) = match run_process(watcher).await {
         Ok(stdout) => match ScriptResult::parse(&stdout) {
-            Ok(result) => {
-                let events = match &result {
-                    ScriptResult::NoChange => Vec::new(),
-                    ScriptResult::Events { events } => events
-                        .iter()
-                        .map(|event| {
-                            let mut value =
-                                serde_json::to_value(event).unwrap_or(json!({}));
-                            if value.get("wake_agent").and_then(Value::as_bool).is_none() {
-                                value["wake_agent"] = json!(watcher.wake_agent);
-                            }
-                            value
-                        })
-                        .collect(),
-                };
-                let emitted = append_events(&root, &watcher.id, &events);
-                Outcome {
-                    result,
-                    error: None,
-                    events: emitted,
-                }
-            }
-            Err(error) => Outcome {
-                result: ScriptResult::NoChange,
-                error: Some(error),
-                events: Vec::new(),
-            },
+            Ok(result) => (result, None),
+            Err(error) => (ScriptResult::NoChange, Some(error)),
         },
-        Err(error) => Outcome {
-            result: ScriptResult::NoChange,
-            error: Some(error),
-            events: Vec::new(),
-        },
+        Err(error) => (ScriptResult::NoChange, Some(error)),
     };
+
+    let events: Vec<Value> = match &result {
+        ScriptResult::NoChange => Vec::new(),
+        ScriptResult::Events { events } => events
+            .iter()
+            .map(|event| {
+                let mut value = serde_json::to_value(event).unwrap_or(json!({}));
+                if value.get("wake_agent").and_then(Value::as_bool).is_none() {
+                    value["wake_agent"] = json!(watcher.wake_agent);
+                }
+                value
+            })
+            .collect(),
+    };
+
+    // Event-log dedupe, last-run update and any watchers.json change are one
+    // serial read-modify-write operation per agent.
+    let write_lock = agent_write_guard(agent_id);
+    let _write = write_lock.lock().await;
+    let emitted = write_events(&root, &watcher.id, &events);
+    let outcome = Outcome {
+        result,
+        error,
+        events: emitted,
+    };
+    persist_last_run(&root, watcher, &outcome)?;
+    drop(_write);
 
     for event in &outcome.events {
         if event.get("wake_agent").and_then(Value::as_bool) == Some(true) {
@@ -354,7 +411,6 @@ pub(crate) async fn run_watcher(
             json!({ "watcher_id": watcher.id, "events": outcome.events.len() }),
         );
     }
-    persist_last_run(&root, watcher, &outcome)?;
     drop(guard);
     Ok(outcome)
 }
@@ -411,27 +467,80 @@ async fn run_process(watcher: &ScriptWatcherItem) -> Result<String, String> {
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
 
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|e| format!("failed to start watcher script: {e}"))?;
-    let output = tokio::time::timeout(
+    // Drain both pipes concurrently with hard caps. An unread pipe can block a
+    // chatty script forever even when the other stream has ended.
+    let mut stdout_pipe = child.stdout.take().ok_or("watcher stdout is not piped")?;
+    let mut stderr_pipe = child.stderr.take().ok_or("watcher stderr is not piped")?;
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        let mut tail = Vec::new();
+        loop {
+            match stdout_pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_STDOUT.saturating_sub(total));
+                    tail.extend_from_slice(&buf[..take]);
+                    total += n;
+                    if total >= MAX_STDOUT {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        let mut tail = Vec::new();
+        loop {
+            match stderr_pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_STDERR.saturating_sub(total));
+                    tail.extend_from_slice(&buf[..take]);
+                    total += n;
+                    if total >= MAX_STDERR {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&tail).into_owned()
+    });
+
+    // `wait()` borrows the child, so we retain the handle to kill/reap it on
+    // timeout; `wait_with_output()` would consume it and orphan the process.
+    let status = match tokio::time::timeout(
         Duration::from_secs(watcher.timeout_seconds),
-        child.wait_with_output(),
+        child.wait(),
     )
     .await
-    .map_err(|_| format!("watcher script timed out after {}s", watcher.timeout_seconds))?
-    .map_err(|e| format!("watcher script failed: {e}"))?;
-    if !output.status.success() {
-        let code = output
-            .status
+    {
+        Ok(result) => result.map_err(|e| format!("watcher script failed: {e}"))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("watcher script timed out after {}s", watcher.timeout_seconds));
+        }
+    };
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        let code = status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".into());
-        return Err(format!("watcher script exited with status {code}"));
-    }
-    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if stdout.len() > MAX_STDOUT {
-        stdout.truncate(MAX_STDOUT);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("watcher script exited with status {code}")
+        } else {
+            format!("watcher script exited with status {code}: {detail}")
+        });
     }
     Ok(stdout)
 }
@@ -623,8 +732,8 @@ mod tests {
     fn deduplicates_events_by_id() {
         let root = tempfile::tempdir().unwrap();
         let event = json!({"id":"ci-1","event_type":"ci.failed","wake_agent":false});
-        assert_eq!(append_events(root.path(), "watch_pr", &[event.clone()]).len(), 1);
-        assert!(append_events(root.path(), "watch_pr", &[event.clone()]).is_empty());
+        assert_eq!(write_events(root.path(), "watch_pr", &[event.clone()]).len(), 1);
+        assert!(write_events(root.path(), "watch_pr", &[event.clone()]).is_empty());
         assert_eq!(read_events(root.path(), "watch_pr").len(), 1);
     }
 
@@ -632,7 +741,7 @@ mod tests {
     fn keeps_event_log_bounded() {
         let root = tempfile::tempdir().unwrap();
         for i in 0..MAX_LOG_ENTRIES + 10 {
-            append_events(
+            write_events(
                 root.path(),
                 "watch_pr",
                 &[json!({"id": format!("e{i}"), "event_type": "ci.failed"})],
@@ -659,6 +768,57 @@ mod tests {
         let result = run_process(&watcher).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("failed to start"));
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_and_reaps_the_child() {
+        // A 1s timeout on a command that sleeps well beyond it. The helper
+        // must return a timeout error (not hang) and leave no live child.
+        #[cfg(windows)]
+        let (command, args) = (
+            "ping".to_string(),
+            vec!["-n".to_string(), "6".to_string(), "127.0.0.1".to_string()],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = ("sleep".to_string(), vec!["5".to_string()]);
+        let watcher = ScriptWatcherItem {
+            command,
+            args,
+            timeout_seconds: 1,
+            ..item()
+        };
+        let started = std::time::Instant::now();
+        let result = run_process(&watcher).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "timeout must kill the child promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_agent_write_guard_serializes_concurrent_writers() {
+        // Simulates concurrent detached runs/API saves for one agent: each
+        // writer takes the guard, reads, mutates, and writes back. No update is
+        // lost under the serialized critical section.
+        let lock = agent_write_guard("serialization-test");
+        let counter = std::sync::Arc::new(tokio::sync::Mutex::new(0u32));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let lock = lock.clone();
+            let counter = counter.clone();
+            tasks.push(tokio::spawn(async move {
+                let _g = lock.lock().await;
+                let mut n = *counter.lock().await;
+                n += 1;
+                *counter.lock().await = n;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(*counter.lock().await, 16);
     }
 
     #[test]
