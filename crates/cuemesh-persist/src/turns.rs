@@ -192,15 +192,18 @@ pub(super) fn active_task(
         .optional()
 }
 
-/// Admit `task`, and with `goal` attach a goal to it in the same transaction:
-/// a run that becomes claimable must already carry its budget, and a goal that
-/// cannot be stored must not leave an unbounded run behind.
+/// Admit `task` with its lineage and goal in the same transaction: a run that
+/// becomes claimable must already belong to its tree and carry its budget (an
+/// unlinked child would look like an unbounded root), and a goal or link that
+/// cannot be stored must not leave a run behind.
 pub(super) fn enqueue(
     connection: &mut Connection,
     task: &TaskRecord,
     idempotency: Option<(&str, &str)>,
-    goal: Option<(&str, &crate::goals::GoalLimits)>,
+    admission: Option<&crate::goals::Admission>,
 ) -> Result<(TaskRecord, bool), PersistError> {
+    let goal = admission.and_then(|a| a.goal.as_ref());
+    let parent = admission.and_then(|a| a.parent.as_ref());
     if let Some((objective, limits)) = goal {
         crate::goals::check(objective, limits)?;
     }
@@ -217,10 +220,15 @@ pub(super) fn enqueue(
                     "idempotency key already used for a different run",
                 ));
             }
-            return Ok((
-                task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?,
-                false,
-            ));
+            // A replay links the original run: idempotent for the same parent, a
+            // conflict for another, and a repair for a run admitted before links
+            // were written with it.
+            if let Some((parent, policy)) = parent {
+                crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
+            }
+            let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
+            transaction.commit()?;
+            return Ok((existing, false));
         }
         insert_task(&transaction, task)?;
         transaction.execute(
@@ -229,6 +237,9 @@ pub(super) fn enqueue(
         )?;
     } else {
         insert_task(&transaction, task)?;
+    }
+    if let Some((parent, policy)) = parent {
+        crate::lineage::link_in(&transaction, &task.id, parent, policy, &task.created_at)?;
     }
     if let Some((objective, limits)) = goal {
         crate::goals::insert(&transaction, &task.id, objective, limits, &task.created_at)?;
@@ -307,6 +318,11 @@ pub(super) fn finish(
         }
         if let Some(usage) = usage {
             write_usage(&transaction, usage)?;
+            // ADR 0007: goals sum usage per run tree, not per session.
+            transaction.execute(
+                "INSERT INTO run_usage(usage_id, run_id) VALUES (?1, ?2)",
+                params![usage.id, task.id],
+            )?;
         }
     }
     settle(&transaction, &task)?;

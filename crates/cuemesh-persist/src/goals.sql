@@ -13,5 +13,11 @@ CREATE TABLE IF NOT EXISTS run_goals (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
--- Usage is summed per tree through each run's session.
-CREATE INDEX IF NOT EXISTS usage_session_idx ON usage_records(session_id);
+-- Which run produced a usage record. Written with the record when a run
+-- completes, so a goal sums its own tree's usage even when several roots share
+-- a session. Local execution state, like the lineage it is read with.
+CREATE TABLE IF NOT EXISTS run_usage (
+    usage_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_usage_by_run ON run_usage(run_id);

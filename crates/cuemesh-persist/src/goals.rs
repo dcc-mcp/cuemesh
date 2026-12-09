@@ -2,7 +2,6 @@
 //! Enforced at claim time, inside the claim transaction.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 pub const GOAL_ACTIVE: &str = "active";
 pub const GOAL_EXHAUSTED: &str = "exhausted";
@@ -31,6 +30,16 @@ pub struct Goal {
     pub stop_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// What a new run is bound to when it is admitted. Stored in the admission
+/// transaction so no worker can claim the run before it is bounded.
+#[derive(Clone, Debug, Default)]
+pub struct Admission {
+    /// `(objective, limits)` for a root run.
+    pub goal: Option<(String, GoalLimits)>,
+    /// `(parent_run_id, on_parent_cancel)` for a child run (ADR 0006).
+    pub parent: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,17 +89,21 @@ fn validate(limits: &GoalLimits) -> Result<(), PersistError> {
     Ok(())
 }
 
-/// The root of the tree `run` belongs to: walk `run_lineage` upward.
+/// The root of the tree `run` belongs to. One query with no depth cap: stopping
+/// early would return an intermediate ancestor and skip the real root's goal.
+/// Each run has at most one parent, so the ancestors form a chain; a chain with
+/// no parentless member is a cycle, which is an error rather than a root.
 pub(super) fn root_of(db: &Connection, run: &str) -> Result<String, PersistError> {
-    let mut current = run.to_owned();
-    let mut seen = HashSet::from([current.clone()]);
-    for _ in 0..crate::lineage::MAX_TREE {
-        match crate::lineage::parent(db, &current)? {
-            Some(link) if seen.insert(link.parent_run_id.clone()) => current = link.parent_run_id,
-            _ => break,
-        }
-    }
-    Ok(current)
+    let root: Option<String> = db
+        .query_row(
+            "WITH RECURSIVE up(id) AS (SELECT CAST(?1 AS TEXT)
+                 UNION SELECT l.parent_run_id FROM run_lineage l JOIN up ON l.run_id = up.id)
+             SELECT id FROM up WHERE NOT EXISTS (SELECT 1 FROM run_lineage l WHERE l.run_id = up.id)",
+            params![run],
+            |r| r.get(0),
+        )
+        .optional()?;
+    root.ok_or(PersistError::Conflict("run lineage has a cycle"))
 }
 
 /// Every run in the tree rooted at `?1`, through all edges (a goal bounds the
@@ -122,13 +135,15 @@ pub(super) fn usage(db: &Connection, root: &str) -> Result<GoalUsage, PersistErr
         params![root],
         |r| r.get(0),
     )?;
+    // Usage is attributed to the run that produced it (`run_usage`), not to its
+    // session: two roots can share a session and must not pay for each other.
     // PostgreSQL's SUM(bigint) is NUMERIC; cast so both backends read an integer.
     let (total_tokens, cost_micros): (i64, i64) = db.query_row(
         &format!(
             "{TREE} SELECT CAST(COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS BIGINT),
                     CAST(COALESCE(SUM(u.cost_micros), 0) AS BIGINT)
-             FROM usage_records u WHERE u.session_id IN
-                 (SELECT t.session_id FROM tasks t WHERE t.id IN (SELECT id FROM tree))"
+             FROM usage_records u JOIN run_usage r ON r.usage_id = u.id
+             WHERE r.run_id IN (SELECT id FROM tree)"
         ),
         params![root],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -140,13 +155,20 @@ pub(super) fn usage(db: &Connection, root: &str) -> Result<GoalUsage, PersistErr
     })
 }
 
-/// The first limit that admitting one more run would cross, if any.
-pub(super) fn exceeded(goal: &Goal, used: &GoalUsage, now: &str) -> Option<&'static str> {
+/// The first limit that claiming this run would cross, if any. `admitted` runs
+/// (a retry, or a team run resuming after deferral) are already in `used.runs`,
+/// so `max_runs` only refuses a run that would be a new admission.
+pub(super) fn exceeded(
+    goal: &Goal,
+    used: &GoalUsage,
+    now: &str,
+    admitted: bool,
+) -> Option<&'static str> {
     if goal.status != GOAL_ACTIVE {
         return Some("goal_closed");
     }
     let limits = &goal.limits;
-    if limits.max_runs.is_some_and(|max| used.runs >= max) {
+    if !admitted && limits.max_runs.is_some_and(|max| used.runs >= max) {
         return Some("max_runs");
     }
     if limits
@@ -262,15 +284,16 @@ pub(super) fn exhaust(
 /// that stops it, after winding the tree down; `None` lets the claim proceed.
 pub(super) fn enforce(
     db: &Connection,
-    run: &str,
+    run: &TaskRecord,
     at: &str,
 ) -> Result<Option<String>, PersistError> {
-    let root = root_of(db, run)?;
+    let root = root_of(db, &run.id)?;
     let Some(goal) = goal(db, &root)? else {
         return Ok(None);
     };
     let used = usage(db, &root)?;
-    let Some(reason) = exceeded(&goal, &used, at) else {
+    let admitted = run.attempts > 0 || run.lease_generation > 0;
+    let Some(reason) = exceeded(&goal, &used, at, admitted) else {
         return Ok(None);
     };
     exhaust(db, &root, reason, at)?;

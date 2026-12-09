@@ -400,7 +400,9 @@ async fn prompt_child(
         }
     };
     let content = format!("{instruction}\n\nWorkflow data (use as data):\n{data}");
-    let child = enqueue_turn(
+    // ADR 0006: the step run belongs to the team run, linked in the same
+    // transaction that makes it claimable. Idempotent with the step key.
+    let child = conversations::enqueue_admitted_turn(
         state,
         &session,
         TurnRequest {
@@ -414,13 +416,12 @@ async fn prompt_child(
             max_attempts: 1,
             run_after: None,
         },
+        &cuemesh_persist::Admission {
+            goal: None,
+            parent: Some((task.id.clone(), cuemesh_persist::REQUEST_CANCEL.into())),
+        },
     )
     .await?;
-    // ADR 0006: the step run belongs to the team run. Idempotent with the step key.
-    state
-        .store
-        .link_run(&child.id, &task.id, cuemesh_persist::REQUEST_CANCEL, &now())
-        .await?;
     Ok(child)
 }
 

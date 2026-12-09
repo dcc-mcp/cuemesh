@@ -49,13 +49,18 @@ of the root it reaches by walking `run_lineage` upward (bounded, cycle-safe).
   *not* sent `cancel_requested`, because a worker treats that as an abort and
   would discard the turn's output and usage. `abandon` subtrees are not
   touched — they were declared independent.
-- **Counting is complete and monotonic.** The tree is aggregated with one
-  recursive query, never a bounded walk, so no run escapes the budget. A run is
-  admitted once it has been claimed (`lease_generation > 0`), which a team
-  run's deferral does not rewind.
-- **A goal is created with its run.** `POST .../runs` with `goal` stores both in
-  one transaction, so the first claim is already bounded, and the goal is part
-  of the idempotency fingerprint.
+- **Counting is complete and monotonic.** The root and the tree are resolved
+  with recursive queries, never a bounded walk, so no run escapes the budget
+  and a deep leaf still finds its root's goal. A run is admitted once it has
+  been claimed (`lease_generation > 0`), which a team run's deferral does not
+  rewind; `max_runs` refuses a new admission, not an admitted run resuming.
+- **Usage belongs to runs, not sessions.** Completing a run records which run
+  produced each usage record (`run_usage`), so two roots in one session do not
+  pay for each other.
+- **A run is bounded before it is claimable.** `POST .../runs` stores the run,
+  its parent link and its goal in one transaction (as do subagent and team
+  workflow children), so no worker can claim an unlinked child as if it were an
+  unbounded root. The goal is part of the idempotency fingerprint.
 - **Running work is never killed mid-flight.** As in Pydantic AI, a limit is
   checked at the boundary between steps, not inside one. A run that is already
   executing finishes its current turn; its usage counts and the next claim

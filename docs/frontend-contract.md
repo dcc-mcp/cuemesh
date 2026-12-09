@@ -591,8 +591,11 @@ PUT /api/v1/runs/{root}/goal
 - **A run already executing is never stopped by a limit.** It stays `running`,
   finishes its turn, and its output and usage are kept; the overshoot is at most
   the work already in flight. Anything it delegates afterwards is refused.
-- A run created with `goal` is stored together with its goal, so even the first
-  claim is bounded. The goal is part of the `Idempotency-Key` fingerprint:
+- A run created with `goal` or `parent_run_id` is stored together with its goal
+  or parent link, so even the first claim is bounded.
+- `max_runs` counts distinct runs: a run already admitted (a team run resuming
+  after deferral) is not refused by it. Token and cost usage is attributed to
+  the run that produced it, so roots sharing a session have separate budgets. The goal is part of the `Idempotency-Key` fingerprint:
   retrying the same key with a different or missing goal is 409.
 - `abandon` subtrees survive a *cancel*, but still count against the goal.
 - `GET /api/v1/runs/{id}/goal` works for any run in the tree and returns `goal`,

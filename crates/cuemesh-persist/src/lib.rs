@@ -26,7 +26,7 @@ mod resume;
 mod turns;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
-pub use goals::{Goal, GoalLimits, GoalUsage, GOAL_LIMIT_ERROR};
+pub use goals::{Admission, Goal, GoalLimits, GoalUsage, GOAL_LIMIT_ERROR};
 pub use inbox::{InboxEdit, InboxFilter};
 pub use lineage::{RunLink, ABANDON, REQUEST_CANCEL};
 pub use postgres_store::PostgresStore;
@@ -204,13 +204,12 @@ pub trait Store: work::WorkStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
-    /// ADR 0007: admit a root run and its goal in one transaction.
-    async fn enqueue_bounded_task(
+    /// ADR 0006/0007: admit a run with its parent link and goal in one transaction.
+    async fn admit_task(
         &self,
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
-        objective: &str,
-        limits: &GoalLimits,
+        admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError>;
     /// Stage the transcript before local preflight. This is not a dispatch receipt.
     async fn prepare_prompt_attempt(
@@ -999,19 +998,13 @@ impl Store for RelationalStore {
         turns::enqueue(&mut *self.connection()?, task, idempotency, None)
     }
 
-    async fn enqueue_bounded_task(
+    async fn admit_task(
         &self,
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
-        objective: &str,
-        limits: &GoalLimits,
+        admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError> {
-        turns::enqueue(
-            &mut *self.connection()?,
-            task,
-            idempotency,
-            Some((objective, limits)),
-        )
+        turns::enqueue(&mut *self.connection()?, task, idempotency, Some(admission))
     }
 
     async fn prepare_prompt_attempt(
@@ -1216,7 +1209,7 @@ impl Store for RelationalStore {
         };
         // ADR 0007: a tree that already reached its goal admits nothing more.
         // Checked in the claim transaction so two workers cannot both slip under.
-        if let Some(reason) = goals::enforce(&transaction, &task.id, now)? {
+        if let Some(reason) = goals::enforce(&transaction, &task, now)? {
             turns::stop_for_goal(&transaction, &task, &reason, now)?;
             transaction.commit()?;
             return Ok(None);

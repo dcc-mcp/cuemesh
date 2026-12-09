@@ -2,7 +2,16 @@
 //! enforced at claim time, winds the tree down when a limit is reached, and
 //! never kills a run that is already executing.
 use cuemesh_core::{SessionRecord, TaskRecord, UsageRecord};
-use cuemesh_persist::{GoalLimits, PersistError, SqliteStore, Store, ABANDON, REQUEST_CANCEL};
+use cuemesh_persist::{
+    Admission, GoalLimits, PersistError, SqliteStore, Store, ABANDON, REQUEST_CANCEL,
+};
+
+fn bounded(objective: &str, limits: GoalLimits) -> Admission {
+    Admission {
+        goal: Some((objective.into(), limits)),
+        parent: None,
+    }
+}
 use serde_json::json;
 
 const START: &str = "2011-01-01T00:00:00Z";
@@ -296,6 +305,151 @@ async fn a_deferred_team_run_still_counts_as_admitted() {
 }
 
 #[tokio::test]
+async fn a_leaf_far_below_the_root_still_finds_the_root_goal() {
+    // Stopping the upward walk early would return an ancestor without a goal.
+    let store = store(&["root"]).await;
+    store
+        .set_goal(
+            "root",
+            "",
+            &limits(None, None, Some("2011-01-01T00:01:00Z")),
+            START,
+        )
+        .await
+        .unwrap();
+    let mut root = store.get_task("root").await.unwrap().unwrap();
+    root.status = "completed".into();
+    store.upsert_task(&root).await.unwrap();
+    let mut parent = "root".to_string();
+    for n in 0..1100 {
+        let mut run = task("root");
+        run.id = format!("deep_{n}");
+        run.status = if n == 1099 { "queued" } else { "completed" }.into();
+        store.upsert_task(&run).await.unwrap();
+        store
+            .link_run(&run.id, &parent, REQUEST_CANCEL, START)
+            .await
+            .unwrap();
+        parent = run.id;
+    }
+    let (goal, _) = store.goal_for_run(&parent).await.unwrap().unwrap();
+    assert_eq!(goal.root_run_id, "root");
+    assert!(store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .is_none());
+    let refused = store.get_task(&parent).await.unwrap().unwrap();
+    assert_eq!(refused.last_error.as_deref(), Some("goal_limit:deadline"));
+}
+
+#[tokio::test]
+async fn roots_that_share_a_session_do_not_pay_for_each_other() {
+    let store = store(&["a"]).await;
+    let mut b = task("b");
+    b.session_id = Some("ses_a".into());
+    store.enqueue_task(&b, None).await.unwrap();
+    store
+        .set_goal("b", "", &limits(None, Some(50), None), START)
+        .await
+        .unwrap();
+    // "a" has no goal and spends 100 tokens in the shared session.
+    assert_eq!(run_one(&store, 100).await.as_deref(), Some("a"));
+    let (_, used) = store.goal_for_run("b").await.unwrap().unwrap();
+    assert_eq!(used.total_tokens, 0);
+    assert_eq!(run_one(&store, 10).await.as_deref(), Some("b"));
+    let (goal, used) = store.goal_for_run("b").await.unwrap().unwrap();
+    assert_eq!((goal.status.as_str(), used.total_tokens), ("active", 10));
+}
+
+#[tokio::test]
+async fn an_admitted_team_run_resumes_after_its_children_use_the_budget() {
+    // max_runs refuses a third distinct run, not the leader coming back.
+    let store = store(&["lead", "worker"]).await;
+    let mut team = task("lead");
+    team.kind = "team".into();
+    store.upsert_task(&team).await.unwrap();
+    store
+        .link_run("worker", "lead", REQUEST_CANCEL, START)
+        .await
+        .unwrap();
+    store
+        .set_goal("lead", "", &limits(Some(2), None, None), START)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, "lead");
+    assert!(store.defer_team_task(&claimed, LATER, LATER).await.unwrap());
+    // The worker (run_after START) is due before the deferred leader.
+    assert_eq!(run_one(&store, 1).await.as_deref(), Some("worker"));
+    let (_, used) = store.goal_for_run("lead").await.unwrap().unwrap();
+    assert_eq!(used.runs, 2);
+    let resumed = store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .expect("the leader resumes to collect its child's result");
+    assert_eq!(resumed.id, "lead");
+}
+
+#[tokio::test]
+async fn a_child_is_linked_in_the_transaction_that_admits_it() {
+    let store = store(&["root"]).await;
+    store
+        .set_goal(
+            "root",
+            "",
+            &limits(None, None, Some("2011-01-01T00:01:00Z")),
+            START,
+        )
+        .await
+        .unwrap();
+    let mut root = store.get_task("root").await.unwrap().unwrap();
+    root.status = "completed".into();
+    store.upsert_task(&root).await.unwrap();
+    let admission = Admission {
+        goal: None,
+        parent: Some(("root".into(), REQUEST_CANCEL.into())),
+    };
+    let mut child = task("root");
+    child.id = "linked_child".into();
+    store
+        .admit_task(&child, Some(("child-key", "fp")), &admission)
+        .await
+        .unwrap();
+    // Linked as soon as it exists, so the first claim already sees the root's goal.
+    assert_eq!(
+        store
+            .run_parent("linked_child")
+            .await
+            .unwrap()
+            .unwrap()
+            .parent_run_id,
+        "root"
+    );
+    // A replay with another parent is a conflict, not a silent re-parent.
+    let other = Admission {
+        goal: None,
+        parent: Some(("elsewhere".into(), REQUEST_CANCEL.into())),
+    };
+    assert!(store
+        .admit_task(&child, Some(("child-key", "fp")), &other)
+        .await
+        .is_err());
+    assert!(store
+        .claim_next_task(LATER, EXPIRE, "worker")
+        .await
+        .unwrap()
+        .is_none());
+    let refused = store.get_task("linked_child").await.unwrap().unwrap();
+    assert_eq!(refused.last_error.as_deref(), Some("goal_limit:deadline"));
+}
+
+#[tokio::test]
 async fn a_run_and_its_goal_are_admitted_together() {
     let store = store(&[]).await;
     store
@@ -312,7 +466,11 @@ async fn a_run_and_its_goal_are_admitted_together() {
     // An invalid goal admits nothing: no unbounded run is left queued.
     assert!(matches!(
         store
-            .enqueue_bounded_task(&task("bounded"), None, "", &limits(Some(0), None, None))
+            .admit_task(
+                &task("bounded"),
+                None,
+                &bounded("", limits(Some(0), None, None))
+            )
             .await
             .unwrap_err(),
         PersistError::InvalidInput(_)
@@ -321,12 +479,20 @@ async fn a_run_and_its_goal_are_admitted_together() {
     // A valid goal is visible as soon as the run is.
     let past = limits(None, None, Some("2011-01-01T00:01:00Z"));
     store
-        .enqueue_bounded_task(&task("bounded"), Some(("k", "fp")), "late", &past)
+        .admit_task(
+            &task("bounded"),
+            Some(("k", "fp")),
+            &bounded("late", past.clone()),
+        )
         .await
         .unwrap();
     // A replay with the same key and fingerprint is the same admission.
     let (_, created) = store
-        .enqueue_bounded_task(&task("bounded"), Some(("k", "fp")), "late", &past)
+        .admit_task(
+            &task("bounded"),
+            Some(("k", "fp")),
+            &bounded("late", past.clone()),
+        )
         .await
         .unwrap();
     assert!(!created);

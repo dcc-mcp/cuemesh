@@ -80,7 +80,14 @@ pub(super) async fn create_session_run(
             "a goal belongs to the root run; omit parent_run_id or set the goal on the root".into(),
         ));
     }
-    let task = enqueue_bounded_turn(
+    let admission = cuemesh_persist::Admission {
+        goal: request
+            .goal
+            .as_ref()
+            .map(|goal| (goal.objective.clone(), goal.limits.clone())),
+        parent: parent.clone(),
+    };
+    let task = enqueue_admitted_turn(
         &state,
         &session,
         TurnRequest {
@@ -93,19 +100,14 @@ pub(super) async fn create_session_run(
             max_attempts: 1,
             run_after: request.run_after,
         },
-        request.goal.as_ref(),
+        &admission,
     )
     .await?;
     let mut run = prompt_run(&task);
     if let Some((parent, policy)) = parent {
-        // Idempotent: a retried admission re-links the same pair; a different
-        // parent for the same idempotency key is a 409.
-        let link = state
-            .store
-            .link_run(&task.id, &parent, &policy, &now())
-            .await?;
-        run["parent_run_id"] = json!(link.parent_run_id);
-        run["on_parent_cancel"] = json!(link.on_parent_cancel);
+        // Linked in the admission transaction; a replay with another parent is 409.
+        run["parent_run_id"] = json!(parent);
+        run["on_parent_cancel"] = json!(policy);
     }
     if request.goal.is_some() {
         // Stored with the run in one transaction; read back for the receipt.
@@ -299,17 +301,19 @@ pub(super) async fn enqueue_turn(
     session: &SessionRecord,
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
-    enqueue_bounded_turn(state, session, request, None).await
+    enqueue_admitted_turn(state, session, request, &Default::default()).await
 }
 
-/// ADR 0007: with `goal`, the run and its goal are created together, and the
-/// goal is part of the idempotency fingerprint so a retry that adds, drops or
-/// changes it is a different request (409), not a silent replay.
-pub(super) async fn enqueue_bounded_turn(
+/// ADR 0006/0007: the run is stored with its parent link and goal in one
+/// transaction, so no worker can claim it before it is bounded. The goal is part
+/// of the idempotency fingerprint, so a retry that adds, drops or changes it is a
+/// different request (409), not a silent replay; a different parent is a 409
+/// from the link itself.
+pub(super) async fn enqueue_admitted_turn(
     state: &AppState,
     session: &SessionRecord,
     request: TurnRequest<'_>,
-    goal: Option<&RunGoal>,
+    admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
@@ -350,9 +354,9 @@ pub(super) async fn enqueue_bounded_turn(
     if let Some(context) = &context {
         input.push(json!({ "context": context }));
     }
-    if let Some(goal) = goal {
+    if let Some((objective, limits)) = &admission.goal {
         // Absent goals add nothing, so fingerprints of existing keys are unchanged.
-        input.push(json!({ "goal": { "objective": goal.objective, "limits": goal.limits } }));
+        input.push(json!({ "goal": { "objective": objective, "limits": limits } }));
     }
     let fingerprint = digest(&json!(input));
     let task = TaskRecord {
@@ -380,14 +384,13 @@ pub(super) async fn enqueue_bounded_turn(
         completed_at: None,
     };
     let idempotency = request.key.map(|key| (key, fingerprint.as_str()));
-    let (task, _) = match goal {
-        Some(goal) => {
-            state
-                .store
-                .enqueue_bounded_task(&task, idempotency, &goal.objective, &goal.limits)
-                .await?
-        }
-        None => state.store.enqueue_task(&task, idempotency).await?,
+    let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
+        state
+            .store
+            .admit_task(&task, idempotency, admission)
+            .await?
+    } else {
+        state.store.enqueue_task(&task, idempotency).await?
     };
     state.scheduler_notify.notify_one();
     Ok(task)

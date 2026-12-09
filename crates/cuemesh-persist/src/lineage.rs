@@ -64,6 +64,21 @@ pub(super) fn link(
     policy: &str,
     at: &str,
 ) -> Result<RunLink, PersistError> {
+    let tx = db.begin(true)?;
+    let link = link_in(&tx, run, parent_run, policy, at)?;
+    tx.commit()?;
+    Ok(link)
+}
+
+/// `link` inside the caller's transaction, so a child can be admitted and
+/// linked atomically: an unlinked child would look like an unbounded root.
+pub(super) fn link_in(
+    tx: &Connection,
+    run: &str,
+    parent_run: &str,
+    policy: &str,
+    at: &str,
+) -> Result<RunLink, PersistError> {
     if !matches!(policy, REQUEST_CANCEL | ABANDON) {
         return Err(PersistError::InvalidInput(
             "on_parent_cancel must be request_cancel or abandon",
@@ -72,35 +87,33 @@ pub(super) fn link(
     if run == parent_run {
         return Err(PersistError::InvalidInput("a run cannot be its own parent"));
     }
-    let tx = db.begin(true)?;
-    if !task_exists(&tx, run)? {
+    if !task_exists(tx, run)? {
         return Err(PersistError::NotFound(run.into()));
     }
-    if !task_exists(&tx, parent_run)? {
+    if !task_exists(tx, parent_run)? {
         return Err(PersistError::NotFound(parent_run.into()));
     }
-    if let Some(existing) = parent(&tx, run)? {
+    if let Some(existing) = parent(tx, run)? {
         if existing.parent_run_id == parent_run && existing.on_parent_cancel == policy {
             return Ok(existing);
         }
         return Err(PersistError::Conflict("run already has a different parent"));
     }
-    // Walking up from the new parent must never reach the child.
-    let mut current = parent_run.to_owned();
-    for _ in 0..MAX_TREE {
-        let Some(up) = parent(&tx, &current)? else {
-            break;
-        };
-        if up.parent_run_id == run {
-            return Err(PersistError::Conflict("lineage would form a cycle"));
-        }
-        current = up.parent_run_id;
+    // The new parent's ancestors must not include the child, at any depth.
+    let cycle = tx.query_row(
+        "WITH RECURSIVE up(id) AS (SELECT CAST(?1 AS TEXT)
+             UNION SELECT l.parent_run_id FROM run_lineage l JOIN up ON l.run_id = up.id)
+         SELECT EXISTS(SELECT 1 FROM up WHERE id = ?2)",
+        params![parent_run, run],
+        |r| r.get::<bool>(0),
+    )?;
+    if cycle {
+        return Err(PersistError::Conflict("lineage would form a cycle"));
     }
     tx.execute(
         &format!("INSERT INTO run_lineage({COLUMNS}) VALUES(?1,?2,?3,?4)"),
         params![run, parent_run, policy, at],
     )?;
-    tx.commit()?;
     Ok(RunLink {
         run_id: run.into(),
         parent_run_id: parent_run.into(),
