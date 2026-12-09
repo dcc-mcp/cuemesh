@@ -16,6 +16,7 @@ pub use sync::{
 };
 
 use rusqlite::OptionalExtension as _;
+mod goals;
 mod inbox;
 mod lineage;
 pub mod memory_fts;
@@ -25,6 +26,7 @@ mod resume;
 mod turns;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
+pub use goals::{Admission, Goal, GoalLimits, GoalUsage, GOAL_LIMIT_ERROR};
 pub use inbox::{InboxEdit, InboxFilter};
 pub use lineage::{RunLink, ABANDON, REQUEST_CANCEL};
 pub use postgres_store::PostgresStore;
@@ -202,6 +204,13 @@ pub trait Store: work::WorkStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// ADR 0006/0007: admit a run with its parent link and goal in one transaction.
+    async fn admit_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+        admission: &Admission,
+    ) -> Result<(TaskRecord, bool), PersistError>;
     /// Stage the transcript before local preflight. This is not a dispatch receipt.
     async fn prepare_prompt_attempt(
         &self,
@@ -229,6 +238,16 @@ pub trait Store: work::WorkStore + Send + Sync {
     ) -> Result<RunLink, PersistError>;
     async fn run_parent(&self, run: &str) -> Result<Option<RunLink>, PersistError>;
     async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError>;
+    /// ADR 0007: attach a goal to the root run of a tree.
+    async fn set_goal(
+        &self,
+        root: &str,
+        objective: &str,
+        limits: &GoalLimits,
+        at: &str,
+    ) -> Result<Goal, PersistError>;
+    /// The goal governing `run`'s tree, with current usage.
+    async fn goal_for_run(&self, run: &str) -> Result<Option<(Goal, GoalUsage)>, PersistError>;
     async fn import_session(
         &self,
         session: &SessionRecord,
@@ -825,6 +844,7 @@ impl Store for RelationalStore {
         migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
         migration.execute_batch(include_str!("sync.sql"))?;
         migration.execute_batch(include_str!("lineage.sql"))?;
+        migration.execute_batch(include_str!("goals.sql"))?;
         memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
         subscription_migration::sqlite(&db)?;
@@ -975,7 +995,16 @@ impl Store for RelationalStore {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError> {
-        turns::enqueue(&mut *self.connection()?, task, idempotency)
+        turns::enqueue(&mut *self.connection()?, task, idempotency, None)
+    }
+
+    async fn admit_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+        admission: &Admission,
+    ) -> Result<(TaskRecord, bool), PersistError> {
+        turns::enqueue(&mut *self.connection()?, task, idempotency, Some(admission))
     }
 
     async fn prepare_prompt_attempt(
@@ -1030,6 +1059,26 @@ impl Store for RelationalStore {
 
     async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError> {
         lineage::children(&*self.connection()?, run)
+    }
+
+    async fn set_goal(
+        &self,
+        root: &str,
+        objective: &str,
+        limits: &GoalLimits,
+        at: &str,
+    ) -> Result<Goal, PersistError> {
+        goals::set(&*self.connection()?, root, objective, limits, at)
+    }
+
+    async fn goal_for_run(&self, run: &str) -> Result<Option<(Goal, GoalUsage)>, PersistError> {
+        let db = self.connection()?;
+        let root = goals::root_of(&db, run)?;
+        let Some(goal) = goals::goal(&db, &root)? else {
+            return Ok(None);
+        };
+        let used = goals::usage(&db, &root)?;
+        Ok(Some((goal, used)))
     }
 
     async fn import_session(
@@ -1158,6 +1207,13 @@ impl Store for RelationalStore {
             transaction.commit()?;
             return Ok(None);
         };
+        // ADR 0007: a tree that already reached its goal admits nothing more.
+        // Checked in the claim transaction so two workers cannot both slip under.
+        if let Some(reason) = goals::enforce(&transaction, &task, now)? {
+            turns::stop_for_goal(&transaction, &task, &reason, now)?;
+            transaction.commit()?;
+            return Ok(None);
+        }
         let attempts = task.attempts + 1;
         let generation = task
             .lease_generation

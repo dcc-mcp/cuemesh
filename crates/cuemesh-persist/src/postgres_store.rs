@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("subscriptions.sql"),
     include_str!("postgres/007_sync.sql"),
     include_str!("lineage.sql"),
+    include_str!("goals.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -569,6 +570,27 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn admit_task(
+        &self,
+        task: &TaskRecord,
+        idempotency: Option<(&str, &str)>,
+        admission: &Admission,
+    ) -> Result<(TaskRecord, bool), PersistError> {
+        let task = task.to_owned();
+        let idempotency =
+            idempotency.map(|(field0, field1)| (field0.to_owned(), field1.to_owned()));
+        let admission = admission.to_owned();
+        dispatch!(
+            self,
+            Store::admit_task,
+            &task,
+            idempotency
+                .as_ref()
+                .map(|(field0, field1)| (field0.as_str(), field1.as_str())),
+            &admission
+        )
+    }
+
     async fn prepare_prompt_attempt(
         &self,
         task: &TaskRecord,
@@ -625,6 +647,23 @@ impl Store for PostgresStore {
     async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError> {
         let run = run.to_owned();
         dispatch!(self, Store::run_children, &run)
+    }
+
+    async fn set_goal(
+        &self,
+        root: &str,
+        objective: &str,
+        limits: &GoalLimits,
+        at: &str,
+    ) -> Result<Goal, PersistError> {
+        let (root, objective) = (root.to_owned(), objective.to_owned());
+        let (limits, at) = (limits.to_owned(), at.to_owned());
+        dispatch!(self, Store::set_goal, &root, &objective, &limits, &at)
+    }
+
+    async fn goal_for_run(&self, run: &str) -> Result<Option<(Goal, GoalUsage)>, PersistError> {
+        let run = run.to_owned();
+        dispatch!(self, Store::goal_for_run, &run)
     }
 
     async fn import_session(

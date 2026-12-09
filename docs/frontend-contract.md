@@ -557,3 +557,53 @@ workflow step runs are linked to their team run automatically.
 
 Linking a run to a different parent, to itself, or into a cycle is refused
 (409 / 400). Lineage is local execution state and is not synchronized to a hub.
+
+## Goals: budgets for a run tree
+
+A **goal** bounds everything a run tree may do
+([ADR 0007](adr/0007-goals-bound-a-run-tree.md)). Attach it to the **root**
+run, at creation or afterwards:
+
+```http
+POST /api/v1/sessions/{session}/runs
+Content-Type: application/json
+
+{"content": "Ship the turntable",
+ "goal": {"objective": "ship the turntable", "max_runs": 20,
+          "max_total_tokens": 400000, "deadline": "2026-12-10T18:00:00Z"}}
+```
+
+```http
+PUT /api/v1/runs/{root}/goal
+{"objective": "ship the turntable", "max_runs": 20}
+```
+
+| Limit | Counts |
+| --- | --- |
+| `max_runs` | Runs in the tree admitted to execution, including the root |
+| `max_total_tokens` | Input + output tokens recorded for the tree's runs |
+| `max_cost_micros` | Recorded cost; only runtimes that report cost are bounded |
+| `deadline` | No run in the tree starts after this RFC 3339 instant |
+
+- **Enforced at claim time**, in the claim transaction. A run whose tree has
+  reached a limit is never dispatched: it ends `cancelled` with
+  `error = "goal_limit:<limit>"`, and the goal becomes `exhausted` with
+  `stop_reason`.
+- **The tree is wound down**: runs that have not started (through
+  `request_cancel` edges) are cancelled.
+- **A run already executing is never stopped by a limit.** It stays `running`,
+  finishes its turn, and its output and usage are kept; the overshoot is at most
+  the work already in flight. Anything it delegates afterwards is refused.
+- A run created with `goal` or `parent_run_id` is stored together with its goal
+  or parent link, so even the first claim is bounded.
+- `max_runs` counts distinct runs: a run already admitted (a team run resuming
+  after deferral) is not refused by it. Token and cost usage is attributed to
+  the run that produced it, so roots sharing a session have separate budgets. The goal is part of the `Idempotency-Key` fingerprint:
+  retrying the same key with a different or missing goal is 409.
+- `abandon` subtrees survive a *cancel*, but still count against the goal.
+- `GET /api/v1/runs/{id}/goal` works for any run in the tree and returns `goal`,
+  `used` and `remaining` per declared limit, so a leader can check its budget
+  before delegating more.
+- A goal belongs to a root: setting one on a child, or with `parent_run_id`, is
+  400. Repeating the same goal is a no-op; a different goal for the same root is
+  409. Goals are local execution state and are not synchronized to a hub.

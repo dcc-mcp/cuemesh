@@ -295,6 +295,7 @@ async fn spawn_managed_child(
     options: Option<&SubagentAssignmentOptions>,
     dcc_read_scope: Option<Value>,
     idempotency_seed: &str,
+    parent_run: Option<&str>,
 ) -> Result<StoredChildRecord, ServerError> {
     conversations::identifier(&recipient.agent_id, "recipient.agent_id")?;
     conversations::identifier(&recipient.label, "recipient.label")?;
@@ -344,7 +345,9 @@ async fn spawn_managed_child(
         })
     });
 
-    let child_task = conversations::enqueue_turn(
+    // ADR 0006: linked to the parent run in the transaction that makes it
+    // claimable, so it is never briefly an unbounded root.
+    let child_task = conversations::enqueue_admitted_turn(
         state,
         &child_session,
         conversations::TurnRequest {
@@ -356,6 +359,11 @@ async fn spawn_managed_child(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+        },
+        &cuemesh_persist::Admission {
+            goal: None,
+            parent: parent_run
+                .map(|run| (run.to_owned(), cuemesh_persist::REQUEST_CANCEL.to_owned())),
         },
     )
     .await?;
@@ -461,6 +469,7 @@ pub(super) async fn on_task_completed(
             None,
             None,
             &seed,
+            None,
         )
         .await
         {
@@ -662,19 +671,9 @@ pub(super) async fn assign(
         input.options.as_ref(),
         dcc_read_scope,
         &seed,
+        parent_run.as_deref(),
     )
     .await?;
-    if let Some(parent) = parent_run.as_deref() {
-        state
-            .store
-            .link_run(
-                &record.run_id,
-                parent,
-                cuemesh_persist::REQUEST_CANCEL,
-                &now(),
-            )
-            .await?;
-    }
     let hydrated = hydrate_child(&state, &record).await?;
     stored.children.push(record);
     let serialized = serde_json::to_value(&stored)?;

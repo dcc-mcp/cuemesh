@@ -110,6 +110,18 @@ When a run starts work on behalf of another run, pass `parent_run_id` (and
 cancelled). Cancelling the parent then cancels the child. Read the tree with
 `GET /api/v1/runs/{id}/children`.
 
+When the work is unattended (scheduled, triggered, or delegating), bound it with
+a goal on the **root** run so a loop cannot spend without limit:
+
+```json
+{"content": "...", "goal": {"objective": "...", "max_runs": 20,
+                            "max_total_tokens": 400000, "deadline": "<RFC 3339>"}}
+```
+
+Before delegating more, read `GET /api/v1/runs/{id}/goal` and stop when
+`remaining` is near zero. A run refused by a limit ends `cancelled` with
+`goal_limit:<limit>`; report it as a budget stop, not as a failure to retry.
+
 ## Reporting back
 
 Tell the user three things: which mechanism you created, the exact interval or

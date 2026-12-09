@@ -15,6 +15,18 @@ pub(super) struct CreateRunRequest {
     /// `request_cancel` (default) or `abandon` when the parent is cancelled.
     #[serde(default)]
     on_parent_cancel: Option<String>,
+    /// ADR 0007: bound the tree this run roots. Only valid without a parent.
+    #[serde(default)]
+    goal: Option<RunGoal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RunGoal {
+    #[serde(default)]
+    objective: String,
+    #[serde(flatten)]
+    limits: cuemesh_persist::GoalLimits,
 }
 
 /// Validate a parent before admitting the child, so a bad parent never leaves
@@ -63,7 +75,19 @@ pub(super) async fn create_session_run(
         request.on_parent_cancel.as_deref(),
     )
     .await?;
-    let task = enqueue_turn(
+    if request.goal.is_some() && parent.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "a goal belongs to the root run; omit parent_run_id or set the goal on the root".into(),
+        ));
+    }
+    let admission = cuemesh_persist::Admission {
+        goal: request
+            .goal
+            .as_ref()
+            .map(|goal| (goal.objective.clone(), goal.limits.clone())),
+        parent: parent.clone(),
+    };
+    let task = enqueue_admitted_turn(
         &state,
         &session,
         TurnRequest {
@@ -76,18 +100,20 @@ pub(super) async fn create_session_run(
             max_attempts: 1,
             run_after: request.run_after,
         },
+        &admission,
     )
     .await?;
     let mut run = prompt_run(&task);
     if let Some((parent, policy)) = parent {
-        // Idempotent: a retried admission re-links the same pair; a different
-        // parent for the same idempotency key is a 409.
-        let link = state
-            .store
-            .link_run(&task.id, &parent, &policy, &now())
-            .await?;
-        run["parent_run_id"] = json!(link.parent_run_id);
-        run["on_parent_cancel"] = json!(link.on_parent_cancel);
+        // Linked in the admission transaction; a replay with another parent is 409.
+        run["parent_run_id"] = json!(parent);
+        run["on_parent_cancel"] = json!(policy);
+    }
+    if request.goal.is_some() {
+        // Stored with the run in one transaction; read back for the receipt.
+        if let Some((goal, _)) = state.store.goal_for_run(&task.id).await? {
+            run["goal"] = json!(goal);
+        }
     }
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
@@ -275,6 +301,20 @@ pub(super) async fn enqueue_turn(
     session: &SessionRecord,
     request: TurnRequest<'_>,
 ) -> Result<TaskRecord, ServerError> {
+    enqueue_admitted_turn(state, session, request, &Default::default()).await
+}
+
+/// ADR 0006/0007: the run is stored with its parent link and goal in one
+/// transaction, so no worker can claim it before it is bounded. The goal is part
+/// of the idempotency fingerprint, so a retry that adds, drops or changes it is a
+/// different request (409), not a silent replay; a different parent is a 409
+/// from the link itself.
+pub(super) async fn enqueue_admitted_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+) -> Result<TaskRecord, ServerError> {
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
@@ -314,6 +354,10 @@ pub(super) async fn enqueue_turn(
     if let Some(context) = &context {
         input.push(json!({ "context": context }));
     }
+    if let Some((objective, limits)) = &admission.goal {
+        // Absent goals add nothing, so fingerprints of existing keys are unchanged.
+        input.push(json!({ "goal": { "objective": objective, "limits": limits } }));
+    }
     let fingerprint = digest(&json!(input));
     let task = TaskRecord {
         id: format!("run_{}", Uuid::new_v4().simple()),
@@ -339,10 +383,15 @@ pub(super) async fn enqueue_turn(
         updated_at: timestamp,
         completed_at: None,
     };
-    let (task, _) = state
-        .store
-        .enqueue_task(&task, request.key.map(|key| (key, fingerprint.as_str())))
-        .await?;
+    let idempotency = request.key.map(|key| (key, fingerprint.as_str()));
+    let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
+        state
+            .store
+            .admit_task(&task, idempotency, admission)
+            .await?
+    } else {
+        state.store.enqueue_task(&task, idempotency).await?
+    };
     state.scheduler_notify.notify_one();
     Ok(task)
 }

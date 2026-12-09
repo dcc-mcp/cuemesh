@@ -192,11 +192,21 @@ pub(super) fn active_task(
         .optional()
 }
 
+/// Admit `task` with its lineage and goal in the same transaction: a run that
+/// becomes claimable must already belong to its tree and carry its budget (an
+/// unlinked child would look like an unbounded root), and a goal or link that
+/// cannot be stored must not leave a run behind.
 pub(super) fn enqueue(
     connection: &mut Connection,
     task: &TaskRecord,
     idempotency: Option<(&str, &str)>,
+    admission: Option<&crate::goals::Admission>,
 ) -> Result<(TaskRecord, bool), PersistError> {
+    let goal = admission.and_then(|a| a.goal.as_ref());
+    let parent = admission.and_then(|a| a.parent.as_ref());
+    if let Some((objective, limits)) = goal {
+        crate::goals::check(objective, limits)?;
+    }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((key, fingerprint)) = idempotency {
         let existing = transaction.query_row(
@@ -210,10 +220,15 @@ pub(super) fn enqueue(
                     "idempotency key already used for a different run",
                 ));
             }
-            return Ok((
-                task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?,
-                false,
-            ));
+            // A replay links the original run: idempotent for the same parent, a
+            // conflict for another, and a repair for a run admitted before links
+            // were written with it.
+            if let Some((parent, policy)) = parent {
+                crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
+            }
+            let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
+            transaction.commit()?;
+            return Ok((existing, false));
         }
         insert_task(&transaction, task)?;
         transaction.execute(
@@ -222,6 +237,12 @@ pub(super) fn enqueue(
         )?;
     } else {
         insert_task(&transaction, task)?;
+    }
+    if let Some((parent, policy)) = parent {
+        crate::lineage::link_in(&transaction, &task.id, parent, policy, &task.created_at)?;
+    }
+    if let Some((objective, limits)) = goal {
+        crate::goals::insert(&transaction, &task.id, objective, limits, &task.created_at)?;
     }
     task_event(&transaction, task, "prompt.queued", &task.created_at)?;
     transaction.commit()?;
@@ -297,6 +318,11 @@ pub(super) fn finish(
         }
         if let Some(usage) = usage {
             write_usage(&transaction, usage)?;
+            // ADR 0007: goals sum usage per run tree, not per session.
+            transaction.execute(
+                "INSERT INTO run_usage(usage_id, run_id) VALUES (?1, ?2)",
+                params![usage.id, task.id],
+            )?;
         }
     }
     settle(&transaction, &task)?;
@@ -321,6 +347,36 @@ pub(super) fn cancel(
     }
     transaction.commit()?;
     Ok(Some(task))
+}
+
+/// ADR 0007: refuse `task` because its tree reached a goal limit, then cancel
+/// the tree's runs that have not started. A run that is executing is left alone:
+/// it finishes its turn and its output and usage are kept. Anything it starts
+/// later is refused at claim, because the goal is no longer active.
+pub(super) fn stop_for_goal(
+    transaction: &Connection,
+    task: &TaskRecord,
+    reason: &str,
+    at: &str,
+) -> Result<(), PersistError> {
+    let mut refused = task.clone();
+    refused.status = "cancelled".into();
+    refused.last_error = Some(format!("{}:{reason}", crate::goals::GOAL_LIMIT_ERROR));
+    refused.updated_at = at.into();
+    refused.completed_at = Some(at.into());
+    refused.lease_until = None;
+    refused.lease_owner = None;
+    settle(transaction, &refused)?;
+    let root = crate::goals::root_of(transaction, &task.id)?;
+    let descendants = crate::lineage::cancellable_descendants(transaction, &root)?;
+    for id in std::iter::once(root).chain(descendants) {
+        let waiting = task_by_id(transaction, &id)?
+            .is_some_and(|run| matches!(run.status.as_str(), "queued" | "retry_wait"));
+        if waiting {
+            cancel_one(transaction, &id, at)?;
+        }
+    }
+    Ok(())
 }
 
 fn cancel_one(
