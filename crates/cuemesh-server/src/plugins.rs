@@ -305,6 +305,16 @@ pub(super) fn require_binding(
     require_connectable(directory, id, plugin_id)
 }
 
+fn is_literal_loopback_http(url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    url.host_str()
+        .map(|host| host.trim_matches(['[', ']']))
+        .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+}
+
 pub(super) fn claude_config(
     directory: &Directory,
     agent: &cuemesh_manifest::AgentManifest,
@@ -355,13 +365,15 @@ pub(super) fn claude_config(
                         plugin.id
                     ))
                 })?;
-            if endpoint.scheme() != "https"
+            let transport_safe =
+                endpoint.scheme() == "https" || is_literal_loopback_http(&endpoint);
+            if !transport_safe
                 || std::env::var(variable)
                     .ok()
                     .is_none_or(|value| value.trim().is_empty())
             {
                 return Err(ServerError::InvalidRequest(format!(
-                    "plugin {} requires HTTPS and a configured token",
+                    "plugin {} requires HTTPS or literal loopback HTTP and a configured token",
                     plugin.id
                 )));
             }
@@ -457,5 +469,82 @@ agents:
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn claude_mount_allows_token_env_on_literal_loopback_http_and_rejects_non_loopback_http() {
+        let env_var = "CUEMESH_TEST_LOOPBACK_MCP_TOKEN";
+        unsafe {
+            std::env::set_var(env_var, "ephemeral-secret-token");
+        }
+
+        let build_dir = |endpoint: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                format!(
+                    r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  mcpServers:
+    - id: sidebar-browser
+      transport: streamable-http
+      endpoint: {endpoint}
+      token_env: {env_var}
+agents:
+  - id: selected
+    type: claude
+    mcpServers:
+      items: [{{ ref: sidebar-browser, enabled: true }}]
+"#
+                ),
+            )
+            .unwrap();
+            let directory =
+                Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
+            (dir, directory)
+        };
+
+        let overrides = BTreeMap::new();
+        for ok_endpoint in [
+            "http://127.0.0.1:45123/mcp",
+            "http://[::1]:45123/mcp",
+            "https://example.com/mcp",
+        ] {
+            let (_dir, directory) = build_dir(ok_endpoint);
+            let selected = directory.agent("selected").unwrap();
+            let rendered: Value = serde_json::from_str(
+                &claude_config(&directory, selected, &overrides)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                rendered["mcpServers"]["sidebar-browser"]["url"],
+                ok_endpoint
+            );
+            assert_eq!(
+                rendered["mcpServers"]["sidebar-browser"]["headers"]["Authorization"],
+                format!("Bearer ${{{env_var}}}")
+            );
+        }
+
+        for rejected_endpoint in [
+            "http://localhost:45123/mcp",
+            "http://example.com/mcp",
+            "http://192.168.1.10:45123/mcp",
+        ] {
+            let (_dir, directory) = build_dir(rejected_endpoint);
+            let selected = directory.agent("selected").unwrap();
+            assert!(
+                claude_config(&directory, selected, &overrides).is_err(),
+                "{rejected_endpoint} must be rejected for token_env bearer auth"
+            );
+        }
+
+        unsafe {
+            std::env::remove_var(env_var);
+        }
     }
 }
