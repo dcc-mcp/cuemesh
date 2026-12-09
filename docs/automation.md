@@ -89,6 +89,48 @@ A DCC host (Maya, Houdini, Blender) is the best place to emit `dcc.*`: it knows
 the scene, the selection and the export result, and it already has a CueMesh
 gateway to call.
 
+## Zero-token script watchers
+
+When a check is deterministic — a PR/CI status poll, a conflict scan, an
+incremental backlog — it does not need an LLM. A **script watcher** is a
+per-agent automation that runs a local program on an interval or cron
+expression and reads one JSON object from stdout
+([ADR 0007](adr/0007-script-watchers-and-event-driven-scheduling.md)):
+
+```json
+{"status":"no_change"}
+```
+
+A `no_change` result costs **zero tokens**, holds **no agent lane** and emits
+nothing. Only `{"status":"events","events":[...]}` with `wake_agent: true`
+enters the Personal Agent scheduler, where it asks for DAG unlocks, priority
+reshuffling or conflict-aware throttling.
+
+```http
+POST /api/v1/personal/{agent_id}/watchers
+Content-Type: application/json
+
+{"name":"PR/CI poll","command":"python",
+ "args":["watchers/dcc_mcp_pr_watcher.py","--org","dcc-mcp"],
+ "interval_seconds":60,"timeout_seconds":30,"single_flight":true,
+ "max_backoff_seconds":600,"wake_agent":true,"enabled":true}
+```
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/personal/{agent}/watchers` | List watchers and last-run receipts |
+| `POST /api/v1/personal/{agent}/watchers` | Create or update a watcher |
+| `PATCH /api/v1/personal/{agent}/watchers/{id}` | Enable or disable a watcher (`{"enabled": false}`) |
+| `DELETE /api/v1/personal/{agent}/watchers/{id}` | Remove a watcher |
+| `POST /api/v1/personal/{agent}/watchers/{id}/run` | Run once on demand |
+| `GET /api/v1/personal/{agent}/watchers/{id}/events` | Read the bounded event log |
+| `POST /api/v1/personal/watchers/validate` | Validate a script's stdout protocol |
+
+Watchers are single-flight per instance, bounded in runtime and stdout, and
+back off exponentially after failures. They run in detached tasks so a slow
+script never blocks agent dispatch. The reference implementation for the
+DCC-MCP multi-repo case is `examples/watchers/dcc_mcp_pr_watcher.py`.
+
 ## What CueMesh does not do
 
 It does not read the Windows Event Log, watch a directory, or hook an OS

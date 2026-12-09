@@ -12,23 +12,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Handler.calls.append((self.command, self.path, self.headers.get("Authorization")))
-        if self.path.startswith("/api/v1/runtime"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"product":"CueMesh","storage":"localfs"}')
-            return
-        self.send_response(404)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
+        if self.path.startswith("/api/v1/runtime"):
+            self.wfile.write(b'{"product":"CueMesh","storage":"localfs"}')
+        else:
+            self.wfile.write(b'{"ok":true}')
 
     def do_POST(self):
         Handler.calls.append((self.command, self.path, self.headers.get("Authorization")))
         length = int(self.headers.get("Content-Length", "0"))
-        payload = json.loads(self.rfile.read(length))
+        raw = self.rfile.read(length) if length else b"{}"
+        payload = json.loads(raw)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+    def do_PATCH(self):
+        Handler.calls.append((self.command, self.path, self.headers.get("Authorization")))
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_DELETE(self):
+        Handler.calls.append((self.command, self.path, self.headers.get("Authorization")))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
 
     def log_message(self, *_args):
         return
@@ -57,6 +73,27 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(task["source"], "channel:wecom")
         self.assertEqual(task["thread_id"], "thread-1")
         self.assertEqual(Handler.calls[-1][2], "Bearer test-token")
+
+    def test_watcher_routes(self):
+        saved = self.client.save_watcher(
+            "agent", name="PR poll", command="python", args=["w.py"],
+            interval_seconds=60, wake_agent=True,
+        )
+        self.assertEqual(saved["name"], "PR poll")
+        self.assertEqual(saved["wake_agent"], True)
+        self.assertIn("/api/v1/personal/agent/watchers", Handler.calls[-1][1])
+        disabled = self.client.set_watcher_enabled("agent", "watch_1", False)
+        self.assertIn("/watchers/watch_1", Handler.calls[-1][1])
+        self.client.delete_watcher("agent", "watch_1")
+        self.assertIn("/watchers/watch_1", Handler.calls[-1][1])
+        self.client.run_watcher("agent", "watch_1")
+        self.assertIn("/watchers/watch_1/run", Handler.calls[-1][1])
+        self.client.watcher_events("agent", "watch_1")
+        self.assertIn("/watchers/watch_1/events", Handler.calls[-1][1])
+        self.assertEqual(
+            self.client.validate_watcher_result('{"status":"no_change"}')["stdout"],
+            '{"status":"no_change"}',
+        )
 
     def test_activity_and_memory_contracts(self):
         from unittest.mock import patch
