@@ -76,7 +76,10 @@ pub(super) async fn prompt(
         }
     }
     let (idle, absolute) = turn_timeouts();
+    let tool_idle = tool_silence_limit(idle, absolute, |name| std::env::var(name).ok());
     let progress = Arc::new(tokio::sync::Notify::new());
+    // A tool call is silent while it runs; an open one earns the longer limit.
+    let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let turn = async {
         let mut output = String::new();
         loop {
@@ -102,6 +105,7 @@ pub(super) async fn prompt(
                         item_type,
                         "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
                     ) {
+                        open_tools.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if !output.trim().is_empty() {
                             emit_reply_promote_to_thought(Some(sink), &output).await?;
                             output.clear();
@@ -134,6 +138,11 @@ pub(super) async fn prompt(
                         item_type,
                         "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
                     ) {
+                        let _ = open_tools.fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |open| open.checked_sub(1),
+                        );
                         let tid = item["id"].as_str().unwrap_or("codex_tool");
                         let failed = item["status"].as_str() == Some("failed")
                             || item.get("error").is_some_and(|e| !e.is_null());
@@ -167,22 +176,7 @@ pub(super) async fn prompt(
             }
         }
     };
-    let quiet = {
-        let progress = progress.clone();
-        async move {
-            loop {
-                match tokio::time::timeout(idle, progress.notified()).await {
-                    Ok(()) => {}
-                    Err(_) => {
-                        return ServerError::Timeout(format!(
-                            "Codex turn produced no output for {}s",
-                            idle.as_secs()
-                        ))
-                    }
-                }
-            }
-        }
-    };
+    let quiet = silence_watch(progress.clone(), open_tools.clone(), idle, tool_idle);
     let watchdog = async move {
         tokio::time::timeout(absolute, quiet)
             .await
@@ -201,6 +195,57 @@ pub(super) async fn prompt(
 
 const DEFAULT_IDLE_LIMIT_MS: u64 = 120_000;
 const DEFAULT_TURN_LIMIT_MS: u64 = 1_800_000;
+const DEFAULT_TOOL_IDLE_LIMIT_MS: u64 = 900_000;
+
+/// Codex reports a tool call only when it starts and when it completes, so a
+/// long DCC, browser, or search call is silent in between. Silence while a
+/// call is open is expected; the absolute limit still bounds the turn.
+fn tool_silence_limit(
+    idle: Duration,
+    absolute: Duration,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Duration {
+    duration_from(
+        "CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS",
+        DEFAULT_TOOL_IDLE_LIMIT_MS,
+        lookup,
+    )
+    .max(idle)
+    .min(absolute)
+}
+
+/// Resolves when the runtime has been silent past the limit that applies now.
+/// The limit is re-read after every frame, so a call that opens or closes
+/// switches it immediately.
+async fn silence_watch(
+    progress: Arc<tokio::sync::Notify>,
+    open_tools: Arc<std::sync::atomic::AtomicUsize>,
+    idle: Duration,
+    tool_idle: Duration,
+) -> ServerError {
+    loop {
+        let tools = open_tools.load(std::sync::atomic::Ordering::SeqCst);
+        let limit = silence_limit(tools, idle, tool_idle);
+        if tokio::time::timeout(limit, progress.notified())
+            .await
+            .is_err()
+        {
+            let what = if tools > 0 { "tool call" } else { "turn" };
+            return ServerError::Timeout(format!(
+                "Codex {what} produced no output for {}s",
+                limit.as_secs()
+            ));
+        }
+    }
+}
+
+fn silence_limit(open_tools: usize, idle: Duration, tool_idle: Duration) -> Duration {
+    if open_tools > 0 {
+        tool_idle
+    } else {
+        idle
+    }
+}
 
 fn duration_from(name: &str, default_ms: u64, lookup: impl Fn(&str) -> Option<String>) -> Duration {
     lookup(name)
@@ -665,6 +710,58 @@ mod turn_tests {
         assert_eq!(absolute, Duration::from_secs(1_800));
         // 30 minutes of tool work is no longer fatal; three minutes of silence is.
         assert!(absolute > Duration::from_secs(180));
+    }
+
+    #[test]
+    fn an_open_tool_call_may_stay_silent_longer_than_the_turn() {
+        let idle = Duration::from_secs(120);
+        let absolute = Duration::from_secs(1_800);
+        let tool_idle = tool_silence_limit(idle, absolute, |_| None);
+        // The calls that failed in the field ran 169.7s and 185.5s without a frame.
+        assert!(tool_idle > Duration::from_secs(186));
+        assert_eq!(silence_limit(1, idle, tool_idle), tool_idle);
+        assert_eq!(silence_limit(0, idle, tool_idle), idle);
+
+        // The tool limit never drops below the turn's own silence limit and never
+        // outlives the absolute limit.
+        let low =
+            |name: &str| (name == "CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS").then(|| "1000".to_string());
+        assert_eq!(tool_silence_limit(idle, absolute, low), idle);
+        let high = |name: &str| {
+            (name == "CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS").then(|| "99999999".to_string())
+        };
+        assert_eq!(tool_silence_limit(idle, absolute, high), absolute);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_waits_out_an_open_call_and_still_catches_a_silent_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let idle = Duration::from_millis(60);
+        let tool_idle = Duration::from_millis(600);
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let open = Arc::new(AtomicUsize::new(1));
+
+        // An open call silent for 4x the turn limit is not a timeout.
+        let watch = silence_watch(progress.clone(), open.clone(), idle, tool_idle);
+        tokio::pin!(watch);
+        assert!(tokio::time::timeout(idle * 4, &mut watch).await.is_err());
+
+        // When it completes the frame wakes the watchdog and the short limit returns.
+        open.store(0, Ordering::SeqCst);
+        progress.notify_one();
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(tool_idle, &mut watch)
+            .await
+            .expect("a silent turn must still time out");
+        assert!(started.elapsed() < tool_idle);
+        assert!(error.to_string().contains("Codex turn produced no output"));
+
+        // An open call that stays silent past its own limit still fails, and says so.
+        open.store(1, Ordering::SeqCst);
+        let error = silence_watch(progress, open, idle, Duration::from_millis(150)).await;
+        assert!(error
+            .to_string()
+            .contains("Codex tool call produced no output"));
     }
 
     #[test]
