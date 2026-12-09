@@ -1,6 +1,8 @@
 use super::types::default_personal_source;
 use super::workspace::*;
-use crate::{custom_agents, redact_secrets, AppState, ServerError};
+use crate::{
+    custom_agents, redact_secrets, settings, settings::validate_profile, AppState, ServerError,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -23,6 +25,16 @@ pub(crate) async fn put_personal_identity(
     Path(agent_id): Path<String>,
     Json(req): Json<PutPersonalIdentityRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    // Validate the profile fields we are about to write before touching the
+    // workspace, so an invalid field cannot leave a partial rename behind.
+    // The field order matches profile PATCH: name, avatar, description,
+    // instructions (the identity PUT writes name + description only).
+    validate_profile([Some(&req.name), None, req.description.as_ref(), None])?;
+    // Serialize the whole update for this agent: the workspace rename and the
+    // profile commit must not interleave with another identity PUT, or an older
+    // request could commit its profile name after a newer workspace write.
+    let identity_guard = state.identity_lock(&agent_id).await;
+    let _identity_guard = identity_guard.lock().await;
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let (synced_name, memory_sync) = sync_identity_across_memory(&root, &req.name)?;
@@ -59,29 +71,57 @@ pub(crate) async fn put_personal_identity(
     if let Ok((revision, current_settings)) =
         state.store.settings(&format!("agent:{agent_id}")).await
     {
+        let prev_names: Vec<String> = memory_sync["previous_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
         let mut patch = serde_json::Map::new();
         patch.insert("name".into(), json!(synced_name));
+
+        // Start from the effective profile, not just stored overrides: when a
+        // manifest fallback mentions the old name and no override exists, the
+        // runtime would otherwise keep serving the stale text. Write an
+        // override whenever a rename changes an effective value.
+        let manifest_view = match custom_agents::for_agent(&state, &agent_id).await {
+            Ok(dir) => settings::profile_in_directory(&state, &dir, &agent_id)
+                .await
+                .ok()
+                .map(|(_, view)| view),
+            Err(_) => None,
+        };
         if let Some(desc) = req
             .description
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            // An explicitly requested description stays authoritative.
             patch.insert("description".into(), json!(desc));
-        } else if let Some(prev_desc) = current_settings["description"].as_str() {
-            if let Some(prev_name) = memory_sync["previous_name"].as_str() {
+        } else if !prev_names.is_empty() {
+            let effective_desc = current_settings["description"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| manifest_view.as_ref().and_then(|v| v.description.clone()));
+            if let Some(effective_desc) = effective_desc {
                 let rewritten =
-                    replace_self_name_in_prose(prev_desc, &[prev_name.to_string()], &synced_name);
-                if rewritten != prev_desc {
+                    replace_self_name_in_prose(&effective_desc, &prev_names, &synced_name);
+                if rewritten != effective_desc {
                     patch.insert("description".into(), json!(rewritten));
                 }
             }
         }
-        if let Some(prev_inst) = current_settings["instructions"].as_str() {
-            if let Some(prev_name) = memory_sync["previous_name"].as_str() {
+        if !prev_names.is_empty() {
+            let effective_inst = current_settings["instructions"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| manifest_view.as_ref().and_then(|v| v.instructions.clone()));
+            if let Some(effective_inst) = effective_inst {
                 let rewritten =
-                    replace_self_name_in_prose(prev_inst, &[prev_name.to_string()], &synced_name);
-                if rewritten != prev_inst {
+                    replace_self_name_in_prose(&effective_inst, &prev_names, &synced_name);
+                if rewritten != effective_inst {
                     patch.insert("instructions".into(), json!(rewritten));
                 }
             }
@@ -121,8 +161,10 @@ pub(crate) async fn get_memory_overview(
             if !manifest_name.is_empty() {
                 let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
                 let cur_name = parse_identity_name(&cur_id);
-                if cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                if (cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                    || cur_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME))
                     && !manifest_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                    && !manifest_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME)
                 {
                     let _ = sync_identity_name(&root, manifest_name);
                 }

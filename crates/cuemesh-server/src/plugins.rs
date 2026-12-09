@@ -1,6 +1,7 @@
 use super::*;
 use reqwest::Url;
 use serde_json::Map;
+use sha2::Digest;
 use std::collections::BTreeMap;
 
 const REGISTRY: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
@@ -430,11 +431,24 @@ pub(super) fn codex_config_args(
     overrides: &BTreeMap<String, bool>,
 ) -> Result<Vec<String>, ServerError> {
     let (_, servers) = resolved_remote_servers(directory, agent, overrides)?;
+    let mut used_keys = std::collections::BTreeMap::<String, usize>::new();
     let mut args = Vec::new();
     for entry in servers {
-        let Some(key) = sanitize_codex_toml_key(&entry.id) else {
+        let Some(base_key) = sanitize_codex_toml_key(&entry.id) else {
             continue;
         };
+        // Distinct catalog IDs can sanitize to the same TOML key (e.g. `a.b`
+        // and `ab`). Append a short digest of the full ID on collision so both
+        // bindings remain distinct and stable across restarts; IDs with no
+        // collision keep their original key (e.g. `sidebar-browser`).
+        let count = used_keys.entry(base_key.clone()).or_insert(0);
+        let key = if *count == 0 {
+            base_key.clone()
+        } else {
+            let digest = hex::encode(Sha256::digest(entry.id.as_bytes()));
+            format!("{base_key}_{}", &digest[..8])
+        };
+        *count += 1;
         let url_toml = serde_json::to_string(&entry.url)?;
         args.push("-c".to_string());
         args.push(format!("mcp_servers.{key}.url={url_toml}"));
@@ -463,6 +477,10 @@ pub(super) fn acp_http_servers(
             "type": "http",
             "name": entry.id,
             "url": entry.url,
+            // ACP v1 requires `headers` on HTTP server entries; an empty array
+            // is valid for unauthenticated bindings and is replaced below when
+            // a bearer token is available.
+            "headers": [],
         });
         if let Some(variable) = entry.token_env {
             if let Ok(token) = std::env::var(&variable) {
@@ -659,5 +677,75 @@ agents:
         unsafe {
             std::env::remove_var(env_var);
         }
+    }
+
+    #[test]
+    fn acp_http_servers_include_empty_headers_without_bearer_token() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  mcpServers:
+    - id: open-server
+      transport: streamable-http
+      endpoint: https://example.com/mcp
+agents:
+  - id: selected
+    type: claude
+    mcpServers:
+      items: [{ ref: open-server, enabled: true }]
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
+        let selected = directory.agent("selected").unwrap();
+        let servers = acp_http_servers(&directory, selected, &BTreeMap::new()).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["headers"], json!([]));
+    }
+
+    #[test]
+    fn codex_config_args_keeps_colliding_ids_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  mcpServers:
+    - id: a.b
+      transport: streamable-http
+      endpoint: https://example.com/first
+    - id: ab
+      transport: streamable-http
+      endpoint: https://example.com/second
+agents:
+  - id: selected
+    type: claude
+    mcpServers:
+      items:
+        - { ref: 'a.b', enabled: true }
+        - { ref: ab, enabled: true }
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
+        let selected = directory.agent("selected").unwrap();
+        let args = codex_config_args(&directory, selected, &BTreeMap::new()).unwrap();
+        let urls: Vec<&String> = args.iter().filter(|a| a.contains(".url=")).collect();
+        assert_eq!(
+            urls.len(),
+            2,
+            "both colliding IDs must produce their own config key"
+        );
+        assert_ne!(
+            urls[0].split(".url=").next(),
+            urls[1].split(".url=").next(),
+            "the two mcp_servers keys must differ"
+        );
     }
 }

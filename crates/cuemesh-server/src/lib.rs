@@ -118,6 +118,10 @@ pub struct AppState {
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
+    /// Serializes per-agent identity updates from the workspace write through
+    /// the profile settings commit, so concurrent renames cannot interleave and
+    /// leave workspace and profile names out of sync.
+    pub(crate) identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -287,7 +291,18 @@ impl AppState {
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             subagent_lock: Arc::new(Mutex::new(())),
+            identity_locks: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns the mutex that serializes identity updates for a single agent,
+    /// creating it on first use. The map lock is released before the returned
+    /// guard is awaited, so unrelated agents never block each other.
+    pub(crate) async fn identity_lock(&self, agent_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.identity_locks.lock().await;
+        map.entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub(crate) async fn relay_active_public_base(&self) -> Option<String> {
@@ -1575,8 +1590,11 @@ fn project_session_with_meta(
     meta: Option<&Value>,
 ) -> Value {
     let mut value = json!(session);
+    // An explicit null means the custom title was cleared: fall back to the
+    // automatic title just like an absent title key.
     let custom_title = meta
         .and_then(|m| m.get("title"))
+        .filter(|v| !v.is_null())
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -1729,7 +1747,10 @@ async fn apply_session_meta_patch(
     if let Some(title) = request.title {
         let trimmed = title.trim();
         if trimmed.is_empty() {
-            entry.remove("title");
+            // Merge settings uses recursive merge-patch: omitting a key leaves the
+            // stored value intact. An explicit null deletes the persisted custom
+            // title while preserving the automatic-title fallback.
+            entry.insert("title".into(), Value::Null);
         } else {
             entry.insert("title".into(), json!(trimmed));
         }
@@ -1748,23 +1769,24 @@ async fn apply_session_meta_patch(
         entry.insert("is_default_inbox".into(), json!(is_default));
         if is_default {
             entry.insert("archived".into(), json!(false));
-            // Keep default inbox unique per agent
-            if let Ok(all_sessions) = state.store.list_sessions().await {
-                for other in all_sessions {
-                    if other.agent_id == session.agent_id && other.id != session.id {
-                        if let Some(mut other_obj) = current_map
-                            .get(&other.id)
-                            .and_then(Value::as_object)
-                            .cloned()
+            // Keep default inbox unique per agent. Propagate enumeration failures
+            // so we never promote a second default when the existing one could
+            // not be checked.
+            let all_sessions = state.store.list_sessions().await?;
+            for other in all_sessions {
+                if other.agent_id == session.agent_id && other.id != session.id {
+                    if let Some(mut other_obj) = current_map
+                        .get(&other.id)
+                        .and_then(Value::as_object)
+                        .cloned()
+                    {
+                        if other_obj
+                            .get("is_default_inbox")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
                         {
-                            if other_obj
-                                .get("is_default_inbox")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                other_obj.insert("is_default_inbox".into(), json!(false));
-                                patch.insert(other.id, Value::Object(other_obj));
-                            }
+                            other_obj.insert("is_default_inbox".into(), json!(false));
+                            patch.insert(other.id, Value::Object(other_obj));
                         }
                     }
                 }
@@ -6011,6 +6033,41 @@ agents:
             assert_eq!(patched_b["title"], "Rigging Pipeline");
             assert_eq!(patched_b["pinned"], true);
             assert_eq!(patched_b["is_default_inbox"], true);
+
+            // Clearing a custom title with an empty string must delete the stored
+            // override, so a subsequent GET falls back to the automatic title.
+            let clear_title_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/v1/sessions/{id_b}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "title": "" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(clear_title_res.status(), StatusCode::OK);
+            let fetched_b = get_json(&app, &format!("/api/v1/sessions/{id_b}")).await;
+            assert!(
+                fetched_b["title"].is_null(),
+                "an empty title must clear the persisted override"
+            );
+            // Restore the title for the remaining assertions below.
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/v1/sessions/{id_b}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "title": "Rigging Pipeline" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
 
             let fetched_a = get_json(&app, &format!("/api/v1/sessions/{id_a}")).await;
             assert_eq!(fetched_a["is_default_inbox"], false);

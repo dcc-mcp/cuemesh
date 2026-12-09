@@ -133,7 +133,8 @@ fn rename_replaces_old_name_that_is_a_prefix_of_the_new_name() {
     // "Nova" is a standalone old name that is contained in "Nova Studio"; it
     // must still be rewritten, while existing "Nova Studio" text stays intact.
     let old = vec!["Nova".to_string()];
-    let text = "Nova leads the team. Nova Studio owns the runway. `Nova` is code.\n```\nNova\n```\n";
+    let text =
+        "Nova leads the team. Nova Studio owns the runway. `Nova` is code.\n```\nNova\n```\n";
     let rewritten = replace_self_name_in_prose(text, &old, "Nova Studio");
     assert_eq!(
         rewritten,
@@ -174,5 +175,72 @@ fn identity_sync_replaces_old_name_contained_in_new_name_across_memory() {
     let topic = fs::read_to_string(dir.join("memory").join("notes.md")).unwrap();
     assert!(topic.contains("Nova Studio and Nova Studio collaborate."));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_preserves_code_fences_identifiers_and_terminal_punctuation() {
+    let old = vec!["Nova".to_string()];
+    let text = concat!(
+        "Ask Nova. Use Nova Studio.config here.\n",
+        "Use ``Nova`` as the token.\n",
+        "~~~\nNova stays in a tilde fence.\n~~~\n",
+        "```\nNova stays in a backtick fence.\n```\n",
+        "Nova leads the team.\n",
+    );
+    let rewritten = replace_self_name_in_prose(text, &old, "Nova Studio");
+    assert_eq!(
+        rewritten,
+        concat!(
+            "Ask Nova Studio. Use Nova Studio.config here.\n",
+            "Use ``Nova`` as the token.\n",
+            "~~~\nNova stays in a tilde fence.\n~~~\n",
+            "```\nNova stays in a backtick fence.\n```\n",
+            "Nova Studio leads the team.\n",
+        )
+    );
+}
+
+#[test]
+fn rename_preserves_indentation_after_generated_identity_policy() {
+    let dir = std::env::temp_dir().join(format!(
+        "cuemesh_identity_indent_test_{}",
+        Uuid::new_v4().simple()
+    ));
+    ensure_workspace_dirs(&dir).unwrap();
+    atomic_write(
+        &dir.join("SOUL.md"),
+        "# SOUL.md\n\n<!-- BEGIN_GLOBAL_BUDDY_IDENTITY -->\nold policy\n<!-- END_GLOBAL_BUDDY_IDENTITY -->\n\n    indented code\n",
+    )
+    .unwrap();
+
+    let (_, report) = sync_identity_across_memory(&dir, "New Name").unwrap();
+    assert_eq!(report["verified"], true);
+    let soul = fs::read_to_string(dir.join("SOUL.md")).unwrap();
+    assert!(
+        soul.contains("    indented code"),
+        "indentation after the identity policy must be preserved"
+    );
+    assert!(soul.contains("New Name"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_budget_keeps_generated_identity_fact_active() {
+    let dir = std::env::temp_dir().join(format!(
+        "cuemesh_identity_fact_eviction_test_{}",
+        Uuid::new_v4().simple()
+    ));
+    ensure_workspace_dirs(&dir).unwrap();
+    sync_identity_across_memory(&dir, "Studio Buddy").unwrap();
+    for i in 0..(MEMORY_MAX_LINES + 10) {
+        append_memory_fact(&dir, &format!("Routine fact number {i}"), "maya", None).unwrap();
+    }
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(
+        mem.contains("[identity]"),
+        "the generated identity fact must survive ordinary archival"
+    );
+    assert!(mem.contains("Studio Buddy"));
     let _ = fs::remove_dir_all(&dir);
 }

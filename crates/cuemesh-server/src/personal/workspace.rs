@@ -101,6 +101,10 @@ pub fn append_trace_event(
 }
 
 pub const DEFAULT_PERSONAL_NAME: &str = "DCC Buddy";
+/// Generated default name used by older workspace templates. A workspace still
+/// carrying this name should adopt a nonblank manifest name, just like the
+/// current default, while explicitly chosen user names stay untouched.
+pub const LEGACY_PERSONAL_NAME: &str = "Voxy";
 const IDENTITY_POLICY_BEGIN: &str = "<!-- BEGIN_GLOBAL_BUDDY_IDENTITY -->";
 const IDENTITY_POLICY_END: &str = "<!-- END_GLOBAL_BUDDY_IDENTITY -->";
 
@@ -267,9 +271,12 @@ pub fn append_memory_fact(
     while lines.len() > MEMORY_MAX_LINES
         || lines.iter().map(|l| l.len() + 1).sum::<usize>() > MEMORY_MAX_BYTES
     {
+        // Never evict the generated identity fact: it starts with a dated
+        // bullet too, but must stay in the active layer so the active memory
+        // keeps the current companion name.
         let candidate_idx = lines[..lines.len().saturating_sub(1)]
             .iter()
-            .position(|l| l.starts_with("- 20"));
+            .position(|l| l.starts_with("- 20") && !l.contains("[identity]"));
         if let Some(idx) = candidate_idx {
             let removed = lines.remove(idx);
             archived.push(format!("{removed} · moved {today}"));
@@ -397,7 +404,11 @@ fn upsert_soul_identity_policy(content: &str, name: &str) -> String {
         if end >= start {
             let end_idx = end + IDENTITY_POLICY_END.len();
             let before = content[..start].trim_end();
-            let after = content[end_idx..].trim_start();
+            // Drop only blank separator lines after the marker; keep any
+            // indentation on a following code block intact.
+            let after = content[end_idx..]
+                .trim_start_matches(['\r', '\n'])
+                .trim_end_matches(['\r', '\n']);
             let mut out = String::new();
             if !before.is_empty() {
                 out.push_str(before);
@@ -470,7 +481,19 @@ fn starts_with_ci(haystack: &str, needle: &str) -> bool {
         && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
-fn token_boundary_ok(line: &str, start: usize, end: usize, token: &str) -> bool {
+/// `preserve_dotted` controls how a `.` immediately after the token is
+/// treated. When preserving an existing target name, a dotted continuation such
+/// as `Name.config` is still the target, so the dot counts as a boundary and the
+/// whole name is kept verbatim. For an old name being replaced, `.` followed by
+/// an identifier is a dotted identifier (`Buddy.config`) that must stay
+/// untouched, while a terminal period (`Ask Buddy.`) is a prose boundary.
+fn token_boundary_ok_with(
+    line: &str,
+    start: usize,
+    end: usize,
+    token: &str,
+    preserve_dotted: bool,
+) -> bool {
     if !token.is_ascii() {
         return true;
     }
@@ -478,11 +501,39 @@ fn token_boundary_ok(line: &str, start: usize, end: usize, token: &str) -> bool 
         .chars()
         .next_back()
         .is_none_or(|c| !is_ascii_ident_boundary(c));
-    let next_ok = line[end..]
-        .chars()
-        .next()
-        .is_none_or(|c| !is_ascii_ident_boundary(c));
+    let next_ok = line[end..].chars().next().is_none_or(|c| {
+        if c == '.' {
+            if preserve_dotted {
+                return true;
+            }
+            let after_dot = line[end + 1..].chars().next();
+            return !after_dot.is_some_and(is_ascii_ident_boundary);
+        }
+        !is_ascii_ident_boundary(c)
+    });
     prev_ok && next_ok
+}
+
+fn token_boundary_ok(line: &str, start: usize, end: usize, token: &str) -> bool {
+    token_boundary_ok_with(line, start, end, token, false)
+}
+
+/// Returns the opening fence marker and length for a fenced code block, if the
+/// line starts one. Both backtick and tilde fences are recognized.
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start();
+    let marker = *trimmed.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|b| *b == marker).count();
+    (len >= 3).then_some((marker, len))
+}
+
+fn closes_fence(line: &str, marker: u8, open_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let len = trimmed.bytes().take_while(|b| *b == marker).count();
+    len >= open_len && trimmed[len..].trim().is_empty()
 }
 
 /// Rewrites standalone old-name tokens in prose while leaving `protected_name`
@@ -510,29 +561,38 @@ fn replace_name_tokens(
     }
 
     let mut out_lines = Vec::new();
-    let mut in_fence = false;
+    let mut open_fence: Option<(u8, usize)> = None;
     for line in text.split('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        if let Some((marker, len)) = open_fence {
             out_lines.push(line.to_string());
+            if closes_fence(line, marker, len) {
+                open_fence = None;
+            }
             continue;
         }
-        if in_fence {
+        if let Some(fence) = fence_marker(line) {
+            open_fence = Some(fence);
             out_lines.push(line.to_string());
             continue;
         }
         let mut out = String::with_capacity(line.len() + 16);
         let mut i = 0usize;
         let bytes = line.as_bytes();
-        let mut in_code = false;
+        // Length of the currently open inline-code backtick run; 0 means prose.
+        let mut code_run = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'`' {
-                in_code = !in_code;
-                out.push('`');
-                i += 1;
+                let run = bytes[i..].iter().take_while(|b| **b == b'`').count();
+                if code_run == 0 {
+                    code_run = run;
+                } else if run == code_run {
+                    code_run = 0;
+                }
+                out.push_str(&line[i..i + run]);
+                i += run;
                 continue;
             }
-            if in_code {
+            if code_run > 0 {
                 let ch = line[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
@@ -552,8 +612,10 @@ fn replace_name_tokens(
                 i = end;
                 continue;
             }
+            // Preserve an existing target name verbatim. A dotted continuation
+            // (`Nova Studio.config`) is still part of the target identifier.
             if starts_with_ci(rest, clean_protected)
-                && token_boundary_ok(line, i, i + clean_protected.len(), clean_protected)
+                && token_boundary_ok_with(line, i, i + clean_protected.len(), clean_protected, true)
             {
                 out.push_str(&line[i..i + clean_protected.len()]);
                 i += clean_protected.len();
@@ -606,13 +668,22 @@ pub fn sync_identity_name(root: &FsPath, desired_name: &str) -> Result<String, S
     Ok(synced)
 }
 
+/// Reads a core document that `ensure_workspace_dirs` has already created.
+/// An unreadable existing file is an error: never treat it as empty, or a later
+/// atomic rename would replace the original content with only the generated
+/// identity policy.
+fn read_existing_doc(path: &FsPath) -> Result<String, ServerError> {
+    fs::read_to_string(path)
+        .map_err(|e| ServerError::InvalidRequest(format!("cannot read {}: {e}", path.display())))
+}
+
 pub fn sync_identity_across_memory(
     root: &FsPath,
     desired_name: &str,
 ) -> Result<(String, Value), ServerError> {
     ensure_workspace_dirs(root)?;
     let identity_path = root.join("IDENTITY.md");
-    let current_identity = fs::read_to_string(&identity_path).unwrap_or_default();
+    let current_identity = read_existing_doc(&identity_path)?;
     let previous_name = parse_identity_name(&current_identity);
     let clean_name = desired_name.trim();
     let target_name = if clean_name.is_empty() {
@@ -628,7 +699,11 @@ pub fn sync_identity_across_memory(
 
     let mut updated_files = Vec::new();
 
-    // 1. IDENTITY.md
+    // Compute the new IDENTITY.md up front but commit it LAST. IDENTITY.md is
+    // where `previous_name` is read from: if we write it first and a later
+    // document fails, a retry would see the new name as `previous_name` and
+    // skip the failed document. Keeping the old name in place until the rest of
+    // the cascade succeeds makes every retry start from the original name.
     let rewritten_identity =
         replace_self_name_in_prose(&current_identity, &old_names, &target_name);
     let mut replaced = false;
@@ -652,14 +727,10 @@ pub fn sync_identity_across_memory(
         lines.insert(insert_at, format!("- **Name**: {target_name}"));
     }
     let next_identity = format!("{}\n", lines.join("\n").trim_end());
-    if next_identity != current_identity {
-        atomic_write(&identity_path, &next_identity)?;
-        updated_files.push("IDENTITY.md".to_string());
-    }
 
-    // 2. SOUL.md
+    // 1. SOUL.md
     let soul_path = root.join("SOUL.md");
-    let current_soul = fs::read_to_string(&soul_path).unwrap_or_default();
+    let current_soul = read_existing_doc(&soul_path)?;
     let next_soul = upsert_soul_identity_policy(
         &replace_self_name_in_prose(&current_soul, &old_names, &target_name),
         &target_name,
@@ -669,9 +740,9 @@ pub fn sync_identity_across_memory(
         updated_files.push("SOUL.md".to_string());
     }
 
-    // 3. HEARTBEAT.md
+    // 2. HEARTBEAT.md
     let hb_path = root.join("HEARTBEAT.md");
-    let current_hb = fs::read_to_string(&hb_path).unwrap_or_default();
+    let current_hb = read_existing_doc(&hb_path)?;
     let next_hb = format!(
         "{}\n",
         replace_self_name_in_prose(&current_hb, &old_names, &target_name).trim_end()
@@ -681,9 +752,9 @@ pub fn sync_identity_across_memory(
         updated_files.push("HEARTBEAT.md".to_string());
     }
 
-    // 4. MEMORY.md
+    // 3. MEMORY.md
     let mem_path = root.join("MEMORY.md");
-    let current_mem = fs::read_to_string(&mem_path).unwrap_or_default();
+    let current_mem = read_existing_doc(&mem_path)?;
     let next_mem = upsert_memory_identity_fact(
         &replace_self_name_in_prose(&current_mem, &old_names, &target_name),
         &target_name,
@@ -693,8 +764,9 @@ pub fn sync_identity_across_memory(
         updated_files.push("MEMORY.md".to_string());
     }
 
-    // 5. Curated topic notes (`memory/*.md`, excluding `archive.md` and `memory/log/*.md`)
+    // 4. Curated topic notes (`memory/*.md`, excluding `archive.md` and `memory/log/*.md`)
     let mem_dir = root.join("memory");
+    let mut unreadable_topics = Vec::new();
     if let Ok(entries) = fs::read_dir(&mem_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -707,14 +779,24 @@ pub fn sync_identity_across_memory(
             if !fname.ends_with(".md") || fname.eq_ignore_ascii_case("archive.md") {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&p) {
-                let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
-                if rewritten != raw {
-                    atomic_write(&p, &rewritten)?;
-                    updated_files.push(format!("memory/{fname}"));
+            match fs::read_to_string(&p) {
+                Ok(raw) => {
+                    let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
+                    if rewritten != raw {
+                        atomic_write(&p, &rewritten)?;
+                        updated_files.push(format!("memory/{fname}"));
+                    }
                 }
+                Err(_) => unreadable_topics.push(format!("memory/{fname}")),
             }
         }
+    }
+
+    // 5. IDENTITY.md — committed last so a failed earlier step leaves the old
+    // name in place for a retry (see the note above).
+    if next_identity != current_identity {
+        atomic_write(&identity_path, &next_identity)?;
+        updated_files.push("IDENTITY.md".to_string());
     }
 
     // Verify all core memory docs after write
@@ -735,7 +817,11 @@ pub fn sync_identity_across_memory(
     let soul_synced = verify_soul.contains(IDENTITY_POLICY_BEGIN)
         && verify_soul.contains(&format!("**{target_name}**"));
     let mem_synced = verify_mem.contains("[identity]") && verify_mem.contains(&target_name);
-    let verified = parsed_after == target_name && soul_synced && mem_synced && stale_refs == 0;
+    let verified = parsed_after == target_name
+        && soul_synced
+        && mem_synced
+        && stale_refs == 0
+        && unreadable_topics.is_empty();
 
     let report = json!({
         "verified": verified,
@@ -744,6 +830,7 @@ pub fn sync_identity_across_memory(
         "soul_md_synced": soul_synced,
         "memory_md_synced": mem_synced,
         "stale_references_remaining": stale_refs,
+        "unreadable_topics": unreadable_topics,
         "updated_files": updated_files,
     });
 
