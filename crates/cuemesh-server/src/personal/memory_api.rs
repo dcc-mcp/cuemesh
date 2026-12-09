@@ -70,15 +70,8 @@ pub(crate) async fn put_personal_identity(
             patch.insert("description".into(), json!(desc));
         } else if let Some(prev_desc) = current_settings["description"].as_str() {
             if let Some(prev_name) = memory_sync["previous_name"].as_str() {
-                let rewritten = replace_self_name_in_prose(
-                    prev_desc,
-                    &[
-                        prev_name.to_string(),
-                        "Voxy".to_string(),
-                        "光仔".to_string(),
-                    ],
-                    &synced_name,
-                );
+                let rewritten =
+                    replace_self_name_in_prose(prev_desc, &[prev_name.to_string()], &synced_name);
                 if rewritten != prev_desc {
                     patch.insert("description".into(), json!(rewritten));
                 }
@@ -86,15 +79,8 @@ pub(crate) async fn put_personal_identity(
         }
         if let Some(prev_inst) = current_settings["instructions"].as_str() {
             if let Some(prev_name) = memory_sync["previous_name"].as_str() {
-                let rewritten = replace_self_name_in_prose(
-                    prev_inst,
-                    &[
-                        prev_name.to_string(),
-                        "Voxy".to_string(),
-                        "光仔".to_string(),
-                    ],
-                    &synced_name,
-                );
+                let rewritten =
+                    replace_self_name_in_prose(prev_inst, &[prev_name.to_string()], &synced_name);
                 if rewritten != prev_inst {
                     patch.insert("instructions".into(), json!(rewritten));
                 }
@@ -132,12 +118,11 @@ pub(crate) async fn get_memory_overview(
     if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
         if let Ok(manifest_agent) = dir.agent(&agent_id) {
             let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
-            if !manifest_name.is_empty() && !is_legacy_default_identity_name(manifest_name) {
+            if !manifest_name.is_empty() {
                 let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
                 let cur_name = parse_identity_name(&cur_id);
-                if is_legacy_default_identity_name(&cur_name)
-                    || (cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
-                        && !manifest_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME))
+                if cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                    && !manifest_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
                 {
                     let _ = sync_identity_name(&root, manifest_name);
                 }

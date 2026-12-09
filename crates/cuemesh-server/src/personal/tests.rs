@@ -89,15 +89,15 @@ fn personal_identity_defaults_to_dcc_buddy_and_cascades_rename_across_memory() {
     assert_eq!(parse_identity_name(&initial_id), DEFAULT_PERSONAL_NAME);
     assert_eq!(DEFAULT_PERSONAL_NAME, "DCC Buddy");
 
-    // Seed legacy references alongside technical identifiers that must stay untouched
+    // Seed companion prose references alongside technical identifiers that must stay untouched
     atomic_write(
         &dir.join("MEMORY.md"),
-        "# MEMORY.md\n\n## Facts\n- 2026-12-08 · [maya] Voxy exports USD for `voxy-lead`.\n",
+        "# MEMORY.md\n\n## Facts\n- 2026-12-08 · [maya] DCC Buddy exports USD for `buddy`.\n",
     )
     .unwrap();
     atomic_write(
         &dir.join("memory").join("rigging.md"),
-        "# Rigging\n\n光仔 与 Voxy 协同校验骨骼。\n",
+        "# Rigging\n\nDCC Buddy 协同校验骨骼。\n",
     )
     .unwrap();
 
@@ -110,11 +110,11 @@ fn personal_identity_defaults_to_dcc_buddy_and_cascades_rename_across_memory() {
     assert_eq!(report["stale_references_remaining"], 0);
 
     let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
-    assert!(mem.contains("Studio Buddy exports USD for `voxy-lead`."));
+    assert!(mem.contains("Studio Buddy exports USD for `buddy`."));
     assert!(mem.contains("全局智能体名称统一为「Studio Buddy」"));
 
     let topic = fs::read_to_string(dir.join("memory").join("rigging.md")).unwrap();
-    assert!(topic.contains("Studio Buddy 与 Studio Buddy 协同校验骨骼。"));
+    assert!(topic.contains("Studio Buddy 协同校验骨骼。"));
 
     // Second rename cleanly supersedes previous custom name and deduplicates [identity] fact
     let (synced_name2, report2) = sync_identity_across_memory(&dir, "星辰伙伴").unwrap();

@@ -101,7 +101,6 @@ pub fn append_trace_event(
 }
 
 pub const DEFAULT_PERSONAL_NAME: &str = "DCC Buddy";
-const LEGACY_PERSONAL_NAMES: &[&str] = &["Voxy Lead", "Voxy", "光仔"];
 const IDENTITY_POLICY_BEGIN: &str = "<!-- BEGIN_GLOBAL_BUDDY_IDENTITY -->";
 const IDENTITY_POLICY_END: &str = "<!-- END_GLOBAL_BUDDY_IDENTITY -->";
 
@@ -380,13 +379,6 @@ pub fn list_topics(root: &FsPath) -> Vec<TopicMeta> {
     out
 }
 
-pub fn is_legacy_default_identity_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    LEGACY_PERSONAL_NAMES
-        .iter()
-        .any(|legacy| legacy.eq_ignore_ascii_case(trimmed))
-}
-
 fn build_soul_identity_policy(name: &str) -> String {
     format!(
         "{IDENTITY_POLICY_BEGIN}\n\
@@ -622,10 +614,7 @@ pub fn sync_identity_across_memory(
         clean_name.to_string()
     };
 
-    let mut old_names: Vec<String> = LEGACY_PERSONAL_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let mut old_names: Vec<String> = Vec::new();
     if !previous_name.trim().is_empty() && !previous_name.eq_ignore_ascii_case(&target_name) {
         old_names.push(previous_name.clone());
     }
