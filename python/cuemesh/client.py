@@ -362,6 +362,41 @@ class CueMeshClient:
     def scheduler(self) -> Any:
         return self.request("GET", "/api/v1/scheduler")
 
+    # Zero-token script watchers: mount, run and trace deterministic local
+    # scripts without occupying an agent lane or spending tokens.
+    def watchers(self, agent_id: str) -> Any:
+        return self.request("GET", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers")
+
+    def save_watcher(self, agent_id: str, *, name: str, command: str,
+                     args: list[str] | None = None, schedule: str | None = None,
+                     interval_seconds: int = 60, working_dir: str | None = None,
+                     env: dict[str, str] | None = None, timeout_seconds: int = 30,
+                     single_flight: bool = True, max_backoff_seconds: int = 600,
+                     wake_agent: bool = False, enabled: bool = True,
+                     watcher_id: str | None = None) -> Any:
+        body: JsonObject = {
+            "name": name, "command": command, "args": args or [], "schedule": schedule,
+            "interval_seconds": interval_seconds, "working_dir": working_dir,
+            "env": env or {}, "timeout_seconds": timeout_seconds,
+            "single_flight": single_flight, "max_backoff_seconds": max_backoff_seconds,
+            "wake_agent": wake_agent, "enabled": enabled,
+        }
+        if watcher_id:
+            body["id"] = watcher_id
+        return self.request("POST", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers", body=body)
+
+    def delete_watcher(self, agent_id: str, watcher_id: str) -> Any:
+        return self.request("DELETE", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers/{quote(watcher_id, safe='')}")
+
+    def run_watcher(self, agent_id: str, watcher_id: str) -> Any:
+        return self.request("POST", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers/{quote(watcher_id, safe='')}/run")
+
+    def watcher_events(self, agent_id: str, watcher_id: str) -> Any:
+        return self.request("GET", f"/api/v1/personal/{quote(agent_id, safe='')}/watchers/{quote(watcher_id, safe='')}/events")
+
+    def validate_watcher_result(self, stdout: str) -> Any:
+        return self.request("POST", "/api/v1/personal/watchers/validate", body={"stdout": stdout})
+
     def resume_snapshot(self, session_id: str) -> Any:
         """Read the last committed session checkpoint. This never starts or retries a run."""
         return self.request("GET", f"/api/v1/sessions/{quote(session_id, safe='')}/resume")

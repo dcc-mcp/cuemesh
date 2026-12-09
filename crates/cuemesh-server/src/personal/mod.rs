@@ -5,6 +5,7 @@
 //! - `context`: 5-layer Personal Agent context compiler, recall engine, and turn diary
 //! - `lanes`: Multi-lane concurrency, per-DCC lock inference, timeline pagination, and mid-flight steering
 //! - `scheduler`: 5-field Cron evaluator, 10s zero-LLM `WorldSensorState` loop, and proactive dispatcher
+//! - `script_watcher`: zero-token deterministic script polls with structured JSON events
 //! - `autonomy_api`: HTTP handlers for schedules, self-directed autonomy tasks, and proactive heartbeat
 //! - `wecom`: Multica-aligned Enterprise WeChat QR scan install & BYO / existing bot binding
 //! - `ecosystem`: Unified version & background auto-upgrade service (`dcc-mcp`, `dcc-cua`, `dcc-buddy`, `cuemesh`) + flexible user `dcc-mcp` coexistence
@@ -15,8 +16,10 @@ pub mod ecosystem;
 pub mod lanes;
 pub mod memory_api;
 pub mod scheduler;
+pub mod script_watcher;
 pub mod types;
 pub mod wecom;
+pub mod watcher_api;
 pub mod workspace;
 
 #[cfg(test)]
@@ -130,6 +133,27 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/personal/{id}/proactive/pulse",
             post(autonomy_api::trigger_proactive_pulse),
+        )
+        // Zero-token script watchers
+        .route(
+            "/api/v1/personal/{id}/watchers",
+            get(watcher_api::list_watchers).post(watcher_api::save_watcher),
+        )
+        .route(
+            "/api/v1/personal/{id}/watchers/{watcher_id}",
+            axum::routing::delete(watcher_api::delete_watcher),
+        )
+        .route(
+            "/api/v1/personal/{id}/watchers/{watcher_id}/run",
+            post(watcher_api::run_watcher),
+        )
+        .route(
+            "/api/v1/personal/{id}/watchers/{watcher_id}/events",
+            get(watcher_api::watcher_events),
+        )
+        .route(
+            "/api/v1/personal/watchers/validate",
+            post(watcher_api::validate_result),
         )
         // Enterprise WeChat (WeCom) Scan-Code & BYO / Existing Binding (Multica Pattern)
         .route(

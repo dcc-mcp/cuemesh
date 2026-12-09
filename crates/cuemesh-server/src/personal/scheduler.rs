@@ -161,6 +161,10 @@ pub async fn tick_scheduler(state: &AppState) {
             continue;
         }
 
+        // Zero-token script watchers: deterministic polls never enqueue an LLM
+        // turn unless an event explicitly asks for it.
+        super::script_watcher::tick_watchers(state, &agent_id).await;
+
         let sid = personal_session_id(&agent_id);
         let mut session_busy = all_tasks.iter().any(|t| {
             t.session_id.as_deref() == Some(sid.as_str())
@@ -507,3 +511,74 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
     );
     Ok(task)
 }
+
+/// The slow path: a script watcher produced a high-value event that opted in to
+/// waking the Personal Agent. This is the only place a watcher touches an LLM
+/// lane. The agent receives a compact summary and decides DAG unlocks, priority
+/// reshuffles and conflict-aware throttling from its own durable state.
+pub(crate) async fn dispatch_script_watch_event(
+    state: &AppState,
+    agent_id: &str,
+    watcher: &super::types::ScriptWatcherItem,
+    event: &Value,
+) {
+    let event_type = event.get("event_type").and_then(Value::as_str).unwrap_or("");
+    let external_id = event.get("id").and_then(Value::as_str).unwrap_or("");
+    let title = event.get("title").and_then(Value::as_str).unwrap_or("");
+    let description = event.get("description").and_then(Value::as_str).unwrap_or("");
+    let prompt = format!(
+        "[Script Watcher Event · {event_type}]\n\
+         - Watcher: {} ({})\n\
+         - Event id: {external_id}\n\
+         - Title: {title}\n\
+         - Detail: {description}\n\n\
+         基于当前全局任务摘要与事件类型，判断是否需要解锁下游依赖、重排优先级或对高冲突仓库做并发限流；\
+         若无需动作请仅回复 `[NO_ACTION]`。",
+        watcher.name, watcher.id
+    );
+    let Ok(session) = ensure_personal_session(state, agent_id).await else {
+        return;
+    };
+    let key = format!("watcher:{}:{}", watcher.id, external_id);
+    let result = enqueue_turn(
+        state,
+        &session,
+        TurnRequest {
+            content: &prompt,
+            context: Some(json!({
+                "kind": "runtime",
+                "app": "script_watcher",
+                "attrs": {
+                    "watcher_id": watcher.id,
+                    "event_id": external_id,
+                    "event_type": event_type
+                }
+            })),
+            source: "script_watcher",
+            key: Some(&key),
+            options: Default::default(),
+            thread_id: Some(format!("{}:lane:watcher", session.id)),
+            max_attempts: 1,
+            run_after: None,
+        },
+    )
+    .await;
+    let root = super::workspace::workspace_root(state, agent_id);
+    match result {
+        Ok(task) => super::workspace::append_trace_event(
+            &root,
+            "watcher",
+            "watcher.agent_woken",
+            &format!("Watcher '{}' woke agent for {event_type}", watcher.name),
+            json!({ "watcher_id": watcher.id, "event_id": external_id, "run_id": task.id }),
+        ),
+        Err(error) => super::workspace::append_trace_event(
+            &root,
+            "watcher",
+            "watcher.wake_failed",
+            &format!("Watcher '{}' could not wake agent: {error}", watcher.name),
+            json!({ "watcher_id": watcher.id, "event_id": external_id }),
+        ),
+    }
+}
+

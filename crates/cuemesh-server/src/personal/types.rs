@@ -86,6 +86,85 @@ pub struct PersonalScheduleItem {
     pub run_count: u64,
 }
 
+/// One event emitted by a script watcher. `wake_agent` is the only bridge from
+/// a zero-token poll to the LLM scheduler; without it the event is recorded
+/// and broadcast but no agent lane is consumed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptWatcherEvent {
+    #[serde(default)]
+    pub id: String,
+    pub event_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub wake_agent: Option<bool>,
+}
+
+/// A deterministic, zero-token polling task. Stored per personal agent in
+/// `watchers.json` and ticked by the shared CueMesh scheduler.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptWatcherItem {
+    pub id: String,
+    pub name: String,
+    /// Program to execute (shell/Python/Node/CLI). Arguments are passed
+    /// verbatim, never through a shell.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Optional 5-field cron expression. When set, it overrides `interval_seconds`
+    /// for scheduling.
+    #[serde(default)]
+    pub schedule: Option<String>,
+    #[serde(default = "default_watcher_interval")]
+    pub interval_seconds: u64,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_watcher_timeout")]
+    pub timeout_seconds: u64,
+    /// Never overlap two runs of the same watcher on this instance.
+    #[serde(default = "default_true")]
+    pub single_flight: bool,
+    /// Cap for exponential backoff after consecutive failures.
+    #[serde(default = "default_watcher_backoff")]
+    pub max_backoff_seconds: u64,
+    /// Default `wake_agent` for events that do not set it explicitly.
+    #[serde(default)]
+    pub wake_agent: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_run: Option<ScriptWatcherLastRun>,
+}
+
+fn default_watcher_interval() -> u64 {
+    60
+}
+
+fn default_watcher_timeout() -> u64 {
+    30
+}
+
+fn default_watcher_backoff() -> u64 {
+    600
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptWatcherLastRun {
+    pub ran_at: Option<String>,
+    pub status: String,
+    pub events: usize,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProactiveConfig {
     pub enabled: bool,

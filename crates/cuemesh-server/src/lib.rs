@@ -5508,5 +5508,88 @@ agents:
                 "unsupported search must not return an empty items array"
             );
         }
+
+        #[tokio::test]
+        async fn script_watcher_api_saves_lists_validates_and_deletes() {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
+            )
+            .unwrap();
+            let state = AppState::new(
+                Directory::new(ManifestSet::load(dir.path()).unwrap()),
+                Arc::new(SqliteStore::open_memory().unwrap()),
+                "local",
+                "127.0.0.1:7474",
+                None,
+            )
+            .unwrap()
+            .with_manifest_directory(dir.path().join("manifests"));
+            let app = router(state);
+
+            async fn json_response(app: &axum::Router, req: Request<Body>) -> Value {
+                let response = app.clone().oneshot(req).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                assert!(status.is_success(), "unexpected {status}: {value}");
+                value
+            }
+
+            let save = Request::builder()
+                .method("POST")
+                .uri("/api/v1/personal/agent/watchers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "PR/CI poll", "command": "python",
+                        "args": ["watch.py"], "interval_seconds": 60,
+                        "wake_agent": true, "single_flight": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let saved = json_response(&app, save).await;
+            let watcher_id = saved["id"].as_str().unwrap().to_string();
+            assert!(watcher_id.starts_with("watch_"));
+            assert_eq!(saved["wake_agent"], json!(true));
+            assert_eq!(saved["last_run"]["status"], json!("never"));
+
+            let listed = json_response(
+                &app,
+                Request::builder()
+                    .uri("/api/v1/personal/agent/watchers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(listed["watchers"].as_array().unwrap().len(), 1);
+
+            let validated = json_response(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/personal/watchers/validate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"stdout":"{\"status\":\"no_change\"}"}"#))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(validated["ok"], json!(true));
+
+            let deleted = json_response(
+                &app,
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/personal/agent/watchers/{watcher_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(deleted["ok"], json!(true));
+        }
     }
 }
