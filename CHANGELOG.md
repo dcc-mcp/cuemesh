@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0](https://github.com/dcc-mcp/cuemesh/compare/v0.5.0...v0.6.0) (2026-12-09)
+
+
+### Features
+
+* document and enable host-event automation ([#46](https://github.com/dcc-mcp/cuemesh/issues/46)) ([d406251](https://github.com/dcc-mcp/cuemesh/commit/d406251ce80475682530821b3cf6327873eb0ab5))
+* durable leader state, subscriptions, terminal cache and hybrid node/hub sync ([#42](https://github.com/dcc-mcp/cuemesh/issues/42)) ([ecd41c6](https://github.com/dcc-mcp/cuemesh/commit/ecd41c6d7435351cfc58a25611d4ce986ec4b0ee))
+* enforce the agent skill contract in CI ([#45](https://github.com/dcc-mcp/cuemesh/issues/45)) ([acf09f7](https://github.com/dcc-mcp/cuemesh/commit/acf09f7c4b742d3a431e08db60ba8f8d6878aa43))
+* event fan-out and run lineage (ADR 0006) ([#51](https://github.com/dcc-mcp/cuemesh/issues/51)) ([bca2cfc](https://github.com/dcc-mcp/cuemesh/commit/bca2cfc4639fac022e08be98757a4e21eecbbfe6))
+* project tool calls and approvals to AG-UI, reserve model gateways ([#44](https://github.com/dcc-mcp/cuemesh/issues/44)) ([0afd845](https://github.com/dcc-mcp/cuemesh/commit/0afd845b7f0528b4f46c53d76e15aa9334552bdf))
+
+
+### Bug Fixes
+
+* **adapters:** discover DCC tools beyond gateway search result window ([#40](https://github.com/dcc-mcp/cuemesh/issues/40)) ([f95c8c5](https://github.com/dcc-mcp/cuemesh/commit/f95c8c5a5dc387e4803569735a13c880b85fa875))
+* harden dispatch, bound runtime turns by silence, complete the A2A surface ([#43](https://github.com/dcc-mcp/cuemesh/issues/43)) ([a726457](https://github.com/dcc-mcp/cuemesh/commit/a726457d8c804a3461af5121e089561bac6bb024))
+* sign trigger events the way the ingress verifies them ([#47](https://github.com/dcc-mcp/cuemesh/issues/47)) ([98a623d](https://github.com/dcc-mcp/cuemesh/commit/98a623de573611ad274a82e5377d546c1f734f90))
+* **windows:** pass CREATE_NO_WINDOW when spawning contained children and runtime probes ([#49](https://github.com/dcc-mcp/cuemesh/issues/49)) ([39ecd4b](https://github.com/dcc-mcp/cuemesh/commit/39ecd4b2f33d8aab4250b78858fe9c1c4fde9d88))
+
 ## [0.5.0](https://github.com/dcc-mcp/cuemesh/compare/v0.4.0...v0.5.0) (2026-12-08)
 
 
