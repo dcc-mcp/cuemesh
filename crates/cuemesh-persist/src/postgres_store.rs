@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("subscriptions.sql"),
     include_str!("postgres/007_sync.sql"),
     include_str!("lineage.sql"),
+    include_str!("goals.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -625,6 +626,23 @@ impl Store for PostgresStore {
     async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError> {
         let run = run.to_owned();
         dispatch!(self, Store::run_children, &run)
+    }
+
+    async fn set_goal(
+        &self,
+        root: &str,
+        objective: &str,
+        limits: &GoalLimits,
+        at: &str,
+    ) -> Result<Goal, PersistError> {
+        let (root, objective) = (root.to_owned(), objective.to_owned());
+        let (limits, at) = (limits.to_owned(), at.to_owned());
+        dispatch!(self, Store::set_goal, &root, &objective, &limits, &at)
+    }
+
+    async fn goal_for_run(&self, run: &str) -> Result<Option<(Goal, GoalUsage)>, PersistError> {
+        let run = run.to_owned();
+        dispatch!(self, Store::goal_for_run, &run)
     }
 
     async fn import_session(

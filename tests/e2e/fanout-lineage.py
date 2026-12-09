@@ -187,6 +187,46 @@ def lineage(c):
     print('PASS: lineage links, children view, validation and cascading cancel with abandon.', flush=True)
 
 
+def goals(c):
+    """ADR 0007 over HTTP. A deadline already in the past makes the claim-time
+    refusal deterministic: no model has to run for the limit to fire."""
+    sid = c.create_session('lead')['id']
+    past = (datetime.now(timezone.utc) - timedelta(seconds=5)).strftime('%Y-%m-%dT%H:%M:%S+00:00')
+
+    root = c.request('POST', f'/api/v1/sessions/{sid}/runs', body={
+        'content': 'bounded root', 'run_after': later(3600),
+        'goal': {'objective': 'ship the turntable', 'max_runs': 3, 'max_total_tokens': 50000}})
+    assert root['goal']['max_runs'] == 3 and root['goal']['status'] == 'active', root
+    view = c.request('GET', f"/api/v1/runs/{root['id']}/goal")
+    assert view['remaining'] == {'runs': 3, 'total_tokens': 50000, 'cost_micros': None}, view
+
+    child = c.request('POST', f'/api/v1/sessions/{sid}/runs', body={
+        'content': 'child', 'run_after': later(3600), 'parent_run_id': root['id']})
+    # A child resolves to its root's goal.
+    assert c.request('GET', f"/api/v1/runs/{child['id']}/goal")['goal']['root_run_id'] == root['id']
+
+    for bad, code in (({'parent_run_id': root['id'], 'goal': {'max_runs': 1}}, 400),
+                      ({'goal': {'max_runs': 0}}, 400),
+                      ({'goal': {'deadline': 'tomorrow'}}, 400),
+                      ({'goal': {'max_turns': 3}}, 422)):
+        try:
+            c.request('POST', f'/api/v1/sessions/{sid}/runs',
+                      body={'content': 'bad', 'run_after': later(3600), **bad})
+            raise AssertionError(f'accepted {bad}')
+        except CueMeshError as error:
+            assert error.status in (code, 400, 422), (bad, error.status)
+
+    # A tree whose deadline has passed admits nothing: the first claim refuses it.
+    late_sid = c.create_session('lead')['id']
+    late = c.request('POST', f'/api/v1/sessions/{late_sid}/runs', body={
+        'content': 'too late', 'goal': {'deadline': past}})
+    refused = eventually(lambda: c.run(late['id']), lambda r: r['status'] == 'cancelled', 30, 'deadline refusal')
+    assert refused['error'] == 'goal_limit:deadline', refused
+    late_goal = c.request('GET', f"/api/v1/runs/{late['id']}/goal")['goal']
+    assert (late_goal['status'], late_goal['stop_reason']) == ('exhausted', 'deadline'), late_goal
+    print('PASS: goals over HTTP: remaining budget, child resolution, validation, deadline refusal.', flush=True)
+
+
 def scenario(exe, root):
     home, manifest = root / 'home', root / 'manifests'
     manifest.mkdir()
@@ -200,6 +240,7 @@ def scenario(exe, root):
     with service(exe, home, manifest, secrets.token_urlsafe(32)) as (base, c):
         fanout(base, c)
         lineage(c)
+        goals(c)
 
 
 def main():

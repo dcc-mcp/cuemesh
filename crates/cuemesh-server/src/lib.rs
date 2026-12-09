@@ -521,6 +521,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route("/api/v1/runs/{id}/children", get(run_children))
+        .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route(
             "/api/v1/runs/{run_id}/approvals/{approval_id}",
@@ -2046,6 +2047,64 @@ async fn run_children(
     Ok(Json(
         json!({ "run_id": id, "parent": parent, "children": children }),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoalInput {
+    #[serde(default)]
+    objective: String,
+    #[serde(flatten)]
+    limits: cuemesh_persist::GoalLimits,
+}
+
+/// ADR 0007: the goal, its usage and what remains of each declared limit, so a
+/// leader can read its budget before it delegates more.
+fn goal_view(goal: &cuemesh_persist::Goal, used: &cuemesh_persist::GoalUsage) -> Value {
+    let remaining = |limit: Option<i64>, used: i64| limit.map(|max| (max - used).max(0));
+    json!({
+        "goal": goal,
+        "used": used,
+        "remaining": {
+            "runs": remaining(goal.limits.max_runs, used.runs),
+            "total_tokens": remaining(goal.limits.max_total_tokens, used.total_tokens),
+            "cost_micros": remaining(goal.limits.max_cost_micros, used.cost_micros),
+        },
+    })
+}
+
+async fn get_goal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let (goal, used) = state
+        .store
+        .goal_for_run(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("goal for {id}")))?;
+    Ok(Json(goal_view(&goal, &used)))
+}
+
+async fn put_goal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<GoalInput>,
+) -> Result<Json<Value>, ServerError> {
+    state
+        .store
+        .set_goal(&id, &input.objective, &input.limits, &now())
+        .await?;
+    let (goal, used) = state
+        .store
+        .goal_for_run(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    Ok(Json(goal_view(&goal, &used)))
 }
 
 async fn list_approvals(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {

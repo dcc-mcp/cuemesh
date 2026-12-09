@@ -323,6 +323,30 @@ pub(super) fn cancel(
     Ok(Some(task))
 }
 
+/// ADR 0007: refuse `task` because its tree reached a goal limit, then wind the
+/// tree down with ADR 0006's cancel so no further run in it is dispatched.
+pub(super) fn stop_for_goal(
+    transaction: &Connection,
+    task: &TaskRecord,
+    reason: &str,
+    at: &str,
+) -> Result<(), PersistError> {
+    let mut refused = task.clone();
+    refused.status = "cancelled".into();
+    refused.last_error = Some(format!("{}:{reason}", crate::goals::GOAL_LIMIT_ERROR));
+    refused.updated_at = at.into();
+    refused.completed_at = Some(at.into());
+    refused.lease_until = None;
+    refused.lease_owner = None;
+    settle(transaction, &refused)?;
+    let root = crate::goals::root_of(transaction, &task.id)?;
+    cancel_one(transaction, &root, at)?;
+    for child in crate::lineage::cancellable_descendants(transaction, &root)? {
+        cancel_one(transaction, &child, at)?;
+    }
+    Ok(())
+}
+
 fn cancel_one(
     transaction: &Connection,
     id: &str,

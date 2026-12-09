@@ -15,6 +15,18 @@ pub(super) struct CreateRunRequest {
     /// `request_cancel` (default) or `abandon` when the parent is cancelled.
     #[serde(default)]
     on_parent_cancel: Option<String>,
+    /// ADR 0007: bound the tree this run roots. Only valid without a parent.
+    #[serde(default)]
+    goal: Option<RunGoal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RunGoal {
+    #[serde(default)]
+    objective: String,
+    #[serde(flatten)]
+    limits: cuemesh_persist::GoalLimits,
 }
 
 /// Validate a parent before admitting the child, so a bad parent never leaves
@@ -63,6 +75,11 @@ pub(super) async fn create_session_run(
         request.on_parent_cancel.as_deref(),
     )
     .await?;
+    if request.goal.is_some() && parent.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "a goal belongs to the root run; omit parent_run_id or set the goal on the root".into(),
+        ));
+    }
     let task = enqueue_turn(
         &state,
         &session,
@@ -88,6 +105,14 @@ pub(super) async fn create_session_run(
             .await?;
         run["parent_run_id"] = json!(link.parent_run_id);
         run["on_parent_cancel"] = json!(link.on_parent_cancel);
+    }
+    if let Some(goal) = request.goal {
+        // Idempotent with the run's idempotency key: the same goal is a no-op.
+        let goal = state
+            .store
+            .set_goal(&task.id, &goal.objective, &goal.limits, &now())
+            .await?;
+        run["goal"] = json!(goal);
     }
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
