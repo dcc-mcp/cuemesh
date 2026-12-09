@@ -100,6 +100,11 @@ pub fn append_trace_event(
     }
 }
 
+pub const DEFAULT_PERSONAL_NAME: &str = "DCC Buddy";
+const LEGACY_PERSONAL_NAMES: &[&str] = &["Voxy Lead", "Voxy", "光仔"];
+const IDENTITY_POLICY_BEGIN: &str = "<!-- BEGIN_GLOBAL_BUDDY_IDENTITY -->";
+const IDENTITY_POLICY_END: &str = "<!-- END_GLOBAL_BUDDY_IDENTITY -->";
+
 pub(crate) fn ensure_workspace_dirs(root: &FsPath) -> Result<(), ServerError> {
     fs::create_dir_all(root.join("memory").join("log"))
         .map_err(|e| ServerError::InvalidRequest(format!("personal workspace init failed: {e}")))?;
@@ -108,7 +113,7 @@ pub(crate) fn ensure_workspace_dirs(root: &FsPath) -> Result<(), ServerError> {
     if !identity_md.exists() {
         atomic_write(
             &identity_md,
-            "# IDENTITY.md\n\n- **Name**: Voxy\n- **Role**: 跨桌面端与 DCC 创作环境的个人 AI 伙伴 (Personal Agent)\n- **Character**: 沉稳、敏锐、懂制作管线与工程细节，先求证真实状态再给结论\n- **Vibe**: 简洁直接、无 AI 套话、结构化表达\n",
+            "# IDENTITY.md\n\n- **Name**: DCC Buddy\n- **Role**: 跨桌面端与 DCC 创作环境的个人 AI 伙伴 (Personal Agent)\n- **Character**: 沉稳、敏锐、懂制作管线与工程细节，先求证真实状态再给结论\n- **Vibe**: 简洁直接、无 AI 套话、结构化表达\n",
         )?;
     }
 
@@ -116,7 +121,10 @@ pub(crate) fn ensure_workspace_dirs(root: &FsPath) -> Result<(), ServerError> {
     if !soul_md.exists() {
         atomic_write(
             &soul_md,
-            "# SOUL.md\n\n## Core Operating Principles\n\n- **真实优先**：始终以当前回合实时探测到的 DCC-MCP Gateway 与工具输出为准，绝不把旧消息里的端口或缓存状态当成当前事实。\n- **主动分担**：在定时巡检与主动心跳（Proactive Pulse）中，提前发现场景异常、命名偏移或待跟进事项，并用简短可操作卡片汇报。\n- **克制排版**：使用清晰的 GFM 表格、列表、引用与代码块，不堆砌装饰性 Emoji。\n- **跨端一致**：无论用户在桌面端、Maya/Houdini 面板还是飞书/钉钉/企微里对话，保持同一份人格与长期记忆。\n",
+            &format!(
+                "# SOUL.md\n\n## Core Operating Principles\n\n- **真实优先**：始终以当前回合实时探测到的 DCC-MCP Gateway 与工具输出为准，绝不把旧消息里的端口或缓存状态当成当前事实。\n- **主动分担**：在定时巡检与主动心跳（Proactive Pulse）中，提前发现场景异常、命名偏移或待跟进事项，并用简短可操作卡片汇报。\n- **克制排版**：使用清晰的 GFM 表格、列表、引用与代码块，不堆砌装饰性 Emoji。\n- **跨端一致**：无论用户在桌面端、DCC 面板还是飞书/钉钉/企微里对话，保持同一份人格与长期记忆。\n\n{}\n",
+                build_soul_identity_policy(DEFAULT_PERSONAL_NAME)
+            ),
         )?;
     }
 
@@ -372,6 +380,213 @@ pub fn list_topics(root: &FsPath) -> Vec<TopicMeta> {
     out
 }
 
+pub fn is_legacy_default_identity_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    LEGACY_PERSONAL_NAMES
+        .iter()
+        .any(|legacy| legacy.eq_ignore_ascii_case(trimmed))
+}
+
+fn build_soul_identity_policy(name: &str) -> String {
+    format!(
+        "{IDENTITY_POLICY_BEGIN}\n\
+         ## Global Companion Identity ({name})\n\
+         - GLOBAL IDENTITY POLICY: Your unified display name across Desktop, DCC panels, IM channels, Feed proposals, and long-term memory is **{name}**. Always refer to yourself as **{name}** and keep descriptions and config references aligned.\n\
+         {IDENTITY_POLICY_END}"
+    )
+}
+
+fn upsert_soul_identity_policy(content: &str, name: &str) -> String {
+    let block = build_soul_identity_policy(name);
+    if let (Some(start), Some(end)) = (
+        content.find(IDENTITY_POLICY_BEGIN),
+        content.find(IDENTITY_POLICY_END),
+    ) {
+        if end >= start {
+            let end_idx = end + IDENTITY_POLICY_END.len();
+            let before = content[..start].trim_end();
+            let after = content[end_idx..].trim_start();
+            let mut out = String::new();
+            if !before.is_empty() {
+                out.push_str(before);
+                out.push_str("\n\n");
+            }
+            out.push_str(&block);
+            if !after.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(after);
+            }
+            out.push('\n');
+            return out;
+        }
+    }
+    let trimmed = content.trim_end();
+    if trimmed.is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{trimmed}\n\n{block}\n")
+    }
+}
+
+fn upsert_memory_identity_fact(content: &str, name: &str) -> String {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let fact = format!(
+        "- {today} · [identity] 全局智能体名称统一为「{name}」；跨桌面端、DCC 面板、IM 渠道、Feed 订阅与长期记忆文档均以「{name}」自称并同步配置。"
+    );
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    lines.retain(|line| {
+        let trimmed = line.trim();
+        !(trimmed.starts_with('-')
+            && trimmed.contains("[identity]")
+            && (trimmed.contains("全局智能体名称")
+                || trimmed
+                    .to_ascii_lowercase()
+                    .contains("global companion name")
+                || trimmed.to_ascii_lowercase().contains("identity name")))
+    });
+    if let Some(idx) = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case("## Facts"))
+    {
+        lines.insert(idx + 1, fact);
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("## Facts".to_string());
+        lines.push(fact);
+    }
+    format!("{}\n", lines.join("\n").trim_end())
+}
+
+fn is_ascii_ident_boundary(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.' | ':')
+}
+
+fn is_url_prefix(s: &str) -> bool {
+    s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("s3://")
+        || s.starts_with("dcc://")
+        || s.starts_with("dcc-sidebar-tab://")
+        || s.starts_with("cuemesh://")
+}
+
+fn starts_with_ci(haystack: &str, needle: &str) -> bool {
+    haystack.len() >= needle.len()
+        && haystack.is_char_boundary(needle.len())
+        && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn token_boundary_ok(line: &str, start: usize, end: usize, token: &str) -> bool {
+    if !token.is_ascii() {
+        return true;
+    }
+    let prev_ok = line[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_ascii_ident_boundary(c));
+    let next_ok = line[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !is_ascii_ident_boundary(c));
+    prev_ok && next_ok
+}
+
+pub fn replace_self_name_in_prose(text: &str, old_names: &[String], new_name: &str) -> String {
+    let clean_new = new_name.trim();
+    if clean_new.is_empty() || old_names.is_empty() {
+        return text.to_string();
+    }
+    let new_low = clean_new.to_ascii_lowercase();
+    let mut targets: Vec<String> = old_names
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case(clean_new)
+                && !new_low.contains(&s.to_ascii_lowercase())
+        })
+        .collect();
+    targets.sort_by(|a, b| b.len().cmp(&a.len()));
+    targets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    if targets.is_empty() {
+        return text.to_string();
+    }
+
+    let mut out_lines = Vec::new();
+    let mut in_fence = false;
+    for line in text.split('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_fence {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let mut out = String::with_capacity(line.len() + 16);
+        let mut i = 0usize;
+        let bytes = line.as_bytes();
+        let mut in_code = false;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                in_code = !in_code;
+                out.push('`');
+                i += 1;
+                continue;
+            }
+            if in_code {
+                let ch = line[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            let rest = &line[i..];
+            if is_url_prefix(rest) {
+                let mut end = i;
+                while end < bytes.len() {
+                    let ch = line[end..].chars().next().unwrap();
+                    if ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\'') {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            if starts_with_ci(rest, clean_new)
+                && token_boundary_ok(line, i, i + clean_new.len(), clean_new)
+            {
+                out.push_str(&line[i..i + clean_new.len()]);
+                i += clean_new.len();
+                continue;
+            }
+            let mut matched = None;
+            for target in &targets {
+                if starts_with_ci(rest, target)
+                    && token_boundary_ok(line, i, i + target.len(), target)
+                {
+                    matched = Some(i + target.len());
+                    break;
+                }
+            }
+            if let Some(end) = matched {
+                out.push_str(clean_new);
+                i = end;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out_lines.push(out);
+    }
+    out_lines.join("\n")
+}
+
 pub fn parse_identity_name(identity_md: &str) -> String {
     for line in identity_md.lines() {
         let trimmed = line.trim();
@@ -384,46 +599,169 @@ pub fn parse_identity_name(identity_md: &str) -> String {
             }
         }
     }
-    "Voxy".to_string()
+    DEFAULT_PERSONAL_NAME.to_string()
 }
 
 pub fn sync_identity_name(root: &FsPath, desired_name: &str) -> Result<String, ServerError> {
+    let (synced, _) = sync_identity_across_memory(root, desired_name)?;
+    Ok(synced)
+}
+
+pub fn sync_identity_across_memory(
+    root: &FsPath,
+    desired_name: &str,
+) -> Result<(String, Value), ServerError> {
     ensure_workspace_dirs(root)?;
+    let identity_path = root.join("IDENTITY.md");
+    let current_identity = fs::read_to_string(&identity_path).unwrap_or_default();
+    let previous_name = parse_identity_name(&current_identity);
     let clean_name = desired_name.trim();
-    if clean_name.is_empty() {
-        let current = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
-        return Ok(parse_identity_name(&current));
+    let target_name = if clean_name.is_empty() {
+        previous_name.clone()
+    } else {
+        clean_name.to_string()
+    };
+
+    let mut old_names: Vec<String> = LEGACY_PERSONAL_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if !previous_name.trim().is_empty() && !previous_name.eq_ignore_ascii_case(&target_name) {
+        old_names.push(previous_name.clone());
     }
-    let path = root.join("IDENTITY.md");
-    let current = fs::read_to_string(&path).unwrap_or_default();
-    if parse_identity_name(&current) == clean_name {
-        return Ok(clean_name.to_string());
-    }
+
+    let mut updated_files = Vec::new();
+
+    // 1. IDENTITY.md
+    let rewritten_identity =
+        replace_self_name_in_prose(&current_identity, &old_names, &target_name);
     let mut replaced = false;
-    let mut lines: Vec<String> = current
+    let mut lines: Vec<String> = rewritten_identity
         .lines()
         .map(|line| {
             if !replaced && line.trim_start().starts_with("- **Name**:") {
                 replaced = true;
-                format!("- **Name**: {clean_name}")
+                format!("- **Name**: {target_name}")
             } else {
                 line.to_string()
             }
         })
         .collect();
     if !replaced {
-        lines.insert(0, format!("- **Name**: {clean_name}"));
+        let insert_at = usize::from(
+            lines
+                .first()
+                .is_some_and(|first| first.trim_start().starts_with('#')),
+        );
+        lines.insert(insert_at, format!("- **Name**: {target_name}"));
     }
-    let updated = format!("{}\n", lines.join("\n").trim_end());
-    atomic_write(&path, &updated)?;
-    append_trace_event(
-        root,
-        "identity",
-        "identity.renamed",
-        &format!("Synchronized Personal Agent identity name to '{clean_name}'"),
-        json!({ "name": clean_name }),
+    let next_identity = format!("{}\n", lines.join("\n").trim_end());
+    if next_identity != current_identity {
+        atomic_write(&identity_path, &next_identity)?;
+        updated_files.push("IDENTITY.md".to_string());
+    }
+
+    // 2. SOUL.md
+    let soul_path = root.join("SOUL.md");
+    let current_soul = fs::read_to_string(&soul_path).unwrap_or_default();
+    let next_soul = upsert_soul_identity_policy(
+        &replace_self_name_in_prose(&current_soul, &old_names, &target_name),
+        &target_name,
     );
-    Ok(clean_name.to_string())
+    if next_soul != current_soul {
+        atomic_write(&soul_path, &next_soul)?;
+        updated_files.push("SOUL.md".to_string());
+    }
+
+    // 3. HEARTBEAT.md
+    let hb_path = root.join("HEARTBEAT.md");
+    let current_hb = fs::read_to_string(&hb_path).unwrap_or_default();
+    let next_hb = format!(
+        "{}\n",
+        replace_self_name_in_prose(&current_hb, &old_names, &target_name).trim_end()
+    );
+    if next_hb != current_hb {
+        atomic_write(&hb_path, &next_hb)?;
+        updated_files.push("HEARTBEAT.md".to_string());
+    }
+
+    // 4. MEMORY.md
+    let mem_path = root.join("MEMORY.md");
+    let current_mem = fs::read_to_string(&mem_path).unwrap_or_default();
+    let next_mem = upsert_memory_identity_fact(
+        &replace_self_name_in_prose(&current_mem, &old_names, &target_name),
+        &target_name,
+    );
+    if next_mem != current_mem {
+        atomic_write(&mem_path, &next_mem)?;
+        updated_files.push("MEMORY.md".to_string());
+    }
+
+    // 5. Curated topic notes (`memory/*.md`, excluding `archive.md` and `memory/log/*.md`)
+    let mem_dir = root.join("memory");
+    if let Ok(entries) = fs::read_dir(&mem_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".md") || fname.eq_ignore_ascii_case("archive.md") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p) {
+                let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
+                if rewritten != raw {
+                    atomic_write(&p, &rewritten)?;
+                    updated_files.push(format!("memory/{fname}"));
+                }
+            }
+        }
+    }
+
+    // Verify all core memory docs after write
+    let verify_id = fs::read_to_string(&identity_path).unwrap_or_default();
+    let verify_soul = fs::read_to_string(&soul_path).unwrap_or_default();
+    let verify_mem = fs::read_to_string(&mem_path).unwrap_or_default();
+    let verify_hb = fs::read_to_string(&hb_path).unwrap_or_default();
+    let sentinel = "__CUEMESH_STALE_REF__";
+    let stale_refs = [&verify_id, &verify_soul, &verify_mem, &verify_hb]
+        .iter()
+        .map(|doc| {
+            replace_self_name_in_prose(doc, &old_names, sentinel)
+                .matches(sentinel)
+                .count()
+        })
+        .sum::<usize>();
+    let parsed_after = parse_identity_name(&verify_id);
+    let soul_synced = verify_soul.contains(IDENTITY_POLICY_BEGIN)
+        && verify_soul.contains(&format!("**{target_name}**"));
+    let mem_synced = verify_mem.contains("[identity]") && verify_mem.contains(&target_name);
+    let verified = parsed_after == target_name && soul_synced && mem_synced && stale_refs == 0;
+
+    let report = json!({
+        "verified": verified,
+        "previous_name": previous_name,
+        "identity_md_name": parsed_after,
+        "soul_md_synced": soul_synced,
+        "memory_md_synced": mem_synced,
+        "stale_references_remaining": stale_refs,
+        "updated_files": updated_files,
+    });
+
+    if previous_name != target_name || !updated_files.is_empty() {
+        append_trace_event(
+            root,
+            "identity",
+            "identity.renamed",
+            &format!("Synchronized Personal Agent identity name to '{target_name}'"),
+            report.clone(),
+        );
+    }
+
+    Ok((target_name, report))
 }
 
 pub(crate) fn load_episodes(root: &FsPath) -> Vec<EpisodeSummary> {

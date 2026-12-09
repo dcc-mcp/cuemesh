@@ -315,13 +315,19 @@ fn is_literal_loopback_http(url: &Url) -> bool {
         .is_some_and(|ip| ip.is_loopback())
 }
 
-pub(super) fn claude_config(
+pub(super) struct ResolvedRemoteMcp {
+    pub id: String,
+    pub url: String,
+    pub token_env: Option<String>,
+}
+
+pub(super) fn resolved_remote_servers(
     directory: &Directory,
     agent: &cuemesh_manifest::AgentManifest,
     overrides: &BTreeMap<String, bool>,
-) -> Result<Option<String>, ServerError> {
+) -> Result<(bool, Vec<ResolvedRemoteMcp>), ServerError> {
     let mut managed = false;
-    let mut config = Map::new();
+    let mut servers = Vec::new();
     for binding in &agent.mcp_servers.items {
         let Some(plugin) = directory.set().mcp_catalog(&binding.reference) else {
             continue;
@@ -349,8 +355,7 @@ pub(super) fn claude_config(
                     plugin.id
                 ))
             })?;
-        let mut server = json!({ "type": "http", "url": endpoint.as_str() });
-        if let Some(variable) = plugin.extra.get("token_env") {
+        let token_env = if let Some(variable) = plugin.extra.get("token_env") {
             let variable = variable
                 .as_str()
                 .filter(|name| {
@@ -377,13 +382,101 @@ pub(super) fn claude_config(
                     plugin.id
                 )));
             }
+            Some(variable.to_string())
+        } else {
+            None
+        };
+        servers.push(ResolvedRemoteMcp {
+            id: plugin.id.clone(),
+            url: endpoint.as_str().to_string(),
+            token_env,
+        });
+    }
+    Ok((managed, servers))
+}
+
+pub(super) fn claude_config(
+    directory: &Directory,
+    agent: &cuemesh_manifest::AgentManifest,
+    overrides: &BTreeMap<String, bool>,
+) -> Result<Option<String>, ServerError> {
+    let (managed, servers) = resolved_remote_servers(directory, agent, overrides)?;
+    let mut config = Map::new();
+    for entry in servers {
+        let mut server = json!({ "type": "http", "url": entry.url });
+        if let Some(variable) = entry.token_env {
             // Claude Code expands the reference from its environment. Its argument
             // list contains only the variable name.
             server["headers"] = json!({ "Authorization": format!("Bearer ${{{variable}}}") });
         }
-        config.insert(plugin.id.clone(), server);
+        config.insert(entry.id, server);
     }
     Ok(managed.then(|| json!({ "mcpServers": config }).to_string()))
+}
+
+fn sanitize_codex_toml_key(id: &str) -> Option<String> {
+    let clean: String = id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Projects enabled `streamable-http` MCP bindings onto `codex app-server -c` config overrides
+/// so Codex sessions receive `sidebar-browser` and `dcc-mcp-gateway` without editing `~/.codex/config.toml`.
+pub(super) fn codex_config_args(
+    directory: &Directory,
+    agent: &cuemesh_manifest::AgentManifest,
+    overrides: &BTreeMap<String, bool>,
+) -> Result<Vec<String>, ServerError> {
+    let (_, servers) = resolved_remote_servers(directory, agent, overrides)?;
+    let mut args = Vec::new();
+    for entry in servers {
+        let Some(key) = sanitize_codex_toml_key(&entry.id) else {
+            continue;
+        };
+        let url_toml = serde_json::to_string(&entry.url)?;
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{key}.url={url_toml}"));
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.{key}.enabled=true"));
+        if let Some(variable) = entry.token_env {
+            let env_toml = serde_json::to_string(&variable)?;
+            args.push("-c".to_string());
+            args.push(format!("mcp_servers.{key}.bearer_token_env_var={env_toml}"));
+        }
+    }
+    Ok(args)
+}
+
+/// Projects enabled `streamable-http` MCP bindings onto ACP `session/new` `mcpServers` entries
+/// for STDIO ACP runtimes that declare `agentCapabilities.mcpCapabilities.http == true`.
+pub(super) fn acp_http_servers(
+    directory: &Directory,
+    agent: &cuemesh_manifest::AgentManifest,
+    overrides: &BTreeMap<String, bool>,
+) -> Result<Vec<Value>, ServerError> {
+    let (_, servers) = resolved_remote_servers(directory, agent, overrides)?;
+    let mut out = Vec::new();
+    for entry in servers {
+        let mut obj = json!({
+            "type": "http",
+            "name": entry.id,
+            "url": entry.url,
+        });
+        if let Some(variable) = entry.token_env {
+            if let Ok(token) = std::env::var(&variable) {
+                if !token.trim().is_empty() {
+                    obj["headers"] = json!([{
+                        "name": "Authorization",
+                        "value": format!("Bearer {token}")
+                    }]);
+                }
+            }
+        }
+        out.push(obj);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -542,6 +635,26 @@ agents:
                 "{rejected_endpoint} must be rejected for token_env bearer auth"
             );
         }
+
+        let (_dir, directory) = build_dir("http://127.0.0.1:45123/mcp");
+        let selected = directory.agent("selected").unwrap();
+        let codex_args = codex_config_args(&directory, selected, &overrides).unwrap();
+        assert!(codex_args.contains(
+            &"mcp_servers.sidebar-browser.url=\"http://127.0.0.1:45123/mcp\"".to_string()
+        ));
+        assert!(codex_args.contains(&"mcp_servers.sidebar-browser.enabled=true".to_string()));
+        assert!(codex_args.contains(&format!(
+            "mcp_servers.sidebar-browser.bearer_token_env_var=\"{env_var}\""
+        )));
+
+        let acp_servers = acp_http_servers(&directory, selected, &overrides).unwrap();
+        assert_eq!(acp_servers.len(), 1);
+        assert_eq!(acp_servers[0]["name"], "sidebar-browser");
+        assert_eq!(acp_servers[0]["url"], "http://127.0.0.1:45123/mcp");
+        assert_eq!(
+            acp_servers[0]["headers"][0]["value"],
+            "Bearer ephemeral-secret-token"
+        );
 
         unsafe {
             std::env::remove_var(env_var);

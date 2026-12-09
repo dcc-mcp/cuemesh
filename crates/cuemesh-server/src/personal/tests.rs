@@ -2,7 +2,10 @@ use super::context::recall_passages;
 use super::lanes::infer_dcc_lock;
 use super::scheduler::matches_cron_5field;
 use super::types::MEMORY_MAX_LINES;
-use super::workspace::{append_memory_fact, atomic_write, ensure_workspace_dirs};
+use super::workspace::{
+    append_memory_fact, atomic_write, ensure_workspace_dirs, parse_identity_name,
+    sync_identity_across_memory, DEFAULT_PERSONAL_NAME,
+};
 use chrono::TimeZone;
 use serde_json::json;
 use std::fs;
@@ -73,4 +76,54 @@ fn cron_and_dcc_lock_inference_remain_parameterized() {
         Some("houdini".to_string())
     );
     assert_eq!(infer_dcc_lock("desktop", None, None), None);
+}
+
+#[test]
+fn personal_identity_defaults_to_dcc_buddy_and_cascades_rename_across_memory() {
+    let dir = std::env::temp_dir().join(format!(
+        "cuemesh_identity_sync_test_{}",
+        Uuid::new_v4().simple()
+    ));
+    ensure_workspace_dirs(&dir).unwrap();
+    let initial_id = fs::read_to_string(dir.join("IDENTITY.md")).unwrap();
+    assert_eq!(parse_identity_name(&initial_id), DEFAULT_PERSONAL_NAME);
+    assert_eq!(DEFAULT_PERSONAL_NAME, "DCC Buddy");
+
+    // Seed legacy references alongside technical identifiers that must stay untouched
+    atomic_write(
+        &dir.join("MEMORY.md"),
+        "# MEMORY.md\n\n## Facts\n- 2026-12-08 · [maya] Voxy exports USD for `voxy-lead`.\n",
+    )
+    .unwrap();
+    atomic_write(
+        &dir.join("memory").join("rigging.md"),
+        "# Rigging\n\n光仔 与 Voxy 协同校验骨骼。\n",
+    )
+    .unwrap();
+
+    let (synced_name, report) = sync_identity_across_memory(&dir, "Studio Buddy").unwrap();
+    assert_eq!(synced_name, "Studio Buddy");
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["identity_md_name"], "Studio Buddy");
+    assert_eq!(report["soul_md_synced"], true);
+    assert_eq!(report["memory_md_synced"], true);
+    assert_eq!(report["stale_references_remaining"], 0);
+
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(mem.contains("Studio Buddy exports USD for `voxy-lead`."));
+    assert!(mem.contains("全局智能体名称统一为「Studio Buddy」"));
+
+    let topic = fs::read_to_string(dir.join("memory").join("rigging.md")).unwrap();
+    assert!(topic.contains("Studio Buddy 与 Studio Buddy 协同校验骨骼。"));
+
+    // Second rename cleanly supersedes previous custom name and deduplicates [identity] fact
+    let (synced_name2, report2) = sync_identity_across_memory(&dir, "星辰伙伴").unwrap();
+    assert_eq!(synced_name2, "星辰伙伴");
+    assert_eq!(report2["verified"], true);
+    assert_eq!(report2["stale_references_remaining"], 0);
+    let mem2 = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(!mem2.contains("Studio Buddy"));
+    assert_eq!(mem2.matches("[identity]").count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

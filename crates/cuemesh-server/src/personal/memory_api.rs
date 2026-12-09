@@ -15,6 +15,7 @@ pub(crate) struct PutPersonalIdentityRequest {
     role: Option<String>,
     character: Option<String>,
     vibe: Option<String>,
+    description: Option<String>,
 }
 
 pub(crate) async fn put_personal_identity(
@@ -24,7 +25,7 @@ pub(crate) async fn put_personal_identity(
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
-    let synced_name = sync_identity_name(&root, &req.name)?;
+    let (synced_name, memory_sync) = sync_identity_across_memory(&root, &req.name)?;
     let identity_path = root.join("IDENTITY.md");
     if req.role.is_some() || req.character.is_some() || req.vibe.is_some() {
         let current = fs::read_to_string(&identity_path).unwrap_or_default();
@@ -51,6 +52,64 @@ pub(crate) async fn put_personal_identity(
             &format!("{}\n", lines.join("\n").trim_end()),
         )?;
     }
+
+    // Keep CueMesh agent profile settings aligned so every downstream turn & client view
+    // reflects the renamed companion immediately.
+    let mut profile_synced = false;
+    if let Ok((revision, current_settings)) =
+        state.store.settings(&format!("agent:{agent_id}")).await
+    {
+        let mut patch = serde_json::Map::new();
+        patch.insert("name".into(), json!(synced_name));
+        if let Some(desc) = req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            patch.insert("description".into(), json!(desc));
+        } else if let Some(prev_desc) = current_settings["description"].as_str() {
+            if let Some(prev_name) = memory_sync["previous_name"].as_str() {
+                let rewritten = replace_self_name_in_prose(
+                    prev_desc,
+                    &[
+                        prev_name.to_string(),
+                        "Voxy".to_string(),
+                        "光仔".to_string(),
+                    ],
+                    &synced_name,
+                );
+                if rewritten != prev_desc {
+                    patch.insert("description".into(), json!(rewritten));
+                }
+            }
+        }
+        if let Some(prev_inst) = current_settings["instructions"].as_str() {
+            if let Some(prev_name) = memory_sync["previous_name"].as_str() {
+                let rewritten = replace_self_name_in_prose(
+                    prev_inst,
+                    &[
+                        prev_name.to_string(),
+                        "Voxy".to_string(),
+                        "光仔".to_string(),
+                    ],
+                    &synced_name,
+                );
+                if rewritten != prev_inst {
+                    patch.insert("instructions".into(), json!(rewritten));
+                }
+            }
+        }
+        if state
+            .store
+            .merge_settings(&format!("agent:{agent_id}"), revision, Value::Object(patch))
+            .await
+            .is_ok()
+        {
+            profile_synced = true;
+        }
+    }
+
     let identity_md = fs::read_to_string(&identity_path).unwrap_or_default();
     Ok(Json(json!({
         "ok": true,
@@ -58,6 +117,8 @@ pub(crate) async fn put_personal_identity(
         "identity_name": synced_name,
         "identity_md": identity_md,
         "identity_updated_at": file_mtime_iso(&identity_path),
+        "profile_synced": profile_synced,
+        "memory_sync": memory_sync,
     })))
 }
 
@@ -71,9 +132,13 @@ pub(crate) async fn get_memory_overview(
     if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
         if let Ok(manifest_agent) = dir.agent(&agent_id) {
             let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
-            if !manifest_name.is_empty() && !manifest_name.eq_ignore_ascii_case("Voxy") {
+            if !manifest_name.is_empty() && !is_legacy_default_identity_name(manifest_name) {
                 let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
-                if parse_identity_name(&cur_id).eq_ignore_ascii_case("Voxy") {
+                let cur_name = parse_identity_name(&cur_id);
+                if is_legacy_default_identity_name(&cur_name)
+                    || (cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                        && !manifest_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME))
+                {
                     let _ = sync_identity_name(&root, manifest_name);
                 }
             }

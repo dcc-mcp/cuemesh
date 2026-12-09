@@ -1944,10 +1944,13 @@ async fn prompt_acp_session(
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
         let instructions = settings::instructions(state, agent).await?;
+        let overrides = state.store.plugin_overrides(agent_id).await?;
+        let codex_mcp_args = plugins::codex_config_args(&directory, agent, &overrides)?;
         let output = codex_app_server::prompt(
             selection.as_ref(),
             entrypoint,
             instructions.as_deref(),
+            &codex_mcp_args,
             &prompt,
             sink,
             user,
@@ -2370,6 +2373,25 @@ async fn acp_request_inner(
                 "error": response["error"],
             })));
         }
+        let supports_http_mcp = response
+            .pointer("/result/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if supports_http_mcp {
+            let empty_servers = rpc
+                .pointer("/params/mcpServers")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if empty_servers {
+                let overrides = state.store.plugin_overrides(id).await?;
+                let http_servers = plugins::acp_http_servers(&directory, agent, &overrides)?;
+                if !http_servers.is_empty() {
+                    if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
+                        params.insert("mcpServers".to_string(), Value::Array(http_servers));
+                    }
+                }
+            }
+        }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     } else {
         // The runtime is running now. Record the dispatch as the last durable
@@ -2536,7 +2558,14 @@ fn prompt_context(context: &Value) -> Value {
         })
         .collect();
     if let Some(raw_attrs) = context.get("attrs").and_then(Value::as_object) {
-        for extra_key in ["turn_context", "dcc_refs", "feed_refs", "skill_chips"] {
+        for extra_key in [
+            "turn_context",
+            "dcc_refs",
+            "feed_refs",
+            "skill_chips",
+            "sidebar_browser",
+            "sidebar_browser_mentions",
+        ] {
             if let Some(val) = raw_attrs.get(extra_key) {
                 attrs.insert(extra_key.to_owned(), val.clone());
             }

@@ -12,12 +12,19 @@ pub(super) async fn prompt(
     selection: Option<&Selection>,
     entry: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
+    mcp_config_args: &[String],
     blocks: &Value,
     sink: DeltaSink<'_>,
     user: &MessageRecord,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
-    let mut process = initialize(entry).await?;
+    let mut effective_entry = entry.clone();
+    if !mcp_config_args.is_empty() {
+        if let Some(command) = effective_entry.command.as_mut() {
+            command.extend(mcp_config_args.iter().cloned());
+        }
+    }
+    let mut process = initialize(&effective_entry).await?;
     let sandbox_mode = entry
         .extra
         .get("sandbox")
@@ -831,6 +838,7 @@ mod image_tests {
             None,
             &entry,
             None,
+            &[],
             &json!([{"type":"unsupported"}]),
             DeltaSink {
                 store: &store,
