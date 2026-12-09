@@ -176,7 +176,10 @@ receive a status that matches the outcome, so a client never has to parse text:
 
 A dispatched run is limited by silence. Codex turns default to 120 s without
 any event and 30 minutes absolute; `CUEMESH_CODEX_IDLE_TIMEOUT_MS` and
-`CUEMESH_CODEX_TIMEOUT_MS` override them. The Claude CLI path uses
+`CUEMESH_CODEX_TIMEOUT_MS` override them. Codex sends nothing between a tool
+call's start and completion, so while a command, MCP, file or web-search call is
+open the silence limit is 15 minutes (`CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS`,
+never below the idle limit and never above the absolute limit). The Claude CLI path uses
 `CUEMESH_CLAUDE_TIMEOUT_MS` for its per-request limit.
 
 `GET /api/v1/agents/{id}/run-options` provides the available `models`, `tiers`,
