@@ -681,7 +681,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/live/sessions/{call_id}",
-            get(live_call::get_session).delete(live_call::delete_session),
+            get(live_call::get_session)
+                .patch(live_call::patch_session)
+                .delete(live_call::delete_session),
         )
         .route(
             "/api/v1/live/sessions/{call_id}/utterances",
