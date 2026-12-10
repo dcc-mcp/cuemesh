@@ -1,6 +1,8 @@
 use super::types::default_personal_source;
 use super::workspace::*;
-use crate::{custom_agents, redact_secrets, AppState, ServerError};
+use crate::{
+    custom_agents, redact_secrets, settings, settings::validate_profile, AppState, ServerError,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -15,6 +17,7 @@ pub(crate) struct PutPersonalIdentityRequest {
     role: Option<String>,
     character: Option<String>,
     vibe: Option<String>,
+    description: Option<String>,
 }
 
 pub(crate) async fn put_personal_identity(
@@ -22,9 +25,41 @@ pub(crate) async fn put_personal_identity(
     Path(agent_id): Path<String>,
     Json(req): Json<PutPersonalIdentityRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    // An identity name is written into several single-line Markdown fields.
+    // Reject embedded line breaks so `parse_identity_name` cannot read back a
+    // different value than the profile stores.
+    let clean_name = req.name.trim();
+    if clean_name.is_empty() || clean_name.chars().any(|c| c == '\n' || c == '\r') {
+        return Err(ServerError::InvalidRequest(
+            "identity name must be a single non-empty line".into(),
+        ));
+    }
+    // Validate the profile fields we are about to write before touching the
+    // workspace, so an invalid field cannot leave a partial rename behind.
+    // The field order matches profile PATCH: name, avatar, description,
+    // instructions (the identity PUT writes name + description only).
+    validate_profile([Some(&req.name), None, req.description.as_ref(), None])?;
+
+    // Serialize the whole update for this agent: the workspace rename and the
+    // profile commit must not interleave with another identity PUT, or an older
+    // request could commit its profile name after a newer workspace write.
+    let identity_guard = state.identity_lock(&agent_id).await;
+    let _identity_guard = identity_guard.lock().await;
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
-    let synced_name = sync_identity_name(&root, &req.name)?;
+
+    // Resolve every profile input before mutating the workspace. If the
+    // settings read or profile lookup fails, the operation stays retryable and
+    // never reports `profile_synced: true` for a partially applied rename.
+    let (revision, current_settings) = state
+        .store
+        .settings(&format!("agent:{agent_id}"))
+        .await?;
+    let directory = custom_agents::for_agent(&state, &agent_id).await?;
+    let (_, manifest_view) =
+        settings::profile_in_directory(&state, &directory, &agent_id).await?;
+
+    let (synced_name, memory_sync) = sync_identity_across_memory(&root, &req.name)?;
     let identity_path = root.join("IDENTITY.md");
     if req.role.is_some() || req.character.is_some() || req.vibe.is_some() {
         let current = fs::read_to_string(&identity_path).unwrap_or_default();
@@ -51,6 +86,94 @@ pub(crate) async fn put_personal_identity(
             &format!("{}\n", lines.join("\n").trim_end()),
         )?;
     }
+
+    // Keep CueMesh agent profile settings aligned so every downstream turn & client view
+    // reflects the renamed companion immediately.
+    // Start from the effective profile, not just stored overrides: when a
+    // manifest fallback mentions the old name and no override exists, the
+    // runtime would otherwise keep serving the stale text. Rewrite both the
+    // memory name and the effective pre-rename profile name (they can differ).
+    let mut prev_names: Vec<String> = Vec::new();
+    if let Some(name) = memory_sync["previous_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        prev_names.push(name.to_string());
+    }
+    if let Some(name) = manifest_view
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Keep case-distinct spellings: `NOVA` in memory and `Nova` in the
+        // profile are two different rewrite targets, not duplicates.
+        if !prev_names.iter().any(|n| n == name) {
+            prev_names.push(name.to_string());
+        }
+    }
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("name".into(), json!(synced_name));
+    match req
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // An explicitly requested description stays authoritative.
+        Some(desc) => {
+            patch.insert("description".into(), json!(desc));
+        }
+        None if !prev_names.is_empty() => {
+            let effective_desc = current_settings["description"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| manifest_view.description.clone());
+            if let Some(effective_desc) = effective_desc {
+                let rewritten =
+                    replace_self_name_in_prose(&effective_desc, &prev_names, &synced_name);
+                if rewritten != effective_desc {
+                    patch.insert("description".into(), json!(rewritten));
+                }
+            }
+        }
+        None => {}
+    }
+    if !prev_names.is_empty() {
+        let effective_inst = current_settings["instructions"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| manifest_view.instructions.clone());
+        if let Some(effective_inst) = effective_inst {
+            let rewritten =
+                replace_self_name_in_prose(&effective_inst, &prev_names, &synced_name);
+            if rewritten != effective_inst {
+                patch.insert("instructions".into(), json!(rewritten));
+            }
+        }
+    }
+
+    // Validate the effective patch with the same field limits as PATCH before
+    // committing, so a rewritten description cannot exceed persistence limits.
+    let eff_name = patch.get("name").and_then(Value::as_str).map(str::to_string);
+    let eff_desc = patch
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let eff_inst = patch
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    validate_profile([eff_name.as_ref(), None, eff_desc.as_ref(), eff_inst.as_ref()])?;
+    let profile_synced = state
+        .store
+        .merge_settings(&format!("agent:{agent_id}"), revision, Value::Object(patch))
+        .await
+        .is_ok();
+
     let identity_md = fs::read_to_string(&identity_path).unwrap_or_default();
     Ok(Json(json!({
         "ok": true,
@@ -58,6 +181,8 @@ pub(crate) async fn put_personal_identity(
         "identity_name": synced_name,
         "identity_md": identity_md,
         "identity_updated_at": file_mtime_iso(&identity_path),
+        "profile_synced": profile_synced,
+        "memory_sync": memory_sync,
     })))
 }
 
@@ -68,22 +193,61 @@ pub(crate) async fn get_memory_overview(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
 
-    if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
-        if let Ok(manifest_agent) = dir.agent(&agent_id) {
-            let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
-            if !manifest_name.is_empty() && !manifest_name.eq_ignore_ascii_case("Voxy") {
-                let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
-                if parse_identity_name(&cur_id).eq_ignore_ascii_case("Voxy") {
-                    let _ = sync_identity_name(&root, manifest_name);
-                }
-            }
-        }
-    }
+    // Hold the same lock as PUT while checking/adopting the manifest name AND
+    // while snapshotting the identity documents. A rename cannot commit between
+    // these reads, so the response never mixes a new name with an old fact.
+    let identity_guard = state.identity_lock(&agent_id).await;
+    let _guard = identity_guard.lock().await;
 
     let mem_path = root.join("MEMORY.md");
     let identity_path = root.join("IDENTITY.md");
     let soul_path = root.join("SOUL.md");
     let heartbeat_path = root.join("HEARTBEAT.md");
+
+    // Validate the manifest name before it reaches the shared write boundary.
+    // A failed adoption is surfaced in the response rather than silently
+    // returning a mismatched identity/memory snapshot.
+    let mut adoption_error: Option<String> = None;
+    if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
+        if let Ok(manifest_agent) = dir.agent(&agent_id) {
+            let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
+            if !manifest_name.is_empty() {
+                // Re-read the current name under the lock.
+                let cur_id = fs::read_to_string(&identity_path).unwrap_or_default();
+                let cur_name = parse_identity_name(&cur_id);
+                // A non-empty stored name override means the user explicitly
+                // chose a name (including an explicit `DCC Buddy`); leave it
+                // untouched. Without an override the current name is an
+                // untouched generated default that may adopt the manifest.
+                let explicit_choice = state
+                    .store
+                    .settings(&format!("agent:{agent_id}"))
+                    .await
+                    .ok()
+                    .and_then(|(_, s)| {
+                        s["name"]
+                            .as_str()
+                            .filter(|v| !v.trim().is_empty())
+                            .map(str::to_string)
+                    });
+                let generated_default = cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                    || cur_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME);
+                // Any distinct nonblank single-line target is valid, including
+                // `DCC Buddy` when migrating a legacy `Voxy` workspace.
+                if generated_default
+                    && explicit_choice.is_none()
+                    && !manifest_name.eq_ignore_ascii_case(&cur_name)
+                    && !manifest_name.chars().any(|c| c == '\n' || c == '\r')
+                {
+                    // Surface a failed adoption instead of hiding it: callers
+                    // should know the identity did not fully synchronize.
+                    if let Err(err) = sync_identity_name(&root, manifest_name) {
+                        adoption_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     let raw_mem = fs::read_to_string(&mem_path).unwrap_or_default();
     let identity_md = fs::read_to_string(&identity_path).unwrap_or_default();
@@ -134,6 +298,7 @@ pub(crate) async fn get_memory_overview(
         "autonomy_tasks": autonomy_tasks,
         "sensor_state": sensor_state,
         "federation": federation,
+        "identity_adoption_error": adoption_error,
     })))
 }
 
@@ -175,6 +340,11 @@ pub(crate) async fn write_memory_file(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let full = resolve_safe_memory_file(&root, &req.path)?;
+    // Take the guard before reading for the hash comparison: otherwise a
+    // rename can write between the check and the write, and this save would
+    // clobber it while still passing the stale hash. Hold it through the save.
+    let memory_lock = memory_mutation_guard(&root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(expected) = req.expected_hash.as_deref().filter(|s| !s.is_empty()) {
         if full.exists() {
             let current = fs::read_to_string(&full).unwrap_or_default();
@@ -313,6 +483,10 @@ pub(crate) async fn update_memory(
                 if slug.is_empty() { "notes" } else { &slug }
             );
             let full = resolve_safe_memory_file(&root, &rel)?;
+            // Serialize the topic append's read–modify–write with the identity
+            // cascade's topic rewrites so neither clobbers the other.
+            let memory_lock = memory_mutation_guard(&root);
+            let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut txt = fs::read_to_string(&full).unwrap_or_else(|_| {
                 format!("# {}\n\n", if slug.is_empty() { "notes" } else { &slug })
             });

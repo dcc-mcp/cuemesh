@@ -7,7 +7,7 @@ async fn profile(state: &AppState, id: &str) -> Result<(i64, AgentView), ServerE
     profile_in_directory(state, &directory, id).await
 }
 
-async fn profile_in_directory(
+pub(super) async fn profile_in_directory(
     state: &AppState,
     directory: &Directory,
     id: &str,

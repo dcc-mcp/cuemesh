@@ -29,7 +29,7 @@ const SERVICE_PREFIXES: [&str; 4] = [
     "CUEMESH_SYNC_",
 ];
 
-fn withheld(name: &str) -> bool {
+pub(crate) fn withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     SERVICE_VARIABLES.contains(&name.as_str())
         || SERVICE_PREFIXES
@@ -215,6 +215,10 @@ mod tests {
             "CUEMESH_WORKSPACE",
             "CUEMESH_HOME",
             "CUEMESH_DCC_MCP_URL",
+            "DCC_MCP_RUNTIME_SURFACE",
+            "DCC_MCP_SIDEBAR_BROWSER",
+            "DCC_MCP_SIDEBAR_BROWSER_MCP",
+            "DCC_MCP_SIDEBAR_BROWSER_TOKEN",
             "PROVIDER_API_KEY",
             "PATH",
             "MY_PLUGIN_TOKEN",

@@ -118,6 +118,10 @@ pub struct AppState {
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
+    /// Serializes per-agent identity updates from the workspace write through
+    /// the profile settings commit, so concurrent renames cannot interleave and
+    /// leave workspace and profile names out of sync.
+    pub(crate) identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -287,7 +291,18 @@ impl AppState {
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             subagent_lock: Arc::new(Mutex::new(())),
+            identity_locks: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Returns the mutex that serializes identity updates for a single agent,
+    /// creating it on first use. The map lock is released before the returned
+    /// guard is awaited, so unrelated agents never block each other.
+    pub(crate) async fn identity_lock(&self, agent_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.identity_locks.lock().await;
+        map.entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub(crate) async fn relay_active_public_base(&self) -> Option<String> {
@@ -482,7 +497,12 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/sessions/{id}/acp-options",
             get(session_runtime::get_options).put(session_runtime::set_option),
         )
-        .route("/api/v1/sessions/{id}", get(get_session))
+        .route(
+            "/api/v1/sessions/{id}",
+            get(get_session)
+                .patch(update_session)
+                .delete(delete_session),
+        )
         .merge(mcp_apps::routes(state.clone()))
         .merge(personal::routes())
         .merge(federation::routes())
@@ -1562,44 +1582,268 @@ fn resource_status(status: Capability, reason: &str) -> Value {
     }
 }
 
+const SESSION_THREADS_SETTINGS_KEY: &str = "session_threads";
+
+fn project_session_with_meta(
+    session: &SessionRecord,
+    auto_title: Option<&String>,
+    meta: Option<&Value>,
+) -> Value {
+    let mut value = json!(session);
+    // An explicit null means the custom title was cleared: fall back to the
+    // automatic title just like an absent title key.
+    let custom_title = meta
+        .and_then(|m| m.get("title"))
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    value["title"] = match custom_title {
+        Some(title) => json!(title),
+        None => json!(auto_title),
+    };
+    value["pinned"] = json!(meta
+        .and_then(|m| m.get("pinned"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false));
+    value["archived"] = json!(meta
+        .and_then(|m| m.get("archived"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false));
+    value["is_default_inbox"] = json!(meta
+        .and_then(|m| m.get("is_default_inbox"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false));
+    value
+}
+
+async fn load_session_threads_meta(state: &AppState) -> Result<(i64, Value), ServerError> {
+    match state.store.settings(SESSION_THREADS_SETTINGS_KEY).await {
+        Ok(pair) => Ok(pair),
+        Err(PersistError::NotFound(_)) => Ok((0, json!({}))),
+        Err(err) => Err(err.into()),
+    }
+}
+
 async fn list_sessions(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
     let sessions = state.store.list_sessions().await?;
     let titles = state.store.session_titles().await?;
+    let (_, meta_map) = load_session_threads_meta(&state).await?;
     let sessions = sessions
         .into_iter()
+        .filter(|session| {
+            !meta_map
+                .get(&session.id)
+                .and_then(|m| m.get("deleted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
         .map(|session| {
-            let mut value = json!(session);
-            value["title"] = json!(titles.get(&session.id));
-            value
+            let meta = meta_map.get(&session.id);
+            project_session_with_meta(&session, titles.get(&session.id), meta)
         })
         .collect::<Vec<_>>();
-    Ok(Json(json!({"sessions":sessions})))
+    Ok(Json(json!({ "sessions": sessions })))
 }
 
 #[derive(Deserialize)]
 struct CreateSessionRequest {
     agent_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    is_default_inbox: Option<bool>,
 }
 
 async fn create_session(
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
-) -> Result<(StatusCode, Json<SessionRecord>), ServerError> {
+) -> Result<(StatusCode, Json<Value>), ServerError> {
     let session = open_session_for_agent(&state, &request.agent_id).await?;
-    Ok((StatusCode::CREATED, Json(session)))
+    let has_meta = request
+        .title
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+        || request.pinned.is_some()
+        || request.is_default_inbox.is_some();
+    if has_meta {
+        let updated = apply_session_meta_patch(
+            &state,
+            &session,
+            UpdateSessionRequest {
+                title: request.title,
+                pinned: request.pinned,
+                archived: Some(false),
+                is_default_inbox: request.is_default_inbox,
+            },
+        )
+        .await?;
+        return Ok((StatusCode::CREATED, Json(updated)));
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(project_session_with_meta(&session, None, None)),
+    ))
 }
 
 async fn get_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<SessionRecord>, ServerError> {
-    Ok(Json(
-        state
-            .store
-            .get_session(&id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(id))?,
+) -> Result<Json<Value>, ServerError> {
+    let session = state
+        .store
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let (_, meta_map) = load_session_threads_meta(&state).await?;
+    if meta_map
+        .get(&id)
+        .and_then(|m| m.get("deleted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(ServerError::NotFound(id));
+    }
+    let titles = state.store.session_titles().await?;
+    Ok(Json(project_session_with_meta(
+        &session,
+        titles.get(&id),
+        meta_map.get(&id),
+    )))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateSessionRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    archived: Option<bool>,
+    #[serde(default)]
+    is_default_inbox: Option<bool>,
+}
+
+async fn apply_session_meta_patch(
+    state: &AppState,
+    session: &SessionRecord,
+    request: UpdateSessionRequest,
+) -> Result<Value, ServerError> {
+    let (revision, current_map) = load_session_threads_meta(state).await?;
+    let mut entry = current_map
+        .get(&session.id)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if entry
+        .get("deleted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(ServerError::NotFound(session.id.clone()));
+    }
+    if let Some(title) = request.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            // Merge settings uses recursive merge-patch: omitting a key leaves the
+            // stored value intact. An explicit null deletes the persisted custom
+            // title while preserving the automatic-title fallback.
+            entry.insert("title".into(), Value::Null);
+        } else {
+            entry.insert("title".into(), json!(trimmed));
+        }
+    }
+    if let Some(pinned) = request.pinned {
+        entry.insert("pinned".into(), json!(pinned));
+    }
+    if let Some(archived) = request.archived {
+        entry.insert("archived".into(), json!(archived));
+        if archived {
+            entry.insert("is_default_inbox".into(), json!(false));
+        }
+    }
+    let mut patch = serde_json::Map::new();
+    if let Some(is_default) = request.is_default_inbox {
+        entry.insert("is_default_inbox".into(), json!(is_default));
+        if is_default {
+            entry.insert("archived".into(), json!(false));
+            // Keep default inbox unique per agent. Propagate enumeration failures
+            // so we never promote a second default when the existing one could
+            // not be checked.
+            let all_sessions = state.store.list_sessions().await?;
+            for other in all_sessions {
+                if other.agent_id == session.agent_id && other.id != session.id {
+                    if let Some(mut other_obj) = current_map
+                        .get(&other.id)
+                        .and_then(Value::as_object)
+                        .cloned()
+                    {
+                        if other_obj
+                            .get("is_default_inbox")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            other_obj.insert("is_default_inbox".into(), json!(false));
+                            patch.insert(other.id, Value::Object(other_obj));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    patch.insert(session.id.clone(), Value::Object(entry.clone()));
+    state
+        .store
+        .merge_settings(SESSION_THREADS_SETTINGS_KEY, revision, Value::Object(patch))
+        .await?;
+    let titles = state.store.session_titles().await?;
+    Ok(project_session_with_meta(
+        session,
+        titles.get(&session.id),
+        Some(&Value::Object(entry)),
     ))
+}
+
+async fn update_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<UpdateSessionRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let session = state
+        .store
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let updated = apply_session_meta_patch(&state, &session, request).await?;
+    Ok(Json(updated))
+}
+
+async fn delete_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let _session = state
+        .store
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let (revision, current_map) = load_session_threads_meta(&state).await?;
+    let mut entry = current_map
+        .get(&id)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("deleted".into(), json!(true));
+    entry.insert("is_default_inbox".into(), json!(false));
+    let mut patch = serde_json::Map::new();
+    patch.insert(id.clone(), Value::Object(entry));
+    state
+        .store
+        .merge_settings(SESSION_THREADS_SETTINGS_KEY, revision, Value::Object(patch))
+        .await?;
+    Ok(Json(json!({ "ok": true, "id": id, "deleted": true })))
 }
 
 async fn list_messages(
@@ -1944,10 +2188,13 @@ async fn prompt_acp_session(
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
         let instructions = settings::instructions(state, agent).await?;
+        let overrides = state.store.plugin_overrides(agent_id).await?;
+        let codex_mcp_args = plugins::codex_config_args(&directory, agent, &overrides)?;
         let output = codex_app_server::prompt(
             selection.as_ref(),
             entrypoint,
             instructions.as_deref(),
+            &codex_mcp_args,
             &prompt,
             sink,
             user,
@@ -2370,6 +2617,25 @@ async fn acp_request_inner(
                 "error": response["error"],
             })));
         }
+        let supports_http_mcp = response
+            .pointer("/result/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if supports_http_mcp {
+            let empty_servers = rpc
+                .pointer("/params/mcpServers")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if empty_servers {
+                let overrides = state.store.plugin_overrides(id).await?;
+                let http_servers = plugins::acp_http_servers(&directory, agent, &overrides)?;
+                if !http_servers.is_empty() {
+                    if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
+                        params.insert("mcpServers".to_string(), Value::Array(http_servers));
+                    }
+                }
+            }
+        }
         acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
     } else {
         // The runtime is running now. Record the dispatch as the last durable
@@ -2536,7 +2802,14 @@ fn prompt_context(context: &Value) -> Value {
         })
         .collect();
     if let Some(raw_attrs) = context.get("attrs").and_then(Value::as_object) {
-        for extra_key in ["turn_context", "dcc_refs", "feed_refs", "skill_chips"] {
+        for extra_key in [
+            "turn_context",
+            "dcc_refs",
+            "feed_refs",
+            "skill_chips",
+            "sidebar_browser",
+            "sidebar_browser_mentions",
+        ] {
             if let Some(val) = raw_attrs.get(extra_key) {
                 attrs.insert(extra_key.to_owned(), val.clone());
             }
@@ -5662,6 +5935,165 @@ agents:
             )
             .await;
             assert_eq!(deleted["ok"], json!(true));
+        }
+
+        #[tokio::test]
+        async fn session_threads_crud_supports_rename_pin_default_inbox_archive_and_delete() {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("team.cuemesh.yaml"),
+                r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+agents:
+  - id: buddy
+    type: claude
+    name: DCC Buddy
+"#,
+            )
+            .unwrap();
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            let store = Arc::new(SqliteStore::open_memory().unwrap());
+            store.migrate().await.unwrap();
+            let app =
+                router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
+
+            let create_a_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "agent_id": "buddy", "title": "General", "pinned": true, "is_default_inbox": true }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_a_res.status(), StatusCode::CREATED);
+            let created_a: Value = serde_json::from_slice(
+                &axum::body::to_bytes(create_a_res.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let id_a = created_a["id"].as_str().unwrap().to_string();
+            assert_eq!(created_a["title"], "General");
+            assert_eq!(created_a["pinned"], true);
+            assert_eq!(created_a["is_default_inbox"], true);
+
+            let create_b_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "agent_id": "buddy", "title": "Maya Rigging" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_b_res.status(), StatusCode::CREATED);
+            let created_b: Value = serde_json::from_slice(
+                &axum::body::to_bytes(create_b_res.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let id_b = created_b["id"].as_str().unwrap().to_string();
+
+            // PATCH thread B: rename + promote to default inbox (automatically clears default on A)
+            let patch_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/v1/sessions/{id_b}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "title": "Rigging Pipeline", "pinned": true, "is_default_inbox": true }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(patch_res.status(), StatusCode::OK);
+            let patched_b: Value = serde_json::from_slice(
+                &axum::body::to_bytes(patch_res.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(patched_b["title"], "Rigging Pipeline");
+            assert_eq!(patched_b["pinned"], true);
+            assert_eq!(patched_b["is_default_inbox"], true);
+
+            // Clearing a custom title with an empty string must delete the stored
+            // override, so a subsequent GET falls back to the automatic title.
+            let clear_title_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/v1/sessions/{id_b}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "title": "" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(clear_title_res.status(), StatusCode::OK);
+            let fetched_b = get_json(&app, &format!("/api/v1/sessions/{id_b}")).await;
+            assert!(
+                fetched_b["title"].is_null(),
+                "an empty title must clear the persisted override"
+            );
+            // Restore the title for the remaining assertions below.
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/v1/sessions/{id_b}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "title": "Rigging Pipeline" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let fetched_a = get_json(&app, &format!("/api/v1/sessions/{id_a}")).await;
+            assert_eq!(fetched_a["is_default_inbox"], false);
+
+            // DELETE thread A hides it from list_sessions and returns 404 on get_session
+            let del_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/api/v1/sessions/{id_a}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_res.status(), StatusCode::OK);
+
+            let (status_a, _) = get_raw(&app, &format!("/api/v1/sessions/{id_a}")).await;
+            assert_eq!(status_a, StatusCode::NOT_FOUND);
+
+            let listed = get_json(&app, "/api/v1/sessions").await;
+            let sessions = listed["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0]["id"], id_b);
+            assert_eq!(sessions[0]["title"], "Rigging Pipeline");
         }
     }
 }
