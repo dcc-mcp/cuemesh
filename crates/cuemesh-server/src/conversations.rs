@@ -366,6 +366,24 @@ pub(super) async fn enqueue_admitted_turn(
         )
     };
     let timestamp = now();
+    let provenance_harness = if model_api::is_model_api_agent(agent) {
+        Some("model-api".to_string())
+    } else {
+        Some("acp".to_string())
+    };
+    let provenance_candidate = super::session_provenance::SessionProvenance {
+        schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
+        session_id: session.id.clone(),
+        agent_id: session.agent_id.clone(),
+        harness_id: provenance_harness,
+        model: request.options.model.clone(),
+        effort: request.options.effort.clone(),
+        permission_mode: request.options.permission_mode.clone(),
+        project_dir: execution_dir.clone(),
+        bound_at: timestamp.clone(),
+    };
+    let _ =
+        super::session_provenance::record_provenance_if_absent(state, provenance_candidate).await;
     let scheduled = request
         .run_after
         .map(|value| utc_timestamp(&value))

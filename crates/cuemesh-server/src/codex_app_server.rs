@@ -113,6 +113,26 @@ impl WarmSessions {
             entry.process.terminate().await;
         }
     }
+
+    pub(super) async fn stats(&self) -> Value {
+        self.reap_expired().await;
+        let guard = self.0.lock().await;
+        let active_sessions: Vec<String> = guard.keys().cloned().collect();
+        json!({
+            "enabled": Self::keep_enabled(),
+            "active_warm_sessions": active_sessions.len(),
+            "max_warm_sessions": MAX_WARM_SESSIONS,
+            "idle_ttl_secs": Self::idle_limit().as_secs(),
+            "session_ids": active_sessions,
+        })
+    }
+}
+
+/// `GET /api/v1/codex/warm-pool` — observe active warm Codex sessions and TTL settings.
+pub(super) async fn warm_pool_status_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(state.codex_warm.stats().await))
 }
 
 fn compute_contract_hash(
