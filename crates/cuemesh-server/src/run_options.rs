@@ -74,6 +74,31 @@ fn fast_models<'a>(
         .collect()
 }
 
+pub(super) fn catalog_in_team(
+    team: &cuemesh_manifest::TeamManifest,
+    agent: &cuemesh_manifest::AgentManifest,
+) -> Value {
+    if agent.agent_type == AgentType::ModelApi {
+        if let Ok(resolved) = team.resolve_model_api(agent) {
+            let mut models = resolved.allowed_models;
+            if models.is_empty() {
+                if let Some(m) = resolved.model {
+                    models.push(m);
+                }
+            }
+            return json!({
+                "models": models,
+                "model_labels": {},
+                "efforts": EFFORT,
+                "tiers": ["standard"],
+                "fast_models": [],
+            });
+        }
+        return json!({"models": [], "efforts": [], "tiers": []});
+    }
+    catalog(agent)
+}
+
 pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
     let Some(entrypoint) = agent
         .entrypoints
@@ -106,10 +131,71 @@ pub(super) async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
-    Ok(Json(catalog(directory.agent(&id)?)))
+    Ok(Json(catalog_in_team(directory.team(), directory.agent(&id)?)))
 }
 
 impl RunOptions {
+    pub(super) fn encode_for_model_api(
+        &self,
+        resolved: &cuemesh_manifest::ResolvedModelApi,
+        allowed_skill_ids: &[String],
+    ) -> Result<Option<String>, ServerError> {
+        if self.model.is_none()
+            && self.effort.is_none()
+            && self.tier.is_none()
+            && self.skill_ids.is_none()
+        {
+            return Ok(None);
+        }
+        if let Some(model) = self.model.as_deref() {
+            if model.is_empty()
+                || model.len() > 128
+                || model.chars().any(char::is_control)
+                || (!resolved.allowed_models.is_empty()
+                    && !resolved.allowed_models.iter().any(|allowed| allowed == model))
+            {
+                return Err(ServerError::InvalidRequest(format!(
+                    "Model '{model}' is not in the gateway allowlist for this agent"
+                )));
+            }
+        }
+        if self
+            .effort
+            .as_deref()
+            .is_some_and(|effort| !EFFORT.contains(&effort))
+        {
+            return Err(ServerError::InvalidRequest(
+                "Effort is unavailable for this agent".into(),
+            ));
+        }
+        if self.tier.as_deref().is_some_and(|tier| tier != "standard") {
+            return Err(ServerError::InvalidRequest(
+                "Tier is unavailable for this model-api agent".into(),
+            ));
+        }
+        if let Some(skill_ids) = &self.skill_ids {
+            if skill_ids.len() > 16 {
+                return Err(ServerError::InvalidRequest(
+                    "Run skill_ids must contain at most 16 entries".into(),
+                ));
+            }
+            let mut seen = HashSet::new();
+            for skill_id in skill_ids {
+                if skill_id.is_empty()
+                    || skill_id.trim() != skill_id
+                    || skill_id.chars().any(char::is_control)
+                    || !seen.insert(skill_id.as_str())
+                    || !allowed_skill_ids.iter().any(|allowed| allowed == skill_id)
+                {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "Skill guidance '{skill_id}' is unavailable for this agent"
+                    )));
+                }
+            }
+        }
+        Ok(Some(json!(self).to_string()))
+    }
+
     pub(super) fn encode_with_skills(
         &self,
         entrypoint: &cuemesh_manifest::Entrypoint,

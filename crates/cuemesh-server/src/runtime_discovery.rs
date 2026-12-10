@@ -34,7 +34,7 @@ struct RuntimeDefinition {
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 3] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 4] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
@@ -72,6 +72,15 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 3] = [
         ],
         protocol: None,
     },
+    RuntimeDefinition {
+        id: "grok-bot",
+        name: "Grok Bot",
+        program: "grok-bot",
+        provider: "xai",
+        agent_type: AgentType::CloudBot,
+        args: &["--acp"],
+        protocol: None,
+    },
 ];
 
 #[derive(Clone, Serialize)]
@@ -106,7 +115,7 @@ impl DetectedRuntime {
 
 #[derive(Clone, Serialize)]
 pub(super) struct LocalDiscovery {
-    runtimes: [DetectedRuntime; 3],
+    runtimes: [DetectedRuntime; 4],
     #[serde(skip)]
     workspace: PathBuf,
     #[serde(skip)]
@@ -212,7 +221,14 @@ impl LocalDiscovery {
 
 impl RuntimeDefinition {
     fn entrypoint(&self, workspace: &Path) -> Entrypoint {
-        let mut command = vec![self.program.to_owned()];
+        let program = if self.id == "grok-bot" {
+            find_grok_command()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.program.to_owned())
+        } else {
+            self.program.to_owned()
+        };
+        let mut command = vec![program];
         command.extend(self.args.iter().map(|arg| (*arg).to_owned()));
         let mut entry = Entrypoint {
             command: Some(command),
@@ -281,9 +297,25 @@ async fn command_output(program: &str, arguments: &[&str]) -> Option<std::proces
 fn installation(definition: RuntimeDefinition) -> bool {
     if definition.id == "claude-code" {
         find_claude_command(definition.program).is_some()
+    } else if definition.id == "grok-bot" {
+        find_grok_command().is_some()
     } else {
         find_command(definition.program).is_some()
     }
+}
+
+pub(super) fn find_grok_command() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("GROK_BOT_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            if let Some(found) = find_command(trimmed) {
+                return Some(found);
+            }
+        }
+    }
+    ["grok-bot", "grokbot", "grok"]
+        .into_iter()
+        .find_map(find_command)
 }
 
 async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability {
@@ -441,6 +473,9 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("claude-code", "Claude Code", "claude"),
         ("codex", "Codex", "codex"),
         ("workbuddy", "WorkBuddy / CodeBuddy", "codebuddy"),
+        ("grok-bot", "Grok Bot", "grok-bot"),
+        ("grokbot", "Grok Bot", "grokbot"),
+        ("grok", "Grok CLI", "grok"),
         ("gemini-cli", "Gemini CLI", "gemini"),
         ("opencode", "OpenCode", "opencode"),
         ("dsh", "DSH", "dsh"),
@@ -660,21 +695,37 @@ mod tests {
         use Availability::*;
         use Recommendation::{Pending, Ready};
         for (statuses, expected) in [
-            ([Available, Available, Available], Ready("claude-code")),
-            ([NeedsLogin, Available, Available], Ready("codex")),
+            ([Available, Available, Available, Available], Ready("claude-code")),
+            ([NeedsLogin, Available, Available, Available], Ready("codex")),
             (
-                [Unavailable, NeedsVerification, Available],
+                [Unavailable, NeedsVerification, Available, Available],
                 Ready("workbuddy"),
             ),
-            ([Missing, NeedsLogin, Unavailable], Recommendation::None),
-            ([Checking, Available, Available], Pending),
-            ([Available, Checking, Checking], Ready("claude-code")),
-            ([Missing, Available, Checking], Ready("codex")),
+            (
+                [Unavailable, NeedsLogin, Missing, Available],
+                Ready("grok-bot"),
+            ),
+            ([Missing, NeedsLogin, Unavailable, Missing], Recommendation::None),
+            ([Checking, Available, Available, Available], Pending),
+            ([Available, Checking, Checking, Checking], Ready("claude-code")),
+            ([Missing, Available, Checking, Checking], Ready("codex")),
         ] {
-            let runtimes = std::array::from_fn::<_, 3, _>(|index| {
+            let runtimes = std::array::from_fn::<_, 4, _>(|index| {
                 DetectedRuntime::new(LOCAL_RUNTIMES[index], statuses[index])
             });
             assert_eq!(primary(&runtimes), expected, "{statuses:?}");
         }
+    }
+
+    #[test]
+    fn grok_bot_is_included_in_local_runtime_defaults() {
+        let agents = LocalDiscovery::agents(Path::new("."));
+        let grok = agents
+            .iter()
+            .find(|agent| agent.id == "grok-bot")
+            .expect("grok-bot default runtime must be registered");
+        assert_eq!(grok.agent_type, AgentType::CloudBot);
+        assert_eq!(grok.provider.as_deref(), Some("xai"));
+        assert!(grok.entrypoints.contains_key("acp"));
     }
 }

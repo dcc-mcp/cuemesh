@@ -61,3 +61,38 @@ It compares Multica v0.14.1's Plugin reads and preconfigured Autopilot trigger
 with Jules and Devin sessions, and separates each provider's capabilities from
 what CueMesh can safely expose. Remote job dispatch does not belong in the
 session-options registry.
+
+## `model-api` runtime (cloud model providers)
+
+Agents with `type: model-api` execute directly against an HTTP model provider
+through `entrypoints.model` without requiring a local agent CLI binary.
+
+- **Protocols**: `responses` (`POST {base_url}/responses`, default) and `chat`
+  (`POST {base_url}/chat/completions`), with streaming SSE deltas into the
+  standard `prompt.delta` / `prompt.thought.delta` run event ledger and full
+  usage accounting (`input_tokens`, `output_tokens`, `cached_tokens`, `provider`,
+  `model`).
+- **Validation (`cuemesh check`)**: `entrypoints.model` uses strict schema
+  validation (`deny_unknown_fields`), requires a valid `gateway` reference or
+  inline `base_url`, enforces `https://` for non-loopback URLs, rejects embedded
+  credentials, validates env var names (`token_env`, `headers_env`), enforces
+  model allowlists, and forbids combining `type: model-api` with an `acp`
+  command.
+- **SSRF & secret guardrails**: Private/loopback/link-local/CGNAT hosts and DNS
+  resolutions are blocked unless `allow_private_base_url: true` is set. Cross-host
+  redirects are disabled, response sizes are capped, and tokens are never logged
+  or persisted.
+
+## Grok Bot (`grok-bot`) runtime
+
+CueMesh supports scheduling Grok Bot in two ways:
+
+1. **Built-in local ACP discovery (`grok-bot`)**: Local runtime discovery probes
+   `GROK_BOT_BIN` (if set) followed by `grok-bot`, `grokbot`, and `grok` on
+   `PATH`, exposing `grok-bot` (`type: cloud-bot`) across `/api/v1/runtimes`,
+   `/api/v1/providers`, and `/api/v1/integrations`. Any stdio ACP-compatible
+   bridge (`initialize` + `session/new` + `session/prompt`) works out of the box.
+2. **Cloud API (`type: model-api`)**: When no local Grok Bot CLI is installed,
+   schedule Grok models directly via `type: model-api` pointing to
+   `https://api.x.ai/v1` with `token_env: XAI_API_KEY` and `protocol: chat` or
+   `responses`.

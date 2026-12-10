@@ -1,9 +1,9 @@
 use super::types::default_personal_source;
 use super::workspace::*;
 use crate::{
-    custom_agents, redact_secrets, settings, settings::validate_profile, AppState, ServerError,
+    custom_agents, redact_secrets, settings, settings::validate_profile, ServerError,
 };
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -21,7 +21,7 @@ pub(crate) struct PutPersonalIdentityRequest {
 }
 
 pub(crate) async fn put_personal_identity(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<PutPersonalIdentityRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -187,7 +187,7 @@ pub(crate) async fn put_personal_identity(
 }
 
 pub(crate) async fn get_memory_overview(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
@@ -308,7 +308,7 @@ pub(crate) struct MemoryFileQuery {
 }
 
 pub(crate) async fn read_memory_file(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(query): Query<MemoryFileQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -333,7 +333,7 @@ pub(crate) struct WriteMemoryFileRequest {
 }
 
 pub(crate) async fn write_memory_file(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<WriteMemoryFileRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
@@ -383,7 +383,7 @@ pub(crate) async fn write_memory_file(
 }
 
 pub(crate) async fn delete_memory_file(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(query): Query<MemoryFileQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -427,7 +427,7 @@ pub(crate) struct UpdateMemoryRequest {
 }
 
 pub(crate) async fn update_memory(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<UpdateMemoryRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -518,7 +518,7 @@ pub(crate) struct TracesQuery {
 }
 
 pub(crate) async fn get_personal_traces(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(q): Query<TracesQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -551,7 +551,7 @@ pub(crate) struct MemorySearchQuery {
 
 /// Closed-loop L1/L2 FTS5 full-text search over the immutable message log.
 pub(crate) async fn search_memory_fts(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(q): Query<MemorySearchQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -587,7 +587,7 @@ pub(crate) struct MemoryReadQuery {
 
 /// Closed-loop L2 verbatim window read (`from_seq..=to_seq`) directly from the immutable log.
 pub(crate) async fn read_memory_window(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(q): Query<MemoryReadQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -623,7 +623,7 @@ pub(crate) struct MemorySqlQueryRequest {
 
 /// Closed-loop L2 strictly read-only SQL query over safe memory/event tables.
 pub(crate) async fn query_memory_sql(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<MemorySqlQueryRequest>,
 ) -> Result<Json<Value>, ServerError> {

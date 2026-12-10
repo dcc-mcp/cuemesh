@@ -7,7 +7,6 @@
 
 use super::connector::{load_relay_config, resolve_node_identity};
 use crate::{now, AppState, TaskRecord};
-use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -22,6 +21,11 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 pub(crate) fn extract_tenant_id(headers: &HeaderMap, state: &AppState) -> String {
+    // Non-default isolated accounts are strictly bound to their authenticated
+    // account_id and cannot spoof another tenant via x-cuemesh-tenant-id.
+    if state.account_id != crate::accounts::DEFAULT_ACCOUNT_ID {
+        return state.account_id.clone();
+    }
     if let Some(hdr) = headers
         .get("x-cuemesh-tenant-id")
         .and_then(|v| v.to_str().ok())
@@ -470,7 +474,7 @@ pub async fn dispatch_mesh_batch(
 
 /// `GET /api/v1/mesh/nodes`
 pub async fn http_list_mesh_nodes(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let tenant_id = extract_tenant_id(&headers, &state);
@@ -485,7 +489,7 @@ pub async fn http_list_mesh_nodes(
 
 /// `POST /api/v1/mesh/dispatch`
 pub async fn http_dispatch_mesh_task(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Json(req): Json<MeshDispatchRequest>,
 ) -> impl IntoResponse {
@@ -505,7 +509,7 @@ pub async fn http_dispatch_mesh_task(
 
 /// `POST /api/v1/mesh/dispatch/batch`
 pub async fn http_dispatch_mesh_batch(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Json(batch): Json<MeshBatchDispatchRequest>,
 ) -> impl IntoResponse {
@@ -516,7 +520,7 @@ pub async fn http_dispatch_mesh_batch(
 
 /// `POST /api/v1/mesh/local-execute` — invoked on a worker workstation over its reverse tunnel.
 pub async fn http_local_execute(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Json(req): Json<MeshDispatchRequest>,
 ) -> impl IntoResponse {
     let cfg = load_relay_config(&state);

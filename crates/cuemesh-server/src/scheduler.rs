@@ -107,6 +107,33 @@ pub(super) fn start(state: &AppState) {
                         lane_state.scheduler_notify.notify_one();
                     });
                 }
+                // Also claim and execute queued tasks for active isolated accounts
+                // within their own scoped AppState (never sharing DB/memory across accounts).
+                for account_id in state.accounts.active_account_ids() {
+                    let Ok(acct_state) = state.for_account_id(&account_id).await else {
+                        continue;
+                    };
+                    let _ = acct_state.store.recover_running_tasks(&tick).await;
+                    while lanes.available_permits() > 0 {
+                        let lease_until = timestamp_after_seconds(LEASE_SECONDS);
+                        let Ok(Some(task)) = acct_state
+                            .store
+                            .claim_next_task(&now(), &lease_until, &acct_state.instance_id)
+                            .await
+                        else {
+                            break;
+                        };
+                        let Ok(permit) = lanes.clone().try_acquire_owned() else {
+                            break;
+                        };
+                        let lane_state = acct_state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            execute_task(&lane_state, task).await;
+                            lane_state.scheduler_notify.notify_one();
+                        });
+                    }
+                }
             } else {
                 fault = Some(Fault::Recovery);
             }

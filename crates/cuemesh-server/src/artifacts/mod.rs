@@ -16,7 +16,7 @@ mod tests;
 pub mod types;
 
 use crate::AppState;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{
     sse::{Event, KeepAlive, Sse},
@@ -146,7 +146,7 @@ struct ListQuery {
 }
 
 async fn list_artifacts(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> Response {
@@ -166,7 +166,7 @@ async fn list_artifacts(
 }
 
 async fn publish_artifact(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Json(req): Json<PublishArtifactRequest>,
 ) -> Response {
@@ -192,7 +192,7 @@ async fn publish_artifact(
 }
 
 async fn read_artifact(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
@@ -214,7 +214,7 @@ async fn read_artifact(
 }
 
 async fn list_artifact_versions(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -230,7 +230,7 @@ async fn list_artifact_versions(
 }
 
 async fn open_artifact(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
@@ -265,7 +265,7 @@ async fn open_artifact(
     }
 }
 
-async fn delete_artifact(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn delete_artifact(crate::accounts::ScopedState(state): crate::accounts::ScopedState, Path(id): Path<String>) -> Response {
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
@@ -281,7 +281,7 @@ async fn delete_artifact(State(state): State<AppState>, Path(id): Path<String>) 
 }
 
 async fn get_artifact_data(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Response {
@@ -306,7 +306,7 @@ async fn get_artifact_data(
 }
 
 async fn mutate_artifact_data(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Json(req): Json<ArtifactDataRequest>,
 ) -> Response {
@@ -328,7 +328,7 @@ async fn mutate_artifact_data(
     }
 }
 
-async fn list_artifact_comments(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn list_artifact_comments(crate::accounts::ScopedState(state): crate::accounts::ScopedState, Path(id): Path<String>) -> Response {
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
@@ -340,7 +340,7 @@ async fn list_artifact_comments(State(state): State<AppState>, Path(id): Path<St
 }
 
 async fn post_artifact_comment(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Json(req): Json<CreateCommentRequest>,
 ) -> Response {
@@ -378,7 +378,7 @@ fn broadcast_to_sse_stream(
 }
 
 async fn artifact_workspace_events(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.subscribe_artifact_events();
     Sse::new(broadcast_to_sse_stream(rx)).keep_alive(
@@ -402,7 +402,7 @@ async fn serve_runtime_js() -> impl IntoResponse {
 }
 
 async fn serve_blob(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(sha256): Path<String>,
 ) -> Response {
@@ -443,7 +443,7 @@ fn viewer_authorized(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 async fn serve_artifact_head(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -454,7 +454,7 @@ async fn serve_artifact_head(
 }
 
 async fn serve_artifact_version(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path((id, version)): Path<(String, i64)>,
 ) -> Response {
@@ -517,7 +517,7 @@ fn render_artifact_page(
 }
 
 async fn serve_artifact_supporting_file(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path((id, version, file)): Path<(String, i64, String)>,
 ) -> Response {
@@ -615,7 +615,7 @@ fn with_runtime_cors(mut resp: Response) -> Response {
 }
 
 async fn runtime_db(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ArtifactDataRequest>,
@@ -646,7 +646,7 @@ async fn runtime_db(
 }
 
 async fn runtime_user(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -685,7 +685,7 @@ struct SelfPublishPayload {
 }
 
 async fn runtime_self_publish(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<SelfPublishPayload>,
@@ -746,7 +746,7 @@ struct RuntimeAssetUpload {
 }
 
 async fn runtime_upload_asset(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<RuntimeAssetUpload>,
@@ -792,7 +792,7 @@ async fn runtime_upload_asset(
 }
 
 async fn runtime_list_comments(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -811,7 +811,7 @@ async fn runtime_list_comments(
 }
 
 async fn runtime_create_comment(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<CreateCommentRequest>,
@@ -851,7 +851,7 @@ struct RuntimeMcpCall {
 }
 
 async fn runtime_mcp_call(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(call): Json<RuntimeMcpCall>,
@@ -930,7 +930,7 @@ struct RuntimeRoomPayload {
 }
 
 async fn runtime_room_emit(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<RuntimeRoomPayload>,
@@ -955,7 +955,7 @@ struct RuntimeSseQuery {
 }
 
 async fn runtime_events_sse(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<RuntimeSseQuery>,

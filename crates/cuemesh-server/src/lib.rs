@@ -1,3 +1,4 @@
+pub mod accounts;
 mod admission;
 mod agent_env;
 pub mod artifacts;
@@ -18,6 +19,7 @@ mod integrations;
 mod leader_recall;
 mod manifest_changes;
 mod mcp_apps;
+mod model_api;
 mod multica_feed;
 mod personal;
 mod plugins;
@@ -122,6 +124,13 @@ pub struct AppState {
     /// the profile settings commit, so concurrent renames cannot interleave and
     /// leave workspace and profile names out of sync.
     pub(crate) identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Active account identifier for this `AppState` view (`"default"` for the
+    /// legacy single-user root environment).
+    pub(crate) account_id: String,
+    pub(crate) personal_dir_override: Option<std::path::PathBuf>,
+    pub(crate) artifact_dir_override: Option<std::path::PathBuf>,
+    pub(crate) account_secrets: Arc<std::sync::RwLock<std::collections::BTreeMap<String, String>>>,
+    pub(crate) accounts: Arc<accounts::AccountRegistry>,
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +225,41 @@ impl AppState {
         self
     }
 
+    /// Configure the directory used to store isolated local accounts.
+    pub fn with_accounts_directory(self, directory: std::path::PathBuf) -> Self {
+        self.accounts.set_base_dir(directory);
+        self
+    }
+
+    pub(crate) async fn for_account_id(&self, account_id: &str) -> Result<Self, ServerError> {
+        if account_id.is_empty() || account_id == accounts::DEFAULT_ACCOUNT_ID {
+            return Ok(self.clone());
+        }
+        let env = self.accounts.get_or_open_env(account_id).await?;
+        let mut scoped = self.clone();
+        scoped.account_id = env.account_id.clone();
+        scoped.store = env.store.clone();
+        scoped.personal_dir_override = Some(env.personal_dir.clone());
+        scoped.artifact_dir_override = Some(env.artifact_dir.clone());
+        scoped.artifact_store_cache = env.artifact_store.clone();
+        scoped.artifact_events_tx = env.artifact_events_tx.clone();
+        scoped.artifact_runtime_txs = env.artifact_runtime_txs.clone();
+        scoped.acp_sessions = env.acp_sessions.clone();
+        scoped.runtime_sessions = env.runtime_sessions.clone();
+        scoped.hot_memory = env.hot_memory.clone();
+        scoped.pending_run_approvals = env.pending_run_approvals.clone();
+        scoped.identity_locks = env.identity_locks.clone();
+        scoped.account_secrets = env.secrets.clone();
+        Ok(scoped)
+    }
+
+    pub(crate) async fn for_principal(
+        &self,
+        principal: &cuemesh_core::platform::Principal,
+    ) -> Result<Self, ServerError> {
+        self.for_account_id(&principal.tenant_id).await
+    }
+
     /// Record the process whose exit ends this service, for status reports.
     pub fn with_owner_pid(mut self, pid: Option<u32>) -> Self {
         self.owner_pid = pid;
@@ -243,6 +287,14 @@ impl AppState {
         {
             return Err(AdapterError::Failed(
                 "the cm_node_ prefix is reserved for sync node credentials".into(),
+            ));
+        }
+        if token
+            .as_deref()
+            .is_some_and(|t| t.starts_with(accounts::ACCOUNT_TOKEN_PREFIX))
+        {
+            return Err(AdapterError::Failed(
+                "the cm_acct_ prefix is reserved for isolated account credentials".into(),
             ));
         }
         let sync = sync::SyncRuntime::from_env().map_err(AdapterError::Failed)?;
@@ -292,6 +344,11 @@ impl AppState {
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
+            account_id: accounts::DEFAULT_ACCOUNT_ID.to_string(),
+            personal_dir_override: None,
+            artifact_dir_override: None,
+            account_secrets: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
+            accounts: Arc::new(accounts::AccountRegistry::new(None)),
         })
     }
 
@@ -315,7 +372,11 @@ impl AppState {
         if let Some(existing) = self.artifact_store_cache.get() {
             return Ok(existing.clone());
         }
-        let store = artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?;
+        let store = if let Some(dir) = &self.artifact_dir_override {
+            artifacts::store::ArtifactStore::open(dir.clone())?
+        } else {
+            artifacts::store::ArtifactStore::resolve_default(self.manifest_dir.as_deref())?
+        };
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
     }
@@ -420,6 +481,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{id}/dcc-plan",
             get(studio::get_plan).post(studio::approve),
+        )
+        .route("/api/v1/accounts/me", get(accounts::get_me))
+        .route(
+            "/api/v1/accounts",
+            get(accounts::list_accounts).post(accounts::create_account),
+        )
+        .route(
+            "/api/v1/accounts/{id}",
+            axum::routing::delete(accounts::delete_account),
+        )
+        .route(
+            "/api/v1/accounts/{id}/rotate-token",
+            post(accounts::rotate_account_token),
+        )
+        .route(
+            "/api/v1/accounts/{id}/secrets",
+            put(accounts::update_account_secrets),
         )
         .route(
             "/api/v1/agents",
@@ -701,7 +779,7 @@ where
 async fn authenticate(
     State(state): State<AppState>,
     headers: HeaderMap,
-    request: Request<axum::body::Body>,
+    mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     if request.method() == http::Method::POST
@@ -711,12 +789,45 @@ async fn authenticate(
     {
         return next.run(request).await;
     }
-    if state.token.is_none()
-        || has_api_token(&state, &headers)
+
+    if let Some(presented) = extract_presented_account_token(&headers, &request) {
+        let Some(principal) = state.accounts.authenticate_token(&presented) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        };
+        let scoped = match state.for_principal(&principal).await {
+            Ok(scoped) => scoped,
+            Err(err) => return err.into_response(),
+        };
+        request.extensions_mut().insert(principal);
+        request
+            .extensions_mut()
+            .insert(accounts::ScopedAppState(scoped));
+        return next.run(request).await;
+    }
+
+    let owner_auth_method = if has_api_token(&state, &headers)
         || has_sse_query_token(&state, &request)
         || (request.uri().path().starts_with("/api/v1/")
             && web_chat::browser_authorized(&state, &headers))
     {
+        Some(cuemesh_core::platform::AuthMethod::StaticToken)
+    } else if state.token.is_none() {
+        Some(cuemesh_core::platform::AuthMethod::Loopback)
+    } else {
+        None
+    };
+
+    if let Some(method) = owner_auth_method {
+        let mut principal = cuemesh_core::platform::Principal::local_owner();
+        principal.auth_method = method;
+        request.extensions_mut().insert(principal);
+        request
+            .extensions_mut()
+            .insert(accounts::ScopedAppState(state.clone()));
         next.run(request).await
     } else {
         (
@@ -725,6 +836,36 @@ async fn authenticate(
         )
             .into_response()
     }
+}
+
+fn extract_presented_account_token(
+    headers: &HeaderMap,
+    request: &Request<axum::body::Body>,
+) -> Option<String> {
+    if let Some(tok) = headers
+        .get("x-cuemesh-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.starts_with(accounts::ACCOUNT_TOKEN_PREFIX))
+    {
+        return Some(tok.to_string());
+    }
+    if let Some(tok) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
+        .filter(|v| v.starts_with(accounts::ACCOUNT_TOKEN_PREFIX))
+    {
+        return Some(tok.to_string());
+    }
+    if request.method() == http::Method::GET && request.uri().path().ends_with("/events") {
+        if let Some(query) = request.uri().query() {
+            for (k, v) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+                if k == "access_token" && v.starts_with(accounts::ACCOUNT_TOKEN_PREFIX) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn has_api_token(state: &AppState, headers: &HeaderMap) -> bool {
@@ -999,7 +1140,9 @@ async fn local_runtime_discovery(state: &AppState) -> Option<runtime_discovery::
     Some(runtime_discovery::LocalDiscovery::snapshot(state.local_discovery.as_ref()?).await)
 }
 
-async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+async fn list_runtimes(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     let discovery = local_runtime_discovery(&state).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
@@ -1012,33 +1155,66 @@ async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, Ser
                 .entrypoints
                 .iter()
                 .map(|(protocol, entrypoint)| {
+                    let is_model_api =
+                        agent.agent_type == AgentType::ModelApi && protocol == "model";
                     let command = entrypoint
                         .command
                         .as_ref()
                         .filter(|items| !items.is_empty());
                     let endpoint = entrypoint_endpoint(entrypoint);
-                    let available = if let Some(command) = command {
-                        discovery.as_ref().and_then(|item| item.available(&agent.id))
-                            .unwrap_or_else(|| runtime_discovery::find_command(&command[0]).is_some())
+                    let (transport, configured, available, controls) = if is_model_api {
+                        let valid = directory.team().resolve_model_api(agent).is_ok();
+                        let secrets_guard = state.account_secrets.read().ok();
+                        let avail = model_api::is_available(
+                            directory.team(),
+                            agent,
+                            Some(&state.account_id),
+                            secrets_guard.as_deref(),
+                        );
+                        (
+                            "model-api",
+                            valid,
+                            avail,
+                            json!({"model": "run_options", "effort": "run_options", "instructions": "system"}),
+                        )
                     } else {
-                        endpoint.is_some()
-                    };
-                    let controls = if protocol != "acp" {
-                        Value::Null
-                    } else if codex_app_server::matches(entrypoint) {
-                        json!({"model":"session_options","effort":"session_options","instructions":"developer"})
-                    } else if is_claude_cli(entrypoint) {
-                        json!({"model":"run_options","effort":"run_options","instructions":"system"})
-                    } else if session_runtime::managed_stdio(entrypoint) {
-                        json!({"model":"session_options","effort":"session_options"})
-                    } else {
-                        Value::Null
+                        let available = if let Some(command) = command {
+                            discovery
+                                .as_ref()
+                                .and_then(|item| item.available(&agent.id))
+                                .unwrap_or_else(|| {
+                                    runtime_discovery::find_command(&command[0]).is_some()
+                                })
+                        } else {
+                            endpoint.is_some()
+                        };
+                        let controls = if protocol != "acp" {
+                            Value::Null
+                        } else if codex_app_server::matches(entrypoint) {
+                            json!({"model":"session_options","effort":"session_options","instructions":"developer"})
+                        } else if is_claude_cli(entrypoint) {
+                            json!({"model":"run_options","effort":"run_options","instructions":"system"})
+                        } else if session_runtime::managed_stdio(entrypoint) {
+                            json!({"model":"session_options","effort":"session_options"})
+                        } else {
+                            Value::Null
+                        };
+                        (
+                            if command.is_some() {
+                                "command"
+                            } else {
+                                "endpoint"
+                            },
+                            command.is_some() || endpoint.is_some(),
+                            available,
+                            controls,
+                        )
                     };
                     (
                         protocol.clone(),
                         json!({
-                            "transport": if command.is_some() { "command" } else { "endpoint" },
-                            "configured": command.is_some() || endpoint.is_some(),
+                            "transport": transport,
+                            "configured": configured,
                             "available": available,
                             "controls": controls,
                         }),
@@ -1068,7 +1244,7 @@ async fn list_runtimes(State(state): State<AppState>) -> Result<Json<Value>, Ser
 }
 
 async fn get_usage(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<Value>, ServerError> {
     let parse = |value: Option<&str>| {
@@ -1198,7 +1374,9 @@ async fn get_manifest(
     ))
 }
 
-async fn list_agents(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+async fn list_agents(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     let discovery = local_runtime_discovery(&state).await;
     let mut agents = settings::agent_views(&state).await?;
     if let Some(discovery) = &discovery {
@@ -1625,7 +1803,9 @@ async fn load_session_threads_meta(state: &AppState) -> Result<(i64, Value), Ser
     }
 }
 
-async fn list_sessions(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+async fn list_sessions(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     let sessions = state.store.list_sessions().await?;
     let titles = state.store.session_titles().await?;
     let (_, meta_map) = load_session_threads_meta(&state).await?;
@@ -1658,7 +1838,7 @@ struct CreateSessionRequest {
 }
 
 async fn create_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let session = open_session_for_agent(&state, &request.agent_id).await?;
@@ -1689,7 +1869,7 @@ async fn create_session(
 }
 
 async fn get_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let session = state
@@ -1807,7 +1987,7 @@ async fn apply_session_meta_patch(
 }
 
 async fn update_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(request): Json<UpdateSessionRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -1821,7 +2001,7 @@ async fn update_session(
 }
 
 async fn delete_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let _session = state
@@ -1847,7 +2027,7 @@ async fn delete_session(
 }
 
 async fn list_messages(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     ensure_session(&state, &id).await?;
@@ -1870,7 +2050,7 @@ struct PostMessageRequest {
 }
 
 async fn post_message(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(request): Json<PostMessageRequest>,
 ) -> Result<(StatusCode, Json<MessageRecord>), ServerError> {
@@ -1918,7 +2098,7 @@ fn default_task_attempts() -> i64 {
 }
 
 async fn create_task(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     headers: HeaderMap,
     Json(request): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<TaskRecord>), ServerError> {
@@ -1964,12 +2144,14 @@ async fn create_task(
     Ok((StatusCode::ACCEPTED, Json(task)))
 }
 
-async fn list_tasks(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+async fn list_tasks(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     Ok(Json(json!({ "tasks": state.store.list_tasks().await? })))
 }
 
 async fn get_task(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, ServerError> {
     Ok(Json(
@@ -1982,7 +2164,7 @@ async fn get_task(
 }
 
 async fn cancel_task(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, ServerError> {
     Ok(Json(request_cancel(&state, &id).await?))
@@ -2066,6 +2248,24 @@ async fn prompt_acp_session(
     let agent_id = &task.agent_id;
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
+    if model_api::is_model_api_agent(agent) {
+        let secrets_snapshot = state
+            .account_secrets
+            .read()
+            .ok()
+            .map(|guard| guard.clone());
+        return model_api::execute_prompt(
+            state,
+            &directory,
+            agent,
+            task,
+            session_id,
+            user,
+            Some(&state.account_id),
+            secrets_snapshot.as_ref(),
+        )
+        .await;
+    }
     let entrypoint = agent
         .entrypoints
         .get("acp")
@@ -2237,7 +2437,9 @@ async fn prompt_acp_session(
     Ok((output, response.get("cuemeshUsage").cloned()))
 }
 
-async fn list_runs(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+async fn list_runs(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     let mut runs = state
         .store
         .list_tasks()
@@ -2250,7 +2452,7 @@ async fn list_runs(State(state): State<AppState>) -> Result<Json<Value>, ServerE
 }
 
 async fn get_run(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     if let Some(task) = state.store.get_task(&id).await? {
@@ -2270,7 +2472,7 @@ async fn get_run(
 
 /// ADR 0006: a run's parent link and its direct children with their status.
 async fn run_children(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     state
@@ -2321,7 +2523,7 @@ fn goal_view(goal: &cuemesh_persist::Goal, used: &cuemesh_persist::GoalUsage) ->
 }
 
 async fn get_goal(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     state
@@ -2338,7 +2540,7 @@ async fn get_goal(
 }
 
 async fn put_goal(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<GoalInput>,
 ) -> Result<Json<Value>, ServerError> {
@@ -2354,7 +2556,9 @@ async fn put_goal(
     Ok(Json(goal_view(&goal, &used)))
 }
 
-async fn list_approvals(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+async fn list_approvals(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
     Ok(Json(
         json!({ "approvals": state.store.list_approvals().await? }),
     ))
@@ -2367,7 +2571,7 @@ struct DecideApprovalRequest {
 }
 
 async fn decide_approval(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
@@ -4138,7 +4342,9 @@ fn agent_uses_acp(state: &AppState, agent_id: &str) -> bool {
     state
         .directory
         .agent(agent_id)
-        .map(|agent| agent.entrypoints.contains_key("acp"))
+        .map(|agent| {
+            agent.entrypoints.contains_key("acp") || model_api::is_model_api_agent(agent)
+        })
         .unwrap_or(false)
 }
 

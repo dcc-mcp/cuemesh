@@ -22,6 +22,10 @@ pub struct AgentView {
     pub model: Option<String>,
     pub description: Option<String>,
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
     pub capabilities: Capabilities,
     pub manifests: Vec<ManifestView>,
 }
@@ -161,6 +165,11 @@ impl Directory {
 
     pub fn agent_view(&self, id: &str) -> Result<AgentView, DirectoryError> {
         let agent = self.agent(id)?;
+        let transport = if agent.agent_type == AgentType::ModelApi {
+            Some("model-api".to_string())
+        } else {
+            None
+        };
         Ok(AgentView {
             id: agent.id.clone(),
             agent_type: agent.agent_type,
@@ -170,6 +179,8 @@ impl Directory {
             model: agent.model.clone(),
             description: agent.description.clone(),
             instructions: agent.instructions.clone(),
+            transport,
+            available: None,
             capabilities: agent.capabilities.clone(),
             manifests: self
                 .set
