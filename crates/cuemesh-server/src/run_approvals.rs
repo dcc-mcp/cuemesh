@@ -80,7 +80,10 @@ impl PendingRunApprovals {
         before.saturating_sub(guard.len())
     }
 
-    pub(crate) async fn peek_for_session(&self, session_id: &str) -> Option<PendingApprovalInspect> {
+    pub(crate) async fn peek_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<PendingApprovalInspect> {
         let now_unix = Utc::now().timestamp();
         let guard = self.0.lock().await;
         guard
@@ -111,7 +114,12 @@ impl PendingRunApprovals {
                             || o.id.to_lowercase().contains("deny")
                             || o.id.to_lowercase().contains("cancel")
                     })
-                    .or_else(|| entry.options.last().filter(|o| Some(&o.id) != allow_option_id.as_ref()))
+                    .or_else(|| {
+                        entry
+                            .options
+                            .last()
+                            .filter(|o| Some(&o.id) != allow_option_id.as_ref())
+                    })
                     .map(|o| o.id.clone());
                 PendingApprovalInspect {
                     run_id: run_id.clone(),

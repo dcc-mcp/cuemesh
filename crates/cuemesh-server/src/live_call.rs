@@ -205,8 +205,8 @@ pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -
         return ApprovalRisk::AlwaysUi;
     }
     const WRITE_KEYWORDS: &[&str] = &[
-        "write", "edit", "modify", "create", "save", "exec", "command", "bash", "shell",
-        "install", "commit", "push", "patch", "apply", "update", "move", "rename",
+        "write", "edit", "modify", "create", "save", "exec", "command", "bash", "shell", "install",
+        "commit", "push", "patch", "apply", "update", "move", "rename",
     ];
     if WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
         return ApprovalRisk::Write;
@@ -244,27 +244,24 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
         .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ',' | '，'))
         .to_lowercase();
     const APPROVE: &[&str] = &[
-        "yes",
-        "approve",
-        "approved",
-        "allow",
-        "confirm",
-        "ok",
-        "okay",
-        "go ahead",
-        "proceed",
-        "确定",
-        "确认",
-        "同意",
-        "允许",
-        "批准",
-        "可以",
-        "好的",
-        "放行",
+        "yes", "approve", "approved", "allow", "confirm", "ok", "okay", "go ahead", "proceed",
+        "确定", "确认", "同意", "允许", "批准", "可以", "好的", "放行",
     ];
     const DENY: &[&str] = &[
-        "no", "deny", "reject", "cancel", "stop", "abort", "don't", "do not", "拒绝", "取消",
-        "不同意", "不允许", "停止", "别做",
+        "no",
+        "deny",
+        "reject",
+        "cancel",
+        "stop",
+        "abort",
+        "don't",
+        "do not",
+        "拒绝",
+        "取消",
+        "不同意",
+        "不允许",
+        "停止",
+        "别做",
     ];
     if APPROVE.iter().any(|phrase| normalized == *phrase) {
         return VoiceApprovalIntent::Approve;
@@ -368,10 +365,7 @@ pub trait LiveCallBackend: Send + Sync {
 /// realtime endpoint. Upfront preflight therefore only requires a ChatGPT
 /// subscription login; if a gateway genuinely intercepts and 404s the realtime
 /// handshake, `wait_for_sdp` classifies it as `provider_misconfigured`.
-pub fn evaluate_codex_preflight(
-    account: &Value,
-    _config: &Value,
-) -> Result<(), LiveCallError> {
+pub fn evaluate_codex_preflight(account: &Value, _config: &Value) -> Result<(), LiveCallError> {
     let account_type = account
         .get("account")
         .and_then(|a| a.get("type"))
@@ -454,8 +448,12 @@ impl DefaultLiveCallBackend {
 
         // Upfront preflight: distinguish auth_required vs provider_misconfigured
         // BEFORE attempting thread/realtime/start.
-        let account = proc.call("account/read", json!({ "refreshToken": false })).await?;
-        let config = proc.call("config/read", json!({ "includeLayers": false })).await?;
+        let account = proc
+            .call("account/read", json!({ "refreshToken": false }))
+            .await?;
+        let config = proc
+            .call("config/read", json!({ "includeLayers": false }))
+            .await?;
         evaluate_codex_preflight(&account, &config)?;
 
         let mut features = serde_json::Map::new();
@@ -478,7 +476,9 @@ impl DefaultLiveCallBackend {
             .await?;
         let thread_id = thread["thread"]["id"]
             .as_str()
-            .ok_or_else(|| LiveCallError::Upstream("codex thread/start returned no thread id".into()))?
+            .ok_or_else(|| {
+                LiveCallError::Upstream("codex thread/start returned no thread id".into())
+            })?
             .to_owned();
 
         let voice_session_id = format!("live_{}", Uuid::new_v4().simple());
@@ -859,7 +859,10 @@ impl LiveUpstreamHandle for CodexLiveHandle {
             let mut guard = self.writer.lock().await;
             if let Some(mut writer) = guard.take() {
                 writer
-                    .send_request("thread/realtime/stop", json!({ "threadId": self.thread_id }))
+                    .send_request(
+                        "thread/realtime/stop",
+                        json!({ "threadId": self.thread_id }),
+                    )
                     .await;
                 drop(writer.stdin);
                 let _ = timeout(Duration::from_secs(2), writer.child.wait()).await;
@@ -969,8 +972,8 @@ pub(super) async fn patch_config(
 ) -> Result<Json<LiveConfig>, LiveCallError> {
     patch.validate()?;
     let (revision, _) = state.store.settings(LIVE_CONFIG_SCOPE).await?;
-    let value = serde_json::to_value(&patch)
-        .map_err(|e| LiveCallError::InvalidRequest(e.to_string()))?;
+    let value =
+        serde_json::to_value(&patch).map_err(|e| LiveCallError::InvalidRequest(e.to_string()))?;
     state
         .store
         .merge_settings(LIVE_CONFIG_SCOPE, revision, value)
@@ -1034,7 +1037,11 @@ async fn build_live_voice_prompt(
         .manifest_dir
         .as_deref()
         .map(|p| p.display().to_string())
-        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()))
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string())
+        })
         .unwrap_or_else(|| "local CueMesh workspace".into());
 
     prompt.push_str("## CueMesh Setup & Agent Persona\n");
@@ -1115,7 +1122,9 @@ async fn build_live_voice_prompt(
         }
         prompt.push('\n');
     } else {
-        prompt.push_str("## Active & Recent CueMesh Tasks\n- No active background tasks right now.\n\n");
+        prompt.push_str(
+            "## Active & Recent CueMesh Tasks\n- No active background tasks right now.\n\n",
+        );
     }
 
     if let Some(block) = memory_block {
@@ -1143,7 +1152,11 @@ async fn build_live_voice_prompt(
     if !recent.is_empty() {
         prompt.push_str("## Recent Conversation History (current session)\n");
         for msg in recent {
-            let role = if msg.role == "user" { "User" } else { "Assistant" };
+            let role = if msg.role == "user" {
+                "User"
+            } else {
+                "Assistant"
+            };
             let snippet: String = msg.content.trim().chars().take(400).collect();
             if !snippet.is_empty() {
                 prompt.push_str(&format!("- {role}: {snippet}\n"));
@@ -1168,7 +1181,10 @@ pub(super) async fn create_session(
     }
     // Pion/RFC 4566 SDP parsers require CRLF line endings including a trailing CRLF,
     // otherwise unmarshaling fails with `failed to unmarshal SDP: EOF`.
-    let offer = format!("{}\r\n", trimmed.replace("\r\n", "\n").replace('\n', "\r\n"));
+    let offer = format!(
+        "{}\r\n",
+        trimmed.replace("\r\n", "\n").replace('\n', "\r\n")
+    );
 
     let session =
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
@@ -1303,7 +1319,14 @@ pub(super) async fn create_session(
 pub(super) async fn list_sessions(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, LiveCallError> {
-    let calls: Vec<Arc<ActiveCall>> = state.live_calls.calls.lock().await.values().cloned().collect();
+    let calls: Vec<Arc<ActiveCall>> = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .values()
+        .cloned()
+        .collect();
     let mut items = Vec::with_capacity(calls.len());
     for call in calls {
         let (last_seq, _) = {
@@ -1339,7 +1362,15 @@ pub(super) async fn get_session(
         .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
     let (last_seq, recent_events) = {
         let h = call.history.lock().await;
-        let tail: Vec<LiveEvent> = h.1.iter().rev().take(30).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let tail: Vec<LiveEvent> =
+            h.1.iter()
+                .rev()
+                .take(30)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
         (h.0, tail)
     };
     let utterances = call.utterances.lock().await.clone();
@@ -1600,8 +1631,12 @@ pub(super) async fn post_utterance(
 
 fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) {
     tokio::spawn(async move {
-        let mut stream =
-            conversations::subscribe(state.clone(), call.session_id.clone(), Some(run_id.clone()), -1);
+        let mut stream = conversations::subscribe(
+            state.clone(),
+            call.session_id.clone(),
+            Some(run_id.clone()),
+            -1,
+        );
         let mut accumulated = String::new();
         while let Some(item) = stream.next().await {
             if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1626,14 +1661,17 @@ fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) 
                     }
                 }
                 "prompt.approval.requested" => {
-                    call.emit("live.approval.requested", ev.data.clone())
-                        .await;
+                    call.emit("live.approval.requested", ev.data.clone()).await;
                 }
                 "prompt.completed" => {
                     let final_text = if !accumulated.trim().is_empty() {
                         accumulated.clone()
                     } else if let Ok(Some(task)) = state.store.get_task(&run_id).await {
-                        run_output(&state, &task).await.ok().flatten().unwrap_or_default()
+                        run_output(&state, &task)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default()
                     } else {
                         String::new()
                     };
@@ -1740,8 +1778,10 @@ pub(super) async fn events(
         }
     });
 
-    Ok(Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(
+        Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    )
 }
 
 pub(super) async fn delete_session(
@@ -1809,7 +1849,13 @@ mod tests {
     }
 
     impl StubBackend {
-        fn ok(answer_sdp: &str) -> (Arc<Self>, Arc<Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
+        fn ok(
+            answer_sdp: &str,
+        ) -> (
+            Arc<Self>,
+            Arc<Mutex<Vec<String>>>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ) {
             let spoken = Arc::new(Mutex::new(Vec::new()));
             let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let b = Arc::new(Self {
@@ -1885,8 +1931,8 @@ agents:
         let directory = Directory::new(ManifestSet::load(dir.path()).expect("load manifest"));
         let store = Arc::new(SqliteStore::open_memory().expect("in-memory sqlite"));
         store.migrate().await.expect("migrate");
-        let mut state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
-            .expect("app state");
+        let mut state =
+            AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
         state.live_calls = LiveCallRegistry::with_backend(backend);
         state
     }
@@ -1967,9 +2013,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let body: Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["code"], "bad_offer");
 
         // 2. Valid SDP offer -> 200 with callId & bound sessionId
@@ -1993,9 +2042,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let created: Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let call_id = created["callId"].as_str().unwrap().to_owned();
         assert_eq!(created["sessionId"], existing_id);
         assert_eq!(created["provider"], "codex");
@@ -2021,9 +2073,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(dup.status(), StatusCode::CONFLICT);
-        let dup_body: Value =
-            serde_json::from_slice(&axum::body::to_bytes(dup.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let dup_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(dup.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(dup_body["code"], "call_in_progress");
 
         // 4. Utterance delegates into existing_id and is idempotent on utteranceId
@@ -2046,9 +2101,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(u1.status(), StatusCode::ACCEPTED);
-        let u1_body: Value =
-            serde_json::from_slice(&axum::body::to_bytes(u1.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let u1_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(u1.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let run_id = u1_body["runId"].as_str().unwrap().to_owned();
 
         // Replay returns the exact same runId
@@ -2065,9 +2123,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(u2.status(), StatusCode::ACCEPTED);
-        let u2_body: Value =
-            serde_json::from_slice(&axum::body::to_bytes(u2.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let u2_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(u2.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(u2_body["runId"], run_id);
 
         // Verify the run was created on the existing session
@@ -2111,9 +2172,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let body: Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["code"], "provider_misconfigured");
     }
 
@@ -2136,7 +2200,9 @@ agents:
             .unwrap();
         assert_eq!(get_cfg.status(), StatusCode::OK);
         let cfg: LiveConfig = serde_json::from_slice(
-            &axum::body::to_bytes(get_cfg.into_body(), 1024 * 64).await.unwrap(),
+            &axum::body::to_bytes(get_cfg.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(cfg.approval.mode, "ui");
@@ -2198,7 +2264,9 @@ agents:
             .unwrap();
         assert_eq!(patch_agent.status(), StatusCode::OK);
         let agent: Value = serde_json::from_slice(
-            &axum::body::to_bytes(patch_agent.into_body(), 1024 * 64).await.unwrap(),
+            &axum::body::to_bytes(patch_agent.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(agent["model"], "gpt-5.4");
@@ -2230,9 +2298,12 @@ agents:
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        let body: Value =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
-                .unwrap();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(body["options"]["permission_mode"], "workspace-write");
 
         // Invalid permission_mode is rejected with 400
