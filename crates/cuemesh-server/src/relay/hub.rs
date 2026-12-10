@@ -187,10 +187,13 @@ impl RelayHub {
     }
 
     /// Invoke a JSON HTTP endpoint on a connected workstation over its reverse WebSocket tunnel.
+    ///
+    /// Only the hub's own mesh dispatch passes [`RelayRequestKind::MeshExecute`].
     pub(crate) async fn invoke_json(
         &self,
         tenant_id: &str,
         target: &str,
+        kind: RelayRequestKind,
         method: &str,
         path_and_query: &str,
         payload: serde_json::Value,
@@ -210,15 +213,19 @@ impl RelayHub {
             .insert(request_id.clone(), reply_tx);
 
         let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let mut headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-cuemesh-tenant-id".to_string(), tenant_id.to_string()),
+        ];
+        if kind == RelayRequestKind::MeshExecute {
+            headers.push((LEGACY_MESH_INTERNAL_HEADER.to_string(), "1".to_string()));
+        }
         let frame = RelayFrame::HttpRequest {
             request_id: request_id.clone(),
+            kind,
             method: method.to_string(),
             path_and_query: path_and_query.to_string(),
-            headers: vec![
-                ("content-type".to_string(), "application/json".to_string()),
-                ("x-cuemesh-mesh-internal".to_string(), "1".to_string()),
-                ("x-cuemesh-tenant-id".to_string(), tenant_id.to_string()),
-            ],
+            headers,
             body_base64: BASE64.encode(&body_bytes),
         };
         if tunnel.tx.send(frame).is_err() {
@@ -670,6 +677,16 @@ pub async fn proxy_tenant_node_subpath(
     forward_to_workstation(state, tenant_id, node_id, clean_sub, Some(prefix), request).await
 }
 
+/// Whether the hub passes a caller's header on to the workstation. Hop-by-hop
+/// headers describe this connection, and hub-controlled headers only ever carry
+/// values the hub sets itself.
+pub(super) fn forwards_header(name: &str) -> bool {
+    !matches!(
+        name,
+        "host" | "origin" | "connection" | "upgrade" | "content-length" | "transfer-encoding"
+    ) && !is_hub_controlled_header(name)
+}
+
 async fn forward_to_workstation(
     state: AppState,
     tenant_id: String,
@@ -718,16 +735,7 @@ async fn forward_to_workstation(
     let mut forwarded_headers = Vec::new();
     for (name, val) in request.headers() {
         let key = name.as_str();
-        if matches!(
-            key,
-            "host"
-                | "origin"
-                | "connection"
-                | "upgrade"
-                | "content-length"
-                | "transfer-encoding"
-                | "x-cuemesh-relay-origin"
-        ) {
+        if !forwards_header(key) {
             continue;
         }
         if let Ok(v) = val.to_str() {
@@ -763,6 +771,7 @@ async fn forward_to_workstation(
 
     let send_res = tunnel.tx.send(RelayFrame::HttpRequest {
         request_id: request_id.clone(),
+        kind: RelayRequestKind::Proxy,
         method,
         path_and_query,
         headers: forwarded_headers,

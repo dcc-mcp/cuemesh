@@ -33,14 +33,14 @@ pub(super) async fn require_instance_owner(
         headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-cuemesh-token");
     let allowed = if explicit {
         has_api_token(&state, headers)
-    } else if state.token.is_some() {
-        web_chat::browser_authorized(&state, headers)
-    } else {
+    } else if state.allows_anonymous_owner() {
         state.mode == "local"
             && state
                 .bind
                 .parse::<SocketAddr>()
                 .is_ok_and(|addr| addr.ip().is_loopback())
+    } else {
+        web_chat::browser_authorized(&state, headers)
     };
     if allowed {
         next.run(request).await

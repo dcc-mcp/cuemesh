@@ -1145,7 +1145,14 @@ async fn post_sync_peer_over_relay(
     let path = format!("/api/v1/personal/{agent_id}/sync/replica/exchange");
     let (status, body) = state
         .relay_hub
-        .invoke_json(&tenant_id, &target_node, "POST", &path, json!(payload))
+        .invoke_json(
+            &tenant_id,
+            &target_node,
+            crate::relay::types::RelayRequestKind::Proxy,
+            "POST",
+            &path,
+            json!(payload),
+        )
         .await
         .map_err(ServerError::InvalidRequest)?;
 

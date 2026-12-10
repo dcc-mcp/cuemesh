@@ -216,10 +216,11 @@ fn request_is_https(headers: &HeaderMap) -> bool {
 
 pub(super) async fn status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let signed_in = browser_authorized(&state, &headers);
+    let authorized = state.allows_anonymous_owner() || signed_in || has_api_token(&state, &headers);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
-            "authorized": state.token.is_none() || signed_in || has_api_token(&state, &headers),
+            "authorized": authorized,
             "signed_in": signed_in
         })),
     )

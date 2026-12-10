@@ -519,7 +519,7 @@ fn viewer_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     // The account scope is resolved by `accounts::artifact_scope`; here we only
     // confirm the caller presented host credentials rather than an artifact
     // capability token.
-    state.token.is_none()
+    state.allows_anonymous_owner()
         || crate::has_api_token(state, headers)
         || crate::web_chat::browser_cookie_valid(state, headers)
 }
