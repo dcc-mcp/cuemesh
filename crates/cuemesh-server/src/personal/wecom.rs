@@ -285,13 +285,14 @@ pub(crate) async fn begin_wecom_scan_install(
     let exp_ep = now_ep + WECOM_QR_TTL_SECONDS;
     let effective_source = configured_wecom_source_id(&root);
 
-    // If an enterprise WeCom QC `source_id` is configured, call the official WeCom `/ai/qc/generate` endpoint!
+    let official_qc_configured = effective_source.is_some();
     let mut scode_opt: Option<String> = None;
     let mut provider_mode = "local_companion_qr".to_string();
     let mut qr_url = format!(
         "https://open.work.weixin.qq.com/wwopen/aibot/bind?agent={}&session={}",
         agent_id, session_id
     );
+    let mut generate_error: Option<String> = None;
 
     if let Some(ref src_id) = effective_source {
         let base_url = std::env::var("CUEMESH_WECOM_BASE_URL")
@@ -305,28 +306,45 @@ pub(crate) async fn begin_wecom_scan_install(
             .timeout(std::time::Duration::from_secs(6))
             .build()
         {
-            if let Ok(resp) = client
+            match client
                 .get(&gen_url)
                 .header("Accept", "application/json")
                 .send()
                 .await
             {
-                if let Ok(val) = resp.json::<Value>().await {
-                    let data = val.get("data").unwrap_or(&val);
-                    if let (Some(sc), Some(au)) = (
-                        data.get("scode").and_then(Value::as_str),
-                        data.get("auth_url").and_then(Value::as_str),
-                    ) {
-                        if !sc.is_empty() && !au.is_empty() {
-                            scode_opt = Some(sc.to_string());
-                            qr_url = au.to_string();
-                            provider_mode = "official_wecom_qc".to_string();
+                Ok(resp) => {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        let data = val.get("data").unwrap_or(&val);
+                        if let (Some(sc), Some(au)) = (
+                            data.get("scode").and_then(Value::as_str),
+                            data.get("auth_url").and_then(Value::as_str),
+                        ) {
+                            if !sc.is_empty() && !au.is_empty() {
+                                scode_opt = Some(sc.to_string());
+                                qr_url = au.to_string();
+                                provider_mode = "official_wecom_qc".to_string();
+                            } else {
+                                generate_error = Some("generate_failed".to_string());
+                            }
+                        } else {
+                            generate_error = Some("generate_failed".to_string());
                         }
+                    } else {
+                        generate_error = Some("generate_failed".to_string());
                     }
+                }
+                Err(_) => {
+                    generate_error = Some("generate_failed".to_string());
                 }
             }
         }
     }
+
+    let initial_status = if generate_error.is_some() {
+        "error".to_string()
+    } else {
+        "pending".to_string()
+    };
 
     let sess = WecomScanSession {
         session_id: session_id.clone(),
@@ -335,11 +353,11 @@ pub(crate) async fn begin_wecom_scan_install(
         scode: scode_opt,
         source_id: effective_source,
         qr_code_url: qr_url.clone(),
-        status: "pending".to_string(),
+        status: initial_status.clone(),
         created_epoch: now_ep,
         expires_epoch: exp_ep,
         installation_id: None,
-        error_reason: None,
+        error_reason: generate_error.clone(),
     };
 
     {
@@ -357,6 +375,7 @@ pub(crate) async fn begin_wecom_scan_install(
         json!({
             "session_id": session_id,
             "provider_mode": provider_mode,
+            "official_qc_source_configured": official_qc_configured,
             "bot_name_hint": req.bot_name,
         }),
     );
@@ -365,11 +384,13 @@ pub(crate) async fn begin_wecom_scan_install(
         StatusCode::ACCEPTED,
         Json(json!({
             "session_id": session_id,
-            "status": "pending",
+            "status": initial_status,
             "provider_mode": provider_mode,
-            "qr_code_url": qr_url,
+            "official_qc_source_configured": official_qc_configured,
+            "qr_code_url": if initial_status == "pending" && official_qc_configured { Some(qr_url) } else { None },
             "expires_in_seconds": WECOM_QR_TTL_SECONDS,
             "poll_interval_seconds": 2,
+            "error_reason": generate_error,
         })),
     ))
 }
@@ -460,10 +481,12 @@ pub(crate) async fn get_wecom_scan_status(
     }
 
     let remaining = (snapshot.expires_epoch - now_ep).max(0);
+    let is_official = snapshot.provider_mode == "official_wecom_qc";
     Ok(Json(json!({
         "status": snapshot.status,
         "provider_mode": snapshot.provider_mode,
-        "qr_code_url": if snapshot.status == "pending" { Some(snapshot.qr_code_url) } else { None },
+        "official_qc_source_configured": is_official,
+        "qr_code_url": if snapshot.status == "pending" && is_official { Some(snapshot.qr_code_url) } else { None },
         "expires_in_seconds": if snapshot.status == "pending" { Some(remaining) } else { None },
         "poll_interval_seconds": 2,
         "installation_id": snapshot.installation_id,
