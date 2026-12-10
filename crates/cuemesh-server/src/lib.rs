@@ -39,6 +39,7 @@ mod studio;
 mod studio_mcp;
 mod subagents;
 mod subscriptions;
+mod surface_bridge;
 mod sync;
 mod thread_recall;
 mod web_chat;
@@ -121,6 +122,7 @@ pub struct AppState {
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) live_calls: live_call::LiveCallRegistry,
+    pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
     /// Pluggable audit destination for sensitive account operations (ADR 0001).
     pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
@@ -369,6 +371,7 @@ impl AppState {
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             live_calls: live_call::LiveCallRegistry::default(),
+            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             audit: accounts::noop_audit_sink(),
             accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
@@ -721,6 +724,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/live/sessions/{call_id}/events",
             get(live_call::events),
+        )
+        .route(
+            "/api/v1/client/state",
+            get(surface_bridge::get_client_state).post(surface_bridge::update_client_state),
+        )
+        .route(
+            "/api/v1/client/actions",
+            post(surface_bridge::post_client_action),
+        )
+        .route(
+            "/api/v1/client/actions/stream",
+            get(surface_bridge::stream_client_actions),
         )
         .route("/api/v1/agents/{id}/acp", post(acp_request))
         .route("/a2a", post(a2a_message))
