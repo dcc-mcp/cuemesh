@@ -194,7 +194,13 @@ class Switch:
                 client.close()
                 continue
             with self.lock:
-                self.sockets.update((client, upstream))
+                admitted = self.online
+                if admitted:
+                    self.sockets.update((client, upstream))
+            if not admitted:
+                client.close()
+                upstream.close()
+                continue
             for source, sink in ((client, upstream), (upstream, client)):
                 threading.Thread(target=self._pump, args=(source, sink), daemon=True).start()
 
@@ -218,12 +224,11 @@ class Switch:
         sock.close()
 
     def set_online(self, online):
-        self.online = online
-        if not online:
-            with self.lock:
-                live = list(self.sockets)
-            for sock in live:
-                self._drop(sock)
+        with self.lock:
+            self.online = online
+            live = [] if online else list(self.sockets)
+        for sock in live:
+            self._drop(sock)
 
     def retarget(self, port):
         self.target_port = port
