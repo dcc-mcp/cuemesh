@@ -43,12 +43,20 @@ async fn pull(node: &dyn Store, hub: &dyn Store) {
 }
 
 async fn push(node: &dyn Store, hub: &dyn Store) -> Vec<(SyncRecord, SyncResult)> {
+    push_in_batches(node, hub, 100).await
+}
+
+async fn push_in_batches(
+    node: &dyn Store,
+    hub: &dyn Store,
+    size: usize,
+) -> Vec<(SyncRecord, SyncResult)> {
     let node_id = id(node).await;
     while !node.backfill_step(7).await.unwrap() {}
     let mut out = Vec::new();
     loop {
         let after = node.sync_status().await.unwrap().pushed_through;
-        let batch = node.outbox_batch(after, 100).await.unwrap();
+        let batch = node.outbox_batch(after, size).await.unwrap();
         if batch.is_empty() {
             return out;
         }
@@ -713,6 +721,32 @@ async fn identical_outcomes(hub: &dyn Store, dir: &Path) {
         "node"
     );
     assert!(hub.subscription(&mixed).await.is_err());
+
+    // A later edit queued on the same old base still conflicts once the first
+    // edit settles as a duplicate, even when it reaches the hub in a later batch.
+    let queued = format!("queued-{run}");
+    n.put_subscription(&queued, None, config("one"))
+        .await
+        .unwrap();
+    sync(&n, hub).await;
+    edit(hub, &queued, "two").await;
+    edit(&n, &queued, "two").await;
+    edit(&n, &queued, "three").await;
+    let split = push_in_batches(&n, hub, 1).await;
+    assert_eq!(
+        statuses(&split.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("duplicate", None), ("conflict", Some("revision_mismatch"))]
+    );
+    pull(&n, hub).await;
+    assert_eq!(open_conflicts(&n, &queued).await.len(), 1);
+    assert_eq!(
+        label(n.subscription(&queued).await.unwrap().config.label),
+        "three"
+    );
+    assert_eq!(
+        label(hub.subscription(&queued).await.unwrap().config.label),
+        "two"
+    );
 }
 
 #[tokio::test]

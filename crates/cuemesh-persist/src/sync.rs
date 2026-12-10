@@ -940,17 +940,20 @@ pub(super) fn ack_outbox(db: &Connection, through: i64, results: &[SyncResult]) 
             continue;
         };
         match result.status.as_str() {
-            APPLIED | DUPLICATE => {
+            APPLIED | DUPLICATE if kind == SUB_PUT || kind == SUB_DELETE => {
                 if kind == SUB_PUT {
-                    if let Some(revision) = result.hub_revision {
-                        map_set(&tx, &key, revision)?;
-                        rebase.insert(key);
-                    }
-                } else if kind == SUB_DELETE {
+                    let Some(revision) = result.hub_revision else {
+                        continue;
+                    };
+                    map_set(&tx, &key, revision)?;
+                } else {
                     map_delete(&tx, &key)?;
+                }
+                if rebases_queued_edits(result, &payload)? {
                     rebase.insert(key);
                 }
             }
+            APPLIED | DUPLICATE => {}
             status => {
                 let local: Value = serde_json::from_str(&payload)?;
                 let code = result.code.as_deref().unwrap_or(status);
@@ -997,6 +1000,18 @@ fn rebase_pending(db: &Connection, id: &str) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Whether unsent edits of the same subscription may take the hub revision this
+/// result reports as their base. A duplicate sent on an older base only matched a
+/// value the hub reached on its own, so edits queued after it keep their base and
+/// conflict if they differ from the hub value.
+fn rebases_queued_edits(result: &SyncResult, payload: &str) -> Result<bool> {
+    if result.status != DUPLICATE {
+        return Ok(true);
+    }
+    let base = serde_json::from_str::<Value>(payload)?["base_revision"].as_i64();
+    Ok(base.is_none() || base == result.hub_revision)
 }
 
 // --------------------------------------------------------- shared appliers

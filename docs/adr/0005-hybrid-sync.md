@@ -53,7 +53,7 @@ Validation failures return `rejected` with a stable code; they are acknowledged 
 | `POST /api/v1/sync/hub/push` | Body `{records:[{origin_seq,kind,key,payload}]}` ≤ 100 records, ≤ 1 MiB, strictly increasing `origin_seq`. Response `{results:[{origin_seq,status,code?,hub_revision?,current?}], acked_through}`. A record whose `(node, origin_seq)` was already applied returns its **stored** original result. Same origin_seq with a different payload digest → HTTP 409 `node_lineage_mismatch` for the whole batch (node restored from an old backup); the node stops syncing. |
 | `GET /api/v1/sync/hub/changes?after=N&limit=100` | `{changes:[{seq,kind,key,payload}], next_after, has_more}` in hub `seq` order, excluding records that originated from the requesting node. |
 
-The node applies a push response atomically: delete outbox rows ≤ `acked_through`, store conflicts, map subscription hub revisions. A transport failure acknowledges nothing; the same batch is retried with the same `origin_seq`s.
+The node applies a push response atomically: delete outbox rows ≤ `acked_through`, store conflicts, map subscription hub revisions. Unsent edits of a mapped subscription then take the new hub revision as their base, except after a `duplicate` sent on an older base: edits queued after it keep their base, so they conflict if they differ from the hub value. A transport failure acknowledges nothing; the same batch is retried with the same `origin_seq`s.
 
 ## Node behavior
 
