@@ -1,7 +1,6 @@
 use super::*;
 use cuemesh_manifest::{AgentManifest, AgentType, ModelApiProtocol, TeamManifest};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
@@ -52,21 +51,21 @@ impl ModelApiError {
         }
     }
 
+    /// Whether the scheduler may safely retry this failure. Only a provider
+    /// rate limit is retryable; a rejected credential, model, URL or protocol
+    /// shape would fail identically on a retry.
+    pub(crate) fn retryable(&self) -> bool {
+        matches!(self, Self::RateLimited { .. })
+    }
+
     pub(crate) fn into_server_error(self) -> ServerError {
         let code = self.code();
-        let detail = redact_secrets(self.message());
-        let formatted = format!("[model-api:{code}] {detail}");
-        match self {
-            Self::NeedsToken(_) | Self::AuthFailed(_) | Self::ModelNotFound(_) => {
-                ServerError::InvalidRequest(formatted)
-            }
-            Self::Timeout(_) => ServerError::Timeout(formatted),
-            Self::RateLimited { .. } | Self::UpstreamUnavailable(_) => {
-                ServerError::Unavailable(formatted)
-            }
-            Self::NetworkBlocked(_) | Self::ProtocolError(_) => {
-                ServerError::BadGateway(formatted)
-            }
+        let retryable = self.retryable();
+        let message = redact_secrets(self.message());
+        ServerError::ModelApi {
+            code,
+            message,
+            retryable,
         }
     }
 }
@@ -138,17 +137,22 @@ pub(crate) fn is_model_api_agent(agent: &AgentManifest) -> bool {
 }
 
 pub(crate) fn resolve_env_secret(
+    scope: &accounts::AccountScope,
     var_name: &str,
-    account_id: Option<&str>,
-    account_secrets: Option<&BTreeMap<String, String>>,
 ) -> Option<String> {
-    if let Some(secrets) = account_secrets {
-        if let Some(val) = secrets.get(var_name).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            return Some(val.to_string());
-        }
+    if let Some(val) = scope
+        .account_secrets
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(var_name).cloned())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(val);
     }
-    if let Some(acct) = account_id.filter(|id| !id.is_empty() && *id != "default") {
-        let normalized: String = acct
+    let account_id = scope.account_id.as_str();
+    if account_id != accounts::DEFAULT_ACCOUNT_ID {
+        let normalized: String = account_id
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
             .collect();
@@ -158,6 +162,13 @@ pub(crate) fn resolve_env_secret(
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
+        }
+        // An isolated account must never silently inherit the host process
+        // environment: that would hand the default owner's API key to every
+        // other account. The registry's `inherit_host_secrets` opt-in is the
+        // only way to allow it.
+        if !scope.inherits_host_secrets() {
+            return None;
         }
     }
     std::env::var(var_name)
@@ -169,14 +180,13 @@ pub(crate) fn resolve_env_secret(
 pub(crate) fn is_available(
     team: &TeamManifest,
     agent: &AgentManifest,
-    account_id: Option<&str>,
-    account_secrets: Option<&BTreeMap<String, String>>,
+    scope: &accounts::AccountScope,
 ) -> bool {
     let Ok(resolved) = team.resolve_model_api(agent) else {
         return false;
     };
     match resolved.token_env.as_deref() {
-        Some(var) => resolve_env_secret(var, account_id, account_secrets).is_some(),
+        Some(var) => resolve_env_secret(scope, var).is_some(),
         None => true,
     }
 }
@@ -569,9 +579,8 @@ pub(crate) async fn execute_prompt(
     task: &TaskRecord,
     session_id: &str,
     user: &MessageRecord,
-    account_id: Option<&str>,
-    account_secrets: Option<&BTreeMap<String, String>>,
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
+    let scope = state.scope.as_ref();
     let resolved = directory
         .team()
         .resolve_model_api(agent)
@@ -610,7 +619,7 @@ pub(crate) async fn execute_prompt(
 
     let token = match resolved.token_env.as_deref() {
         Some(var) => {
-            let secret = resolve_env_secret(var, account_id, account_secrets).ok_or_else(|| {
+            let secret = resolve_env_secret(scope, var).ok_or_else(|| {
                 ModelApiError::NeedsToken(format!(
                     "missing required API token in environment variable {var}"
                 ))
@@ -623,7 +632,7 @@ pub(crate) async fn execute_prompt(
 
     let mut extra_headers = HeaderMap::new();
     for (header_name, env_var) in &resolved.headers_env {
-        if let Some(val) = resolve_env_secret(env_var, account_id, account_secrets) {
+        if let Some(val) = resolve_env_secret(scope, env_var) {
             let name = HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| {
                 ModelApiError::ProtocolError(format!("invalid header name '{header_name}'"))
                     .into_server_error()

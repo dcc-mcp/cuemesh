@@ -80,14 +80,16 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct AppState {
+    // ---- Host-global resources (shared by every account on this service) ----
     pub directory: Arc<Directory>,
-    pub store: Arc<dyn Store>,
     pub instance_id: String,
     pub mode: String,
     pub bind: String,
     pub token: Option<String>,
     started_at: String,
     owner_pid: Option<u32>,
+    /// Process master key. Per-account artifact capability keys are derived
+    /// from it so a token minted for one account never verifies under another.
     web_session_key: Uuid,
     subscription_grants_file: Option<std::path::PathBuf>,
     subscription_stream_slots: Arc<tokio::sync::Semaphore>,
@@ -99,10 +101,7 @@ pub struct AppState {
     pub(crate) web_dir: Option<std::path::PathBuf>,
     registry_client: reqwest::Client,
     mcp_apps: Arc<mcp_apps::Apps>,
-    acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
-    hot_memory: Arc<leader_recall::HotCache>,
-    runtime_sessions: session_runtime::Sessions,
     runtime_options: runtime_options::Registry,
     codex_catalogs: codex_app_server::Catalogs,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
@@ -110,27 +109,27 @@ pub struct AppState {
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     sync: sync::SyncRuntime,
-    artifact_store_cache: Arc<std::sync::OnceLock<artifacts::store::ArtifactStore>>,
-    artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
-    artifact_runtime_txs:
-        Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
     pub(crate) mobile_pair_tickets: Arc<Mutex<HashMap<String, web_chat::MobilePairTicket>>>,
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
-    pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
-    /// Serializes per-agent identity updates from the workspace write through
-    /// the profile settings commit, so concurrent renames cannot interleave and
-    /// leave workspace and profile names out of sync.
-    pub(crate) identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    /// Active account identifier for this `AppState` view (`"default"` for the
-    /// legacy single-user root environment).
-    pub(crate) account_id: String,
-    pub(crate) personal_dir_override: Option<std::path::PathBuf>,
-    pub(crate) artifact_dir_override: Option<std::path::PathBuf>,
-    pub(crate) account_secrets: Arc<std::sync::RwLock<std::collections::BTreeMap<String, String>>>,
+    /// Pluggable audit destination for sensitive account operations (ADR 0001).
+    pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
     pub(crate) accounts: Arc<accounts::AccountRegistry>,
+    // ---- Account-private resources (resolved through `Deref` to `AccountScope`) ----
+    /// The active account's isolated resources. Swapping this single `Arc` is
+    /// the only thing `for_account_id` does, so a newly scoped resource cannot
+    /// be forgotten in one place and leaked in another.
+    pub(crate) scope: Arc<accounts::AccountScope>,
+}
+
+impl std::ops::Deref for AppState {
+    type Target = accounts::AccountScope;
+
+    fn deref(&self) -> &Self::Target {
+        &self.scope
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -231,25 +230,23 @@ impl AppState {
         self
     }
 
+    /// Replace the audit destination for sensitive account operations.
+    pub fn with_audit_sink(mut self, sink: Arc<dyn cuemesh_core::platform::AuditSink>) -> Self {
+        self.audit = sink;
+        self
+    }
+
+    /// Return an `AppState` view bound to `account_id`'s isolated scope.
+    ///
+    /// `"default"` returns the root view unchanged (zero-migration single-user
+    /// mode). Any other id must name an existing, non-revoked account.
     pub(crate) async fn for_account_id(&self, account_id: &str) -> Result<Self, ServerError> {
         if account_id.is_empty() || account_id == accounts::DEFAULT_ACCOUNT_ID {
             return Ok(self.clone());
         }
         let env = self.accounts.get_or_open_env(account_id).await?;
         let mut scoped = self.clone();
-        scoped.account_id = env.account_id.clone();
-        scoped.store = env.store.clone();
-        scoped.personal_dir_override = Some(env.personal_dir.clone());
-        scoped.artifact_dir_override = Some(env.artifact_dir.clone());
-        scoped.artifact_store_cache = env.artifact_store.clone();
-        scoped.artifact_events_tx = env.artifact_events_tx.clone();
-        scoped.artifact_runtime_txs = env.artifact_runtime_txs.clone();
-        scoped.acp_sessions = env.acp_sessions.clone();
-        scoped.runtime_sessions = env.runtime_sessions.clone();
-        scoped.hot_memory = env.hot_memory.clone();
-        scoped.pending_run_approvals = env.pending_run_approvals.clone();
-        scoped.identity_locks = env.identity_locks.clone();
-        scoped.account_secrets = env.secrets.clone();
+        scoped.scope = env.scope.clone();
         Ok(scoped)
     }
 
@@ -299,17 +296,21 @@ impl AppState {
         }
         let sync = sync::SyncRuntime::from_env().map_err(AdapterError::Failed)?;
         let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
-        let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
+        let web_session_key = Uuid::new_v4();
+        let scope = accounts::AccountScope::new_root(
+            store,
+            web_session_key,
+            accounts::DEFAULT_ACCOUNT_ID,
+        );
         Ok(Self {
             directory: Arc::new(directory),
-            store,
             instance_id: format!("instance_{}", Uuid::new_v4().simple()),
             mode: mode.into(),
             bind: bind.into(),
             token,
             started_at: now(),
             owner_pid: None,
-            web_session_key: Uuid::new_v4(),
+            web_session_key,
             subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
                 .map(Into::into),
             subscription_stream_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -323,10 +324,7 @@ impl AppState {
             web_dir: None,
             registry_client: reqwest::Client::new(),
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
-            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             local_discovery: None,
-            hot_memory: Default::default(),
-            runtime_sessions: session_runtime::Sessions::default(),
             runtime_options: runtime_options::Registry::default(),
             codex_catalogs: codex_app_server::Catalogs::default(),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
@@ -334,21 +332,14 @@ impl AppState {
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
             sync,
-            artifact_store_cache: Arc::new(std::sync::OnceLock::new()),
-            artifact_events_tx,
-            artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
-            pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             subagent_lock: Arc::new(Mutex::new(())),
-            identity_locks: Arc::new(Mutex::new(HashMap::new())),
-            account_id: accounts::DEFAULT_ACCOUNT_ID.to_string(),
-            personal_dir_override: None,
-            artifact_dir_override: None,
-            account_secrets: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
-            accounts: Arc::new(accounts::AccountRegistry::new(None)),
+            audit: accounts::noop_audit_sink(),
+            accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
+            scope,
         })
     }
 
@@ -658,7 +649,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/web-auth/pair/redeem",
             get(web_chat::redeem_mobile_pair),
         )
-        .merge(artifacts::sandbox_and_viewer_routes())
+        .merge(artifacts::sandbox_and_viewer_routes(&state))
         .merge(relay::public_routes())
         .merge(work::router())
         .fallback(get(web_chat::static_file))
@@ -929,6 +920,18 @@ pub enum ServerError {
     Unavailable(String),
     #[error("needs reconciliation: {0}")]
     ReconciliationRequired(String),
+    /// A typed, non-retryable `model-api` provider failure. The `code` is the
+    /// stable machine-readable identifier (`needs_token`, `auth_failed`,
+    /// `model_not_found`, `rate_limited`, `upstream_unavailable`,
+    /// `network_blocked`, `timeout`, `protocol_error`) so retry policy and
+    /// clients branch on it instead of parsing message text.
+    #[error("[model-api:{code}] {message}")]
+    ModelApi {
+        code: &'static str,
+        message: String,
+        /// Whether the scheduler may safely retry this failure.
+        retryable: bool,
+    },
     #[error("{0}")]
     BadGateway(String),
     #[error("resource not found: {0}")]
@@ -954,6 +957,12 @@ impl IntoResponse for ServerError {
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::ReconciliationRequired(_) => StatusCode::CONFLICT,
+            Self::ModelApi { code, .. } => match *code {
+                "needs_token" | "auth_failed" | "model_not_found" => StatusCode::BAD_REQUEST,
+                "rate_limited" | "upstream_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                "timeout" => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::BAD_GATEWAY,
+            },
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
             Self::Persist(PersistError::BackupBackend) => StatusCode::NOT_IMPLEMENTED,
@@ -967,6 +976,16 @@ impl IntoResponse for ServerError {
             // original run first", without parsing the message text.
             body["needs_reconciliation"] = json!(true);
             body["run_id"] = json!(run_id);
+        }
+        if let Self::ModelApi {
+            code,
+            message,
+            retryable,
+        } = &self
+        {
+            body["code"] = json!(code);
+            body["message"] = json!(message);
+            body["retryable"] = json!(retryable);
         }
         (status, Json(body)).into_response()
     }
@@ -1056,13 +1075,14 @@ fn default_usage_source() -> String {
 }
 
 async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
+    let database = state.store.database_backend();
     Json(RuntimeResponse {
         product: "CueMesh",
         version: env!("CARGO_PKG_VERSION"),
         mode: state.mode,
         bind: state.bind,
         api_version: "v1",
-        database: state.store.database_backend(),
+        database,
         storage: "localfs",
         storage_mode: "local-first",
         scheduler: "durable",
@@ -1164,13 +1184,7 @@ async fn list_runtimes(
                     let endpoint = entrypoint_endpoint(entrypoint);
                     let (transport, configured, available, controls) = if is_model_api {
                         let valid = directory.team().resolve_model_api(agent).is_ok();
-                        let secrets_guard = state.account_secrets.read().ok();
-                        let avail = model_api::is_available(
-                            directory.team(),
-                            agent,
-                            Some(&state.account_id),
-                            secrets_guard.as_deref(),
-                        );
+                        let avail = model_api::is_available(directory.team(), agent, &state.scope);
                         (
                             "model-api",
                             valid,
@@ -2249,11 +2263,6 @@ async fn prompt_acp_session(
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
     if model_api::is_model_api_agent(agent) {
-        let secrets_snapshot = state
-            .account_secrets
-            .read()
-            .ok()
-            .map(|guard| guard.clone());
         return model_api::execute_prompt(
             state,
             &directory,
@@ -2261,8 +2270,6 @@ async fn prompt_acp_session(
             task,
             session_id,
             user,
-            Some(&state.account_id),
-            secrets_snapshot.as_ref(),
         )
         .await;
     }

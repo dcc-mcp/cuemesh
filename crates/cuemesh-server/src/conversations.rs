@@ -625,22 +625,32 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 discard_upstream(state, &task.agent_id, runtime_key).await;
             }
             let error_text = redact_secrets(&error.to_string());
-            if matches!(error, ServerError::ReconciliationRequired(_)) {
-                task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
-                task.status = "failed".into();
-                task.completed_at = Some(timestamp);
-            } else if error_text.contains("[model-api:") {
-                task.last_error = Some(error_text);
-                task.status = "failed".into();
-                task.completed_at = Some(timestamp);
-            } else {
-                task.last_error = Some(error_text);
-                if task.attempts < task.max_attempts {
-                    task.status = "retry_wait".into();
-                    task.run_after = timestamp_after_seconds((task.attempts * 2).min(60));
-                } else {
+            // Retry policy branches on the structured error, never on message text.
+            match &error {
+                ServerError::ReconciliationRequired(_) => {
+                    task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
+                }
+                ServerError::ModelApi { retryable, .. } => {
+                    task.last_error = Some(error_text);
+                    if *retryable && task.attempts < task.max_attempts {
+                        task.status = "retry_wait".into();
+                        task.run_after = timestamp_after_seconds((task.attempts * 2).min(60));
+                    } else {
+                        task.status = "failed".into();
+                        task.completed_at = Some(timestamp);
+                    }
+                }
+                _ => {
+                    task.last_error = Some(error_text);
+                    if task.attempts < task.max_attempts {
+                        task.status = "retry_wait".into();
+                        task.run_after = timestamp_after_seconds((task.attempts * 2).min(60));
+                    } else {
+                        task.status = "failed".into();
+                        task.completed_at = Some(timestamp);
+                    }
                 }
             }
             (None, None)

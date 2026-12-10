@@ -16,16 +16,11 @@ pub(super) async fn profile_in_directory(
     if let Ok(manifest) = directory.agent(id) {
         if model_api::is_model_api_agent(manifest) {
             agent.transport = Some("model-api".to_string());
-            let avail = {
-                let secrets_guard = state.account_secrets.read().ok();
-                model_api::is_available(
-                    directory.team(),
-                    manifest,
-                    Some(&state.account_id),
-                    secrets_guard.as_deref(),
-                )
-            };
-            agent.available = Some(avail);
+            agent.available = Some(model_api::is_available(
+                directory.team(),
+                manifest,
+                &state.scope,
+            ));
         }
     }
     let (revision, settings) = state.store.settings(&format!("agent:{id}")).await?;
@@ -169,15 +164,7 @@ async fn provider(
 ) -> Result<Value, ServerError> {
     if model_api::is_model_api_agent(agent) {
         let configured = directory.team().resolve_model_api(agent).is_ok();
-        let available = {
-            let secrets_guard = state.account_secrets.read().ok();
-            model_api::is_available(
-                directory.team(),
-                agent,
-                Some(&state.account_id),
-                secrets_guard.as_deref(),
-            )
-        };
+        let available = model_api::is_available(directory.team(), agent, &state.scope);
         let latest = tasks
             .iter()
             .filter(|task| task.agent_id == agent.id && task.source == PROBE_SOURCE)
@@ -278,15 +265,7 @@ pub(super) async fn check_provider(
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
     if model_api::is_model_api_agent(agent) {
-        let available = {
-            let secrets_guard = state.account_secrets.read().ok();
-            model_api::is_available(
-                directory.team(),
-                agent,
-                Some(&state.account_id),
-                secrets_guard.as_deref(),
-            )
-        };
+        let available = model_api::is_available(directory.team(), agent, &state.scope);
         if !available {
             return Err(ServerError::InvalidRequest(
                 "model-api provider is missing valid config or token".into(),

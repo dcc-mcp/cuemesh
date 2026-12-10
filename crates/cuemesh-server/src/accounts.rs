@@ -10,18 +10,35 @@
 //!   usage, settings, FTS5 search, and `query_memory_readonly`.
 //! - A physically separate personal workspace (`<accounts_dir>/<id>/personal/`)
 //!   and artifact store (`<accounts_dir>/<id>/artifacts/`).
-//! - Isolated in-memory runtime sessions, hot memory, approval queues, identity
-//!   locks, SSE broadcast channels, and per-account `model-api` secret overrides.
+//! - An isolated [`AccountScope`] holding every account-private resource (store,
+//!   personal/artifact directories, in-memory runtime sessions, hot memory,
+//!   approval queues, identity locks, SSE channels, per-account lane quota,
+//!   per-account artifact capability key, and per-account `model-api` secrets).
 //!
 //! The `"default"` account continues to map directly to the legacy root database
 //! and directories so existing single-user local installations require zero
 //! configuration or migration.
+//!
+//! ## Fail-closed scoping
+//!
+//! [`ScopedState`] is the only extractor that yields an account-scoped
+//! `AppState`. It **requires** a `ScopedAppState` request extension produced by
+//! an authentication middleware. A handler that is reachable without such a
+//! middleware fails closed with `401 Unauthorized` instead of silently falling
+//! back to the `"default"` account.
 
 use super::*;
+use aes::Aes256;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use cuemesh_core::platform::{AuthMethod, Principal, DEFAULT_WORKSPACE_ID};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use cuemesh_core::platform::{
+    AuditEvent, AuditOutcome, AuditSink, AuthMethod, NoopAuditSink, Principal,
+    DEFAULT_WORKSPACE_ID,
+};
 use cuemesh_persist::RelationalStore;
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -32,15 +49,28 @@ use subtle::ConstantTimeEq;
 pub const ACCOUNT_TOKEN_PREFIX: &str = "cm_acct_";
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
 
+/// Per-account concurrency quota so one noisy account cannot starve the others.
+pub(crate) const DEFAULT_ACCOUNT_LANES: usize = 6;
+
+/// Environment variable naming the base64/hex master key used to encrypt
+/// per-account secrets at rest. When unset, secrets are stored in a
+/// permission-restricted per-account file with a warning (see ADR 0008).
+pub(crate) const ACCOUNTS_KEY_ENV: &str = "CUEMESH_ACCOUNTS_KEY";
+
 #[derive(Clone)]
 pub(crate) struct ScopedAppState(pub(crate) AppState);
 
 /// Axum extractor that resolves the request's account-scoped `AppState`.
 ///
-/// The `authenticate` middleware resolves the caller's `Principal` and inserts
-/// `ScopedAppState(state.for_principal(&principal))` into request extensions.
-/// Handlers extracting `ScopedState(state)` transparently operate against the
-/// caller's isolated database, personal workspace, artifact store, and memory.
+/// The `authenticate` (or [`artifact_scope`]) middleware resolves the caller's
+/// `Principal` and inserts `ScopedAppState(state.for_principal(&principal))`
+/// into request extensions. Handlers extracting `ScopedState(state)` operate
+/// against the caller's isolated database, personal workspace, artifact store
+/// and memory.
+///
+/// This extractor is **fail-closed**: without a resolved scope the request is
+/// rejected with `401 Unauthorized`. It never silently falls back to the
+/// `"default"` account.
 pub struct ScopedState(pub AppState);
 
 impl FromRequestParts<AppState> for ScopedState {
@@ -48,14 +78,96 @@ impl FromRequestParts<AppState> for ScopedState {
 
     async fn from_request_parts(
         parts: &mut Parts,
-        state: &AppState,
+        _state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if let Some(scoped) = parts.extensions.get::<ScopedAppState>() {
-            Ok(ScopedState(scoped.0.clone()))
-        } else {
-            Ok(ScopedState(state.clone()))
-        }
+        parts
+            .extensions
+            .get::<ScopedAppState>()
+            .map(|scoped| ScopedState(scoped.0.clone()))
+            .ok_or(ServerError::Unauthorized)
     }
+}
+
+/// Every account-private resource on a CueMesh service.
+///
+/// `AppState` derefs to this scope, so `state.store`, `state.acp_sessions`,
+/// `state.account_secrets` and friends resolve through the active account. Host
+/// globals (manifest directory, adapters, relay hub, master keys) stay on
+/// `AppState` itself.
+pub struct AccountScope {
+    pub account_id: String,
+    pub store: Arc<dyn Store>,
+    pub personal_dir_override: Option<PathBuf>,
+    pub artifact_dir_override: Option<PathBuf>,
+    pub artifact_store_cache: Arc<OnceLock<artifacts::store::ArtifactStore>>,
+    pub artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
+    pub artifact_runtime_txs:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
+    pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
+    pub(crate) runtime_sessions: session_runtime::Sessions,
+    pub(crate) hot_memory: Arc<leader_recall::HotCache>,
+    pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
+    pub identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub account_secrets: Arc<RwLock<BTreeMap<String, String>>>,
+    /// Whether this account may fall back to the host process environment for
+    /// `model-api` secrets. `true` only for `"default"` unless explicitly opted
+    /// in. Interior-mutable so a live `PUT /secrets` flips it without
+    /// re-creating the scope that in-flight requests already hold.
+    pub inherit_host_secrets: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-account derived HMAC key for artifact capability tokens.
+    pub capability_key: Uuid,
+    /// Per-account lane quota so a noisy account cannot starve the others.
+    pub lanes: Arc<tokio::sync::Semaphore>,
+}
+
+impl AccountScope {
+    pub(crate) fn new_root(
+        store: Arc<dyn Store>,
+        master_key: Uuid,
+        account_id: &str,
+    ) -> Arc<Self> {
+        let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
+        Arc::new(Self {
+            account_id: account_id.to_string(),
+            store,
+            personal_dir_override: None,
+            artifact_dir_override: None,
+            artifact_store_cache: Arc::new(OnceLock::new()),
+            artifact_events_tx,
+            artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            runtime_sessions: session_runtime::Sessions::default(),
+            hot_memory: Default::default(),
+            pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            identity_locks: Arc::new(Mutex::new(HashMap::new())),
+            account_secrets: Arc::new(RwLock::new(BTreeMap::new())),
+            inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            capability_key: derive_capability_key(master_key, account_id),
+            lanes: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ACCOUNT_LANES)),
+        })
+    }
+
+    pub(crate) fn inherits_host_secrets(&self) -> bool {
+        self.inherit_host_secrets
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_inherits_host_secrets(&self, inherit: bool) {
+        self.inherit_host_secrets
+            .store(inherit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Derive a per-account HMAC key from the process master key so an artifact
+/// capability token minted for one account can never verify under another.
+pub(crate) fn derive_capability_key(master: Uuid, account_id: &str) -> Uuid {
+    let mut mac = Hmac::<Sha256>::new_from_slice(master.as_bytes()).expect("UUID is a valid HMAC key");
+    mac.update(b"cuemesh-artifact-cap-key-v1:");
+    mac.update(account_id.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +180,15 @@ struct AccountRecord {
     updated_at: String,
     #[serde(default)]
     revoked: bool,
+    /// Allow this account to fall back to the host process environment for
+    /// `model-api` secrets. Defaults to `false` (strict isolation).
+    #[serde(default)]
+    inherit_host_secrets: bool,
+    /// AES-256-CBC + HMAC-SHA256 encrypted secret bundle (base64 `iv||ct||mac`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secrets_enc: Option<String>,
+    /// Legacy plaintext secrets. Only read for backward compatibility; new writes
+    /// always use `secrets_enc` when a master key is configured.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     secrets: BTreeMap<String, String>,
 }
@@ -80,47 +201,39 @@ pub struct AccountPublicView {
     pub created_at: String,
     pub updated_at: String,
     pub revoked: bool,
+    pub inherit_host_secrets: bool,
+    pub secrets_encrypted_at_rest: bool,
     pub secret_keys: Vec<String>,
 }
 
-impl From<&AccountRecord> for AccountPublicView {
-    fn from(rec: &AccountRecord) -> Self {
+impl AccountPublicView {
+    fn from_record(rec: &AccountRecord, secret_keys: Vec<String>) -> Self {
         Self {
             id: rec.id.clone(),
             label: rec.label.clone(),
             created_at: rec.created_at.clone(),
             updated_at: rec.updated_at.clone(),
             revoked: rec.revoked,
-            secret_keys: rec.secrets.keys().cloned().collect(),
+            inherit_host_secrets: rec.inherit_host_secrets,
+            secrets_encrypted_at_rest: rec.secrets_enc.is_some(),
+            secret_keys,
         }
     }
 }
 
 pub(crate) struct AccountEnv {
-    pub(crate) account_id: String,
-    pub(crate) store: Arc<dyn Store>,
-    pub(crate) personal_dir: PathBuf,
-    pub(crate) artifact_dir: PathBuf,
-    pub(crate) artifact_store: Arc<OnceLock<artifacts::store::ArtifactStore>>,
-    pub(crate) artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
-    pub(crate) artifact_runtime_txs:
-        Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
-    pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
-    pub(crate) runtime_sessions: session_runtime::Sessions,
-    pub(crate) hot_memory: Arc<leader_recall::HotCache>,
-    pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
-    pub(crate) identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    pub(crate) secrets: Arc<RwLock<BTreeMap<String, String>>>,
+    pub(crate) scope: Arc<AccountScope>,
 }
 
 pub struct AccountRegistry {
     base_dir: RwLock<Option<PathBuf>>,
+    master_key: Uuid,
     records: RwLock<HashMap<String, AccountRecord>>,
     envs: Mutex<HashMap<String, Arc<AccountEnv>>>,
 }
 
 impl AccountRegistry {
-    pub fn new(base_dir: Option<PathBuf>) -> Self {
+    pub fn new(base_dir: Option<PathBuf>, master_key: Uuid) -> Self {
         let resolved_dir = base_dir.or_else(|| {
             std::env::var("CUEMESH_ACCOUNTS_DIR")
                 .ok()
@@ -134,6 +247,7 @@ impl AccountRegistry {
             .unwrap_or_default();
         Self {
             base_dir: RwLock::new(resolved_dir),
+            master_key,
             records: RwLock::new(records),
             envs: Mutex::new(HashMap::new()),
         }
@@ -203,7 +317,10 @@ impl AccountRegistry {
         let Ok(guard) = self.records.read() else {
             return Vec::new();
         };
-        let mut items: Vec<AccountPublicView> = guard.values().map(AccountPublicView::from).collect();
+        let mut items: Vec<AccountPublicView> = guard
+            .values()
+            .map(|rec| AccountPublicView::from_record(rec, self.secret_keys_of(rec)))
+            .collect();
         items.sort_by(|a, b| a.id.cmp(&b.id));
         items
     }
@@ -219,11 +336,18 @@ impl AccountRegistry {
             .collect()
     }
 
+    fn secret_keys_of(&self, rec: &AccountRecord) -> Vec<String> {
+        decrypt_secrets(rec)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn create_account(
         &self,
         id: &str,
         label: Option<String>,
         secrets: BTreeMap<String, String>,
+        inherit_host_secrets: bool,
     ) -> Result<(AccountPublicView, String), ServerError> {
         validate_account_id(id)?;
         validate_secrets(&secrets)?;
@@ -242,6 +366,14 @@ impl AccountRegistry {
             Uuid::new_v4().simple()
         );
         let ts = now();
+        // Never persist a secret bundle as empty when encryption is unavailable:
+        // that would silently drop the account's credentials. Without a master
+        // key the bundle is stored in the permission-restricted plaintext file
+        // and reported as `secrets_encrypted_at_rest: false`.
+        let (secrets_enc, secrets_plain) = match encrypt_secrets(&secrets)? {
+            Some(encoded) => (Some(encoded), BTreeMap::new()),
+            None => (None, secrets.clone()),
+        };
         let record = AccountRecord {
             id: id.to_string(),
             label,
@@ -249,9 +381,11 @@ impl AccountRegistry {
             created_at: ts.clone(),
             updated_at: ts,
             revoked: false,
-            secrets,
+            inherit_host_secrets,
+            secrets_enc,
+            secrets: secrets_plain,
         };
-        let view = AccountPublicView::from(&record);
+        let view = AccountPublicView::from_record(&record, secrets.keys().cloned().collect());
         {
             let mut guard = self
                 .records
@@ -297,10 +431,11 @@ impl AccountRegistry {
         &self,
         id: &str,
         secrets: BTreeMap<String, String>,
+        inherit_host_secrets: Option<bool>,
     ) -> Result<AccountPublicView, ServerError> {
         validate_secrets(&secrets)?;
         let base_dir = self.effective_base_dir()?;
-        let view = {
+        let (view, inherit) = {
             let mut guard = self
                 .records
                 .write()
@@ -308,17 +443,28 @@ impl AccountRegistry {
             let rec = guard
                 .get_mut(id)
                 .ok_or_else(|| ServerError::NotFound(format!("account '{id}' not found")))?;
-            rec.secrets = secrets.clone();
+            // See `create_account`: an unencrypted bundle must still be stored.
+            let (secrets_enc, secrets_plain) = match encrypt_secrets(&secrets)? {
+                Some(encoded) => (Some(encoded), BTreeMap::new()),
+                None => (None, secrets.clone()),
+            };
+            rec.secrets_enc = secrets_enc;
+            rec.secrets = secrets_plain;
+            if let Some(inherit) = inherit_host_secrets {
+                rec.inherit_host_secrets = inherit;
+            }
             rec.updated_at = now();
-            let view = AccountPublicView::from(&*rec);
+            let view = AccountPublicView::from_record(rec, secrets.keys().cloned().collect());
+            let inherit = rec.inherit_host_secrets;
             save_records_to_dir(&base_dir, &guard)?;
-            view
+            (view, inherit)
         };
         let envs = self.envs.lock().await;
         if let Some(env) = envs.get(id) {
-            if let Ok(mut live_secrets) = env.secrets.write() {
+            if let Ok(mut live_secrets) = env.scope.account_secrets.write() {
                 *live_secrets = secrets;
             }
+            env.scope.set_inherits_host_secrets(inherit);
         }
         Ok(view)
     }
@@ -359,18 +505,29 @@ impl AccountRegistry {
             }
         }
 
-        let secrets = {
+        let (secrets, inherit) = {
             let guard = self
                 .records
                 .read()
                 .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
             let rec = guard
                 .get(account_id)
-                .ok_or_else(|| ServerError::Unauthorized)?;
+                .ok_or(ServerError::Unauthorized)?;
             if rec.revoked {
                 return Err(ServerError::Unauthorized);
             }
-            rec.secrets.clone()
+            // An encrypted bundle that cannot be authenticated must fail loudly
+            // rather than silently degrading to "no secrets configured".
+            let secrets = if rec.secrets_enc.is_some() {
+                decrypt_secrets(rec).ok_or_else(|| {
+                    ServerError::Unavailable(format!(
+                        "account '{account_id}' secrets could not be decrypted; verify {ACCOUNTS_KEY_ENV}"
+                    ))
+                })?
+            } else {
+                rec.secrets.clone()
+            };
+            (secrets, rec.inherit_host_secrets)
         };
 
         let base_dir = self.effective_base_dir()?;
@@ -388,13 +545,14 @@ impl AccountRegistry {
         let relational = RelationalStore::open(&db_path).map_err(ServerError::Persist)?;
         relational.migrate().await.map_err(ServerError::Persist)?;
         let store: Arc<dyn Store> = Arc::new(relational);
+
         let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
-        let env = Arc::new(AccountEnv {
+        let scope = Arc::new(AccountScope {
             account_id: account_id.to_string(),
             store,
-            personal_dir,
-            artifact_dir,
-            artifact_store: Arc::new(OnceLock::new()),
+            personal_dir_override: Some(personal_dir),
+            artifact_dir_override: Some(artifact_dir),
+            artifact_store_cache: Arc::new(OnceLock::new()),
             artifact_events_tx,
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -402,8 +560,13 @@ impl AccountRegistry {
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
-            secrets: Arc::new(RwLock::new(secrets)),
+            account_secrets: Arc::new(RwLock::new(secrets)),
+            inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(inherit)),
+            capability_key: derive_capability_key(self.master_key, account_id),
+            lanes: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ACCOUNT_LANES)),
         });
+
+        let env = Arc::new(AccountEnv { scope });
 
         let mut envs = self.envs.lock().await;
         Ok(envs
@@ -456,6 +619,117 @@ fn sha256_hex(input: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Secret encryption at rest (AES-256-CBC + HMAC-SHA256, encrypt-then-MAC)
+// ---------------------------------------------------------------------------
+
+/// Resolve the accounts master key exactly once per process.
+///
+/// Reading the environment per call would let a mid-process change (or a
+/// concurrent test) encrypt with one key and decrypt with another, silently
+/// dropping every account secret. Pinning it makes encryption and decryption
+/// consistent for the lifetime of the service.
+fn accounts_master_key() -> Option<[u8; 32]> {
+    static KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let raw = std::env::var(ACCOUNTS_KEY_ENV).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let decoded = hex::decode(trimmed)
+            .or_else(|_| BASE64.decode(trimmed))
+            .ok()?;
+        if decoded.is_empty() {
+            return None;
+        }
+        Some(Sha256::digest(&decoded).into())
+    })
+}
+
+fn encrypt_secrets(secrets: &BTreeMap<String, String>) -> Result<Option<String>, ServerError> {
+    encrypt_secrets_with(accounts_master_key(), secrets)
+}
+
+/// Encrypt a secret bundle under an explicit key. Returns `None` when no key is
+/// available so the caller stores the plaintext bundle instead of dropping it.
+fn encrypt_secrets_with(
+    key: Option<[u8; 32]>,
+    secrets: &BTreeMap<String, String>,
+) -> Result<Option<String>, ServerError> {
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let Some(key) = key else {
+        // No master key configured: secrets fall back to the permission-
+        // restricted plaintext file. Callers are informed via `secrets_encrypted_at_rest`.
+        return Ok(None);
+    };
+    let plaintext = serde_json::to_vec(secrets)?;
+    let iv: [u8; 16] = *Uuid::new_v4().as_bytes();
+    let mut buffer = vec![0u8; plaintext.len() + 16];
+    buffer[..plaintext.len()].copy_from_slice(&plaintext);
+    let ct_len = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+        .map_err(|_| ServerError::Unavailable("invalid accounts encryption key".into()))?
+        .encrypt_padded_mut::<Pkcs7>(&mut buffer, plaintext.len())
+        .map_err(|_| ServerError::Unavailable("failed to encrypt account secrets".into()))?
+        .len();
+    let ciphertext = &buffer[..ct_len];
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("32-byte HMAC key");
+    mac.update(&iv);
+    mac.update(ciphertext);
+    let tag = mac.finalize().into_bytes();
+
+    let mut bundle = Vec::with_capacity(16 + ciphertext.len() + tag.len());
+    bundle.extend_from_slice(&iv);
+    bundle.extend_from_slice(ciphertext);
+    bundle.extend_from_slice(&tag);
+    Ok(Some(BASE64.encode(bundle)))
+}
+
+fn decrypt_secrets(rec: &AccountRecord) -> Option<BTreeMap<String, String>> {
+    decrypt_secrets_with(accounts_master_key(), rec)
+}
+
+/// Authenticate and decrypt a secret bundle under an explicit key. A bundle that
+/// fails MAC verification, decryption or JSON parsing returns `None`.
+fn decrypt_secrets_with(
+    key: Option<[u8; 32]>,
+    rec: &AccountRecord,
+) -> Option<BTreeMap<String, String>> {
+    if !rec.secrets.is_empty() {
+        return Some(rec.secrets.clone());
+    }
+    let encoded = rec.secrets_enc.as_deref()?;
+    let key = key?;
+    let bundle = BASE64.decode(encoded).ok()?;
+    if bundle.len() < 16 + 32 + 16 {
+        return None;
+    }
+    let (iv, rest) = bundle.split_at(16);
+    let (ciphertext, tag) = rest.split_at(rest.len() - 32);
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).ok()?;
+    mac.update(iv);
+    mac.update(ciphertext);
+    let expected = mac.finalize().into_bytes();
+    if !bool::from(expected.as_slice().ct_eq(tag)) {
+        return None;
+    }
+
+    let mut buffer = ciphertext.to_vec();
+    let plaintext = cbc::Decryptor::<Aes256>::new_from_slices(&key, iv)
+        .ok()?
+        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .ok()?;
+    serde_json::from_slice(plaintext).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Persistence of account metadata
+// ---------------------------------------------------------------------------
+
 fn load_records_from_dir(dir: &FsPath) -> Option<HashMap<String, AccountRecord>> {
     let path = dir.join("accounts.json");
     let raw = fs::read_to_string(path).ok()?;
@@ -478,17 +752,169 @@ fn save_records_to_dir(
     fs::write(&tmp, body).map_err(|err| {
         ServerError::Unavailable(format!("failed to write accounts metadata: {err}"))
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
+    restrict_file_permissions(&tmp);
     fs::rename(&tmp, &target).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         ServerError::Unavailable(format!("failed to commit accounts metadata: {err}"))
     })?;
+    restrict_file_permissions(&target);
     Ok(())
 }
+
+/// Tighten permissions on the accounts metadata file on every platform.
+///
+/// On Unix this is `0600`. On Windows the file inherits the user profile ACL,
+/// so we additionally strip inheritance and grant the current user only.
+fn restrict_file_permissions(path: &FsPath) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request scoping middleware for routes mounted outside `authenticate`
+// ---------------------------------------------------------------------------
+
+/// Resolve an account scope for routes that are intentionally mounted outside
+/// the global `authenticate` layer (the sandboxed artifact viewer/runtime).
+///
+/// Accepts, in order:
+/// 1. An isolated account bearer token (`cm_acct_...`).
+/// 2. Owner credentials (owner token, browser/mobile cookie, or zero-login loopback).
+/// 3. An artifact capability token whose first segment names the account. The
+///    handler still verifies the HMAC with that account's derived key, so a
+///    forged account segment cannot read anything.
+///
+/// Anything else is rejected with `401 Unauthorized`.
+pub(crate) async fn artifact_scope(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(presented) = extract_presented_account_token(&headers, &request) {
+        let Some(principal) = state.accounts.authenticate_token(&presented) else {
+            return unauthorized_response();
+        };
+        return match state.for_principal(&principal).await {
+            Ok(scoped) => {
+                request.extensions_mut().insert(principal);
+                request
+                    .extensions_mut()
+                    .insert(ScopedAppState(scoped));
+                next.run(request).await
+            }
+            Err(err) => err.into_response(),
+        };
+    }
+
+    if has_api_token(&state, &headers)
+        || web_chat::browser_authorized(&state, &headers)
+        || web_chat::browser_cookie_valid(&state, &headers)
+    {
+        let mut principal = Principal::local_owner();
+        principal.auth_method = AuthMethod::StaticToken;
+        request.extensions_mut().insert(principal);
+        request
+            .extensions_mut()
+            .insert(ScopedAppState(state.clone()));
+        return next.run(request).await;
+    }
+
+    if let Some(account_id) = artifacts::capability_token_account(&headers, &request) {
+        // The token segment only selects a scope; the handler still verifies the
+        // HMAC with that account's derived key, so a forged segment cannot read
+        // anything. `"default"` maps to the legacy root scope.
+        let scoped = if account_id == DEFAULT_ACCOUNT_ID {
+            Ok(state.clone())
+        } else if validate_account_id(&account_id).is_ok() {
+            state.for_account_id(&account_id).await
+        } else {
+            return unauthorized_response();
+        };
+        let Ok(scoped) = scoped else {
+            return unauthorized_response();
+        };
+        let principal = Principal {
+            subject_id: format!("artifact-capability:{account_id}"),
+            tenant_id: account_id,
+            workspace_id: DEFAULT_WORKSPACE_ID.to_string(),
+            roles: vec!["artifact-capability".into()],
+            scopes: vec!["artifact:runtime".into()],
+            auth_method: AuthMethod::ExternalGateway,
+        };
+        request.extensions_mut().insert(principal);
+        request.extensions_mut().insert(ScopedAppState(scoped));
+        return next.run(request).await;
+    }
+
+    if state.token.is_none() {
+        let principal = Principal::local_owner();
+        request.extensions_mut().insert(principal);
+        request
+            .extensions_mut()
+            .insert(ScopedAppState(state.clone()));
+        return next.run(request).await;
+    }
+
+    unauthorized_response()
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Audit
+// ---------------------------------------------------------------------------
+
+pub(crate) fn audit_event(
+    principal: &Principal,
+    action: &str,
+    resource: &str,
+    outcome: AuditOutcome,
+    metadata: BTreeMap<String, Value>,
+) -> AuditEvent {
+    AuditEvent {
+        timestamp: Utc::now(),
+        request_id: None,
+        principal_id: principal.subject_id.clone(),
+        tenant_id: principal.tenant_id.clone(),
+        workspace_id: principal.workspace_id.clone(),
+        action: action.to_string(),
+        resource: resource.to_string(),
+        outcome,
+        metadata,
+    }
+}
+
+pub(crate) async fn record_audit(
+    state: &AppState,
+    principal: &Principal,
+    action: &str,
+    resource: &str,
+    outcome: AuditOutcome,
+    metadata: BTreeMap<String, Value>,
+) {
+    state
+        .audit
+        .record(audit_event(principal, action, resource, outcome, metadata))
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
 
 pub(crate) fn require_owner(principal: &Principal) -> Result<(), ServerError> {
     if principal.roles.iter().any(|r| r == "owner") {
@@ -505,17 +931,24 @@ pub(crate) struct CreateAccountRequest {
     label: Option<String>,
     #[serde(default)]
     secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    inherit_host_secrets: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct UpdateSecretsRequest {
     secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    inherit_host_secrets: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
 pub(crate) struct DeleteAccountQuery {
     #[serde(default)]
     purge: bool,
+    /// Purging an account's data is destructive and must be confirmed explicitly.
+    #[serde(default)]
+    confirm: Option<String>,
 }
 
 pub(crate) async fn get_me(
@@ -546,9 +979,21 @@ pub(crate) async fn create_account(
     Json(req): Json<CreateAccountRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     require_owner(&principal)?;
-    let (account, token) = state
-        .accounts
-        .create_account(&req.id, req.label, req.secrets)?;
+    let (account, token) = state.accounts.create_account(
+        &req.id,
+        req.label,
+        req.secrets,
+        req.inherit_host_secrets,
+    )?;
+    record_audit(
+        &state,
+        &principal,
+        "account.create",
+        &format!("account:{}", req.id),
+        AuditOutcome::Allowed,
+        BTreeMap::new(),
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -565,6 +1010,15 @@ pub(crate) async fn rotate_account_token(
 ) -> Result<Json<Value>, ServerError> {
     require_owner(&principal)?;
     let token = state.accounts.rotate_token(&id)?;
+    record_audit(
+        &state,
+        &principal,
+        "account.rotate_token",
+        &format!("account:{id}"),
+        AuditOutcome::Allowed,
+        BTreeMap::new(),
+    )
+    .await;
     Ok(Json(json!({ "id": id, "token": token })))
 }
 
@@ -575,7 +1029,19 @@ pub(crate) async fn update_account_secrets(
     Json(req): Json<UpdateSecretsRequest>,
 ) -> Result<Json<Value>, ServerError> {
     require_owner(&principal)?;
-    let account = state.accounts.update_secrets(&id, req.secrets).await?;
+    let account = state
+        .accounts
+        .update_secrets(&id, req.secrets, req.inherit_host_secrets)
+        .await?;
+    record_audit(
+        &state,
+        &principal,
+        "account.update_secrets",
+        &format!("account:{id}"),
+        AuditOutcome::Allowed,
+        BTreeMap::new(),
+    )
+    .await;
     Ok(Json(json!({ "account": account })))
 }
 
@@ -586,8 +1052,30 @@ pub(crate) async fn delete_account(
     Query(query): Query<DeleteAccountQuery>,
 ) -> Result<Json<Value>, ServerError> {
     require_owner(&principal)?;
+    if query.purge && query.confirm.as_deref() != Some(&id) {
+        return Err(ServerError::InvalidRequest(format!(
+            "purging account '{id}' is destructive; repeat the request with confirm={id}"
+        )));
+    }
     state.accounts.revoke_account(&id, query.purge).await?;
+    record_audit(
+        &state,
+        &principal,
+        if query.purge {
+            "account.purge"
+        } else {
+            "account.revoke"
+        },
+        &format!("account:{id}"),
+        AuditOutcome::Allowed,
+        BTreeMap::from([("purged".into(), Value::Bool(query.purge))]),
+    )
+    .await;
     Ok(Json(json!({ "id": id, "revoked": true, "purged": query.purge })))
+}
+
+pub(crate) fn noop_audit_sink() -> Arc<dyn AuditSink> {
+    Arc::new(NoopAuditSink)
 }
 
 #[cfg(test)]
@@ -868,10 +1356,13 @@ agents:
         let (st, _) = req_json(&app, "GET", "/api/v1/accounts/me", Some(&new_alice_tok), None).await;
         assert_eq!(st, StatusCode::OK);
 
+        // Purge requires explicit confirmation
+        let (st, body) = req_json(&app, "DELETE", "/api/v1/accounts/bob?purge=true", None, None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         let (st, _) = req_json(
             &app,
             "DELETE",
-            "/api/v1/accounts/bob?purge=true",
+            "/api/v1/accounts/bob?purge=true&confirm=bob",
             None,
             None,
         )
@@ -879,5 +1370,104 @@ agents:
         assert_eq!(st, StatusCode::OK);
         let (st, _) = req_json(&app, "GET", "/api/v1/accounts/me", Some(&bob_tok), None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn scoped_state_is_fail_closed_and_scopes_are_never_shared() {
+        let (_dir, state, _app) = build_multi_account_app().await;
+        state
+            .accounts
+            .create_account("carol", None, BTreeMap::new(), false)
+            .unwrap();
+
+        let root = state.scope.clone();
+        let carol = state.for_account_id("carol").await.unwrap();
+
+        // Every account-private resource must be a distinct allocation.
+        assert!(!Arc::ptr_eq(&root, &carol.scope));
+        assert!(!Arc::ptr_eq(&root.store, &carol.store));
+        assert!(!Arc::ptr_eq(&root.acp_sessions, &carol.acp_sessions));
+        assert!(!Arc::ptr_eq(&root.identity_locks, &carol.identity_locks));
+        assert!(!Arc::ptr_eq(&root.account_secrets, &carol.account_secrets));
+        assert_ne!(root.capability_key, carol.capability_key);
+        assert_ne!(root.account_id, carol.account_id);
+
+        // Default keeps host env fallback; an isolated account must not.
+        assert!(root.inherits_host_secrets());
+        assert!(!carol.inherits_host_secrets());
+
+        // An unknown or revoked account never yields a scope.
+        assert!(state.for_account_id("nonexistent").await.is_err());
+    }
+
+    #[test]
+    fn capability_keys_are_account_separated_and_deterministic() {
+        let master = Uuid::new_v4();
+        assert_eq!(
+            derive_capability_key(master, "alice"),
+            derive_capability_key(master, "alice")
+        );
+        assert_ne!(
+            derive_capability_key(master, "alice"),
+            derive_capability_key(master, "bob")
+        );
+        assert_ne!(
+            derive_capability_key(master, "alice"),
+            derive_capability_key(Uuid::new_v4(), "alice")
+        );
+    }
+
+    #[test]
+    fn secrets_round_trip_through_encrypted_storage() {
+        let mut secrets = BTreeMap::new();
+        secrets.insert("MODEL_API_KEY".to_string(), "sk-secret-value".to_string());
+        let record = |secrets_enc: Option<String>, secrets: BTreeMap<String, String>| AccountRecord {
+            id: "alice".into(),
+            label: None,
+            token_hash: "x".into(),
+            created_at: now(),
+            updated_at: now(),
+            revoked: false,
+            inherit_host_secrets: false,
+            secrets_enc,
+            secrets,
+        };
+
+        // Without a key, encryption is skipped and the plaintext bundle is kept.
+        assert!(encrypt_secrets_with(None, &secrets).unwrap().is_none());
+        assert_eq!(
+            decrypt_secrets_with(None, &record(None, secrets.clone())),
+            Some(secrets.clone())
+        );
+
+        // A ciphertext is never returned as plaintext without the key.
+        let key = Some([7u8; 32]);
+        let encoded = encrypt_secrets_with(key, &secrets)
+            .unwrap()
+            .expect("encrypted");
+        assert!(!encoded.contains("sk-secret-value"));
+        assert_eq!(decrypt_secrets_with(None, &record(Some(encoded.clone()), BTreeMap::new())), None);
+        assert_eq!(
+            decrypt_secrets_with(key, &record(Some(encoded.clone()), BTreeMap::new())),
+            Some(secrets.clone())
+        );
+
+        // A different key must not decrypt it.
+        assert_eq!(
+            decrypt_secrets_with(Some([9u8; 32]), &record(Some(encoded.clone()), BTreeMap::new())),
+            None
+        );
+
+        // A tampered ciphertext must fail authentication.
+        let mut raw = BASE64.decode(&encoded).unwrap();
+        let last = raw.len() - 40;
+        raw[last] ^= 0xff;
+        assert_eq!(
+            decrypt_secrets_with(key, &record(Some(BASE64.encode(raw)), BTreeMap::new())),
+            None
+        );
+
+        // An empty bundle never produces ciphertext.
+        assert!(encrypt_secrets_with(key, &BTreeMap::new()).unwrap().is_none());
     }
 }

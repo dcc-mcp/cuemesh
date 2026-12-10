@@ -135,16 +135,27 @@ fn db_mutations_and_gateway_review_overlay_comments() {
 }
 
 #[test]
-fn capability_token_scopes_to_exact_artifact() {
+fn capability_token_scopes_to_exact_artifact_and_account() {
     let secret = Uuid::new_v4();
-    let tok = mint_capability_token(secret, "art_maya_panel", 2);
+    let tok = mint_capability_token(secret, "default", "art_maya_panel", 2);
     assert_eq!(
-        verify_capability_token(secret, &tok, "art_maya_panel"),
+        verify_capability_token(secret, &tok, "default", "art_maya_panel"),
         Some(("art_maya_panel".to_string(), 2))
     );
     // Cross-artifact replay must be rejected!
     assert_eq!(
-        verify_capability_token(secret, &tok, "art_other_panel"),
+        verify_capability_token(secret, &tok, "default", "art_other_panel"),
+        None
+    );
+    // Cross-account replay must be rejected even for the same artifact id!
+    assert_eq!(
+        verify_capability_token(secret, &tok, "alice", "art_maya_panel"),
+        None
+    );
+    // A token signed with another account's derived key must be rejected.
+    let other_secret = Uuid::new_v4();
+    assert_eq!(
+        verify_capability_token(other_secret, &tok, "default", "art_maya_panel"),
         None
     );
 }
@@ -316,7 +327,7 @@ async fn mcp_publish_sandbox_runtime_and_mobile_qr_pairing_end_to_end() {
     );
 
     // 6. Verify scoped runtime capability enforcement (`db` allowed, undeclared `mcp` forbidden)
-    let cap_token = mint_capability_token(state.web_session_key, &art_id, 1);
+    let cap_token = mint_capability_token(state.capability_key, &state.account_id, &art_id, 1);
     let db_ok = app
         .clone()
         .oneshot(

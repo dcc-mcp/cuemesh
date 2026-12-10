@@ -26,10 +26,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::stream;
+use axum::middleware;
 use mcp_provider::resolve_external_origin;
 use runtime_sdk::{
-    inject_runtime_into_html, mint_capability_token, render_outer_host_shell,
-    verify_capability_token, RUNTIME_JS,
+    inject_runtime_into_html, mint_capability_token, peek_capability_token_account,
+    render_outer_host_shell, verify_capability_token, RUNTIME_JS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -95,7 +96,7 @@ pub(crate) fn protected_routes() -> Router<AppState> {
 /// load `/_cuemesh/runtime.js`, `/_blob/{sha256}`, supporting relative files, and
 /// invoke ONLY `/api/v1/artifact-runtime/{id}/*` with their HMAC capability token).
 /// Viewing `/a/{id}` itself still enforces host authorization when `state.token` is set!
-pub(crate) fn sandbox_and_viewer_routes() -> Router<AppState> {
+pub(crate) fn sandbox_and_viewer_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/_cuemesh/runtime.js", get(serve_runtime_js))
         .route("/_blob/{sha256}", get(serve_blob))
@@ -133,8 +134,42 @@ pub(crate) fn sandbox_and_viewer_routes() -> Router<AppState> {
             "/api/v1/artifact-runtime/{id}/events",
             get(runtime_events_sse),
         )
+        // Every route above resolves its account scope fail-closed. A request
+        // without host credentials, an account token or a valid artifact
+        // capability token is rejected here rather than silently falling back
+        // to the `"default"` account.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::accounts::artifact_scope,
+        ))
 }
 
+/// Extract the (unverified) account segment of a presented artifact capability
+/// token. Used by `accounts::artifact_scope` to route a sandboxed artifact
+/// request to the right account scope; the handler still verifies the HMAC with
+/// that account's derived key, so a forged segment cannot read anything.
+pub(crate) fn capability_token_account(
+    headers: &HeaderMap,
+    request: &axum::http::Request<axum::body::Body>,
+) -> Option<String> {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .or_else(|| {
+            request
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|pair| pair.split_once('=')))
+                .filter(|(k, _)| *k == "token")
+                .map(|(_, v)| v)
+        })?;
+    if presented.starts_with(crate::accounts::ACCOUNT_TOKEN_PREFIX) || presented.is_empty() {
+        return None;
+    }
+    peek_capability_token_account(presented).map(str::to_string)
+}
 #[derive(Default, Deserialize)]
 struct ListQuery {
     project_id: Option<String>,
@@ -405,7 +440,21 @@ async fn serve_blob(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Path(sha256): Path<String>,
+    Query(query): Query<RuntimeSseQuery>,
 ) -> Response {
+    // A CAS blob is content-addressed and not secret, but it still belongs to
+    // exactly one account. Accept either host credentials or a valid artifact
+    // capability token whose version actually references this blob; never serve
+    // anonymously.
+    if !viewer_authorized(&state, &headers)
+        && !blob_referenced_by_capability(&state, &sha256, query.token.as_deref())
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "artifact capability token required" })),
+        )
+            .into_response();
+    }
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
@@ -426,6 +475,36 @@ async fn serve_blob(
     resp
 }
 
+/// Confirm a presented capability token is cryptographically valid for this
+/// account and names an artifact version that actually references `sha256`, so
+/// a token for artifact A cannot read artifact B's blob.
+fn blob_referenced_by_capability(
+    state: &AppState,
+    sha256: &str,
+    token: Option<&str>,
+) -> bool {
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let mut parts = token.split('.');
+    let (Some(_account), Some(artifact_id), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Some((_, version)) =
+        verify_capability_token(state.capability_key, token, &state.account_id, artifact_id)
+    else {
+        return false;
+    };
+    let Ok(store) = state.artifact_store() else {
+        return false;
+    };
+    let Ok(manifest) = store.read(artifact_id, Some(version), false, "http://localhost") else {
+        return false;
+    };
+    manifest.files.values().any(|f| f.sha256 == sha256)
+}
+
 async fn redirect_artifact_slash(Path(id): Path<String>) -> impl IntoResponse {
     Redirect::temporary(&format!("/a/{id}/"))
 }
@@ -437,6 +516,9 @@ async fn redirect_artifact_version_slash(
 }
 
 fn viewer_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    // The account scope is resolved by `accounts::artifact_scope`; here we only
+    // confirm the caller presented host credentials rather than an artifact
+    // capability token.
     state.token.is_none()
         || crate::has_api_token(state, headers)
         || crate::web_chat::browser_cookie_valid(state, headers)
@@ -481,7 +563,8 @@ fn render_artifact_page(
     };
     let raw_html = manifest.html.unwrap_or_default();
     let cap_token = mint_capability_token(
-        state.web_session_key,
+        state.capability_key,
+        &state.account_id,
         &manifest.summary.id,
         manifest.summary.version,
     );
@@ -523,6 +606,29 @@ async fn serve_artifact_supporting_file(
 ) -> Response {
     if !valid_relative_file_path(&file) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    // A supporting file is part of a published artifact version and must not be
+    // readable without host credentials or that artifact's capability token.
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.starts_with(crate::accounts::ACCOUNT_TOKEN_PREFIX));
+    if !viewer_authorized(&state, &headers)
+        && verify_capability_token(
+            state.capability_key,
+            token.unwrap_or_default(),
+            &state.account_id,
+            &id,
+        )
+        .is_none()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "artifact capability token required" })),
+        )
+            .into_response();
     }
     let store = match state.artifact_store() {
         Ok(s) => s,
@@ -573,8 +679,13 @@ fn verify_runtime_request(
                 .into_response()
         })?;
 
-    let (_, version) = verify_capability_token(state.web_session_key, bearer, artifact_id)
-        .ok_or_else(|| {
+    let (_, version) = verify_capability_token(
+        state.capability_key,
+        bearer,
+        &state.account_id,
+        artifact_id,
+    )
+    .ok_or_else(|| {
             (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "invalid or expired artifact capability token" })),

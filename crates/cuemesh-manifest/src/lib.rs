@@ -7,6 +7,10 @@ use thiserror::Error;
 
 pub const API_VERSION: &str = "cuemesh.dev/v1";
 pub const TEAM_KIND: &str = "Team";
+/// Default tool-step budget for the `model-api` v1 execution path. The v1 path
+/// performs a single provider turn and does not run a tool loop, so a manifest
+/// may only omit this field or declare this exact value.
+pub const DEFAULT_MAX_TOOL_STEPS: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -897,6 +901,24 @@ fn resolve_model_api_from_gateways(
         validate_proxy_url(proxy).map_err(str::to_string)?;
     }
 
+    // The v1 execution path implements `responses` and `chat` only. Rejecting an
+    // unsupported protocol here keeps a manifest that would always fail at
+    // runtime from passing `cuemesh check`.
+    if model_ep.protocol == ModelApiProtocol::Messages {
+        return Err(
+            "entrypoints.model.protocol 'messages' is not yet supported; use 'responses' or 'chat'"
+                .into(),
+        );
+    }
+
+    // `max_tool_steps` is accepted by the contract but no tool loop is executed
+    // in v1, so a non-default value would silently do nothing.
+    if model_ep.max_tool_steps.is_some_and(|steps| steps != DEFAULT_MAX_TOOL_STEPS) {
+        return Err(format!(
+            "entrypoints.model.max_tool_steps is not implemented in v1; omit it or set {DEFAULT_MAX_TOOL_STEPS}"
+        ));
+    }
+
     if let Some(timeout_ms) = model_ep.timeout_ms {
         if timeout_ms == 0 {
             return Err("timeout_ms must be greater than 0".into());
@@ -965,7 +987,7 @@ fn resolve_model_api_from_gateways(
         effort: model_ep.effort,
         stream: model_ep.stream.unwrap_or(true),
         timeout_ms: model_ep.timeout_ms.unwrap_or(300_000),
-        max_tool_steps: model_ep.max_tool_steps.unwrap_or(16),
+        max_tool_steps: model_ep.max_tool_steps.unwrap_or(DEFAULT_MAX_TOOL_STEPS),
         max_output_tokens: model_ep.max_output_tokens,
         temperature: model_ep.temperature,
         headers_env: model_ep.headers_env,
