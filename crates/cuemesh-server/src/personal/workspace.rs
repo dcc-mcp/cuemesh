@@ -185,20 +185,24 @@ pub(crate) fn sha256_hex(text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub(crate) fn atomic_write(path: &FsPath, content: &str) -> Result<(), ServerError> {
+pub(crate) fn atomic_write_raw(path: &FsPath, content: &str) -> Result<(), ServerError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| ServerError::InvalidRequest(format!("mkdir failed: {e}")))?;
     }
-    let sanitized = redact_secrets(content);
     let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, sanitized.as_bytes())
+    fs::write(&tmp, content.as_bytes())
         .map_err(|e| ServerError::InvalidRequest(format!("write failed: {e}")))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         ServerError::InvalidRequest(format!("atomic rename failed: {e}"))
     })?;
     Ok(())
+}
+
+pub(crate) fn atomic_write(path: &FsPath, content: &str) -> Result<(), ServerError> {
+    let sanitized = redact_secrets(content);
+    atomic_write_raw(path, &sanitized)
 }
 
 pub fn compute_gauge(memory_md: &str) -> MemoryGauge {
@@ -1129,9 +1133,21 @@ pub(crate) fn save_schedules(
     root: &FsPath,
     items: &[PersonalScheduleItem],
 ) -> Result<(), ServerError> {
+    // Redact string fields *before* JSON serialization: running a whitespace-based
+    // redactor over raw JSON would strip closing quotes/commas after `token=...`.
+    let sanitized: Vec<PersonalScheduleItem> = items
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            item.name = redact_secrets(&item.name);
+            item.prompt = redact_secrets(&item.prompt);
+            item.target_dcc = item.target_dcc.map(|dcc| redact_secrets(&dcc));
+            item
+        })
+        .collect();
     let p = root.join("schedules.json");
-    let body = serde_json::to_string_pretty(items)?;
-    atomic_write(&p, &body)
+    let body = serde_json::to_string_pretty(&sanitized)?;
+    atomic_write_raw(&p, &body)
 }
 
 pub(crate) fn load_proactive_config(root: &FsPath) -> ProactiveConfig {

@@ -14,6 +14,7 @@ use crate::personal::workspace::{
     workspace_root,
 };
 use axum::response::IntoResponse;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Most schedules one agent may hold, so a looping turn cannot grow without bound.
 pub(crate) const MAX_SCHEDULES: usize = 50;
@@ -27,15 +28,19 @@ struct Scope {
     state: AppState,
     agent: String,
     run: String,
+    active: Arc<AtomicBool>,
 }
 
 pub(super) struct Connection {
     url: String,
+    active: Arc<AtomicBool>,
     listener: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // Revoke in-flight requests that already passed accept before drop.
+        self.active.store(false, Ordering::SeqCst);
         self.listener.abort();
     }
 }
@@ -84,16 +89,19 @@ impl Connection {
             ServerError::InvalidRequest("Could not resolve the automation connection".into())
         })?;
         let path = format!("/mcp/{}", Uuid::new_v4().simple());
+        let active = Arc::new(AtomicBool::new(true));
         let router = Router::new().route(&path, post(rpc)).with_state(Scope {
             state: state.clone(),
             agent: task.agent_id.clone(),
             run: task.id.clone(),
+            active: active.clone(),
         });
         let listener = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(Some(Self {
             url: format!("http://{addr}{path}"),
+            active,
             listener,
         }))
     }
@@ -266,6 +274,9 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         .agent(&scope.agent)?;
     let root = workspace_root(&scope.state, &scope.agent);
     let _guard = schedules_lock().lock().await;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
     ensure_workspace_dirs(&root)?;
     let mut items = load_schedules(&root);
     if items.len() >= MAX_SCHEDULES {
@@ -275,10 +286,10 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     }
     let item = PersonalScheduleItem {
         id: format!("sched_{}", Uuid::new_v4().simple()),
-        name: request.name.trim().to_owned(),
+        name: redact_secrets(request.name.trim()),
         schedule_expr: cron,
-        prompt: request.prompt.trim().to_owned(),
-        target_dcc,
+        prompt: redact_secrets(request.prompt.trim()),
+        target_dcc: target_dcc.map(|dcc| redact_secrets(&dcc)),
         enabled: true,
         created_at: now(),
         last_run_at: None,
@@ -319,6 +330,9 @@ async fn delete(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         .map_err(|error| invalid(format!("Invalid delete_schedule arguments: {error}")))?;
     let root = workspace_root(&scope.state, &scope.agent);
     let _guard = schedules_lock().lock().await;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
     let mut items = load_schedules(&root);
     let before = items.len();
     items.retain(|item| item.id != request.id);
@@ -385,6 +399,9 @@ async fn rpc(
     // The capability URL is given only to the run process; a browser never has it.
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !scope.active.load(Ordering::SeqCst) {
+        return StatusCode::GONE.into_response();
     }
     let id = request["id"].clone();
     let method = request["method"].as_str().unwrap_or_default();
@@ -658,7 +675,68 @@ mod tests {
         let (err, _) = call(9, "delete_schedule", json!({"id": sched_id})).await;
         assert!(err);
 
-        // The per-agent cap prevents a looping turn from growing unbounded schedules.
+        // A prompt containing `token=...` must be redacted before JSON serialization
+        // so schedules.json stays valid JSON and existing schedules are never lost.
+        let (err, text) = call(
+            10,
+            "create_schedule",
+            json!({"name": "secret-check", "prompt": "Check token=example", "every_minutes": 5}),
+        )
+        .await;
+        assert!(!err, "{text}");
+        let stored = load_schedules(&workspace_root(&state, "buddy"));
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].prompt, "Check token=[REDACTED]");
+        let (err, _) = call(11, "delete_schedule", json!({"id": stored[0].id})).await;
+        assert!(!err);
+
+        // Once the turn ends (scope revoked), in-flight requests can no longer mutate.
+        let revoked_scope = Scope {
+            state: state.clone(),
+            agent: "buddy".into(),
+            run: "run_1".into(),
+            active: conn.active.clone(),
+        };
+        drop(conn);
+        let revoked_err = create(
+            &revoked_scope,
+            json!({"name": "late", "prompt": "after turn", "every_minutes": 5}),
+        )
+        .await
+        .unwrap_err();
+        assert!(revoked_err.to_string().contains("ended"), "{revoked_err}");
+        assert!(load_schedules(&workspace_root(&state, "buddy")).is_empty());
+
+        // Re-open to verify the per-agent cap prevents unbounded schedules.
+        let conn = Connection::open(&state, &task, &entry)
+            .await
+            .unwrap()
+            .unwrap();
+        let call = |id: u32, name: &str, args: Value| {
+            let client = client.clone();
+            let url = conn.url.clone();
+            let name = name.to_owned();
+            async move {
+                let reply: Value = client
+                    .post(&url)
+                    .json(&json!({
+                        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let is_error = reply["result"]["isError"].as_bool().unwrap();
+                let text = reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                (is_error, text)
+            }
+        };
         for i in 0..MAX_SCHEDULES {
             let (err, text) = call(
                 100 + i as u32,

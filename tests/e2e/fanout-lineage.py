@@ -264,25 +264,32 @@ def codex_worker():
         elif method == 'turn/start':
             print(json.dumps({'id': mid, 'result': {'turn': {'id': 'tu_1'}}}), flush=True)
             assert mcp_url, f'expected cuemesh_automation MCP URL in argv: {sys.argv}'
-            req = urllib.request.Request(
-                mcp_url,
-                data=json.dumps({
-                    'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                    'params': {'name': 'create_schedule', 'arguments': {
-                        'name': 'dcc-mcp-5m', 'every_minutes': 5,
-                        'prompt': 'Check DCC-MCP status; quiet when normal.'
-                    }}
-                }).encode('utf-8'),
-                headers={'Content-Type': 'application/json'},
+            prompt_text = ' '.join(
+                block.get('text', '') for block in msg.get('params', {}).get('input', [])
+                if isinstance(block, dict)
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                reply = json.loads(resp.read().decode('utf-8'))
-            assert not reply['result']['isError'], reply
-            body = json.loads(reply['result']['content'][0]['text'])
-            sid = body['schedule']['id']
+            if 'check dcc-mcp every 5 minutes' in prompt_text and '[Scheduled Task' not in prompt_text:
+                req = urllib.request.Request(
+                    mcp_url,
+                    data=json.dumps({
+                        'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                        'params': {'name': 'create_schedule', 'arguments': {
+                            'name': 'dcc-mcp-5m', 'every_minutes': 5,
+                            'prompt': 'Check DCC-MCP status; quiet when normal.'
+                        }}
+                    }).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    reply = json.loads(resp.read().decode('utf-8'))
+                assert not reply['result']['isError'], reply
+                body = json.loads(reply['result']['content'][0]['text'])
+                delta = f"created {body['schedule']['id']}"
+            else:
+                delta = 'scheduled check ok'
             print(json.dumps({
                 'method': 'item/agentMessage/delta',
-                'params': {'threadId': 'th_1', 'turnId': 'tu_1', 'delta': f'created {sid}'}
+                'params': {'threadId': 'th_1', 'turnId': 'tu_1', 'delta': delta}
             }), flush=True)
             print(json.dumps({
                 'method': 'turn/completed',

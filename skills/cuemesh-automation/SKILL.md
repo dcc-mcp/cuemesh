@@ -13,15 +13,17 @@ silently drop it.
 
 | The user wants | Create | Never |
 | --- | --- | --- |
-| "every 5 minutes" | Call the `cuemesh_automation` MCP tool `create_schedule` (1-minute minimum, attached to every Codex/Claude turn), or a **bot schedule** with `interval_seconds: 300` for a workflow bot | A Desktop "built-in automation"; that feature has a one-hour floor and is not CueMesh |
+| "every 5 minutes" | Call the `cuemesh_automation` MCP tool `create_schedule` (1-minute minimum, attached to native Codex and non-Studio Claude CLI turns; otherwise use `POST /api/v1/personal/{agent}/schedules`), or a **bot schedule** with `interval_seconds: 300` for a workflow bot | A Desktop "built-in automation"; that feature has a one-hour floor and is not CueMesh |
 | "when something calls this URL" | A **trigger** + `/api/v1/work/ingress/{trigger}` | A raw HTTP listener of your own |
 | "when a file is exported / opened" | A trigger for `dcc.file.exported`, posted by the DCC host or the reference watcher | Polling the filesystem with a prompt |
 | "when Windows logs an event" | A trigger for `windows.event.*`, posted by a host-side watcher that owns the privilege | Reading the Event Log from inside CueMesh |
 
 If a user asks for minutes and you find yourself explaining a one-hour minimum,
 you are on the wrong mechanism. CueMesh schedules accept **1 minute** via
-`create_schedule` (`cuemesh_automation` MCP, attached to every turn) and **5 to
-31536000** seconds for bot schedules.
+`create_schedule` (`cuemesh_automation` MCP on native Codex and non-Studio
+Claude CLI turns, or `POST /api/v1/personal/{agent}/schedules` when tools are
+not attached, such as Studio Claude or long-lived STDIO ACP sessions) and **5
+to 31536000** seconds for bot schedules.
 
 ## Create a five-minute check
 
