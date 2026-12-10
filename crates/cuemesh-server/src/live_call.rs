@@ -295,6 +295,31 @@ pub(super) struct CreateLiveSessionRequest {
     /// instead of failing with `409 call_in_progress`.
     #[serde(default)]
     pub replace_existing: bool,
+    /// Optional execution/brain model override selected in the client composer
+    /// (forwarded into every delegated CueMesh turn while WebRTC audio remains
+    /// on the realtime speech transport).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort override (`low` | `medium` | `high` | `xhigh`).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Optional permission mode override (`auto` | `approval` | `workspace-write` | `danger-full-access` | `read-only`).
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+}
+
+/// Request payload for `PATCH /api/v1/live/sessions/{call_id}` to hot-swap
+/// the executing brain model, effort, or permission mode mid-call without
+/// interrupting the WebRTC audio transport.
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UpdateLiveSessionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
 /// Request payload for `POST /api/v1/live/sessions/{call_id}/utterances`.
@@ -305,6 +330,12 @@ pub(super) struct UtteranceRequest {
     pub utterance_id: String,
     #[serde(default = "default_true")]
     pub r#final: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -957,6 +988,11 @@ struct ActiveCall {
     agent_id: String,
     provider: String,
     voice: String,
+    /// Dynamic brain model override forwarded into delegated CueMesh runs
+    /// (can be hot-swapped mid-call via `PATCH /api/v1/live/sessions/{call_id}`).
+    run_model: Mutex<Option<String>>,
+    run_effort: Mutex<Option<String>>,
+    run_permission_mode: Mutex<Option<String>>,
     context_receipt: Value,
     prompt_preview: String,
     upstream: Arc<dyn LiveUpstreamHandle>,
@@ -1080,6 +1116,49 @@ async fn resolve_or_create_session(
     Ok(open_session_for_agent(state, &chosen_agent).await?)
 }
 
+fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return None;
+    }
+    if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn normalize_optional_effort(raw: Option<&str>) -> Option<String> {
+    let low = raw?.trim().to_lowercase();
+    match low.as_str() {
+        "low" | "medium" | "high" | "xhigh" | "max" => Some(low),
+        _ => None,
+    }
+}
+
+fn normalize_optional_permission_mode(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    match trimmed {
+        "auto" | "danger-full-access" | "bypassPermissions" => Some("danger-full-access".into()),
+        "approval" | "workspace-write" | "acceptEdits" => Some("workspace-write".into()),
+        "read-only" | "plan" => Some("read-only".into()),
+        _ => None,
+    }
+}
+
+async fn resolve_agent_default_model(state: &AppState, agent_id: &str) -> Option<String> {
+    let dir = custom_agents::for_agent(state, agent_id)
+        .await
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(state.directory.as_ref()));
+    let view = settings::profile_in_directory(state, &dir, agent_id)
+        .await
+        .ok()
+        .map(|(_, view)| view)?;
+    normalize_optional_model(view.model.as_deref())
+}
+
 /// Build a bounded voice system prompt that carries the agent's 5-layer
 /// Personal Agent memory (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`, episodes)
 /// plus the recent conversation tail from the bound CueMesh session.
@@ -1087,6 +1166,7 @@ async fn build_live_voice_prompt(
     state: &AppState,
     session: &SessionRecord,
     caller_context: Option<&str>,
+    selected_model: Option<&str>,
 ) -> (String, Value) {
     let raw_history = state
         .store
@@ -1128,8 +1208,8 @@ async fn build_live_voice_prompt(
         if let Some(ref name) = view.name {
             prompt.push_str(&format!(" ({name})"));
         }
-        if let Some(ref model) = view.model {
-            prompt.push_str(&format!(" · model `{model}`"));
+        if let Some(model) = selected_model.or(view.model.as_deref()) {
+            prompt.push_str(&format!(" · execution brain model `{model}`"));
         }
         prompt.push('\n');
         if let Some(ref desc) = view.description {
@@ -1381,8 +1461,21 @@ pub(super) async fn create_session(
         .unwrap_or(DEFAULT_VOICE)
         .to_owned();
 
-    let (system_prompt, context_receipt) =
-        build_live_voice_prompt(&state, &session, req.context.as_deref()).await;
+    let initial_model = match normalize_optional_model(req.model.as_deref()) {
+        Some(m) => Some(m),
+        None => resolve_agent_default_model(&state, &session.agent_id).await,
+    };
+    let initial_effort = normalize_optional_effort(req.effort.as_deref());
+    let initial_permission_mode =
+        normalize_optional_permission_mode(req.permission_mode.as_deref());
+
+    let (system_prompt, context_receipt) = build_live_voice_prompt(
+        &state,
+        &session,
+        req.context.as_deref(),
+        initial_model.as_deref(),
+    )
+    .await;
     let prompt_preview: String = system_prompt.chars().take(600).collect();
 
     let negotiated = state
@@ -1405,6 +1498,9 @@ pub(super) async fn create_session(
         agent_id: session.agent_id.clone(),
         provider: negotiated.provider.clone(),
         voice: negotiated.voice.clone(),
+        run_model: Mutex::new(initial_model.clone()),
+        run_effort: Mutex::new(initial_effort.clone()),
+        run_permission_mode: Mutex::new(initial_permission_mode.clone()),
         context_receipt: context_receipt.clone(),
         prompt_preview,
         upstream: negotiated.handle,
@@ -1429,6 +1525,9 @@ pub(super) async fn create_session(
                         text,
                         utterance_id: utt_id,
                         r#final: true,
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
                     }),
                 )
                 .await;
@@ -1464,6 +1563,8 @@ pub(super) async fn create_session(
                 "sessionId": session.id,
                 "agentId": session.agent_id,
                 "provider": active.provider,
+                "model": initial_model,
+                "effort": initial_effort,
                 "source": req.source.as_deref().unwrap_or("unknown"),
                 "contextReceipt": context_receipt,
             }),
@@ -1475,6 +1576,8 @@ pub(super) async fn create_session(
         "sessionId": session.id,
         "agentId": session.agent_id,
         "provider": active.provider,
+        "model": initial_model,
+        "effort": initial_effort,
         "sdp": negotiated.answer_sdp,
         "eventsUrl": format!("/api/v1/live/sessions/{call_id}/events"),
         "voice": active.voice,
@@ -1500,11 +1603,15 @@ pub(super) async fn list_sessions(
             (h.0, h.1.len())
         };
         let utterance_count = call.utterances.lock().await.len();
+        let model = call.run_model.lock().await.clone();
+        let effort = call.run_effort.lock().await.clone();
         items.push(json!({
             "callId": call.call_id,
             "sessionId": call.session_id,
             "agentId": call.agent_id,
             "provider": call.provider,
+            "model": model,
+            "effort": effort,
             "voice": call.voice,
             "contextReceipt": call.context_receipt,
             "utteranceCount": utterance_count,
@@ -1540,11 +1647,17 @@ pub(super) async fn get_session(
         (h.0, tail)
     };
     let utterances = call.utterances.lock().await.clone();
+    let model = call.run_model.lock().await.clone();
+    let effort = call.run_effort.lock().await.clone();
+    let permission_mode = call.run_permission_mode.lock().await.clone();
     Ok(Json(json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
         "provider": call.provider,
+        "model": model,
+        "effort": effort,
+        "permissionMode": permission_mode,
         "voice": call.voice,
         "contextReceipt": call.context_receipt,
         "promptPreview": call.prompt_preview,
@@ -1552,6 +1665,56 @@ pub(super) async fn get_session(
         "lastSeq": last_seq,
         "recentEvents": recent_events,
     })))
+}
+
+pub(super) async fn patch_session(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(req): Json<UpdateLiveSessionRequest>,
+) -> Result<Json<Value>, LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .get(&call_id)
+        .cloned()
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+
+    if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(LiveCallError::NotFound(format!(
+            "live call '{call_id}' is closed"
+        )));
+    }
+
+    if let Some(raw_model) = req.model.as_deref() {
+        let next_model = match normalize_optional_model(Some(raw_model)) {
+            Some(m) => Some(m),
+            None => resolve_agent_default_model(&state, &call.agent_id).await,
+        };
+        *call.run_model.lock().await = next_model;
+    }
+    if let Some(raw_effort) = req.effort.as_deref() {
+        *call.run_effort.lock().await = normalize_optional_effort(Some(raw_effort));
+    }
+    if let Some(raw_perm) = req.permission_mode.as_deref() {
+        *call.run_permission_mode.lock().await = normalize_optional_permission_mode(Some(raw_perm));
+    }
+
+    let model = call.run_model.lock().await.clone();
+    let effort = call.run_effort.lock().await.clone();
+    let permission_mode = call.run_permission_mode.lock().await.clone();
+    let payload = json!({
+        "callId": call.call_id,
+        "sessionId": call.session_id,
+        "agentId": call.agent_id,
+        "provider": call.provider,
+        "model": model,
+        "effort": effort,
+        "permissionMode": permission_mode,
+    });
+    call.emit("live.options.updated", payload.clone()).await;
+    Ok(Json(payload))
 }
 
 pub(super) async fn post_utterance(
@@ -1823,18 +1986,53 @@ pub(super) async fn post_utterance(
     }
 
     // Delegate the utterance into the existing CueMesh session via the standard
-    // run pipeline with fast voice-optimized options (low effort for snappy tool
-    // dispatch + workspace-write / full access instead of read-only default) and
-    // bound workspace context so the lead agent can execute & delegate work.
+    // run pipeline, honouring the user's selected execution brain model, effort,
+    // and permission mode (defaulting to low effort + workspace-write for snappy
+    // tool dispatch when unset) so voice calls execute on the exact chosen model.
     let session = ensure_session(&state, &call.session_id).await?;
     let live_cfg = load_live_config(&state).await.unwrap_or_default();
-    let voice_permission_mode = if live_cfg.approval.mode == "auto" {
+    let default_permission_mode = if live_cfg.approval.mode == "auto" {
         "danger-full-access"
     } else {
         "workspace-write"
     };
-    let voice_options =
-        build_voice_run_options(&state, &session.agent_id, voice_permission_mode).await;
+    let explicit_model = normalize_optional_model(req.model.as_deref());
+    if let Some(ref m) = explicit_model {
+        *call.run_model.lock().await = Some(m.clone());
+    }
+    let explicit_effort = normalize_optional_effort(req.effort.as_deref());
+    if let Some(ref e) = explicit_effort {
+        *call.run_effort.lock().await = Some(e.clone());
+    }
+    let explicit_perm = normalize_optional_permission_mode(req.permission_mode.as_deref());
+    if let Some(ref p) = explicit_perm {
+        *call.run_permission_mode.lock().await = Some(p.clone());
+    }
+    let effective_model = match explicit_model {
+        Some(m) => Some(m),
+        None => {
+            let stored = call.run_model.lock().await.clone();
+            match stored {
+                Some(m) => Some(m),
+                None => resolve_agent_default_model(&state, &session.agent_id).await,
+            }
+        }
+    };
+    let effective_effort = match explicit_effort {
+        Some(e) => Some(e),
+        None => call.run_effort.lock().await.clone(),
+    };
+    let effective_permission_mode = explicit_perm
+        .or(call.run_permission_mode.lock().await.clone())
+        .unwrap_or_else(|| default_permission_mode.to_owned());
+    let voice_options = build_voice_run_options(
+        &state,
+        &session.agent_id,
+        effective_model,
+        effective_effort,
+        &effective_permission_mode,
+    )
+    .await;
     let voice_context = build_voice_turn_context(&state, &call).await;
     let task = enqueue_admitted_turn(
         &state,
@@ -1903,7 +2101,13 @@ async fn clear_stale_live_reconciliation(state: &AppState, session_id: &str) {
 }
 
 fn is_live_progress_query(text: &str) -> bool {
-    let low = text.trim().to_lowercase();
+    let low = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .to_lowercase();
+    if low.contains("git status") {
+        return false;
+    }
     const PATTERNS: &[&str] = &[
         "进展",
         "怎么样了",
@@ -1912,13 +2116,15 @@ fn is_live_progress_query(text: &str) -> bool {
         "什么时候",
         "多久",
         "还在查",
-        "status",
+        "task status",
+        "current status",
+        "what's the status",
         "progress",
         "any update",
         "how is it going",
         "done yet",
     ];
-    low.chars().count() <= 48 && PATTERNS.iter().any(|p| low.contains(p))
+    low == "status" || (low.chars().count() <= 48 && PATTERNS.iter().any(|p| low.contains(p)))
 }
 
 fn is_live_cancel_intent(text: &str) -> bool {
@@ -1943,25 +2149,73 @@ fn is_live_cancel_intent(text: &str) -> bool {
 async fn build_voice_run_options(
     state: &AppState,
     agent_id: &str,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
     permission_mode: &str,
 ) -> run_options::RunOptions {
-    let supports_effort = custom_agents::for_agent(state, agent_id)
-        .await
-        .ok()
-        .and_then(|dir| {
-            let agent = dir.agent(agent_id).ok()?;
-            if model_api::is_model_api_agent(agent) {
-                return Some(true);
+    let Ok(dir) = custom_agents::for_agent(state, agent_id).await else {
+        return run_options::RunOptions {
+            permission_mode: Some(permission_mode.into()),
+            ..Default::default()
+        };
+    };
+    let Ok(agent) = dir.agent(agent_id) else {
+        return run_options::RunOptions {
+            permission_mode: Some(permission_mode.into()),
+            ..Default::default()
+        };
+    };
+
+    let effort_choice = requested_effort.or_else(|| Some("low".into()));
+    let candidate = run_options::RunOptions {
+        model: requested_model.clone(),
+        effort: effort_choice.clone(),
+        tier: None,
+        permission_mode: Some(permission_mode.into()),
+        skill_ids: None,
+    };
+
+    if model_api::is_model_api_agent(agent) {
+        if let Ok(resolved) = dir.team().resolve_model_api(agent) {
+            if candidate.encode_for_model_api(&resolved, &[]).is_ok() {
+                return candidate;
             }
-            let entry = agent.entrypoints.get("acp")?;
-            Some(codex_app_server::matches(entry) || is_claude_cli(entry))
-        })
-        .unwrap_or(false);
+            let without_model = run_options::RunOptions {
+                model: None,
+                ..candidate
+            };
+            if without_model.encode_for_model_api(&resolved, &[]).is_ok() {
+                return without_model;
+            }
+        }
+        return run_options::RunOptions {
+            permission_mode: Some(permission_mode.into()),
+            ..Default::default()
+        };
+    }
+
+    let Some(entry) = agent.entrypoints.get("acp") else {
+        return run_options::RunOptions {
+            permission_mode: Some(permission_mode.into()),
+            ..Default::default()
+        };
+    };
+    if codex_app_server::matches(entry) || is_claude_cli(entry) {
+        if candidate.encode_with_skills(entry, &[]).is_ok() {
+            return candidate;
+        }
+        let without_model = run_options::RunOptions {
+            model: None,
+            ..candidate
+        };
+        if without_model.encode_with_skills(entry, &[]).is_ok() {
+            return without_model;
+        }
+    }
+
     run_options::RunOptions {
         model: None,
-        // Use `low` reasoning effort for real-time phone calls so tool calls and
-        // subagent delegation execute in seconds rather than multi-minute deep loops.
-        effort: supports_effort.then(|| "low".into()),
+        effort: None,
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
@@ -2770,5 +3024,175 @@ agents:
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn live_session_propagates_and_hot_swaps_selected_brain_model() {
+        let (backend, _, _) = StubBackend::ok("v=0\r\n");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+agents:
+  - id: voxy-codex
+    type: generic
+    name: Voxy Codex
+    provider: codex
+    model: gpt-5.4
+    entrypoints:
+      acp:
+        command: [codex, app-server]
+        protocol: codex-app-server
+"#,
+        )
+        .expect("write manifest");
+        let directory = Directory::new(ManifestSet::load(dir.path()).expect("load manifest"));
+        let store = Arc::new(SqliteStore::open_memory().expect("in-memory sqlite"));
+        store.migrate().await.expect("migrate");
+        let mut state =
+            AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
+        state.live_calls = LiveCallRegistry::with_backend(backend);
+        let app = router(state.clone());
+
+        // Start a live call with a custom brain model + effort + permissionMode.
+        let created_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n",
+                            "agentId": "voxy-codex",
+                            "model": "workbuddy/hy4-eval",
+                            "effort": "medium",
+                            "permissionMode": "auto"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let call_id = created["callId"].as_str().unwrap().to_owned();
+        assert_eq!(created["model"], "workbuddy/hy4-eval");
+        assert_eq!(created["effort"], "medium");
+
+        // Utterance 1 inherits the call's selected brain model.
+        let u1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/utterances"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "Inspect the current scene",
+                            "utteranceId": "utt_model_1",
+                            "final": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u1_resp.status(), StatusCode::ACCEPTED);
+        let u1: Value = serde_json::from_slice(
+            &axum::body::to_bytes(u1_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let task1 = state
+            .store
+            .get_task(u1["runId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let opts1: Value = serde_json::from_str(task1.options_json.as_deref().unwrap()).unwrap();
+        assert_eq!(opts1["model"], "workbuddy/hy4-eval");
+        assert_eq!(opts1["effort"], "medium");
+        assert_eq!(opts1["permission_mode"], "danger-full-access");
+
+        // Hot-swap the execution brain model mid-call via PATCH /api/v1/live/sessions/{call_id}.
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/live/sessions/{call_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "gpt-5.4",
+                            "effort": "high",
+                            "permissionMode": "approval"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patched: Value = serde_json::from_slice(
+            &axum::body::to_bytes(patch_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patched["model"], "gpt-5.4");
+        assert_eq!(patched["effort"], "high");
+        assert_eq!(patched["permissionMode"], "workspace-write");
+
+        // Utterance 2 uses the hot-swapped brain model immediately.
+        let u2_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/utterances"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "Check git status now",
+                            "utteranceId": "utt_model_2",
+                            "final": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u2_resp.status(), StatusCode::ACCEPTED);
+        let u2: Value = serde_json::from_slice(
+            &axum::body::to_bytes(u2_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let task2 = state
+            .store
+            .get_task(u2["runId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let opts2: Value = serde_json::from_str(task2.options_json.as_deref().unwrap()).unwrap();
+        assert_eq!(opts2["model"], "gpt-5.4");
+        assert_eq!(opts2["effort"], "high");
+        assert_eq!(opts2["permission_mode"], "workspace-write");
     }
 }
