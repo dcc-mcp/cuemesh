@@ -8,10 +8,12 @@
 //! deduplication key.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{c_char, c_int, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{ffi, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -98,21 +100,125 @@ fn source_root_dir(source: &str, home: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Open a SQLite database strictly read-only. If the live database is WAL-locked
-/// by another process, fall back to reading an immutable temp copy.
+const READONLY_VFS_NAME: &CStr = c"cuemesh-readonly";
+static BASE_SQLITE_VFS: OnceLock<usize> = OnceLock::new();
+
+fn path_exists_cstr(name: &CStr) -> bool {
+    name.to_str().is_ok_and(|p| Path::new(p).is_file())
+}
+
+unsafe extern "C" fn readonly_vfs_open(
+    _vfs: *mut ffi::sqlite3_vfs,
+    name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
+    mut flags: c_int,
+    out_flags: *mut c_int,
+) -> c_int {
+    let Some(base_ptr) = BASE_SQLITE_VFS.get().copied() else {
+        return ffi::SQLITE_CANTOPEN;
+    };
+    let base = base_ptr as *mut ffi::sqlite3_vfs;
+    if !name.is_null() && flags & ffi::SQLITE_OPEN_DELETEONCLOSE == 0 {
+        let path = unsafe { CStr::from_ptr(name) };
+        if !path_exists_cstr(path) {
+            return ffi::SQLITE_CANTOPEN;
+        }
+        if flags & ffi::SQLITE_OPEN_WAL != 0 {
+            let Some(shm) = path
+                .to_str()
+                .ok()
+                .and_then(|p| p.strip_suffix("-wal"))
+                .map(|p| format!("{p}-shm"))
+            else {
+                return ffi::SQLITE_CANTOPEN;
+            };
+            if !Path::new(&shm).is_file() {
+                return ffi::SQLITE_CANTOPEN;
+            }
+        }
+        flags &=
+            !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_EXCLUSIVE);
+        flags |= ffi::SQLITE_OPEN_READONLY;
+    }
+    unsafe {
+        match (*base).xOpen {
+            Some(open) => open(base, name, file, flags, out_flags),
+            None => ffi::SQLITE_CANTOPEN,
+        }
+    }
+}
+
+unsafe extern "C" fn readonly_vfs_delete(
+    _vfs: *mut ffi::sqlite3_vfs,
+    _name: *const c_char,
+    _sync: c_int,
+) -> c_int {
+    ffi::SQLITE_IOERR_DELETE
+}
+
+fn ensure_readonly_vfs() -> bool {
+    static REGISTERED: OnceLock<c_int> = OnceLock::new();
+    let rc = *REGISTERED.get_or_init(|| unsafe {
+        let rc = ffi::sqlite3_initialize();
+        if rc != ffi::SQLITE_OK {
+            return rc;
+        }
+        let base = ffi::sqlite3_vfs_find(std::ptr::null());
+        if base.is_null() {
+            return ffi::SQLITE_ERROR;
+        }
+        let _ = BASE_SQLITE_VFS.set(base as usize);
+        let mut vfs = *base;
+        vfs.pNext = std::ptr::null_mut();
+        vfs.zName = READONLY_VFS_NAME.as_ptr();
+        vfs.xOpen = Some(readonly_vfs_open);
+        vfs.xDelete = Some(readonly_vfs_delete);
+        ffi::sqlite3_vfs_register(Box::into_raw(Box::new(vfs)), 0)
+    });
+    rc == ffi::SQLITE_OK
+}
+
+fn sqlite_file_uri(path: &Path, query: &str) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file:");
+    if !raw.starts_with('/') {
+        out.push_str("///");
+    }
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out.push('?');
+    out.push_str(query);
+    out
+}
+
+/// Open a SQLite database with zero footprint (custom read-only VFS that never
+/// creates `-wal` or `-shm` sidecar files next to live external tool databases).
+/// Falls back to an isolated temporary snapshot if the live DB is locked.
 fn open_sqlite_readonly(path: &Path) -> Option<(Connection, Option<tempfile::TempDir>)> {
     if !path.is_file() {
         return None;
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if let Ok(conn) = Connection::open_with_flags(path, flags) {
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-        return Some((conn, None));
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    if ensure_readonly_vfs() {
+        let uri = sqlite_file_uri(path, "mode=ro&readonly_shm=1");
+        if let Ok(conn) = Connection::open_with_flags_and_vfs(&uri, flags, "cuemesh-readonly") {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+            return Some((conn, None));
+        }
     }
+    let plain_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let tmp = tempfile::tempdir().ok()?;
     let copy = tmp.path().join("snapshot.sqlite");
     fs::copy(path, &copy).ok()?;
-    let conn = Connection::open_with_flags(&copy, flags).ok()?;
+    let conn = Connection::open_with_flags(&copy, plain_flags).ok()?;
     Some((conn, Some(tmp)))
 }
 
@@ -899,6 +1005,7 @@ pub(super) async fn execute(
                         worktree_path: None,
                         source: Some(source.clone()),
                         external_id: Some(meta.external_id.clone()),
+                        ..Default::default()
                     },
                 )
                 .await;

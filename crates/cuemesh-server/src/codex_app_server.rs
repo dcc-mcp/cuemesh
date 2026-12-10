@@ -34,8 +34,16 @@ pub(super) async fn prompt(
     let sandbox_mode = run_sandbox
         .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str))
         .unwrap_or("read-only");
+    let effective_cwd = sink
+        .task
+        .execution_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
+        .map(str::to_owned)
+        .or_else(|| entrypoint_cwd(entry));
     let mut thread_params = json!({
-        "cwd":entrypoint_cwd(entry), "ephemeral":true, "sandbox":sandbox_mode,
+        "cwd": effective_cwd, "ephemeral":true, "sandbox":sandbox_mode,
         "approvalPolicy":"never", "developerInstructions":instructions
     });
     let effective_model = selection.map(|s| s.model.as_str()).or_else(|| {
@@ -102,17 +110,74 @@ pub(super) async fn prompt(
     let progress = Arc::new(tokio::sync::Notify::new());
     // A tool call is silent while it runs; an open one earns the longer limit.
     let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
+    let agent_id_owned = sink.task.agent_id.clone();
     let turn = async {
         let mut output = String::new();
         loop {
             let value = receive(&mut process).await?;
+            if !session_id_owned.is_empty() {
+                if let Ok(raw) = serde_json::to_string(&value) {
+                    context_budget::append_wire_frame(&session_id_owned, "rx", &raw);
+                }
+            }
             // Any frame, including one for another thread, proves the runtime is alive.
             progress.notify_one();
             let event = &value["params"];
+            if value["method"].as_str() == Some("account/rateLimits/updated") {
+                let limits = context_budget::parse_codex_rate_limits(event);
+                if !limits.is_empty() {
+                    context_budget::record_native_rate_limits(&agent_id_owned, limits);
+                }
+                continue;
+            }
             if event["threadId"] != thread_id {
                 continue;
             }
             match value["method"].as_str() {
+                Some("thread/tokenUsage/updated") => {
+                    let usage_obj = &event["tokenUsage"];
+                    let window = usage_obj["modelContextWindow"].as_u64();
+                    let last = &usage_obj["last"];
+                    let total = &usage_obj["total"];
+                    let payload = json!({
+                        "run_id": sink.task.id,
+                        "model": thread["model"],
+                        "contextWindow": window,
+                        "last": {
+                            "inputTokens": last["inputTokens"].as_u64(),
+                            "cachedInputTokens": last["cachedInputTokens"].as_u64(),
+                            "outputTokens": last["outputTokens"].as_u64(),
+                            "reasoningTokens": last["reasoningOutputTokens"].as_u64(),
+                            "contextWindow": window,
+                        },
+                        "total": {
+                            "inputTokens": total["inputTokens"].as_u64(),
+                            "cachedInputTokens": total["cachedInputTokens"].as_u64(),
+                            "outputTokens": total["outputTokens"].as_u64(),
+                            "reasoningTokens": total["reasoningOutputTokens"].as_u64(),
+                            "contextWindow": window,
+                        },
+                    });
+                    if !session_id_owned.is_empty() {
+                        let ev = super::event(&session_id_owned, "session.usage.updated", payload);
+                        let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                    }
+                }
+                Some("thread/compacted") => {
+                    if !session_id_owned.is_empty() {
+                        let ev = super::event(
+                            &session_id_owned,
+                            "session.compacted",
+                            json!({
+                                "mode": "native-codex",
+                                "turnId": event["turnId"],
+                                "compactedAt": now(),
+                            }),
+                        );
+                        let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                    }
+                }
                 Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta")
                     if event["turnId"] == turn_id =>
                 {
@@ -156,6 +221,18 @@ pub(super) async fn prompt(
                 Some("item/completed") if event["turnId"] == turn_id => {
                     let item = &event["item"];
                     let item_type = item["type"].as_str().unwrap_or("");
+                    if item_type == "contextCompaction" && !session_id_owned.is_empty() {
+                        let ev = super::event(
+                            &session_id_owned,
+                            "session.compacted",
+                            json!({
+                                "mode": "native-codex",
+                                "turnId": turn_id,
+                                "compactedAt": now(),
+                            }),
+                        );
+                        let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                    }
                     if matches!(
                         item_type,
                         "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"

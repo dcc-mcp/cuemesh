@@ -241,7 +241,7 @@ enum VoiceApprovalIntent {
 fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
     let normalized = text
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ',' | '，'))
+        .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', '，'])
         .to_lowercase();
     const APPROVE: &[&str] = &[
         "yes", "approve", "approved", "allow", "confirm", "ok", "okay", "go ahead", "proceed",
@@ -350,6 +350,9 @@ pub struct NegotiatedUpstream {
 /// Gemini Live, OpenAI Realtime, or a test double).
 pub trait LiveUpstreamHandle: Send + Sync {
     fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn append_text(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
@@ -520,6 +523,7 @@ impl DefaultLiveCallBackend {
             next_id,
         } = proc;
         let pump_thread_id = thread_id.clone();
+        let pump_session_id = req.session_id.clone();
         tokio::spawn(async move {
             loop {
                 let mut raw = String::new();
@@ -527,6 +531,7 @@ impl DefaultLiveCallBackend {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
+                context_budget::append_wire_frame(&pump_session_id, "rx-live", &raw);
                 let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
@@ -549,6 +554,25 @@ impl DefaultLiveCallBackend {
                         .unwrap_or("");
                     if role == "user" && !text.is_empty() {
                         let _ = utt_tx.send(text.to_owned());
+                    }
+                } else if method == "thread/realtime/item/completed" {
+                    // Codex realtime v3 canonical timeline commits user speech and explicit
+                    // task handoffs via `turnInputAccepted` and `transcriptSegment`.
+                    let item = params.get("item").unwrap_or(&Value::Null);
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    let text = match item_type {
+                        "turnInputAccepted" | "sessionInputSaved" => {
+                            item.get("input").and_then(Value::as_str).map(str::trim)
+                        }
+                        "transcriptSegment"
+                            if item.get("role").and_then(Value::as_str) == Some("user") =>
+                        {
+                            item.get("text").and_then(Value::as_str).map(str::trim)
+                        }
+                        _ => None,
+                    };
+                    if let Some(t) = text.filter(|s| !s.is_empty()) {
+                        let _ = utt_tx.send(t.to_owned());
                     }
                 } else if method == "thread/realtime/handoffRequested"
                     || method == "thread/realtime/handoff"
@@ -871,6 +895,24 @@ impl LiveUpstreamHandle for CodexLiveHandle {
         })
     }
 
+    fn append_text(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut guard = self.writer.lock().await;
+            if let Some(writer) = guard.as_mut() {
+                writer
+                    .send_request(
+                        "thread/realtime/appendText",
+                        json!({
+                            "threadId": self.thread_id,
+                            "text": text,
+                            "role": "user",
+                        }),
+                    )
+                    .await;
+            }
+        })
+    }
+
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             let mut guard = self.writer.lock().await;
@@ -900,6 +942,15 @@ impl LiveUpstreamHandle for NoopUpstreamHandle {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ActiveLiveRun {
+    run_id: String,
+    prompt_preview: String,
+    started_at_ms: i64,
+    last_tool: Option<String>,
+    tool_count: u32,
+}
+
 struct ActiveCall {
     call_id: String,
     session_id: String,
@@ -918,6 +969,9 @@ struct ActiveCall {
     /// frontend `POST /utterances` and server-side `codex` transcript pump
     /// never execute the same spoken sentence twice.
     recent_texts: Mutex<HashMap<String, i64>>,
+    /// Tracks the currently executing backend run so live progress queries and
+    /// cancel/barge-in utterances resolve immediately without head-of-line blocking.
+    active_run: Mutex<Option<ActiveLiveRun>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -966,6 +1020,10 @@ impl LiveCallRegistry {
             calls: Arc::new(Mutex::new(HashMap::new())),
             by_session: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
+        self.by_session.lock().await.keys().cloned().collect()
     }
 }
 
@@ -1030,11 +1088,13 @@ async fn build_live_voice_prompt(
     session: &SessionRecord,
     caller_context: Option<&str>,
 ) -> (String, Value) {
-    let history = state
+    let raw_history = state
         .store
         .list_messages(&session.id)
         .await
         .unwrap_or_default();
+    let (history, _) =
+        context_budget::apply_compaction_checkpoint(state, &session.id, &raw_history).await;
     let (tail_msgs, memory_block, receipt) =
         personal::compile_turn_context(state, &session.agent_id, &history, "live voice call");
 
@@ -1238,9 +1298,26 @@ pub(super) async fn create_session(
         trimmed.replace("\r\n", "\n").replace('\n', "\r\n")
     );
 
+    let is_dedicated_voice_thread = req.session_id.is_none();
     let session =
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
             .await?;
+    clear_stale_live_reconciliation(&state, &session.id).await;
+    // Tag session metadata so clients can visually distinguish voice threads from normal chat threads.
+    let _ = super::apply_session_meta_patch(
+        &state,
+        &session,
+        super::UpdateSessionRequest {
+            thread_kind: if is_dedicated_voice_thread {
+                Some("voice".into())
+            } else {
+                None
+            },
+            has_voice: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
 
     // Guard against two concurrent calls on the same session unless the caller
     // explicitly asks to replace an abandoned/previous call handle.
@@ -1335,6 +1412,7 @@ pub(super) async fn create_session(
         history: Mutex::new((0, Vec::new())),
         utterances: Mutex::new(HashMap::new()),
         recent_texts: Mutex::new(HashMap::new()),
+        active_run: Mutex::new(None),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
 
@@ -1684,18 +1762,89 @@ pub(super) async fn post_utterance(
         }
     }
 
+    // Auto-clear stale interrupted runs from prior crashes/restarts so a live
+    // voice session is never permanently deadlocked by `blocked_by_uncertain_predecessor`.
+    clear_stale_live_reconciliation(&state, &call.session_id).await;
+
+    // Handle live progress queries and cancel/stop commands immediately when a
+    // backend run is already in flight on this session (prevents head-of-line
+    // queue deadlock while a long tool task is executing).
+    if let Some(in_flight) = call.active_run.lock().await.clone() {
+        if is_live_cancel_intent(text) {
+            let _ = state.store.cancel_task(&in_flight.run_id, &now()).await;
+            *call.active_run.lock().await = None;
+            let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
+            call.emit(
+                "live.reply.done",
+                json!({
+                    "role": "assistant",
+                    "runId": in_flight.run_id,
+                    "text": reply,
+                    "cancelled": true,
+                }),
+            )
+            .await;
+            call.upstream.append_speech(reply).await;
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "accepted": true, "cancelledRunId": in_flight.run_id })),
+            ));
+        }
+        if is_live_progress_query(text) {
+            let elapsed_sec =
+                ((Utc::now().timestamp_millis() - in_flight.started_at_ms) / 1000).max(1);
+            let step_note = in_flight
+                .last_tool
+                .as_deref()
+                .map(|t| format!("，当前正在执行：{t}"))
+                .unwrap_or_default();
+            let reply = format!(
+                "任务「{}」正在执行中（已运行 {} 秒，已调用 {} 次工具{}），完成后我会立刻播报结果。",
+                in_flight.prompt_preview, elapsed_sec, in_flight.tool_count, step_note
+            );
+            call.emit(
+                "live.reply.done",
+                json!({
+                    "role": "assistant",
+                    "runId": in_flight.run_id,
+                    "text": reply,
+                    "statusSnapshot": true,
+                }),
+            )
+            .await;
+            call.upstream.append_speech(reply).await;
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(
+                    json!({ "accepted": true, "activeRunId": in_flight.run_id, "statusSnapshot": true }),
+                ),
+            ));
+        }
+    }
+
     // Delegate the utterance into the existing CueMesh session via the standard
-    // run pipeline so history, memory, tools, and approvals are inherited.
+    // run pipeline with fast voice-optimized options (low effort for snappy tool
+    // dispatch + workspace-write / full access instead of read-only default) and
+    // bound workspace context so the lead agent can execute & delegate work.
     let session = ensure_session(&state, &call.session_id).await?;
+    let live_cfg = load_live_config(&state).await.unwrap_or_default();
+    let voice_permission_mode = if live_cfg.approval.mode == "auto" {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+    let voice_options =
+        build_voice_run_options(&state, &session.agent_id, voice_permission_mode).await;
+    let voice_context = build_voice_turn_context(&state, &call).await;
     let task = enqueue_admitted_turn(
         &state,
         &session,
         TurnRequest {
             content: text,
-            context: None,
+            context: Some(voice_context),
             source: "live",
             key: Some(&req.utterance_id),
-            options: run_options::RunOptions::default(),
+            options: voice_options,
             thread_id: None,
             max_attempts: 1,
             run_after: None,
@@ -1708,6 +1857,13 @@ pub(super) async fn post_utterance(
         .lock()
         .await
         .insert(req.utterance_id.clone(), task.id.clone());
+    *call.active_run.lock().await = Some(ActiveLiveRun {
+        run_id: task.id.clone(),
+        prompt_preview: text.chars().take(48).collect(),
+        started_at_ms: Utc::now().timestamp_millis(),
+        last_tool: None,
+        tool_count: 0,
+    });
 
     spawn_reply_follower(state.clone(), call.clone(), task.id.clone());
 
@@ -1715,6 +1871,130 @@ pub(super) async fn post_utterance(
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "runId": task.id })),
     ))
+}
+
+async fn clear_stale_live_reconciliation(state: &AppState, session_id: &str) {
+    let Ok(resume) = state.store.session_resume(session_id).await else {
+        return;
+    };
+    if resume.get("needs_reconciliation").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let Some(tasks) = resume
+        .get("recent_terminal_tasks")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for t in tasks {
+        if t.get("needs_reconciliation").and_then(Value::as_bool) == Some(true) {
+            if let Some(run_id) = t.get("id").and_then(Value::as_str) {
+                let _ = state
+                    .store
+                    .acknowledge_uncertain(
+                        session_id,
+                        run_id,
+                        "Auto-acknowledged interrupted run on active live voice call",
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
+fn is_live_progress_query(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "进展",
+        "怎么样了",
+        "好了吗",
+        "查完了吗",
+        "什么时候",
+        "多久",
+        "还在查",
+        "status",
+        "progress",
+        "any update",
+        "how is it going",
+        "done yet",
+    ];
+    low.chars().count() <= 48 && PATTERNS.iter().any(|p| low.contains(p))
+}
+
+fn is_live_cancel_intent(text: &str) -> bool {
+    let low = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "cancel",
+        "stop",
+        "abort",
+        "never mind",
+        "取消",
+        "停止",
+        "停下来",
+        "算了",
+        "别查了",
+    ];
+    PATTERNS.iter().any(|p| low == *p)
+}
+
+async fn build_voice_run_options(
+    state: &AppState,
+    agent_id: &str,
+    permission_mode: &str,
+) -> run_options::RunOptions {
+    let supports_effort = custom_agents::for_agent(state, agent_id)
+        .await
+        .ok()
+        .and_then(|dir| {
+            let agent = dir.agent(agent_id).ok()?;
+            if model_api::is_model_api_agent(agent) {
+                return Some(true);
+            }
+            let entry = agent.entrypoints.get("acp")?;
+            Some(codex_app_server::matches(entry) || is_claude_cli(entry))
+        })
+        .unwrap_or(false);
+    run_options::RunOptions {
+        model: None,
+        // Use `low` reasoning effort for real-time phone calls so tool calls and
+        // subagent delegation execute in seconds rather than multi-minute deep loops.
+        effort: supports_effort.then(|| "low".into()),
+        tier: None,
+        permission_mode: Some(permission_mode.into()),
+        skill_ids: None,
+    }
+}
+
+async fn build_voice_turn_context(state: &AppState, call: &ActiveCall) -> Value {
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("call_id".into(), json!(call.call_id));
+    attrs.insert(
+        "voice_directive".into(),
+        json!(
+            "Live voice call turn: execute needed tools or dispatch subagents immediately, avoid unnecessary exhaustive scans, and return a concise, factual summary suitable for spoken delivery."
+        ),
+    );
+    if let Ok((_, meta_map)) = super::load_session_threads_meta(state).await {
+        if let Some(meta) = meta_map.get(&call.session_id) {
+            for key in ["project_dir", "git_branch", "worktree_path"] {
+                if let Some(v) = meta
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    attrs.insert(key.into(), json!(v.trim()));
+                }
+            }
+        }
+    }
+    json!({
+        "kind": "other",
+        "app": "live_voice",
+        "attrs": Value::Object(attrs),
+    })
 }
 
 fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) {
@@ -1726,6 +2006,7 @@ fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) 
             -1,
         );
         let mut accumulated = String::new();
+        let mut last_progress_push_ms: i64 = 0;
         while let Some(item) = stream.next().await {
             if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
@@ -1734,6 +2015,70 @@ fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) 
                 break;
             };
             match ev.event_type.as_str() {
+                "prompt.started" => {
+                    call.emit(
+                        "live.run.progress",
+                        json!({
+                            "runId": run_id,
+                            "stage": "started",
+                        }),
+                    )
+                    .await;
+                }
+                "prompt.tool.started" => {
+                    let tool_label = ev
+                        .data
+                        .get("title")
+                        .or_else(|| ev.data.get("tool_name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .chars()
+                        .take(80)
+                        .collect::<String>();
+                    {
+                        let mut active = call.active_run.lock().await;
+                        if let Some(ref mut info) = *active {
+                            if info.run_id == run_id {
+                                info.tool_count = info.tool_count.saturating_add(1);
+                                info.last_tool = Some(tool_label.clone());
+                            }
+                        }
+                    }
+                    call.emit(
+                        "live.run.progress",
+                        json!({
+                            "runId": run_id,
+                            "stage": "tool.started",
+                            "tool": tool_label,
+                        }),
+                    )
+                    .await;
+                    let now_ms = Utc::now().timestamp_millis();
+                    if now_ms - last_progress_push_ms >= 4_500 {
+                        last_progress_push_ms = now_ms;
+                        call.upstream
+                            .append_text(format!(
+                                "[CueMesh Live Progress] Backend agent is running tool: {tool_label}"
+                            ))
+                            .await;
+                    }
+                }
+                "prompt.tool.completed" => {
+                    let status = ev
+                        .data
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("done");
+                    call.emit(
+                        "live.run.progress",
+                        json!({
+                            "runId": run_id,
+                            "stage": "tool.completed",
+                            "status": status,
+                        }),
+                    )
+                    .await;
+                }
                 "prompt.delta" => {
                     if let Some(delta) = ev.data.get("delta").and_then(Value::as_str) {
                         accumulated.push_str(delta);
@@ -1752,6 +2097,12 @@ fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) 
                     call.emit("live.approval.requested", ev.data.clone()).await;
                 }
                 "prompt.completed" => {
+                    {
+                        let mut active = call.active_run.lock().await;
+                        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
+                            *active = None;
+                        }
+                    }
                     let final_text = if !accumulated.trim().is_empty() {
                         accumulated.clone()
                     } else if let Ok(Some(task)) = state.store.get_task(&run_id).await {
@@ -1778,6 +2129,12 @@ fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) 
                     break;
                 }
                 "prompt.failed" | "prompt.cancelled" => {
+                    {
+                        let mut active = call.active_run.lock().await;
+                        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
+                            *active = None;
+                        }
+                    }
                     let msg = ev
                         .data
                         .get("error")

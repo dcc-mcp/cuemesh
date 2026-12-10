@@ -9,6 +9,7 @@ mod codebuddy_acp;
 mod codex_app_server;
 mod collaboration;
 pub use backups::restore_backup;
+mod context_budget;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
@@ -39,6 +40,7 @@ mod studio_mcp;
 mod subagents;
 mod subscriptions;
 mod sync;
+mod thread_recall;
 mod web_chat;
 mod work;
 mod workflows;
@@ -572,6 +574,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/v1/sessions/search",
+            get(thread_recall::search_sessions_handler),
+        )
+        .route(
+            "/api/v1/sessions/cleanup",
+            post(thread_recall::cleanup_empty_sessions_handler),
+        )
         .route("/api/v1/sessions/import", post(import_session))
         .route("/api/v1/import/scan", post(external_import::scan))
         .route("/api/v1/import/execute", post(external_import::execute))
@@ -598,6 +608,31 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{id}/acp-options",
             get(session_runtime::get_options).put(session_runtime::set_option),
+        )
+        .route(
+            "/api/v1/sessions/{id}/usage",
+            get(context_budget::get_session_usage_handler)
+                .patch(context_budget::patch_compaction_config_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/compact",
+            post(context_budget::compact_session_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/wire-log",
+            get(context_budget::get_session_wire_log_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/context",
+            get(thread_recall::session_context_handler),
+        )
+        .route(
+            "/api/v1/runtime/rate-limits",
+            get(context_budget::get_rate_limits_handler),
+        )
+        .route(
+            "/api/v1/runtime/drift",
+            get(context_budget::get_drift_diagnostics_handler),
         )
         .route(
             "/api/v1/sessions/{id}",
@@ -1859,12 +1894,17 @@ fn project_session_with_meta(
         .and_then(|m| m.get("is_default_inbox"))
         .and_then(Value::as_bool)
         .unwrap_or(false));
+    value["has_voice"] = json!(meta
+        .and_then(|m| m.get("has_voice"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false));
     for key in [
         "project_dir",
         "git_branch",
         "worktree_path",
         "source",
         "external_id",
+        "thread_kind",
     ] {
         if let Some(val) = meta
             .and_then(|m| m.get(key))
@@ -1925,6 +1965,10 @@ struct CreateSessionRequest {
     git_branch: Option<String>,
     #[serde(default)]
     worktree_path: Option<String>,
+    #[serde(default)]
+    thread_kind: Option<String>,
+    #[serde(default)]
+    has_voice: Option<bool>,
 }
 
 async fn create_session(
@@ -1938,6 +1982,11 @@ async fn create_session(
         .is_some_and(|t| !t.trim().is_empty())
         || request.pinned.is_some()
         || request.is_default_inbox.is_some()
+        || request.has_voice.is_some()
+        || request
+            .thread_kind
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
         || request
             .project_dir
             .as_deref()
@@ -1964,6 +2013,8 @@ async fn create_session(
                 worktree_path: request.worktree_path,
                 source: None,
                 external_id: None,
+                thread_kind: request.thread_kind,
+                has_voice: request.has_voice,
             },
         )
         .await?;
@@ -2021,6 +2072,10 @@ pub(crate) struct UpdateSessionRequest {
     pub(crate) source: Option<String>,
     #[serde(default)]
     pub(crate) external_id: Option<String>,
+    #[serde(default)]
+    pub(crate) thread_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) has_voice: Option<bool>,
 }
 
 pub(crate) async fn apply_session_meta_patch(
@@ -2061,12 +2116,16 @@ pub(crate) async fn apply_session_meta_patch(
             entry.insert("is_default_inbox".into(), json!(false));
         }
     }
+    if let Some(has_voice) = request.has_voice {
+        entry.insert("has_voice".into(), json!(has_voice));
+    }
     for (key, value) in [
         ("project_dir", request.project_dir),
         ("git_branch", request.git_branch),
         ("worktree_path", request.worktree_path),
         ("source", request.source),
         ("external_id", request.external_id),
+        ("thread_kind", request.thread_kind),
     ] {
         if let Some(raw) = value {
             let trimmed = raw.trim();
@@ -2405,11 +2464,14 @@ async fn prompt_acp_session(
 
     let mut prompt = if is_claude_cli(entrypoint) || opening {
         let messages = state.store.list_messages(session_id).await?;
-        let history = messages
+        let raw_history = messages
             .iter()
             .position(|message| message.id == user_message_id)
             .map(|position| &messages[..position])
             .unwrap_or(&messages);
+        let (effective_history, _) =
+            context_budget::apply_compaction_checkpoint(state, session_id, raw_history).await;
+        let history = effective_history.as_slice();
         let (windowed_history, personal_mem_block, ctx_receipt) =
             personal::compile_turn_context(state, agent_id, history, &task.prompt);
         let ctx_event = event(
@@ -3524,6 +3586,36 @@ async fn claude_cli_send_prompt(
                 }
             }
 
+            // 4b. Rate limit & native compaction boundary events from Claude stream-json
+            if kind == Some("rate_limit_event") {
+                let limits = context_budget::parse_claude_rate_limits(&response);
+                if !limits.is_empty() {
+                    if let Some(sink) = delta_sink {
+                        context_budget::record_native_rate_limits(&sink.task.agent_id, limits);
+                    }
+                }
+            }
+            if kind == Some("system") {
+                let subtype = response.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
+                    if let Some(sink) = delta_sink {
+                        if let Some(sid) = sink.task.session_id.as_deref() {
+                            let ev = event(
+                                sid,
+                                "session.compacted",
+                                json!({
+                                    "mode": "native-claude",
+                                    "subtype": subtype,
+                                    "compactedAt": now(),
+                                    "metadata": response.get("compact_metadata").or_else(|| response.get("compactMetadata")),
+                                }),
+                            );
+                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        }
+                    }
+                }
+            }
+
             if kind != Some("result") {
                 continue;
             }
@@ -3557,11 +3649,21 @@ async fn claude_cli_send_prompt(
                     .and_then(Value::as_i64)
                     .filter(|count| *count >= 0)
             };
+            let cache_read = tokens("cache_read_input_tokens");
+            let cache_created = tokens("cache_creation_input_tokens");
             let input_tokens = tokens("input_tokens").map(|count| {
                 count
-                    .saturating_add(tokens("cache_read_input_tokens").unwrap_or_default())
-                    .saturating_add(tokens("cache_creation_input_tokens").unwrap_or_default())
+                    .saturating_add(cache_read.unwrap_or_default())
+                    .saturating_add(cache_created.unwrap_or_default())
             });
+            let context_window = response
+                .get("modelUsage")
+                .and_then(Value::as_object)
+                .and_then(|models| {
+                    models
+                        .values()
+                        .find_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                });
             let cost_micros = response
                 .get("total_cost_usd")
                 .and_then(Value::as_f64)
@@ -3571,7 +3673,9 @@ async fn claude_cli_send_prompt(
                 text,
                 usage: json!({
                     "input_tokens": input_tokens,
+                    "cached_input_tokens": cache_read,
                     "output_tokens": tokens("output_tokens"),
+                    "context_window": context_window,
                     "cost_micros": cost_micros,
                     "model": model
                 }),
@@ -3868,6 +3972,25 @@ async fn acp_send_request(
                             process.config_options.clone_from(options);
                             if request["method"] == "session/set_config_option" {
                                 process.option_notification = Some(options.clone());
+                            }
+                        }
+                    } else if update["sessionUpdate"] == "usage_update" {
+                        if let Some(sink) = delta_sink {
+                            if let Some(sid) = sink.task.session_id.as_deref() {
+                                let ev = event(
+                                    sid,
+                                    "session.usage.raw",
+                                    json!({
+                                        "run_id": sink.task.id,
+                                        "contextUsed": update["used"].as_u64(),
+                                        "contextWindow": update["size"].as_u64(),
+                                        "inputTokens": update["inputTokens"].as_u64(),
+                                        "cachedInputTokens": update["cachedInputTokens"].as_u64(),
+                                        "outputTokens": update["outputTokens"].as_u64(),
+                                        "reasoningTokens": update["reasoningTokens"].as_u64(),
+                                    }),
+                                );
+                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
                             }
                         }
                     }

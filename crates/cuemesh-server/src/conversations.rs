@@ -345,7 +345,25 @@ pub(super) async fn enqueue_admitted_turn(
         let opts = request
             .options
             .encode_with_skills(entrypoint, &allowed_skills)?;
-        (opts, entrypoint_cwd(entrypoint))
+        // Bind task execution_dir to the session's configured worktree/project_dir when present on disk.
+        let bound_project_dir =
+            super::load_session_threads_meta(state)
+                .await
+                .ok()
+                .and_then(|(_, map)| {
+                    map.get(&session.id).and_then(|meta| {
+                        meta.get("worktree_path")
+                            .or_else(|| meta.get("project_dir"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+                            .map(str::to_owned)
+                    })
+                });
+        (
+            opts,
+            bound_project_dir.or_else(|| entrypoint_cwd(entrypoint)),
+        )
     };
     let timestamp = now();
     let scheduled = request
@@ -734,6 +752,7 @@ async fn work_attempt(
     };
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
+    let usage_raw = usage.clone();
     let usage = prompt_usage(
         session_id,
         agent,
@@ -741,6 +760,42 @@ async fn work_attempt(
         output.as_deref(),
         usage.as_ref(),
     );
+    // Persist normalized last-turn token occupancy & auto-compaction trigger.
+    let last_turn_snapshot = context_budget::TokenUsageSnapshot {
+        input_tokens: u64::try_from(usage.input_tokens).ok(),
+        cached_input_tokens: usage_raw
+            .as_ref()
+            .and_then(|u| {
+                u.get("cached_input_tokens")
+                    .or_else(|| u.get("cached_tokens"))
+            })
+            .and_then(Value::as_u64),
+        output_tokens: u64::try_from(usage.output_tokens).ok(),
+        reasoning_tokens: usage_raw
+            .as_ref()
+            .and_then(|u| u.get("reasoning_tokens"))
+            .and_then(Value::as_u64),
+        context_used: usage_raw
+            .as_ref()
+            .and_then(|u| u.get("context_used"))
+            .and_then(Value::as_u64)
+            .or_else(|| u64::try_from(usage.input_tokens).ok()),
+        context_window: usage_raw
+            .as_ref()
+            .and_then(|u| u.get("context_window"))
+            .and_then(Value::as_u64),
+        cost_micros: (usage.cost_micros > 0).then_some(usage.cost_micros),
+    };
+    let _ = context_budget::record_turn_usage(
+        state,
+        session_id,
+        Some(&usage.provider),
+        Some(&usage.model),
+        last_turn_snapshot,
+        None,
+        true,
+    )
+    .await;
     let message = output.map(|text| {
         let mut message = message_record(session_id, "assistant", &text);
         message.id = assistant_id(task);
