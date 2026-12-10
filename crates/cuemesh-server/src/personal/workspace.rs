@@ -489,30 +489,64 @@ fn upsert_memory_identity_fact(content: &str, name: &str) -> String {
     format!("{}\n", lines.join("\n").trim_end())
 }
 
-/// Archive dated facts displaced by the generated identity record so an
-/// over-budget file stays within the turn loader's window and no fact is lost
-/// without an archive copy. The generated fact and the current tail entry are
-/// reserved from eviction, mirroring the policy in `append_memory_fact`.
+/// Archive facts displaced by the generated identity record so an over-budget
+/// file stays within the turn loader's window and no fact is lost without an
+/// archive copy. Dated facts are evicted oldest-first, matching
+/// `append_memory_fact`; if only undated bullets remain, they are archived too
+/// so the committed file never exceeds the active-memory budget. The generated
+/// record is reserved from eviction.
 fn enforce_identity_insert_budget(root: &FsPath, updated: &mut Vec<String>) -> Result<(), ServerError> {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let mut archived: Vec<String> = Vec::new();
-    while updated.len() > MEMORY_MAX_LINES
+    // First archive the oldest eligible dated facts, then undated bullets if
+    // the file is still over budget. Never evict the generated record.
+    for is_dated in [true, false] {
+        while updated.len() > MEMORY_MAX_LINES
+            || updated.iter().map(|l| l.len() + 1).sum::<usize>() > MEMORY_MAX_BYTES
+        {
+            let candidate_idx = updated[..updated.len().saturating_sub(1)]
+                .iter()
+                .enumerate()
+                .find(|(_, l)| {
+                    let eligible = if is_dated {
+                        l.starts_with("- 20")
+                    } else {
+                        l.starts_with("- ")
+                    };
+                    eligible && !is_generated_identity_fact(l)
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = candidate_idx {
+                let removed = updated.remove(idx);
+                archived.push(format!("{removed} · moved {today}"));
+            } else {
+                break;
+            }
+        }
+    }
+    if updated.len() > MEMORY_MAX_LINES
         || updated.iter().map(|l| l.len() + 1).sum::<usize>() > MEMORY_MAX_BYTES
     {
-        let candidate_idx = updated[..updated.len().saturating_sub(1)]
-            .iter()
-            .rposition(|l| l.starts_with("- 20") && !is_generated_identity_fact(l));
-        if let Some(idx) = candidate_idx {
-            let removed = updated.remove(idx);
-            archived.push(format!("{removed} · moved {today}"));
-        } else {
-            break;
-        }
+        return Err(ServerError::InvalidRequest(
+            "cannot insert identity fact: memory file exceeds the active budget".into(),
+        ));
     }
     if !archived.is_empty() {
         let archive_path = root.join("memory").join("archive.md");
-        let mut arch_text = fs::read_to_string(&archive_path)
-            .unwrap_or_else(|_| "# Archived Memory\n\n".to_string());
+        // Initialize a missing archive only on NotFound. Any other read error
+        // (for example invalid UTF-8) must fail before a displacement is
+        // committed, otherwise an existing archive would be destroyed.
+        let mut arch_text = match fs::read_to_string(&archive_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                "# Archived Memory\n\n".to_string()
+            }
+            Err(e) => {
+                return Err(ServerError::InvalidRequest(format!(
+                    "cannot read memory archive: {e}"
+                )))
+            }
+        };
         for a in &archived {
             arch_text.push_str(a);
             arch_text.push('\n');
@@ -622,7 +656,10 @@ fn replace_name_tokens(
         .filter(|s| !s.is_empty() && s != clean_protected)
         .collect();
     targets.sort_by(|a, b| b.len().cmp(&a.len()));
-    targets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    // Deduplicate by exact spelling: a case-distinct name (`NOVA` workspace
+    // name, `Nova` profile name) must stay as a rewrite target so both
+    // spellings are handled.
+    targets.dedup_by(|a, b| a == b);
     if targets.is_empty() {
         return text.to_string();
     }
@@ -724,17 +761,22 @@ fn replace_name_tokens(
                 None
             };
             // For case-only renames, only an exact-cased protected match is
-            // kept verbatim; a differently-cased target is still rewritten.
+            // kept verbatim; a differently-cased old spelling is rewritten
+            // only when it passes the old-name boundary check. This keeps a
+            // dotted identifier such as `Nova.config` intact while updating
+            // prose such as `Ask Nova.`.
             let protect_is_exact = !case_only
                 || !protected_valid
                 || line[i..i + clean_protected.len()] == *clean_protected;
             let mut target_len = 0usize;
+            let mut old_boundary_ok = false;
             for target in &targets {
-                if starts_with_ci(rest, target)
-                    && token_boundary_ok(line, i, i + target.len(), target)
-                    && target.len() > target_len
-                {
-                    target_len = target.len();
+                if starts_with_ci(rest, target) {
+                    let boundary_ok = token_boundary_ok(line, i, i + target.len(), target);
+                    old_boundary_ok |= boundary_ok;
+                    if boundary_ok && target.len() > target_len {
+                        target_len = target.len();
+                    }
                 }
             }
             if target_len > 0 {
@@ -745,7 +787,9 @@ fn replace_name_tokens(
             }
             // Resolve the decision before moving out of `best`.
             let decision = match best {
-                Some(Hit::Protected(len)) if protect_is_exact => Some((true, len)),
+                Some(Hit::Protected(len)) if protect_is_exact || !old_boundary_ok => {
+                    Some((true, len))
+                }
                 Some(Hit::Protected(len)) => Some((false, len)),
                 Some(Hit::Target(len)) => Some((false, len)),
                 None => None,
@@ -808,11 +852,23 @@ pub fn sync_identity_across_memory(
     root: &FsPath,
     desired_name: &str,
 ) -> Result<(String, Value), ServerError> {
+    // Hold the shared mutation guard for the whole cascade: every document is
+    // read and rewritten while no other writer (remember, raw edit, topic
+    // append) can interleave, so no stale snapshot can clobber a newer write.
+    let memory_lock = memory_mutation_guard(root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     ensure_workspace_dirs(root)?;
     let identity_path = root.join("IDENTITY.md");
     let current_identity = read_existing_doc(&identity_path)?;
     let previous_name = parse_identity_name(&current_identity);
     let clean_name = desired_name.trim();
+    // Validate at the shared write boundary so every caller (PUT and manifest
+    // adoption) rejects multiline names before any document is written.
+    if clean_name.chars().any(|c| c == '\n' || c == '\r') {
+        return Err(ServerError::InvalidRequest(
+            "identity name must be a single line".into(),
+        ));
+    }
     let target_name = if clean_name.is_empty() {
         previous_name.clone()
     } else {
@@ -826,13 +882,46 @@ pub fn sync_identity_across_memory(
         old_names.push(previous_name.clone());
     }
 
-    let mut updated_files = Vec::new();
+    // Read every document that will be touched BEFORE writing any of them. This
+    // makes a failed read (for example an unreadable topic) a no-op: no partial
+    // intermediate name can be left in an earlier document for a later rename
+    // with a different target to misreport as verified.
+    let soul_path = root.join("SOUL.md");
+    let current_soul = read_existing_doc(&soul_path)?;
+    let hb_path = root.join("HEARTBEAT.md");
+    let current_hb = read_existing_doc(&hb_path)?;
+    let mem_path = root.join("MEMORY.md");
+    let current_mem = read_existing_doc(&mem_path)?;
 
-    // Compute the new IDENTITY.md up front but commit it LAST. IDENTITY.md is
-    // where `previous_name` is read from: if we write it first and a later
-    // document fails, a retry would see the new name as `previous_name` and
-    // skip the failed document. Keeping the old name in place until the rest of
-    // the cascade succeeds makes every retry start from the original name.
+    // Curated topic notes (`memory/*.md`, excluding `archive.md` and
+    // `memory/log/*.md`). Enumerate and read every topic up front; any error
+    // fails before a single document is changed.
+    let mem_dir = root.join("memory");
+    let entries = fs::read_dir(&mem_dir)
+        .map_err(|e| ServerError::InvalidRequest(format!("cannot read memory dir: {e}")))?;
+    let mut topics: Vec<(PathBuf, String)> = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| ServerError::InvalidRequest(format!("cannot read memory entry: {e}")))?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".md") || fname.eq_ignore_ascii_case("archive.md") {
+            continue;
+        }
+        let raw = fs::read_to_string(&p).map_err(|e| {
+            ServerError::InvalidRequest(format!("cannot rewrite identity in memory/{fname}: {e}"))
+        })?;
+        topics.push((p, raw));
+    }
+
+    // Compute all replacement contents from the pre-read snapshots.
+    // IDENTITY.md is committed LAST: it holds the source name, so a failure
+    // anywhere above leaves every retry starting from the original name.
     let rewritten_identity =
         replace_self_name_in_prose(&current_identity, &old_names, &target_name);
     let mut replaced = false;
@@ -857,85 +946,54 @@ pub fn sync_identity_across_memory(
     }
     let next_identity = format!("{}\n", lines.join("\n").trim_end());
 
-    // 1. SOUL.md
-    let soul_path = root.join("SOUL.md");
-    let current_soul = read_existing_doc(&soul_path)?;
     let next_soul = upsert_soul_identity_policy(
         &replace_self_name_in_prose(&current_soul, &old_names, &target_name),
         &target_name,
     );
-    if next_soul != current_soul {
-        atomic_write(&soul_path, &next_soul)?;
-        updated_files.push("SOUL.md".to_string());
-    }
-
-    // 2. HEARTBEAT.md
-    let hb_path = root.join("HEARTBEAT.md");
-    let current_hb = read_existing_doc(&hb_path)?;
     let next_hb = format!(
         "{}\n",
         replace_self_name_in_prose(&current_hb, &old_names, &target_name).trim_end()
     );
-    if next_hb != current_hb {
-        atomic_write(&hb_path, &next_hb)?;
-        updated_files.push("HEARTBEAT.md".to_string());
-    }
-
-    // 3. MEMORY.md — hold the shared memory guard from read through write so a
-    // concurrent remember/forget cannot be clobbered by this stale snapshot.
-    let memory_lock = memory_mutation_guard(root);
-    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mem_path = root.join("MEMORY.md");
-    let current_mem = read_existing_doc(&mem_path)?;
+    // Drop the previous generated fact from the original text before rewriting
+    // prose. Otherwise the rename rewrites `[identity]`'s body first, and the
+    // upsert can no longer recognize the record by its marker, leaving a
+    // duplicate generated fact behind.
+    let without_old_fact: String = current_mem
+        .lines()
+        .filter(|line| !is_generated_identity_fact(line))
+        .collect::<Vec<_>>()
+        .join("\n");
     let upserted = upsert_memory_identity_fact(
-        &replace_self_name_in_prose(&current_mem, &old_names, &target_name),
+        &replace_self_name_in_prose(&without_old_fact, &old_names, &target_name),
         &target_name,
     );
     let mut mem_lines: Vec<String> = upserted.lines().map(str::to_string).collect();
     enforce_identity_insert_budget(root, &mut mem_lines)?;
     let next_mem = format!("{}\n", mem_lines.join("\n").trim_end());
+
+    let mut updated_files = Vec::new();
+    // 1. SOUL.md
+    if next_soul != current_soul {
+        atomic_write(&soul_path, &next_soul)?;
+        updated_files.push("SOUL.md".to_string());
+    }
+    // 2. HEARTBEAT.md
+    if next_hb != current_hb {
+        atomic_write(&hb_path, &next_hb)?;
+        updated_files.push("HEARTBEAT.md".to_string());
+    }
+    // 3. MEMORY.md
     if next_mem != current_mem {
         atomic_write(&mem_path, &next_mem)?;
         updated_files.push("MEMORY.md".to_string());
     }
-
-    // 4. Curated topic notes (`memory/*.md`, excluding `archive.md` and `memory/log/*.md`)
-    // Any enumeration or read failure is fatal before the final IDENTITY.md
-    // commit: IDENTITY.md holds the source name, so leaving it untouched keeps
-    // an identical retry able to finish updating the topics once they recover.
-    let mem_dir = root.join("memory");
-    let entries = fs::read_dir(&mem_dir)
-        .map_err(|e| ServerError::InvalidRequest(format!("cannot read memory dir: {e}")))?;
-    let mut unreadable_topics = Vec::new();
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| ServerError::InvalidRequest(format!("cannot read memory entry: {e}")))?;
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
+    // 4. Curated topic notes
+    for (p, raw) in topics {
+        let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
+        if rewritten != raw {
+            atomic_write(&p, &rewritten)?;
+            updated_files.push(format!("memory/{}", p.file_name().unwrap().to_string_lossy()));
         }
-        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !fname.ends_with(".md") || fname.eq_ignore_ascii_case("archive.md") {
-            continue;
-        }
-        match fs::read_to_string(&p) {
-            Ok(raw) => {
-                let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
-                if rewritten != raw {
-                    atomic_write(&p, &rewritten)?;
-                    updated_files.push(format!("memory/{fname}"));
-                }
-            }
-            Err(_) => unreadable_topics.push(format!("memory/{fname}")),
-        }
-    }
-    if !unreadable_topics.is_empty() {
-        return Err(ServerError::InvalidRequest(format!(
-            "cannot rewrite identity in unreadable topic(s): {}",
-            unreadable_topics.join(", ")
-        )));
     }
 
     // 5. IDENTITY.md — committed last so a failed earlier step leaves the old
@@ -963,11 +1021,12 @@ pub fn sync_identity_across_memory(
     let soul_synced = verify_soul.contains(IDENTITY_POLICY_BEGIN)
         && verify_soul.contains(&format!("**{target_name}**"));
     let mem_synced = verify_mem.contains("[identity]") && verify_mem.contains(&target_name);
+    // Every topic was read successfully before any write; an unreadable topic
+    // fails the whole cascade up front, so verification never sees one.
     let verified = parsed_after == target_name
         && soul_synced
         && mem_synced
-        && stale_refs == 0
-        && unreadable_topics.is_empty();
+        && stale_refs == 0;
 
     let report = json!({
         "verified": verified,
@@ -976,7 +1035,7 @@ pub fn sync_identity_across_memory(
         "soul_md_synced": soul_synced,
         "memory_md_synced": mem_synced,
         "stale_references_remaining": stale_refs,
-        "unreadable_topics": unreadable_topics,
+        "unreadable_topics": [],
         "updated_files": updated_files,
     });
 

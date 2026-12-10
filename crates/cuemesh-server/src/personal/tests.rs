@@ -265,11 +265,12 @@ fn remember_dedup_keeps_generated_identity_fact() {
     let before = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
     assert_eq!(before.matches("[cuemesh-generated-name]").count(), 1);
 
-    // A later remember with text equal to the generated fact must not remove
-    // the generated record through substring deduplication.
+    // Use a substring that actually occurs in the generated Chinese fact so
+    // this exercises the substring-deduplication path. Without the generated-
+    // record exemption, `append_memory_fact` would delete that fact here.
     append_memory_fact(
         &dir,
-        "Studio Buddy is the unified companion name",
+        "全局智能体名称统一为「Studio Buddy」",
         "maya",
         None,
     )
@@ -369,5 +370,131 @@ fn memory_budget_keeps_generated_identity_fact_active() {
         "the generated identity fact must survive ordinary archival"
     );
     assert!(mem.contains("Studio Buddy"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn case_only_rename_preserves_dotted_identifier() {
+    // A case-only rename must not change `Nova.config`: the old-name boundary
+    // check rejects the dotted continuation, so the protected match is kept.
+    let old = vec!["Nova".to_string()];
+    let text = "Ask Nova. Open Nova.config. NOVA already runs.\n";
+    let rewritten = replace_self_name_in_prose(text, &old, "NOVA");
+    assert_eq!(
+        rewritten,
+        "Ask NOVA. Open Nova.config. NOVA already runs.\n"
+    );
+}
+
+#[test]
+fn case_distinct_old_names_are_all_rewrite_targets() {
+    // Both spellings survive exact dedup; both must be rewritten.
+    let old = vec!["NOVA".to_string(), "Nova".to_string()];
+    let text = "Nova and NOVA both work.\n";
+    let rewritten = replace_self_name_in_prose(text, &old, "Astra");
+    assert_eq!(rewritten, "Astra and Astra both work.\n");
+}
+
+#[test]
+fn failed_rename_leaves_no_partial_intermediate_name() {
+    // With an unreadable topic, the cascade must fail before writing SOUL.md,
+    // so a later different target cannot leave a stale intermediate name.
+    let (_tmp, dir) = test_workspace("partial_write");
+    atomic_write(
+        &dir.join("IDENTITY.md"),
+        "# IDENTITY.md\n\n- **Name**: Nova\n",
+    )
+    .unwrap();
+    atomic_write(
+        &dir.join("SOUL.md"),
+        "# SOUL.md\n\nNova is the companion.\n",
+    )
+    .unwrap();
+    fs::write(dir.join("memory").join("rigging.md"), [0xFF, 0xFE]).unwrap();
+
+    assert!(sync_identity_across_memory(&dir, "Atlas").is_err());
+    let soul = fs::read_to_string(dir.join("SOUL.md")).unwrap();
+    assert!(
+        soul.contains("Nova is the companion."),
+        "no intermediate name may be written before all topics are readable"
+    );
+    assert!(!soul.contains("Atlas"));
+
+    // Repair the topic and apply a different target; no "Atlas" remains.
+    atomic_write(
+        &dir.join("memory").join("rigging.md"),
+        "# Rigging\n\nNova helps.\n",
+    )
+    .unwrap();
+    let (name, report) = sync_identity_across_memory(&dir, "Orion").unwrap();
+    assert_eq!(name, "Orion");
+    assert_eq!(report["verified"], true);
+    let soul = fs::read_to_string(dir.join("SOUL.md")).unwrap();
+    assert!(soul.contains("Orion is the companion."));
+    assert!(!soul.contains("Atlas"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_archive_is_not_replaced_by_identity_insert() {
+    let (_tmp, dir) = test_workspace("archive_preserve");
+    // Fill to budget so the identity fact displaces a dated fact and the
+    // archive must be appended to.
+    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    for i in 0..(MEMORY_MAX_LINES - 3) {
+        lines.push(format!("- 2026-12-0{} · [maya] Fact {i}", (i % 9) + 1));
+    }
+    atomic_write(&dir.join("MEMORY.md"), &format!("{}\n", lines.join("\n"))).unwrap();
+    fs::write(dir.join("memory").join("archive.md"), [0xFF, 0xFE]).unwrap();
+
+    assert!(
+        sync_identity_across_memory(&dir, "Studio Buddy").is_err(),
+        "an unreadable archive must fail the insert rather than be replaced"
+    );
+    let archive = fs::read(dir.join("memory").join("archive.md")).unwrap();
+    assert_eq!(archive, [0xFF, 0xFE], "the original archive bytes must remain");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_does_not_duplicate_generated_identity_fact() {
+    let (_tmp, dir) = test_workspace("fact_dedup_rename");
+    let (_, first) = sync_identity_across_memory(&dir, "Lyra").unwrap();
+    assert_eq!(first["verified"], true);
+    let (name, second) = sync_identity_across_memory(&dir, "Atlas").unwrap();
+    assert_eq!(name, "Atlas");
+    assert_eq!(second["verified"], true);
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert_eq!(
+        mem.matches("[cuemesh-generated-name]").count(),
+        1,
+        "exactly one generated identity fact must remain after a rename"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn identity_insert_keeps_undated_file_within_budget_and_archives_displaced_fact() {
+    let (_tmp, dir) = test_workspace("over_budget");
+    // 200 undated bullets: identity insertion must archive one displaced
+    // bullet rather than commit an over-budget file or drop a fact silently.
+    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    for i in 0..(MEMORY_MAX_LINES - 3) {
+        lines.push(format!("- note {i}"));
+    }
+    atomic_write(&dir.join("MEMORY.md"), &format!("{}\n", lines.join("\n"))).unwrap();
+    let (name, report) = sync_identity_across_memory(&dir, "Studio Buddy").unwrap();
+    assert_eq!(name, "Studio Buddy");
+    assert_eq!(report["verified"], true);
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(
+        mem.lines().count() <= MEMORY_MAX_LINES,
+        "the committed file must stay within the active-memory line budget"
+    );
+    let archive = fs::read_to_string(dir.join("memory").join("archive.md")).unwrap();
+    assert!(
+        archive.contains("moved "),
+        "the displaced undated fact must be archived"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

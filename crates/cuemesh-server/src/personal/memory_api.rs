@@ -106,7 +106,9 @@ pub(crate) async fn put_personal_identity(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !prev_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        // Keep case-distinct spellings: `NOVA` in memory and `Nova` in the
+        // profile are two different rewrite targets, not duplicates.
+        if !prev_names.iter().any(|n| n == name) {
             prev_names.push(name.to_string());
         }
     }
@@ -191,53 +193,61 @@ pub(crate) async fn get_memory_overview(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
 
-    // Hold the same lock as PUT while checking and adopting the manifest name.
-    // A concurrent rename cannot slip between the check and the sync, so the
-    // overview never overwrites a freshly chosen name with the manifest one.
-    {
-        let identity_guard = state.identity_lock(&agent_id).await;
-        let _guard = identity_guard.lock().await;
-        if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
-            if let Ok(manifest_agent) = dir.agent(&agent_id) {
-                let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
-                if !manifest_name.is_empty() {
-                    // Re-read the current name under the lock.
-                    let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
-                    let cur_name = parse_identity_name(&cur_id);
-                    // A non-empty stored name override means the user explicitly
-                    // chose a name (including an explicit `DCC Buddy`); leave it
-                    // untouched. Without an override the current name is an
-                    // untouched generated default that may adopt the manifest.
-                    let explicit_choice = state
-                        .store
-                        .settings(&format!("agent:{agent_id}"))
-                        .await
-                        .ok()
-                        .and_then(|(_, s)| {
-                            s["name"]
-                                .as_str()
-                                .filter(|v| !v.trim().is_empty())
-                                .map(str::to_string)
-                        });
-                    let generated_default = cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
-                        || cur_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME);
-                    // Any distinct nonblank manifest target is valid, including
-                    // `DCC Buddy` when migrating a legacy `Voxy` workspace.
-                    if generated_default
-                        && explicit_choice.is_none()
-                        && !manifest_name.eq_ignore_ascii_case(&cur_name)
-                    {
-                        let _ = sync_identity_name(&root, manifest_name);
-                    }
-                }
-            }
-        }
-    }
+    // Hold the same lock as PUT while checking/adopting the manifest name AND
+    // while snapshotting the identity documents. A rename cannot commit between
+    // these reads, so the response never mixes a new name with an old fact.
+    let identity_guard = state.identity_lock(&agent_id).await;
+    let _guard = identity_guard.lock().await;
 
     let mem_path = root.join("MEMORY.md");
     let identity_path = root.join("IDENTITY.md");
     let soul_path = root.join("SOUL.md");
     let heartbeat_path = root.join("HEARTBEAT.md");
+
+    // Validate the manifest name before it reaches the shared write boundary.
+    // A failed adoption is surfaced in the response rather than silently
+    // returning a mismatched identity/memory snapshot.
+    let mut adoption_error: Option<String> = None;
+    if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
+        if let Ok(manifest_agent) = dir.agent(&agent_id) {
+            let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
+            if !manifest_name.is_empty() {
+                // Re-read the current name under the lock.
+                let cur_id = fs::read_to_string(&identity_path).unwrap_or_default();
+                let cur_name = parse_identity_name(&cur_id);
+                // A non-empty stored name override means the user explicitly
+                // chose a name (including an explicit `DCC Buddy`); leave it
+                // untouched. Without an override the current name is an
+                // untouched generated default that may adopt the manifest.
+                let explicit_choice = state
+                    .store
+                    .settings(&format!("agent:{agent_id}"))
+                    .await
+                    .ok()
+                    .and_then(|(_, s)| {
+                        s["name"]
+                            .as_str()
+                            .filter(|v| !v.trim().is_empty())
+                            .map(str::to_string)
+                    });
+                let generated_default = cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                    || cur_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME);
+                // Any distinct nonblank single-line target is valid, including
+                // `DCC Buddy` when migrating a legacy `Voxy` workspace.
+                if generated_default
+                    && explicit_choice.is_none()
+                    && !manifest_name.eq_ignore_ascii_case(&cur_name)
+                    && !manifest_name.chars().any(|c| c == '\n' || c == '\r')
+                {
+                    // Surface a failed adoption instead of hiding it: callers
+                    // should know the identity did not fully synchronize.
+                    if let Err(err) = sync_identity_name(&root, manifest_name) {
+                        adoption_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     let raw_mem = fs::read_to_string(&mem_path).unwrap_or_default();
     let identity_md = fs::read_to_string(&identity_path).unwrap_or_default();
@@ -288,6 +298,7 @@ pub(crate) async fn get_memory_overview(
         "autonomy_tasks": autonomy_tasks,
         "sensor_state": sensor_state,
         "federation": federation,
+        "identity_adoption_error": adoption_error,
     })))
 }
 
@@ -329,6 +340,11 @@ pub(crate) async fn write_memory_file(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let full = resolve_safe_memory_file(&root, &req.path)?;
+    // Take the guard before reading for the hash comparison: otherwise a
+    // rename can write between the check and the write, and this save would
+    // clobber it while still passing the stale hash. Hold it through the save.
+    let memory_lock = memory_mutation_guard(&root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(expected) = req.expected_hash.as_deref().filter(|s| !s.is_empty()) {
         if full.exists() {
             let current = fs::read_to_string(&full).unwrap_or_default();
@@ -345,8 +361,6 @@ pub(crate) async fn write_memory_file(
             }
         }
     }
-    let memory_lock = memory_mutation_guard(&root);
-    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     atomic_write(&full, &req.text)?;
     let saved = fs::read_to_string(&full).unwrap_or_default();
     append_trace_event(
@@ -469,6 +483,10 @@ pub(crate) async fn update_memory(
                 if slug.is_empty() { "notes" } else { &slug }
             );
             let full = resolve_safe_memory_file(&root, &rel)?;
+            // Serialize the topic append's read–modify–write with the identity
+            // cascade's topic rewrites so neither clobbers the other.
+            let memory_lock = memory_mutation_guard(&root);
+            let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut txt = fs::read_to_string(&full).unwrap_or_else(|_| {
                 format!("# {}\n\n", if slug.is_empty() { "notes" } else { &slug })
             });
