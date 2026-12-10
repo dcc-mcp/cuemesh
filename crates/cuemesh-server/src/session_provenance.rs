@@ -66,7 +66,7 @@ pub(crate) async fn record_provenance_if_absent(
     let patch = json!({ "binding": serde_json::to_value(&candidate)? });
     match state.store.merge_settings(&key, revision, patch).await {
         Ok(_) => Ok(candidate),
-        Err(PersistError::Conflict(_)) => {
+        Err(PersistError::StaleRevision | PersistError::Conflict(_)) => {
             // Concurrent turn won the write-once race; return its committed provenance.
             if let Some(existing) = get_provenance(state, &candidate.session_id).await? {
                 Ok(existing)
@@ -84,14 +84,21 @@ pub(crate) async fn clear_provenance_on_reset(
     session_id: &str,
 ) -> Result<(), ServerError> {
     let key = provenance_key(session_id);
-    let (revision, stored) = state.store.settings(&key).await?;
-    if extract_binding(&stored).is_none() {
-        return Ok(());
+    for attempt in 0..3 {
+        let (revision, stored) = state.store.settings(&key).await?;
+        if extract_binding(&stored).is_none() {
+            return Ok(());
+        }
+        match state
+            .store
+            .merge_settings(&key, revision, json!({ "binding": Value::Null }))
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(PersistError::StaleRevision) if attempt < 2 => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
-    let _ = state
-        .store
-        .merge_settings(&key, revision, json!({ "binding": Value::Null }))
-        .await;
     Ok(())
 }
 

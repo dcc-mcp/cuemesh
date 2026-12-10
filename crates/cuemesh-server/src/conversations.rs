@@ -328,62 +328,75 @@ pub(super) async fn enqueue_admitted_turn(
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
-    let (options_json, execution_dir) = if model_api::is_model_api_agent(agent) {
-        let resolved = directory
-            .team()
-            .resolve_model_api(agent)
-            .map_err(ServerError::InvalidRequest)?;
-        let opts = request
-            .options
-            .encode_for_model_api(&resolved, &allowed_skills)?;
-        (opts, None)
-    } else {
-        let entrypoint = agent
-            .entrypoints
-            .get("acp")
-            .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-        let opts = request
-            .options
-            .encode_with_skills(entrypoint, &allowed_skills)?;
-        // Bind task execution_dir to the session's configured worktree/project_dir when present on disk.
-        let bound_project_dir =
-            super::load_session_threads_meta(state)
-                .await
-                .ok()
-                .and_then(|(_, map)| {
-                    map.get(&session.id).and_then(|meta| {
-                        meta.get("worktree_path")
-                            .or_else(|| meta.get("project_dir"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
-                            .map(str::to_owned)
-                    })
-                });
-        (
-            opts,
-            bound_project_dir.or_else(|| entrypoint_cwd(entrypoint)),
-        )
-    };
+    let (options_json, execution_dir, effective_model, effective_effort, provenance_harness) =
+        if model_api::is_model_api_agent(agent) {
+            let resolved = directory
+                .team()
+                .resolve_model_api(agent)
+                .map_err(ServerError::InvalidRequest)?;
+            let opts = request
+                .options
+                .encode_for_model_api(&resolved, &allowed_skills)?;
+            let eff_model = request
+                .options
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| resolved.model.clone());
+            let eff_effort = request
+                .options
+                .effort
+                .clone()
+                .filter(|e| !e.trim().is_empty());
+            (
+                opts,
+                None,
+                eff_model,
+                eff_effort,
+                Some("model-api".to_string()),
+            )
+        } else {
+            let entrypoint = agent
+                .entrypoints
+                .get("acp")
+                .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
+            let opts = request
+                .options
+                .encode_with_skills(entrypoint, &allowed_skills)?;
+            // Bind task execution_dir to the session's configured worktree/project_dir when present on disk.
+            let bound_project_dir =
+                super::load_session_threads_meta(state)
+                    .await
+                    .ok()
+                    .and_then(|(_, map)| {
+                        map.get(&session.id).and_then(|meta| {
+                            meta.get("worktree_path")
+                                .or_else(|| meta.get("project_dir"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+                                .map(str::to_owned)
+                        })
+                    });
+            let eff_model = request
+                .options
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty());
+            let eff_effort = request
+                .options
+                .effort
+                .clone()
+                .filter(|e| !e.trim().is_empty());
+            (
+                opts,
+                bound_project_dir.or_else(|| entrypoint_cwd(entrypoint)),
+                eff_model,
+                eff_effort,
+                Some("acp".to_string()),
+            )
+        };
     let timestamp = now();
-    let provenance_harness = if model_api::is_model_api_agent(agent) {
-        Some("model-api".to_string())
-    } else {
-        Some("acp".to_string())
-    };
-    let provenance_candidate = super::session_provenance::SessionProvenance {
-        schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
-        session_id: session.id.clone(),
-        agent_id: session.agent_id.clone(),
-        harness_id: provenance_harness,
-        model: request.options.model.clone(),
-        effort: request.options.effort.clone(),
-        permission_mode: request.options.permission_mode.clone(),
-        project_dir: execution_dir.clone(),
-        bound_at: timestamp.clone(),
-    };
-    let _ =
-        super::session_provenance::record_provenance_if_absent(state, provenance_candidate).await;
     let scheduled = request
         .run_after
         .map(|value| utc_timestamp(&value))
@@ -440,6 +453,19 @@ pub(super) async fn enqueue_admitted_turn(
     } else {
         state.store.enqueue_task(&task, idempotency).await?
     };
+    // Bind immutable write-once provenance ONLY after durable admission/enqueue succeeds.
+    let provenance_candidate = super::session_provenance::SessionProvenance {
+        schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
+        session_id: session.id.clone(),
+        agent_id: session.agent_id.clone(),
+        harness_id: provenance_harness,
+        model: effective_model,
+        effort: effective_effort,
+        permission_mode: request.options.permission_mode.clone(),
+        project_dir: task.execution_dir.clone(),
+        bound_at: task.created_at.clone(),
+    };
+    super::session_provenance::record_provenance_if_absent(state, provenance_candidate).await?;
     state.scheduler_notify.notify_one();
     Ok(task)
 }

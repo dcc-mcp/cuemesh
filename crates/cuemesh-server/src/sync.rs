@@ -83,10 +83,13 @@ pub(crate) async fn wake_on_write(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let mutating = !matches!(
-        *request.method(),
-        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
-    );
+    let path = request.uri().path();
+    let is_read_only_post = *request.method() == http::Method::POST && path.ends_with("/admit");
+    let mutating = !is_read_only_post
+        && !matches!(
+            *request.method(),
+            http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+        );
     let response = next.run(request).await;
     if mutating && response.status().is_success() {
         state.sync.wake();

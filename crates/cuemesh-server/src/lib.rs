@@ -2626,7 +2626,7 @@ async fn prompt_acp_session(
             &prompt,
             sink,
             user,
-            Some(&state.codex_warm),
+            Some((&state.codex_warm, state.scope.account_id.as_str())),
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));

@@ -418,7 +418,7 @@ pub(super) async fn reset_session_handler(
         .unwrap_or_else(|| "Start fresh: operator reset session context".into());
 
     conversations::discard_upstream(&state, &session.agent_id, &id).await;
-    let _ = super::session_provenance::clear_provenance_on_reset(&state, &id).await;
+    super::session_provenance::clear_provenance_on_reset(&state, &id).await?;
     let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, &note).await;
 
     let reset_at = now();

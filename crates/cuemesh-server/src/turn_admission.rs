@@ -74,7 +74,10 @@ pub struct AdmissionMessage {
 pub struct AdmissionState {
     pub agent_present: bool,
     pub agent_busy: bool,
+    /// Any queued, retrying, or running work exists on this thread.
     pub thread_busy: bool,
+    /// True only when an active turn is currently executing and can accept live steering.
+    pub thread_running: bool,
     pub at_capacity: bool,
     pub group_turn: bool,
     pub parks_behind_coordination: bool,
@@ -106,12 +109,15 @@ fn images_block_steer(message: &AdmissionMessage) -> bool {
 }
 
 /// Evaluate turn admission without performing I/O or mutating runtime state.
+///
+/// Mirrors the durable reconciliation fence enforced by `/runs` across all surfaces
+/// so advisory decisions and durable submission never disagree.
 pub fn admit_turn(
     surface: AdmissionSurface,
     message: &AdmissionMessage,
     state: &AdmissionState,
 ) -> AdmissionDecision {
-    if state.session_fenced && !matches!(surface, AdmissionSurface::Incident) {
+    if state.session_fenced {
         return AdmissionDecision::Refuse {
             code: RefusalCode::Fenced,
         };
@@ -133,7 +139,8 @@ pub fn admit_turn(
                     chose: Some(FollowUpChoice::Queue),
                 };
             }
-            if !message.engine_can_steer || message.pending_approval {
+            // Steering requires an actively running target turn, not just queued/future work.
+            if !state.thread_running || !message.engine_can_steer || message.pending_approval {
                 return AdmissionDecision::Queue {
                     reason: None,
                     blocked_by: None,
@@ -183,7 +190,9 @@ pub fn admit_turn(
             }
         }
         AdmissionSurface::RoomSteer => {
-            if !message.speaker_present || !message.engine_can_steer {
+            let has_running_target =
+                state.thread_running || state.thread_working.unwrap_or(state.room_working);
+            if !has_running_target || !message.speaker_present || !message.engine_can_steer {
                 return AdmissionDecision::Queue {
                     reason: None,
                     blocked_by: None,
@@ -280,9 +289,10 @@ pub fn admit_turn(
     }
 }
 
-/// Group consecutive head items from the same sender queued within `window_ms`
-/// (capped at `max_items`). The first item always drains so an empty identity
-/// can never strand a queue.
+/// Group consecutive head items from the same non-empty sender queued within
+/// `window_ms` (capped at `max_items`). The first item always drains so an empty
+/// identity can never strand a queue, while two empty/anonymous identities are
+/// never coalesced together.
 pub fn coalesce_queued_head<'a, T, FId, FTs>(
     items: &'a [T],
     identity_of: FId,
@@ -303,12 +313,14 @@ where
         if head.len() >= cap {
             break;
         }
-        let id = identity_of(item);
+        let id = identity_of(item).trim();
         let ts = queued_at_ms_of(item);
         let gap = prev_ts.map(|p| ts.saturating_sub(p)).unwrap_or(0);
-        if head.is_empty() || (Some(id) == prev_id && (0..=window_ms).contains(&gap)) {
+        if head.is_empty()
+            || (!id.is_empty() && Some(id) == prev_id && (0..=window_ms).contains(&gap))
+        {
             head.push(item);
-            prev_id = Some(id);
+            prev_id = (!id.is_empty()).then_some(id);
             prev_ts = Some(ts);
         } else {
             break;
@@ -333,6 +345,8 @@ pub(crate) struct EvaluateAdmissionBody {
     pub surface: AdmissionSurface,
     #[serde(default)]
     pub message: AdmissionMessage,
+    /// Optional hypothetical simulation state. When supplied, evaluation runs purely
+    /// against this state (`mode: "hypothetical"`) without mixing live server state.
     #[serde(default)]
     pub state_override: Option<AdmissionState>,
 }
@@ -342,7 +356,7 @@ fn default_direct_surface() -> AdmissionSurface {
 }
 
 /// `POST /api/v1/sessions/{id}/admit` — evaluate pure turn admission against
-/// live CueMesh session state so clients and bridges share one decision contract.
+/// live CueMesh session state (or an explicit hypothetical `state_override`).
 pub(super) async fn evaluate_admission_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
@@ -353,47 +367,80 @@ pub(super) async fn evaluate_admission_handler(
         .get_session(&id)
         .await?
         .ok_or_else(|| ServerError::NotFound(format!("session '{id}' not found")))?;
+
+    if let Some(sim_state) = body.state_override {
+        let effective_surface =
+            if matches!(body.surface, AdmissionSurface::Direct) && sim_state.thread_running {
+                AdmissionSurface::DirectBusy
+            } else {
+                body.surface
+            };
+        let decision = admit_turn(effective_surface, &body.message, &sim_state);
+        return Ok(Json(json!({
+            "session_id": session.id,
+            "mode": "hypothetical",
+            "surface": effective_surface,
+            "state": sim_state,
+            "decision": decision,
+        })));
+    }
+
+    // Enforce the same node-home ownership guard as durable `/runs` enqueue.
+    sync::ensure_session_home(&state, &session.id).await?;
+
+    let resume = state.store.session_resume(&session.id).await?;
+    let fenced = resume
+        .get("needs_reconciliation")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let tasks = state.store.list_tasks().await?;
-    let active_in_session = tasks.iter().any(|t| {
-        t.session_id.as_deref() == Some(session.id.as_str())
-            && matches!(
-                t.status.as_str(),
-                "queued" | "running" | "retry_wait" | "cancel_requested"
-            )
-    });
-    let active_for_agent = tasks.iter().any(|t| {
-        t.agent_id == session.agent_id
-            && matches!(
-                t.status.as_str(),
-                "queued" | "running" | "retry_wait" | "cancel_requested"
-            )
-    });
-    let fenced = tasks
-        .iter()
-        .any(|t| t.session_id.as_deref() == Some(session.id.as_str()) && t.needs_reconciliation());
+    let mut active_in_session = false;
+    let mut running_in_session = false;
+    let mut active_for_agent = false;
+    for t in &tasks {
+        let is_live = matches!(
+            t.status.as_str(),
+            "queued" | "running" | "retry_wait" | "cancel_requested"
+        );
+        if !is_live {
+            continue;
+        }
+        if t.agent_id == session.agent_id {
+            active_for_agent = true;
+        }
+        if t.session_id.as_deref() == Some(session.id.as_str()) {
+            active_in_session = true;
+            if t.status == "running" {
+                running_in_session = true;
+            }
+        }
+    }
 
-    let effective_surface = if matches!(body.surface, AdmissionSurface::Direct) && active_in_session
-    {
-        AdmissionSurface::DirectBusy
-    } else {
-        body.surface
-    };
+    let effective_surface =
+        if matches!(body.surface, AdmissionSurface::Direct) && running_in_session {
+            AdmissionSurface::DirectBusy
+        } else {
+            body.surface
+        };
 
-    let live_state = body.state_override.unwrap_or(AdmissionState {
+    let live_state = AdmissionState {
         agent_present: true,
         agent_busy: active_for_agent,
         thread_busy: active_in_session,
+        thread_running: running_in_session,
         at_capacity: false,
         group_turn: false,
         parks_behind_coordination: false,
-        room_working: active_in_session,
-        thread_working: Some(active_in_session),
+        room_working: running_in_session,
+        thread_working: Some(running_in_session),
         session_fenced: fenced,
-    });
+    };
 
     let decision = admit_turn(effective_surface, &body.message, &live_state);
     Ok(Json(json!({
         "session_id": session.id,
+        "mode": "live",
         "surface": effective_surface,
         "state": live_state,
         "decision": decision,
@@ -405,10 +452,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_busy_steers_when_supported_and_queues_on_images_or_approval() {
-        let state = AdmissionState {
+    fn direct_busy_steers_only_when_running_and_queues_on_queued_only_or_images_or_approval() {
+        let running_state = AdmissionState {
             agent_present: true,
             thread_busy: true,
+            thread_running: true,
             ..Default::default()
         };
         let steer_msg = AdmissionMessage {
@@ -416,8 +464,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            admit_turn(AdmissionSurface::DirectBusy, &steer_msg, &state),
+            admit_turn(AdmissionSurface::DirectBusy, &steer_msg, &running_state),
             AdmissionDecision::Steer
+        );
+
+        // Queued-only future task (not currently running) must queue rather than steer.
+        let queued_only_state = AdmissionState {
+            agent_present: true,
+            thread_busy: true,
+            thread_running: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            admit_turn(AdmissionSurface::DirectBusy, &steer_msg, &queued_only_state),
+            AdmissionDecision::Queue {
+                reason: None,
+                blocked_by: None,
+                chose: None,
+            }
         );
 
         let image_msg = AdmissionMessage {
@@ -427,7 +491,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            admit_turn(AdmissionSurface::DirectBusy, &image_msg, &state),
+            admit_turn(AdmissionSurface::DirectBusy, &image_msg, &running_state),
             AdmissionDecision::Queue {
                 reason: None,
                 blocked_by: Some(SteerBlock::Images),
@@ -441,7 +505,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            admit_turn(AdmissionSurface::DirectBusy, &approval_msg, &state),
+            admit_turn(AdmissionSurface::DirectBusy, &approval_msg, &running_state),
             AdmissionDecision::Queue {
                 reason: None,
                 blocked_by: None,
@@ -451,8 +515,30 @@ mod tests {
     }
 
     #[test]
-    fn guarded_refuses_when_busy_and_incident_never_refuses() {
-        let busy_state = AdmissionState {
+    fn room_steer_requires_active_target_and_fenced_refuses_consistently() {
+        let idle_room = AdmissionState {
+            agent_present: true,
+            thread_running: false,
+            room_working: false,
+            thread_working: Some(false),
+            ..Default::default()
+        };
+        let steer_msg = AdmissionMessage {
+            speaker_present: true,
+            engine_can_steer: true,
+            is_queue_head: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            admit_turn(AdmissionSurface::RoomSteer, &steer_msg, &idle_room),
+            AdmissionDecision::Queue {
+                reason: None,
+                blocked_by: None,
+                chose: None,
+            }
+        );
+
+        let fenced_state = AdmissionState {
             agent_present: true,
             agent_busy: true,
             thread_busy: true,
@@ -463,29 +549,26 @@ mod tests {
             admit_turn(
                 AdmissionSurface::Guarded,
                 &AdmissionMessage::default(),
-                &busy_state
+                &fenced_state
             ),
             AdmissionDecision::Refuse {
                 code: RefusalCode::Fenced
             }
         );
-        // Incident reports bypass fence refusal so critical reports are never dropped.
         assert_eq!(
             admit_turn(
                 AdmissionSurface::Incident,
                 &AdmissionMessage::default(),
-                &busy_state
+                &fenced_state
             ),
-            AdmissionDecision::Queue {
-                reason: None,
-                blocked_by: None,
-                chose: None,
+            AdmissionDecision::Refuse {
+                code: RefusalCode::Fenced
             }
         );
     }
 
     #[test]
-    fn coalesce_merges_same_sender_within_window_and_stops_on_sender_or_gap() {
+    fn coalesce_merges_same_non_empty_sender_within_window_and_never_merges_anonymous() {
         struct Item {
             sender: &'static str,
             ts: i64,
@@ -507,13 +590,7 @@ mod tests {
                 ts: 30_000,
                 text: "Different sender",
             },
-            Item {
-                sender: "alice",
-                ts: 35_000,
-                text: "Later alice",
-            },
         ];
-
         let head = coalesce_queued_head(
             &items,
             |i| i.sender,
@@ -525,26 +602,26 @@ mod tests {
         let merged = merge_coalesced_prompts(&head.iter().map(|i| i.text).collect::<Vec<_>>());
         assert_eq!(merged, "Check lighting\n\nand shadows too");
 
-        // Exceeding window stops coalescing even for the same sender.
-        let wide_gap = [
+        // Two consecutive anonymous (empty sender) items must NOT coalesce together.
+        let anonymous = [
             Item {
-                sender: "alice",
+                sender: "",
                 ts: 1_000,
-                text: "First",
+                text: "Anon 1",
             },
             Item {
-                sender: "alice",
-                ts: 200_000,
-                text: "Too late",
+                sender: "",
+                ts: 2_000,
+                text: "Anon 2",
             },
         ];
-        let head2 = coalesce_queued_head(
-            &wide_gap,
+        let anon_head = coalesce_queued_head(
+            &anonymous,
             |i| i.sender,
             |i| i.ts,
             COALESCE_WINDOW_MS,
             COALESCE_MAX_ITEMS,
         );
-        assert_eq!(head2.len(), 1);
+        assert_eq!(anon_head.len(), 1);
     }
 }
