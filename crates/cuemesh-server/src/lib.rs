@@ -40,6 +40,7 @@ mod studio_mcp;
 mod subagents;
 mod subscriptions;
 mod sync;
+mod thread_recall;
 mod web_chat;
 mod work;
 mod workflows;
@@ -544,6 +545,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/v1/sessions/search",
+            get(thread_recall::search_sessions_handler),
+        )
+        .route(
+            "/api/v1/sessions/cleanup",
+            post(thread_recall::cleanup_empty_sessions_handler),
+        )
         .route("/api/v1/sessions/import", post(import_session))
         .route("/api/v1/import/scan", post(external_import::scan))
         .route("/api/v1/import/execute", post(external_import::execute))
@@ -583,6 +592,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{id}/wire-log",
             get(context_budget::get_session_wire_log_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/context",
+            get(thread_recall::session_context_handler),
         )
         .route(
             "/api/v1/runtime/rate-limits",

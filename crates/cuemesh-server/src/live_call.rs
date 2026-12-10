@@ -1021,6 +1021,10 @@ impl LiveCallRegistry {
             by_session: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+
+    pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
+        self.by_session.lock().await.keys().cloned().collect()
+    }
 }
 
 async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError> {

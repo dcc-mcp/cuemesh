@@ -49,11 +49,14 @@ impl Drop for Connection {
 /// automation tools are attached, so the runtime knows to use them instead of
 /// a client's hourly built-in automation.
 pub(super) fn append_instructions(existing: Option<&str>) -> String {
-    const NOTE: &str = "CueMesh automation tools (`cuemesh_automation`: `create_schedule`, \
-        `list_schedules`, `delete_schedule`) are connected for this turn. When the user asks \
-        for a recurring check or scheduled task (including intervals in minutes, down to 1 minute), \
-        create it with `create_schedule` rather than any client built-in automation or OS task \
-        scheduler; report the created schedule id and cron expression back to the user.";
+    const NOTE: &str = "CueMesh tools (`cuemesh_automation`: `create_schedule`, \
+        `list_schedules`, `delete_schedule`, `search_conversations`, `read_conversation`) are \
+        connected for this turn. When the user asks for a recurring check or scheduled task \
+        (including intervals in minutes, down to 1 minute), create it with `create_schedule` \
+        rather than any client built-in automation or OS task scheduler; report the created \
+        schedule id and cron expression back to the user. When the user refers to an earlier \
+        chat, decision, or task record, call `search_conversations` and `read_conversation` \
+        to inspect past session history before answering.";
     match existing.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => format!("{text}\n\n{NOTE}"),
         None => NOTE.to_owned(),
@@ -211,6 +214,27 @@ struct DeleteSchedule {
     id: String,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SearchConversationsArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    include_archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadConversationArgs {
+    session_id: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
 fn invalid(message: impl Into<String>) -> ServerError {
     ServerError::InvalidRequest(message.into())
 }
@@ -350,6 +374,41 @@ async fn delete(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     Ok(json!({ "deleted": request.id }))
 }
 
+async fn search_conversations_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: SearchConversationsArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid search_conversations arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    thread_recall::search_sessions_core(
+        &scope.state,
+        request.query.as_deref(),
+        None,
+        request.limit.unwrap_or(10),
+        request.include_archived.unwrap_or(false),
+    )
+    .await
+}
+
+async fn read_conversation_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ReadConversationArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid read_conversation arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let sid = request.session_id.trim();
+    if sid.is_empty() {
+        return Err(invalid("session_id is required"));
+    }
+    thread_recall::session_context_core(
+        &scope.state,
+        sid,
+        request.limit.unwrap_or(20),
+        request.max_chars.unwrap_or(6_000),
+    )
+    .await
+}
+
 fn tools() -> Value {
     json!({ "tools": [
         {
@@ -387,6 +446,35 @@ fn tools() -> Value {
                 "additionalProperties": false
             },
             "annotations": {"destructiveHint": true}
+        },
+        {
+            "name": "search_conversations",
+            "description": "Search past CueMesh conversation titles and message history (or omit `query` to list recent conversations). Use when the user references a prior chat, voice call, or task record.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional keywords to search titles, project paths, and messages"},
+                    "limit": {"type": "integer", "description": "Maximum conversations to return (1-50, default 10)"},
+                    "include_archived": {"type": "boolean", "description": "Include archived threads (default false)"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "read_conversation",
+            "description": "Read a compact, patrol-filtered transcript digest of a specific CueMesh conversation session by `session_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "Target CueMesh session id returned by search_conversations"},
+                    "limit": {"type": "integer", "description": "Maximum recent messages to include (1-60, default 20)"},
+                    "max_chars": {"type": "integer", "description": "Character cap for formatted_digest (512-16000, default 6000)"}
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true}
         }
     ]})
 }
@@ -431,6 +519,8 @@ async fn rpc(
                 "create_schedule" => create(&scope, args).await,
                 "list_schedules" => list(&scope, args).await,
                 "delete_schedule" => delete(&scope, args).await,
+                "search_conversations" => search_conversations_tool(&scope, args).await,
+                "read_conversation" => read_conversation_tool(&scope, args).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -597,7 +687,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["create_schedule", "list_schedules", "delete_schedule"]
+            [
+                "create_schedule",
+                "list_schedules",
+                "delete_schedule",
+                "search_conversations",
+                "read_conversation"
+            ]
         );
 
         // Create a 5-minute schedule: lands in buddy's workspace with */5 * * * *.
