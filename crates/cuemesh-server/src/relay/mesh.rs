@@ -6,6 +6,7 @@
 //! locally when targeting self).
 
 use super::connector::{load_relay_config, resolve_node_identity};
+use super::types::{RelayRequestKind, MESH_LOCAL_EXECUTE_PATH};
 use crate::{now, AppState, TaskRecord};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -398,8 +399,9 @@ pub async fn dispatch_mesh_task(
         .invoke_json(
             tenant_id,
             &target.node_id,
+            RelayRequestKind::MeshExecute,
             "POST",
-            "/api/v1/mesh/local-execute",
+            MESH_LOCAL_EXECUTE_PATH,
             json!(req),
         )
         .await

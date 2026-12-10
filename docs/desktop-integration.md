@@ -160,6 +160,12 @@ stopped supervisor.
 - Tokens are compared in constant time and accepted as
   `Authorization: Bearer` or `x-cuemesh-token`. They are never written to
   arguments, help output, state files or the endpoint record.
+- Cloud Relay never extends loopback trust. A workstation without a token
+  treats every request a relay hub forwards as a remote caller, which needs a
+  paired phone session or the token. Only the hub's authenticated mesh dispatch
+  runs work directly, as a typed relay frame, and a hub drops caller copies of
+  the headers it sets itself. Upgrade a hub before the workstations it
+  dispatches to.
 - Records, state files and the daemon log are readable only by their owner.
   On Unix, lock files are private to the owner as well.
 

@@ -16,7 +16,7 @@ Each workstation runs its own CueMesh with a local SQLite database (a **node**).
 | Run results (receipts only) | Node → hub | Visible on the hub for audit; the hub never runs them. |
 | Feed entries and memories created on the hub | Hub → node | Arrive at the next pull. |
 | Memories | Both | Forgetting wins: a forgotten note is never revived by another side. |
-| Subscriptions | Both, versioned | Concurrent edits on both sides become a **conflict** you resolve; neither side is silently overwritten. |
+| Subscriptions | Both, versioned | Concurrent edits on both sides become a **conflict** you resolve; neither side is silently overwritten. Edits that leave both sides with the same value, including deleting it on both, converge without a conflict. |
 | Leases, retries, dispatch markers, scheduler queues, bot delivery checkpoints, credentials | **Never** | Stay in the database that executes them. |
 
 A session belongs to the CueMesh that created it. Runs in a node's session execute on that node. The hub keeps an archive and refuses to start new runs in a node's session (`409 session_homed_elsewhere`); to run on the server, create the session on the hub (requires a connection). Bot relays and their delivery checkpoints live on the hub only.

@@ -399,6 +399,7 @@ async fn run_single_tunnel_session(
                         match frame {
                             RelayFrame::HttpRequest {
                                 request_id,
+                                kind,
                                 method,
                                 path_and_query,
                                 headers,
@@ -413,6 +414,7 @@ async fn run_single_tunnel_session(
                                         reply_tx,
                                         streams_map,
                                         request_id,
+                                        kind,
                                         method,
                                         path_and_query,
                                         headers,
@@ -448,12 +450,35 @@ async fn run_single_tunnel_session(
     Ok(())
 }
 
+/// Run a hub's mesh dispatch on this workstation.
+async fn execute_mesh_request(state: &AppState, body: &[u8]) -> (u16, Vec<u8>) {
+    let cfg = load_relay_config(state);
+    let (node_id, _, _, _, _) = resolve_node_identity(state, &cfg);
+    match serde_json::from_slice::<cuemesh_core::mesh::MeshDispatchRequest>(body) {
+        Ok(mesh_req) => {
+            let res =
+                super::mesh::execute_local_mesh_request(state, &mesh_req, node_id, cfg.alias).await;
+            let code = if res.ok { 200 } else { 500 };
+            (
+                code,
+                serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+            )
+        }
+        Err(err) => (
+            400,
+            serde_json::to_vec(&serde_json::json!({ "error": err.to_string() }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_local_request(
     state: AppState,
     reply_tx: mpsc::UnboundedSender<RelayFrame>,
     streams_map: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     request_id: String,
+    kind: RelayRequestKind,
     method: String,
     path_and_query: String,
     headers: Vec<(String, String)>,
@@ -467,31 +492,15 @@ async fn dispatch_local_request(
     };
     let body_bytes = BASE64.decode(body_base64).unwrap_or_default();
 
-    let is_internal_mesh = headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-cuemesh-mesh-internal") && v.trim() == "1");
-    if is_internal_mesh && parsed_method == Method::POST && uri == "/api/v1/mesh/local-execute" {
-        let cfg = load_relay_config(&state);
-        let (node_id, _, _, _, _) = resolve_node_identity(&state, &cfg);
-        let (status, out_bytes) =
-            match serde_json::from_slice::<cuemesh_core::mesh::MeshDispatchRequest>(&body_bytes) {
-                Ok(mesh_req) => {
-                    let res = super::mesh::execute_local_mesh_request(
-                        &state, &mesh_req, node_id, cfg.alias,
-                    )
-                    .await;
-                    let code = if res.ok { 200 } else { 500 };
-                    (
-                        code,
-                        serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
-                    )
-                }
-                Err(err) => (
-                    400,
-                    serde_json::to_vec(&serde_json::json!({ "error": err.to_string() }))
-                        .unwrap_or_else(|_| b"{}".to_vec()),
-                ),
-            };
+    // Only the hub's authenticated mesh dispatch sends this kind, and no header
+    // selects it, so a caller of the public proxy cannot reach this branch.
+    if kind == RelayRequestKind::MeshExecute {
+        let supported = parsed_method == Method::POST && uri == MESH_LOCAL_EXECUTE_PATH;
+        let (status, out_bytes) = if supported {
+            execute_mesh_request(&state, &body_bytes).await
+        } else {
+            (400, br#"{"error":"unsupported mesh request"}"#.to_vec())
+        };
         let _ = reply_tx.send(RelayFrame::HttpResponse {
             request_id,
             status,
@@ -531,7 +540,9 @@ async fn dispatch_local_request(
         return;
     };
 
-    let resp = crate::router(state)
+    // A proxied request acts for a remote caller: it enters over loopback but
+    // never inherits a tokenless service's trust in its loopback callers.
+    let resp = crate::router(state.relay_ingress())
         .oneshot(local_req)
         .await
         .expect("infallible router");

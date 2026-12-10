@@ -13,6 +13,40 @@ fn default_tenant_id() -> String {
 pub const MAX_RELAY_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Request timeout waiting for the remote workstation response header over the reverse tunnel.
 pub const RELAY_REQUEST_TIMEOUT_SECS: u64 = 60;
+/// Workstation route that runs a hub's mesh dispatch.
+pub const MESH_LOCAL_EXECUTE_PATH: &str = "/api/v1/mesh/local-execute";
+
+/// Marks mesh frames for workstations that predate [`RelayRequestKind`]. A
+/// current workstation never reads it.
+pub(crate) const LEGACY_MESH_INTERNAL_HEADER: &str = "x-cuemesh-mesh-internal";
+
+/// Headers whose value only a hub may set. A hub drops any copy a caller sends.
+const HUB_CONTROLLED_HEADERS: [&str; 3] = [
+    "x-cuemesh-relay-origin",
+    "x-cuemesh-tenant-id",
+    LEGACY_MESH_INTERNAL_HEADER,
+];
+
+pub(crate) fn is_hub_controlled_header(name: &str) -> bool {
+    HUB_CONTROLLED_HEADERS
+        .iter()
+        .any(|controlled| name.eq_ignore_ascii_case(controlled))
+}
+
+/// How a workstation handles a [`RelayFrame::HttpRequest`].
+///
+/// A hub sets it from the route that produced the request, never from the
+/// request's headers, so a caller of the public `/r/...` proxy cannot choose it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayRequestKind {
+    /// A request through the public proxy, or from a hub that predates this
+    /// field. The workstation authenticates it as a remote caller.
+    #[default]
+    Proxy,
+    /// A mesh dispatch from the hub's authenticated owner API.
+    MeshExecute,
+}
 
 /// Multiplexed frame exchanged over the outbound reverse WebSocket between a
 /// NAT-isolated local workstation (`connector`) and a public Cloud Relay (`hub`).
@@ -55,6 +89,8 @@ pub enum RelayFrame {
     },
     HttpRequest {
         request_id: String,
+        #[serde(default)]
+        kind: RelayRequestKind,
         method: String,
         path_and_query: String,
         headers: Vec<(String, String)>,

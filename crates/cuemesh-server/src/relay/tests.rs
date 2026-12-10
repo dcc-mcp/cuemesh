@@ -11,6 +11,10 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 async fn make_isolated_state(dir: &TempDir, bind: &str, token: Option<String>) -> AppState {
+    make_state(dir, "remote", bind, token).await
+}
+
+async fn make_state(dir: &TempDir, mode: &str, bind: &str, token: Option<String>) -> AppState {
     let manifest_dir = dir.path().join("manifests");
     std::fs::create_dir_all(&manifest_dir).expect("mkdir manifests");
     std::fs::write(
@@ -23,12 +27,292 @@ async fn make_isolated_state(dir: &TempDir, bind: &str, token: Option<String>) -
     AppState::new(
         Directory::new(ManifestSet::load(&manifest_dir).expect("load manifests")),
         store,
-        "remote",
+        mode,
         bind.to_string(),
         token,
     )
     .expect("create AppState")
     .with_manifest_directory(manifest_dir)
+}
+
+async fn call(
+    state: &AppState,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1");
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    let body = match body {
+        Some(json) => {
+            request = request.header("content-type", "application/json");
+            axum::body::Body::from(json.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    crate::router(state.clone())
+        .oneshot(request.body(body).expect("request"))
+        .await
+        .expect("infallible router")
+}
+
+async fn body_json(response: axum::response::Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("json body")
+}
+
+fn cookie_pair(set_cookie: Option<&axum::http::HeaderValue>) -> String {
+    set_cookie
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("Set-Cookie with a name=value pair")
+        .to_string()
+}
+
+#[test]
+fn http_request_frames_from_older_hubs_are_proxy_requests() {
+    let legacy: RelayFrame = serde_json::from_value(json!({
+        "type": "http_request",
+        "request_id": "rreq_1",
+        "method": "GET",
+        "path_and_query": "/",
+        "headers": [],
+        "body_base64": ""
+    }))
+    .expect("frame without a kind");
+    assert!(matches!(
+        legacy,
+        RelayFrame::HttpRequest {
+            kind: RelayRequestKind::Proxy,
+            ..
+        }
+    ));
+
+    let mesh = serde_json::to_value(RelayFrame::HttpRequest {
+        request_id: "mesh_1".into(),
+        kind: RelayRequestKind::MeshExecute,
+        method: "POST".into(),
+        path_and_query: MESH_LOCAL_EXECUTE_PATH.into(),
+        headers: Vec::new(),
+        body_base64: String::new(),
+    })
+    .expect("serialize mesh frame");
+    assert_eq!(mesh["kind"], "mesh_execute");
+}
+
+#[test]
+fn hub_never_forwards_headers_it_controls() {
+    for forwarded in [
+        "authorization",
+        "cookie",
+        "accept",
+        "last-event-id",
+        "x-forwarded-proto",
+    ] {
+        assert!(super::hub::forwards_header(forwarded), "{forwarded}");
+    }
+    for dropped in [
+        "host",
+        "origin",
+        "connection",
+        "upgrade",
+        "content-length",
+        "transfer-encoding",
+        "x-cuemesh-relay-origin",
+        "x-cuemesh-tenant-id",
+        LEGACY_MESH_INTERNAL_HEADER,
+    ] {
+        assert!(!super::hub::forwards_header(dropped), "{dropped}");
+    }
+}
+
+#[tokio::test]
+async fn relayed_requests_need_credentials_on_a_tokenless_workstation() {
+    let dir = TempDir::new().expect("tempdir");
+    let local = make_state(&dir, "local", "127.0.0.1:7474", None).await;
+    let relayed = local.relay_ingress();
+
+    for path in ["/api/v1/agents", "/api/v1/feed", "/api/v1/work/me"] {
+        let status = call(&local, "GET", path, None, None).await.status();
+        assert_eq!(status, 200, "loopback caller {path}");
+    }
+    for path in [
+        "/api/v1/agents",
+        "/api/v1/feed",
+        "/api/v1/work/me",
+        "/a/art_unknown/",
+    ] {
+        let status = call(&relayed, "GET", path, None, None).await.status();
+        assert_eq!(status, 401, "relayed caller {path}");
+    }
+    let web_auth = body_json(call(&relayed, "GET", "/api/v1/web-auth", None, None).await).await;
+    assert_eq!(web_auth["authorized"], false);
+
+    // A phone the owner paired keeps working through the relay.
+    let pair = call(
+        &local,
+        "POST",
+        "/api/v1/web-auth/pair",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let ticket = body_json(pair).await["ticket"]
+        .as_str()
+        .expect("pairing ticket")
+        .to_string();
+    let redeemed = call(
+        &relayed,
+        "GET",
+        &format!("/api/v1/web-auth/pair/redeem?ticket={ticket}"),
+        None,
+        None,
+    )
+    .await;
+    assert!(redeemed.status().is_redirection(), "{}", redeemed.status());
+    let cookie = cookie_pair(redeemed.headers().get("set-cookie"));
+    for path in ["/api/v1/agents", "/api/v1/feed"] {
+        let status = call(&relayed, "GET", path, Some(&cookie), None)
+            .await
+            .status();
+        assert_eq!(status, 200, "paired caller {path}");
+    }
+    let web_auth =
+        body_json(call(&relayed, "GET", "/api/v1/web-auth", Some(&cookie), None).await).await;
+    assert_eq!(web_auth["authorized"], true);
+}
+
+#[tokio::test]
+async fn tokenless_workstation_keeps_mesh_dispatch_and_pairing_over_relay() {
+    use super::connector::{save_relay_config, start_relay_connector};
+
+    let hub_dir = TempDir::new().expect("hub tempdir");
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let hub_addr = hub_listener.local_addr().expect("hub addr");
+    let hub_state = make_isolated_state(
+        &hub_dir,
+        &hub_addr.to_string(),
+        Some("hub_owner_token".to_string()),
+    )
+    .await;
+    let hub_app = crate::router(hub_state.clone());
+    let (hub_stop_tx, hub_stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, hub_app)
+            .with_graceful_shutdown(async {
+                let _ = hub_stop_rx.await;
+            })
+            .await;
+    });
+
+    let work_dir = TempDir::new().expect("workstation tempdir");
+    let work_state = make_state(&work_dir, "local", "127.0.0.1:7474", None).await;
+    save_relay_config(
+        &work_state,
+        &RelayConfig {
+            enabled: true,
+            relay_url: Some(format!("http://{hub_addr}")),
+            relay_token: Some("hub_owner_token".to_string()),
+            node_id_override: Some("node_tokenless".to_string()),
+            ..RelayConfig::default()
+        },
+    )
+    .expect("save relay config");
+    start_relay_connector(&work_state);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hub_state
+        .relay_hub
+        .get(cuemesh_core::platform::DEFAULT_TENANT_ID, "node_tokenless")
+        .await
+        .is_none()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "workstation tunnel did not register"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+
+    // The hub owner's mesh dispatch still runs on the workstation.
+    let dispatched: Value = client
+        .post(format!("http://{hub_addr}/api/v1/mesh/dispatch"))
+        .bearer_auth("hub_owner_token")
+        .json(&json!({
+            "target_node": "node_tokenless",
+            "goal": "Summarize the shot list",
+            "mode": "agent"
+        }))
+        .send()
+        .await
+        .expect("POST mesh dispatch")
+        .json()
+        .await
+        .expect("dispatch json");
+    assert_eq!(dispatched["ok"], true, "{dispatched}");
+    assert_eq!(work_state.store.list_tasks().await.expect("tasks").len(), 1);
+
+    // A proxied caller needs a credential the workstation issued.
+    let base = format!("http://{hub_addr}/r/node_tokenless");
+    let anonymous = client
+        .get(format!("{base}/api/v1/agents"))
+        .send()
+        .await
+        .expect("GET proxied agents");
+    assert_eq!(anonymous.status(), 401);
+    let web_auth: Value = client
+        .get(format!("{base}/api/v1/web-auth"))
+        .send()
+        .await
+        .expect("GET proxied web-auth")
+        .json()
+        .await
+        .expect("web-auth json");
+    assert_eq!(web_auth["authorized"], false);
+
+    let pair = body_json(
+        call(
+            &work_state,
+            "POST",
+            "/api/v1/web-auth/pair",
+            None,
+            Some(json!({})),
+        )
+        .await,
+    )
+    .await;
+    let redeem_url = pair["relay_redeem_url"].as_str().expect("relay redeem url");
+    let redeemed = client
+        .get(redeem_url)
+        .send()
+        .await
+        .expect("GET relay redeem url");
+    assert!(redeemed.status().is_redirection(), "{}", redeemed.status());
+    let cookie = cookie_pair(redeemed.headers().get("set-cookie"));
+    let paired = client
+        .get(format!("{base}/api/v1/agents"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .expect("GET proxied agents as paired phone");
+    assert_eq!(paired.status(), 200);
+
+    let _ = hub_stop_tx.send(());
 }
 
 #[test]

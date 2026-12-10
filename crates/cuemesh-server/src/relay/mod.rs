@@ -35,7 +35,7 @@ pub(crate) fn protected_routes() -> Router<AppState> {
             "/api/v1/mesh/dispatch/batch",
             post(mesh::http_dispatch_mesh_batch),
         )
-        .route("/api/v1/mesh/local-execute", post(mesh::http_local_execute))
+        .route(MESH_LOCAL_EXECUTE_PATH, post(mesh::http_local_execute))
 }
 
 /// Public Cloud Relay ingress & tunnel upgrade routes (mounted AFTER `authenticate`

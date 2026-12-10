@@ -93,6 +93,8 @@ pub struct AppState {
     pub token: Option<String>,
     started_at: String,
     owner_pid: Option<u32>,
+    /// Where requests served with this state entered the service.
+    ingress: Ingress,
     /// Process master key. Per-account artifact capability keys are derived
     /// from it so a token minted for one account never verifies under another.
     web_session_key: Uuid,
@@ -128,6 +130,15 @@ pub struct AppState {
     /// the only thing `for_account_id` does, so a newly scoped resource cannot
     /// be forgotten in one place and leaked in another.
     pub(crate) scope: Arc<accounts::AccountScope>,
+}
+
+/// Where the requests served with an [`AppState`] entered the service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ingress {
+    /// The service's own listener, or the host process that embeds it.
+    Listener,
+    /// A Cloud Relay hub, forwarding for a remote caller.
+    Relay,
 }
 
 impl std::ops::Deref for AppState {
@@ -263,6 +274,23 @@ impl AppState {
         self.for_account_id(&principal.tenant_id).await
     }
 
+    /// This state for a request that a Cloud Relay hub forwarded for a remote caller.
+    pub(crate) fn relay_ingress(&self) -> Self {
+        Self {
+            ingress: Ingress::Relay,
+            ..self.clone()
+        }
+    }
+
+    /// Whether a caller that presents no credential acts as the instance owner.
+    ///
+    /// A tokenless service trusts callers of its own listener, which is
+    /// loopback-only (see [`validate_bind`]). A request forwarded by Cloud Relay
+    /// reaches the same router for a remote caller, so it never gets that trust.
+    pub(crate) fn allows_anonymous_owner(&self) -> bool {
+        self.token.is_none() && self.ingress == Ingress::Listener
+    }
+
     /// Record the process whose exit ends this service, for status reports.
     pub fn with_owner_pid(mut self, pid: Option<u32>) -> Self {
         self.owner_pid = pid;
@@ -313,6 +341,7 @@ impl AppState {
             token,
             started_at: now(),
             owner_pid: None,
+            ingress: Ingress::Listener,
             web_session_key,
             subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
                 .map(Into::into),
@@ -865,7 +894,7 @@ async fn authenticate(
             && web_chat::browser_authorized(&state, &headers))
     {
         Some(cuemesh_core::platform::AuthMethod::StaticToken)
-    } else if state.token.is_none() {
+    } else if state.allows_anonymous_owner() {
         Some(cuemesh_core::platform::AuthMethod::Loopback)
     } else {
         None

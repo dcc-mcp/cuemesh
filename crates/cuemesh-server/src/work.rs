@@ -131,7 +131,8 @@ async fn identity(state: &AppState, headers: &HeaderMap) -> Result<Identity, Ser
         if !bool::from(expected.as_bytes().ct_eq(supplied.as_bytes())) {
             return Err(ServerError::Unauthorized);
         }
-    } else if state.mode != "local"
+    } else if !state.allows_anonymous_owner()
+        || state.mode != "local"
         || bearer.is_some()
         || headers.contains_key("authorization")
         || headers.contains_key("x-cuemesh-token")

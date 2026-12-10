@@ -854,7 +854,7 @@ pub(crate) async fn artifact_scope(
         return next.run(request).await;
     }
 
-    if state.token.is_none() {
+    if state.allows_anonymous_owner() {
         let principal = Principal::local_owner();
         request.extensions_mut().insert(principal);
         request
