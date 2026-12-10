@@ -495,7 +495,10 @@ fn upsert_memory_identity_fact(content: &str, name: &str) -> String {
 /// `append_memory_fact`; if only undated bullets remain, they are archived too
 /// so the committed file never exceeds the active-memory budget. The generated
 /// record is reserved from eviction.
-fn enforce_identity_insert_budget(root: &FsPath, updated: &mut Vec<String>) -> Result<(), ServerError> {
+fn enforce_identity_insert_budget(
+    root: &FsPath,
+    updated: &mut Vec<String>,
+) -> Result<(), ServerError> {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let mut archived: Vec<String> = Vec::new();
     // First archive the oldest eligible dated facts, then undated bullets if
@@ -992,7 +995,10 @@ pub fn sync_identity_across_memory(
         let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
         if rewritten != raw {
             atomic_write(&p, &rewritten)?;
-            updated_files.push(format!("memory/{}", p.file_name().unwrap().to_string_lossy()));
+            updated_files.push(format!(
+                "memory/{}",
+                p.file_name().unwrap().to_string_lossy()
+            ));
         }
     }
 
@@ -1023,10 +1029,7 @@ pub fn sync_identity_across_memory(
     let mem_synced = verify_mem.contains("[identity]") && verify_mem.contains(&target_name);
     // Every topic was read successfully before any write; an unreadable topic
     // fails the whole cascade up front, so verification never sees one.
-    let verified = parsed_after == target_name
-        && soul_synced
-        && mem_synced
-        && stale_refs == 0;
+    let verified = parsed_after == target_name && soul_synced && mem_synced && stale_refs == 0;
 
     let report = json!({
         "verified": verified,
@@ -1105,6 +1108,13 @@ pub fn is_silent_heartbeat_reply(text: &str) -> bool {
     trimmed.starts_with("[HEARTBEAT_OK]")
         || trimmed.starts_with("HEARTBEAT_OK")
         || trimmed.starts_with("[NO_ACTION]")
+}
+
+/// Serializes read-modify-write updates to `schedules.json` between the HTTP
+/// API, the agent automation MCP server, and the scheduler tick.
+pub(crate) fn schedules_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 pub(crate) fn load_schedules(root: &FsPath) -> Vec<PersonalScheduleItem> {

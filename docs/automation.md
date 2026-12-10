@@ -6,15 +6,19 @@ and optionally dispatches a bot — so a trigger can never run anything by itsel
 
 | Kind | Created with | Fires when |
 | --- | --- | --- |
-| Schedule | `POST /api/v1/bots/{id}/schedules` | A time expression is due. `interval_seconds` accepts **5 to 31536000**, or a calendar with an IANA timezone and ISO weekdays. |
+| Agent prompt schedule | `cuemesh_automation` MCP tool `create_schedule` (attached to every Codex/Claude turn) or `POST /api/v1/personal/{agent}/schedules` | Five-field cron (host local time, down to 1 minute, e.g. `every_minutes: 5` → `*/5 * * * *`). |
+| Bot workflow schedule | `PUT /api/v1/bots/{id}/schedules/{schedule_id}` | A time expression is due. `interval_seconds` accepts **5 to 31536000**, or a calendar with an IANA timezone and ISO weekdays. |
 | Webhook / event | `POST /api/v1/workspaces/{workspace}/triggers` | Something posts to `/api/v1/work/ingress/{trigger}`. |
 | Host event (file export, DCC event, Windows event) | The same trigger | A host-side watcher posts to the same ingress with the matching `event_type`. |
 
 > [!IMPORTANT]
 > A five-minute check belongs here. A Desktop "built-in automation" with a
-> one-hour floor is a different feature; CueMesh schedules start at 5 seconds.
-> If an agent reports that a short interval is impossible, it did not create a
-> CueMesh bot schedule.
+> one-hour floor is a different feature; CueMesh prompt schedules start at 1
+> minute and bot schedules start at 5 seconds. Every Codex and Claude turn
+> receives a per-run loopback MCP server (`cuemesh_automation`) scoped to the
+> running agent with `create_schedule`, `list_schedules` and `delete_schedule`
+> (opt out on an entrypoint with `automation_tools: false`). The service token
+> is never passed to the agent process.
 
 ## A five-minute check, end to end
 

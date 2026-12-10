@@ -201,63 +201,66 @@ pub async fn tick_scheduler(state: &AppState) {
         };
         let _ = save_sensor_state(&root, &next_sensor);
 
-        let mut schedules = load_schedules(&root);
-        let mut schedules_dirty = false;
-        for sched in &mut schedules {
-            if !sched.enabled {
-                continue;
-            }
-            if sched.last_minute_key.as_deref() == Some(minute_key.as_str()) {
-                continue;
-            }
-            if matches_cron_5field(&sched.schedule_expr, &local_now) {
-                sched.last_minute_key = Some(minute_key.clone());
-                if let Ok(session) = ensure_personal_session(state, &agent_id).await {
-                    let prompt = format!(
-                        "[Scheduled Task · {} ({})]\n{}",
-                        sched.name, sched.schedule_expr, sched.prompt
-                    );
-                    if let Ok(task) = enqueue_turn(
-                        state,
-                        &session,
-                        TurnRequest {
-                            content: &prompt,
-                            context: Some(json!({
-                                "kind": "runtime",
-                                "app": "schedule",
-                                "attrs": { "schedule_id": sched.id, "schedule_name": sched.name }
-                            })),
-                            source: "schedule",
-                            key: None,
-                            options: Default::default(),
-                            thread_id: None,
-                            max_attempts: 1,
-                            run_after: None,
-                        },
-                    )
-                    .await
-                    {
-                        sched.last_run_at = Some(now());
-                        sched.last_run_id = Some(task.id.clone());
-                        sched.run_count += 1;
-                        schedules_dirty = true;
-                        session_busy = true;
-                        append_trace_event(
-                            &root,
-                            "scheduler",
-                            "schedule.dispatched",
-                            &format!(
-                                "Dispatched scheduled task '{}' -> run {}",
-                                sched.name, task.id
-                            ),
-                            json!({ "schedule_id": sched.id, "run_id": task.id }),
+        {
+            let _guard = schedules_lock().lock().await;
+            let mut schedules = load_schedules(&root);
+            let mut schedules_dirty = false;
+            for sched in &mut schedules {
+                if !sched.enabled {
+                    continue;
+                }
+                if sched.last_minute_key.as_deref() == Some(minute_key.as_str()) {
+                    continue;
+                }
+                if matches_cron_5field(&sched.schedule_expr, &local_now) {
+                    sched.last_minute_key = Some(minute_key.clone());
+                    if let Ok(session) = ensure_personal_session(state, &agent_id).await {
+                        let prompt = format!(
+                            "[Scheduled Task · {} ({})]\n{}",
+                            sched.name, sched.schedule_expr, sched.prompt
                         );
+                        if let Ok(task) = enqueue_turn(
+                            state,
+                            &session,
+                            TurnRequest {
+                                content: &prompt,
+                                context: Some(json!({
+                                    "kind": "runtime",
+                                    "app": "schedule",
+                                    "attrs": { "schedule_id": sched.id, "schedule_name": sched.name }
+                                })),
+                                source: "schedule",
+                                key: None,
+                                options: Default::default(),
+                                thread_id: None,
+                                max_attempts: 1,
+                                run_after: None,
+                            },
+                        )
+                        .await
+                        {
+                            sched.last_run_at = Some(now());
+                            sched.last_run_id = Some(task.id.clone());
+                            sched.run_count += 1;
+                            schedules_dirty = true;
+                            session_busy = true;
+                            append_trace_event(
+                                &root,
+                                "scheduler",
+                                "schedule.dispatched",
+                                &format!(
+                                    "Dispatched scheduled task '{}' -> run {}",
+                                    sched.name, task.id
+                                ),
+                                json!({ "schedule_id": sched.id, "run_id": task.id }),
+                            );
+                        }
                     }
                 }
             }
-        }
-        if schedules_dirty {
-            let _ = save_schedules(&root, &schedules);
+            if schedules_dirty {
+                let _ = save_schedules(&root, &schedules);
+            }
         }
 
         let mut session_idle_secs: i64 = 3600;
@@ -522,10 +525,16 @@ pub(crate) async fn dispatch_script_watch_event(
     watcher: &super::types::ScriptWatcherItem,
     event: &Value,
 ) {
-    let event_type = event.get("event_type").and_then(Value::as_str).unwrap_or("");
+    let event_type = event
+        .get("event_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let external_id = event.get("id").and_then(Value::as_str).unwrap_or("");
     let title = event.get("title").and_then(Value::as_str).unwrap_or("");
-    let description = event.get("description").and_then(Value::as_str).unwrap_or("");
+    let description = event
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let prompt = format!(
         "[Script Watcher Event · {event_type}]\n\
          - Watcher: {} ({})\n\
@@ -581,4 +590,3 @@ pub(crate) async fn dispatch_script_watch_event(
         ),
     }
 }
-

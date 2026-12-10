@@ -1,6 +1,7 @@
 mod admission;
 mod agent_env;
 pub mod artifacts;
+mod automation_mcp;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -2187,9 +2188,14 @@ async fn prompt_acp_session(
     };
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
-        let instructions = settings::instructions(state, agent).await?;
+        let mut instructions = settings::instructions(state, agent).await?;
         let overrides = state.store.plugin_overrides(agent_id).await?;
-        let codex_mcp_args = plugins::codex_config_args(&directory, agent, &overrides)?;
+        let mut codex_mcp_args = plugins::codex_config_args(&directory, agent, &overrides)?;
+        let _automation = automation_mcp::Connection::open(state, task, entrypoint).await?;
+        if let Some(conn) = &_automation {
+            codex_mcp_args.extend(conn.codex_args()?);
+            instructions = Some(automation_mcp::append_instructions(instructions.as_deref()));
+        }
         let output = codex_app_server::prompt(
             selection.as_ref(),
             entrypoint,
@@ -2444,12 +2450,25 @@ async fn acp_request_inner(
         } else {
             None
         };
-        let mcp_config = if is_studio {
+        let _automation = if !is_studio && request.method == "session/prompt" {
+            match delta_sink {
+                Some(sink) => {
+                    automation_mcp::Connection::open(state, sink.task, entrypoint).await?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let (mcp_config, strict_mcp) = if is_studio {
             instructions = Some(studio::instructions(instructions.as_deref(), context));
-            Some(dcc_connection.as_ref().map_or_else(
-                || r#"{"mcpServers":{}}"#.to_owned(),
-                studio_mcp::Connection::config,
-            ))
+            (
+                Some(dcc_connection.as_ref().map_or_else(
+                    || r#"{"mcpServers":{}}"#.to_owned(),
+                    studio_mcp::Connection::config,
+                )),
+                true,
+            )
         } else {
             let selected_skills = run_options
                 .as_ref()
@@ -2466,20 +2485,31 @@ async fn acp_request_inner(
                 instructions,
             )
             .await?;
-            if request.method == "session/prompt" {
+            if let Some(conn) = &_automation {
+                instructions = Some(automation_mcp::append_instructions(instructions.as_deref()));
                 let overrides = state.store.plugin_overrides(id).await?;
-                plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
+                let base = plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
                     runtime_discovery::is_automatic(entrypoint)
                         .then(|| r#"{"mcpServers":{}}"#.to_owned())
-                })
+                });
+                let (merged, strict) = conn.claude_config(base.as_deref())?;
+                (Some(merged), strict)
+            } else if request.method == "session/prompt" {
+                let overrides = state.store.plugin_overrides(id).await?;
+                let base = plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
+                    runtime_discovery::is_automatic(entrypoint)
+                        .then(|| r#"{"mcpServers":{}}"#.to_owned())
+                });
+                (base, true)
             } else {
-                None
+                (None, true)
             }
         };
         return claude_cli_request(
             entrypoint,
             instructions.as_deref(),
             mcp_config.as_deref(),
+            strict_mcp,
             run_options.as_ref(),
             request,
             delta_sink,
@@ -2672,6 +2702,7 @@ async fn claude_cli_request(
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
     mcp_config: Option<&str>,
+    strict_mcp: bool,
     run_options: Option<&run_options::RunOptions>,
     request: AcpRequest,
     delta_sink: Option<DeltaSink<'_>>,
@@ -2694,8 +2725,13 @@ async fn claude_cli_request(
         }))),
         "session/prompt" => {
             let prompt = claude_cli_blocks(&request.params)?;
-            let mut process =
-                spawn_agent_process(entrypoint, instructions, mcp_config, run_options).await?;
+            let mut process = spawn_agent_process(
+                entrypoint,
+                instructions,
+                mcp_config.map(|cfg| (cfg, strict_mcp)),
+                run_options,
+            )
+            .await?;
             // The CLI is running now: stage the dispatch immediately before the
             // prompt write. A failing spawn above stays retryable, not uncertain.
             if let Some(sink) = delta_sink {
@@ -2856,7 +2892,7 @@ fn inject_agent_instructions(rpc: &mut Value, instructions: Option<&str>) {
 async fn spawn_agent_process(
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
-    mcp_config: Option<&str>,
+    mcp_config: Option<(&str, bool)>,
     run_options: Option<&run_options::RunOptions>,
 ) -> Result<AcpProcess, ServerError> {
     let command = entrypoint.command.as_ref().ok_or_else(|| {
@@ -2869,8 +2905,11 @@ async fn spawn_agent_process(
     agent_env::withhold_service_environment(&mut process);
     agent_env::augment_dccmcp_path(&mut process);
     process.args(&command[1..]);
-    if let Some(config) = mcp_config {
-        process.args(["--strict-mcp-config", "--mcp-config", config]);
+    if let Some((config, strict)) = mcp_config {
+        if strict {
+            process.arg("--strict-mcp-config");
+        }
+        process.args(["--mcp-config", config]);
     }
     if is_claude_cli(entrypoint) {
         if let Some(options) = run_options {

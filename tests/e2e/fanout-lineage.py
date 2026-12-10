@@ -242,29 +242,108 @@ def goals(c):
     print('PASS: goals over HTTP: remaining budget, child resolution, validation, deadline refusal.', flush=True)
 
 
+def codex_worker():
+    """Fake Codex app-server that calls the per-run cuemesh_automation MCP URL
+    passed via `-c mcp_servers.cuemesh_automation.url=...` during a turn."""
+    mcp_url = None
+    for arg in sys.argv[1:]:
+        if arg.startswith('mcp_servers.cuemesh_automation.url='):
+            mcp_url = json.loads(arg.split('=', 1)[1])
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid = msg.get('id')
+        method = msg.get('method', '')
+        if mid is None:
+            continue
+        if method == 'initialize':
+            print(json.dumps({'id': mid, 'result': {}}), flush=True)
+        elif method == 'thread/start':
+            instructions = msg.get('params', {}).get('developerInstructions') or ''
+            assert 'create_schedule' in instructions, f'missing automation note: {instructions!r}'
+            print(json.dumps({'id': mid, 'result': {'thread': {'id': 'th_1'}}}), flush=True)
+        elif method == 'turn/start':
+            print(json.dumps({'id': mid, 'result': {'turn': {'id': 'tu_1'}}}), flush=True)
+            assert mcp_url, f'expected cuemesh_automation MCP URL in argv: {sys.argv}'
+            req = urllib.request.Request(
+                mcp_url,
+                data=json.dumps({
+                    'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                    'params': {'name': 'create_schedule', 'arguments': {
+                        'name': 'dcc-mcp-5m', 'every_minutes': 5,
+                        'prompt': 'Check DCC-MCP status; quiet when normal.'
+                    }}
+                }).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                reply = json.loads(resp.read().decode('utf-8'))
+            assert not reply['result']['isError'], reply
+            body = json.loads(reply['result']['content'][0]['text'])
+            sid = body['schedule']['id']
+            print(json.dumps({
+                'method': 'item/agentMessage/delta',
+                'params': {'threadId': 'th_1', 'turnId': 'tu_1', 'delta': f'created {sid}'}
+            }), flush=True)
+            print(json.dumps({
+                'method': 'turn/completed',
+                'params': {'threadId': 'th_1', 'turn': {'id': 'tu_1', 'status': 'completed'}}
+            }), flush=True)
+        else:
+            print(json.dumps({'id': mid, 'error': {'code': -32601}}), flush=True)
+
+
+def agent_automation_mcp(c):
+    """A Codex turn creates a 5-minute CueMesh schedule via the per-run MCP
+    endpoint, without ever holding the service token."""
+    sid = c.create_session('codex-lead')['id']
+    run = c.request('POST', f'/api/v1/sessions/{sid}/runs',
+                    body={'content': 'check dcc-mcp every 5 minutes'})
+    done = eventually(lambda: c.run(run['id']),
+                      lambda r: r['status'] in ('completed', 'failed', 'cancelled'),
+                      30, 'codex automation turn')
+    assert done['status'] == 'completed', done
+    schedules = c.request('GET', '/api/v1/personal/codex-lead/schedules')['schedules']
+    assert len(schedules) == 1, schedules
+    assert schedules[0]['name'] == 'dcc-mcp-5m', schedules[0]
+    assert schedules[0]['schedule_expr'] == '*/5 * * * *', schedules[0]
+    assert schedules[0]['enabled'] is True, schedules[0]
+    print('PASS: agent created a 5-minute schedule through per-run cuemesh_automation MCP.', flush=True)
+
+
 def scenario(exe, root):
     home, manifest = root / 'home', root / 'manifests'
     manifest.mkdir()
     command = [sys.executable, str(Path(__file__).resolve()), '--worker']
+    codex_cmd = [sys.executable, str(Path(__file__).resolve()), '--codex-worker']
     (manifest / 'cuemesh.json').write_text(json.dumps({
         'apiVersion': 'cuemesh.dev/v1', 'kind': 'Team', 'metadata': {'name': 'fanout-test'},
-        'agents': [{'id': 'lead', 'type': 'generic',
-                    'entrypoints': {'acp': {'command': command, 'cwd': str(root)}},
-                    'capabilities': {'acp': 'supported', 'sessions': 'supported'}}],
+        'agents': [
+            {'id': 'lead', 'type': 'generic',
+             'entrypoints': {'acp': {'command': command, 'cwd': str(root)}},
+             'capabilities': {'acp': 'supported', 'sessions': 'supported'}},
+            {'id': 'codex-lead', 'type': 'generic',
+             'entrypoints': {'acp': {'command': codex_cmd, 'cwd': str(root), 'protocol': 'codex-app-server'}},
+             'capabilities': {'acp': 'supported', 'sessions': 'supported'}},
+        ],
     }), encoding='utf-8')
     with service(exe, home, manifest, secrets.token_urlsafe(32)) as (base, c):
         fanout(base, c)
         lineage(c)
         goals(c)
+        agent_automation_mcp(c)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary')
     parser.add_argument('--worker', action='store_true')
-    args = parser.parse_args()
+    parser.add_argument('--codex-worker', action='store_true')
+    args, _ = parser.parse_known_args()
     if args.worker:
         worker()
+        return
+    if args.codex_worker:
+        codex_worker()
         return
     with tempfile.TemporaryDirectory(prefix='cuemesh-fanout-') as directory:
         scenario(Path(args.binary).resolve(strict=True), Path(directory))

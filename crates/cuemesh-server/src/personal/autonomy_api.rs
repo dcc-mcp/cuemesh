@@ -36,12 +36,13 @@ pub(crate) async fn save_personal_schedule(
     Path(agent_id): Path<String>,
     Json(req): Json<SavePersonalScheduleRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    if req.schedule_expr.split_whitespace().count() != 5 {
+    if !crate::automation_mcp::valid_cron(req.schedule_expr.trim()) {
         return Err(ServerError::InvalidRequest(
-            "schedule_expr must be a standard 5-field cron expression".into(),
+            "schedule_expr must be a valid 5-field cron expression".into(),
         ));
     }
     let root = workspace_root(&state, &agent_id);
+    let _guard = schedules_lock().lock().await;
     ensure_workspace_dirs(&root)?;
     let mut items = load_schedules(&root);
     let id = req
@@ -92,6 +93,7 @@ pub(crate) async fn run_personal_schedule_now(
     Path((agent_id, sched_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
+    let _guard = schedules_lock().lock().await;
     let mut items = load_schedules(&root);
     let Some(sched) = items.iter_mut().find(|s| s.id == sched_id) else {
         return Err(ServerError::NotFound(sched_id));
@@ -146,6 +148,7 @@ pub(crate) async fn delete_personal_schedule(
     Path((agent_id, sched_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
+    let _guard = schedules_lock().lock().await;
     let mut items = load_schedules(&root);
     items.retain(|s| s.id != sched_id);
     save_schedules(&root, &items)?;

@@ -1,0 +1,689 @@
+//! Automation tools for the agent running a turn.
+//!
+//! A runtime asked for "every five minutes" otherwise reaches for whatever its
+//! client offers (often an hourly built-in automation) or gives up. This module
+//! opens a loopback MCP endpoint for the duration of one turn, so the agent can
+//! create, list and delete CueMesh prompt schedules for **itself**. Like
+//! `studio_mcp`, the unguessable path is the capability and it is handed only
+//! to the run process; the agent identity comes from the run, never from tool
+//! arguments, so a turn cannot schedule work for another agent.
+use super::*;
+use crate::personal::types::PersonalScheduleItem;
+use crate::personal::workspace::{
+    append_trace_event, ensure_workspace_dirs, load_schedules, save_schedules, schedules_lock,
+    workspace_root,
+};
+use axum::response::IntoResponse;
+
+/// Most schedules one agent may hold, so a looping turn cannot grow without bound.
+pub(crate) const MAX_SCHEDULES: usize = 50;
+/// Longest stored schedule prompt. A schedule repeats; it should say what to do,
+/// not carry data.
+const MAX_SCHEDULE_PROMPT: usize = 8 * 1024;
+const SERVER_KEY: &str = "cuemesh_automation";
+
+#[derive(Clone)]
+struct Scope {
+    state: AppState,
+    agent: String,
+    run: String,
+}
+
+pub(super) struct Connection {
+    url: String,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+/// Brief guidance appended to a turn's developer/system instructions when
+/// automation tools are attached, so the runtime knows to use them instead of
+/// a client's hourly built-in automation.
+pub(super) fn append_instructions(existing: Option<&str>) -> String {
+    const NOTE: &str = "CueMesh automation tools (`cuemesh_automation`: `create_schedule`, \
+        `list_schedules`, `delete_schedule`) are connected for this turn. When the user asks \
+        for a recurring check or scheduled task (including intervals in minutes, down to 1 minute), \
+        create it with `create_schedule` rather than any client built-in automation or OS task \
+        scheduler; report the created schedule id and cron expression back to the user.";
+    match existing.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!("{text}\n\n{NOTE}"),
+        None => NOTE.to_owned(),
+    }
+}
+
+/// Whether this entrypoint's runs receive automation tools. On by default;
+/// `automation_tools: false` on the entrypoint turns them off.
+pub(super) fn enabled(entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
+    entrypoint
+        .extra
+        .get("automation_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+impl Connection {
+    /// Open the endpoint for `task`, or `None` when this entrypoint opted out.
+    pub(super) async fn open(
+        state: &AppState,
+        task: &TaskRecord,
+        entrypoint: &cuemesh_manifest::Entrypoint,
+    ) -> Result<Option<Self>, ServerError> {
+        if !enabled(entrypoint) {
+            return Ok(None);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| {
+                ServerError::InvalidRequest("Could not open the automation connection".into())
+            })?;
+        let addr = listener.local_addr().map_err(|_| {
+            ServerError::InvalidRequest("Could not resolve the automation connection".into())
+        })?;
+        let path = format!("/mcp/{}", Uuid::new_v4().simple());
+        let router = Router::new().route(&path, post(rpc)).with_state(Scope {
+            state: state.clone(),
+            agent: task.agent_id.clone(),
+            run: task.id.clone(),
+        });
+        let listener = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok(Some(Self {
+            url: format!("http://{addr}{path}"),
+            listener,
+        }))
+    }
+
+    /// `codex app-server -c` overrides that add this endpoint.
+    pub(super) fn codex_args(&self) -> Result<Vec<String>, ServerError> {
+        codex_args(&self.url)
+    }
+
+    /// Add this endpoint to a Claude `--mcp-config` document. Returns the
+    /// document and whether it must be strict: a document CueMesh already
+    /// manages stays strict; otherwise the endpoint is added next to the
+    /// user's own MCP configuration instead of replacing it.
+    pub(super) fn claude_config(
+        &self,
+        managed: Option<&str>,
+    ) -> Result<(String, bool), ServerError> {
+        claude_config(&self.url, managed)
+    }
+}
+
+fn codex_args(url: &str) -> Result<Vec<String>, ServerError> {
+    let url = serde_json::to_string(url)?;
+    Ok(vec![
+        "-c".into(),
+        format!("mcp_servers.{SERVER_KEY}.url={url}"),
+        "-c".into(),
+        format!("mcp_servers.{SERVER_KEY}.enabled=true"),
+    ])
+}
+
+fn claude_config(url: &str, managed: Option<&str>) -> Result<(String, bool), ServerError> {
+    let (mut config, strict) = match managed {
+        Some(text) => (serde_json::from_str::<Value>(text)?, true),
+        None => (json!({ "mcpServers": {} }), false),
+    };
+    let servers = config
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| ServerError::InvalidRequest("Invalid MCP configuration".into()))?;
+    servers.insert(SERVER_KEY.into(), json!({ "type": "http", "url": url }));
+    Ok((config.to_string(), strict))
+}
+
+/// A five-field cron expression the CueMesh scheduler can evaluate: numbers,
+/// `*`, `*/n`, `a-b` and comma lists, within each field's range.
+pub(crate) fn valid_cron(expr: &str) -> bool {
+    const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    fields.len() == 5
+        && fields.iter().zip(RANGES).all(|(field, (low, high))| {
+            field.split(',').all(|part| {
+                let number = |text: &str| {
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|n| (low..=high).contains(n))
+                };
+                if part == "*" {
+                    return true;
+                }
+                if let Some(step) = part.strip_prefix("*/") {
+                    return step
+                        .parse::<u32>()
+                        .is_ok_and(|n| n >= 1 && n <= high.max(1));
+                }
+                if let Some((start, end)) = part.split_once('-') {
+                    return matches!((number(start), number(end)), (Some(a), Some(b)) if a <= b);
+                }
+                number(part).is_some()
+            })
+        })
+}
+
+/// The cron expression for "every N minutes", for the intervals cron can say
+/// evenly. Anything else must be given as `cron`.
+pub(crate) fn every_minutes(minutes: u32) -> Option<String> {
+    match minutes {
+        1 => Some("* * * * *".into()),
+        2 | 3 | 4 | 5 | 6 | 10 | 12 | 15 | 20 | 30 => Some(format!("*/{minutes} * * * *")),
+        60 => Some("0 * * * *".into()),
+        120 | 180 | 240 | 360 | 480 | 720 => Some(format!("0 */{} * * *", minutes / 60)),
+        1440 => Some("0 0 * * *".into()),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSchedule {
+    name: String,
+    prompt: String,
+    #[serde(default)]
+    every_minutes: Option<u32>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    target_dcc: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSchedule {
+    id: String,
+}
+
+fn invalid(message: impl Into<String>) -> ServerError {
+    ServerError::InvalidRequest(message.into())
+}
+
+fn schedule_view(item: &PersonalScheduleItem) -> Value {
+    json!({
+        "id": item.id, "name": item.name, "cron": item.schedule_expr, "prompt": item.prompt,
+        "target_dcc": item.target_dcc, "enabled": item.enabled,
+        "last_run_at": item.last_run_at, "last_run_id": item.last_run_id, "run_count": item.run_count,
+    })
+}
+
+async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: CreateSchedule = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid create_schedule arguments: {error}")))?;
+    identifier(&request.name, "name")?;
+    validate_prompt(&request.prompt)?;
+    if request.prompt.len() > MAX_SCHEDULE_PROMPT {
+        return Err(invalid(format!(
+            "prompt is at most {MAX_SCHEDULE_PROMPT} bytes; describe the work, not the data"
+        )));
+    }
+    let cron = match (request.every_minutes, request.cron.as_deref()) {
+        (Some(minutes), None) => every_minutes(minutes).ok_or_else(|| {
+            invalid(
+                "every_minutes must be 1-6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 \
+                 or 1440; use cron for other times",
+            )
+        })?,
+        (None, Some(expr)) if valid_cron(expr.trim()) => expr.trim().to_owned(),
+        (None, Some(_)) => {
+            return Err(invalid(
+                "cron must be five fields (minute hour day month weekday) using numbers, *, */n, a-b or lists",
+            ))
+        }
+        _ => return Err(invalid("Give exactly one of every_minutes or cron")),
+    };
+    let target_dcc = request
+        .target_dcc
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(dcc) = &target_dcc {
+        identifier(dcc, "target_dcc")?;
+    }
+    if scope.agent.is_empty()
+        || scope.agent == "logs"
+        || scope.agent.starts_with('_')
+        || !scope
+            .agent
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(invalid(
+            "This agent id cannot hold personal schedules; use a bot schedule instead",
+        ));
+    }
+    // The agent must exist in this service's directory; its schedules run as
+    // turns in its personal session.
+    custom_agents::for_agent(&scope.state, &scope.agent)
+        .await?
+        .agent(&scope.agent)?;
+    let root = workspace_root(&scope.state, &scope.agent);
+    let _guard = schedules_lock().lock().await;
+    ensure_workspace_dirs(&root)?;
+    let mut items = load_schedules(&root);
+    if items.len() >= MAX_SCHEDULES {
+        return Err(invalid(format!(
+            "This agent already has {MAX_SCHEDULES} schedules; delete one first"
+        )));
+    }
+    let item = PersonalScheduleItem {
+        id: format!("sched_{}", Uuid::new_v4().simple()),
+        name: request.name.trim().to_owned(),
+        schedule_expr: cron,
+        prompt: request.prompt.trim().to_owned(),
+        target_dcc,
+        enabled: true,
+        created_at: now(),
+        last_run_at: None,
+        last_run_id: None,
+        last_minute_key: None,
+        run_count: 0,
+    };
+    items.insert(0, item.clone());
+    save_schedules(&root, &items)?;
+    append_trace_event(
+        &root,
+        "scheduler",
+        "schedule.saved",
+        &format!(
+            "Run {} created schedule '{}' ({})",
+            scope.run, item.name, item.schedule_expr
+        ),
+        json!({ "id": item.id, "schedule_expr": item.schedule_expr, "created_by_run": scope.run }),
+    );
+    scope.state.scheduler_notify.notify_one();
+    Ok(json!({
+        "schedule": schedule_view(&item),
+        "note": "Times use the CueMesh host's local clock. Each occurrence sends the prompt to this agent as a new turn.",
+    }))
+}
+
+async fn list(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let _: EmptyArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("list_schedules accepts no arguments: {error}")))?;
+    let root = workspace_root(&scope.state, &scope.agent);
+    let _guard = schedules_lock().lock().await;
+    let items = load_schedules(&root);
+    Ok(json!({ "schedules": items.iter().map(schedule_view).collect::<Vec<_>>() }))
+}
+
+async fn delete(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: DeleteSchedule = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid delete_schedule arguments: {error}")))?;
+    let root = workspace_root(&scope.state, &scope.agent);
+    let _guard = schedules_lock().lock().await;
+    let mut items = load_schedules(&root);
+    let before = items.len();
+    items.retain(|item| item.id != request.id);
+    if items.len() == before {
+        return Err(ServerError::NotFound(request.id));
+    }
+    save_schedules(&root, &items)?;
+    append_trace_event(
+        &root,
+        "scheduler",
+        "schedule.deleted",
+        &format!("Run {} deleted schedule {}", scope.run, request.id),
+        json!({ "id": request.id, "deleted_by_run": scope.run }),
+    );
+    Ok(json!({ "deleted": request.id }))
+}
+
+fn tools() -> Value {
+    json!({ "tools": [
+        {
+            "name": "create_schedule",
+            "description": "Create a recurring CueMesh schedule that sends `prompt` to you (this agent) as a new turn. \
+                Use this whenever the user asks for something to happen periodically (for example every 5 minutes); \
+                it supports intervals down to one minute. Do not use a client's built-in automation instead. \
+                Give exactly one of every_minutes or cron (five fields, host local time).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Short label shown to the user"},
+                    "prompt": {"type": "string", "description": "What to do on each occurrence, written as an instruction to yourself"},
+                    "every_minutes": {"type": "integer", "description": "1-6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440"},
+                    "cron": {"type": "string", "description": "Five-field cron, for example '0 9 * * 1-5'"},
+                    "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"}
+                },
+                "required": ["name", "prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_schedules",
+            "description": "List your CueMesh schedules with their last run id and run count.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "delete_schedule",
+            "description": "Delete one of your CueMesh schedules by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+                "additionalProperties": false
+            },
+            "annotations": {"destructiveHint": true}
+        }
+    ]})
+}
+
+async fn rpc(
+    State(scope): State<Scope>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    // The capability URL is given only to the run process; a browser never has it.
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let id = request["id"].clone();
+    let method = request["method"].as_str().unwrap_or_default();
+    if method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = match method {
+        "initialize" => {
+            let version = request
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|v| {
+                    matches!(
+                        *v,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                    )
+                })
+                .unwrap_or("2025-03-26");
+            json!({"protocolVersion":version,"serverInfo":{"name":"cuemesh-automation","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
+        }
+        "ping" => json!({}),
+        "tools/list" => tools(),
+        "tools/call" => {
+            let args = request["params"]["arguments"].clone();
+            let args = if args.is_null() { json!({}) } else { args };
+            let outcome = match request["params"]["name"].as_str().unwrap_or_default() {
+                "create_schedule" => create(&scope, args).await,
+                "list_schedules" => list(&scope, args).await,
+                "delete_schedule" => delete(&scope, args).await,
+                other => Err(invalid(format!("Unknown tool {other}"))),
+            };
+            let (text, is_error) = match outcome {
+                Ok(value) => (value.to_string(), false),
+                Err(error) => (error.to_string(), true),
+            };
+            json!({"content":[{"type":"text","text":text}],"isError":is_error})
+        }
+        _ => return Json(
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
+        )
+        .into_response(),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_minutes_maps_only_to_even_cron_intervals() {
+        assert_eq!(every_minutes(5).as_deref(), Some("*/5 * * * *"));
+        assert_eq!(every_minutes(1).as_deref(), Some("* * * * *"));
+        assert_eq!(every_minutes(60).as_deref(), Some("0 * * * *"));
+        assert_eq!(every_minutes(180).as_deref(), Some("0 */3 * * *"));
+        assert_eq!(every_minutes(1440).as_deref(), Some("0 0 * * *"));
+        // */7 would fire at :56 and again at :00, so it is not "every 7 minutes".
+        for uneven in [0, 7, 45, 90, 100, 2000] {
+            assert_eq!(every_minutes(uneven), None, "{uneven}");
+        }
+        for minutes in [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60, 120, 1440] {
+            assert!(valid_cron(&every_minutes(minutes).unwrap()), "{minutes}");
+        }
+    }
+
+    #[test]
+    fn cron_is_checked_against_what_the_scheduler_evaluates() {
+        for good in [
+            "*/5 * * * *",
+            "0 9 * * 1-5",
+            "0,30 8-18 * * *",
+            "15 2 1 1 0",
+            "0 0 * * 7",
+        ] {
+            assert!(valid_cron(good), "{good}");
+        }
+        for bad in [
+            "* * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "*/0 * * * *",
+            "5-1 * * * *",
+            "1-10/2 * * * *",
+            "@hourly",
+            "MON * * * *",
+        ] {
+            assert!(!valid_cron(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn claude_keeps_the_users_mcp_servers_unless_cuemesh_already_manages_them() {
+        let url = "http://127.0.0.1:1/mcp/abc";
+        let (config, strict) = claude_config(url, None).unwrap();
+        assert!(
+            !strict,
+            "an unmanaged agent keeps its own MCP configuration"
+        );
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["mcpServers"][SERVER_KEY]["url"], url);
+
+        let managed = r#"{"mcpServers":{"docs":{"type":"http","url":"https://example.com/mcp"}}}"#;
+        let (config, strict) = claude_config(url, Some(managed)).unwrap();
+        assert!(strict);
+        let config: Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            config["mcpServers"]["docs"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(config["mcpServers"][SERVER_KEY]["type"], "http");
+    }
+
+    #[test]
+    fn codex_receives_the_endpoint_as_config_overrides() {
+        let args = codex_args("http://127.0.0.1:1/mcp/abc").unwrap();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "mcp_servers.cuemesh_automation.url=\"http://127.0.0.1:1/mcp/abc\"",
+                "-c",
+                "mcp_servers.cuemesh_automation.enabled=true"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_create_list_delete_enforce_limits_and_scope_to_the_turn_agent() {
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1", "kind": "Team",
+                "metadata": {"name": "auto-test"},
+                "agents": [{"id": "buddy", "type": "generic",
+                            "entrypoints": {"acp": {"command": ["echo"]}}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let entry: cuemesh_manifest::Entrypoint =
+            serde_json::from_value(json!({"command": ["echo"]})).unwrap();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "run_1", "agent_id": "buddy", "session_id": "ses_1",
+            "source": "web", "kind": "prompt", "prompt": "every 5 min",
+            "status": "running", "attempts": 1, "max_attempts": 1,
+            "run_after": "2026-01-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let conn = Connection::open(&state, &task, &entry)
+            .await
+            .unwrap()
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        // Browser origins are refused.
+        let forbidden = client
+            .post(&conn.url)
+            .header("Origin", "https://evil.example")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Initialize + list tools.
+        let listed: Value = client
+            .post(&conn.url)
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["create_schedule", "list_schedules", "delete_schedule"]
+        );
+
+        // Create a 5-minute schedule: lands in buddy's workspace with */5 * * * *.
+        let call = |id: u32, name: &str, args: Value| {
+            let client = client.clone();
+            let url = conn.url.clone();
+            let name = name.to_owned();
+            async move {
+                let reply: Value = client
+                    .post(&url)
+                    .json(&json!({
+                        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let is_error = reply["result"]["isError"].as_bool().unwrap();
+                let text = reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                (is_error, text)
+            }
+        };
+
+        let (err, text) = call(
+            3,
+            "create_schedule",
+            json!({"name": "dcc-check", "prompt": "check dcc-mcp", "every_minutes": 5}),
+        )
+        .await;
+        assert!(!err, "{text}");
+        let created: Value = serde_json::from_str(&text).unwrap();
+        let sched_id = created["schedule"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["schedule"]["cron"], "*/5 * * * *");
+
+        // The scheduler reads the exact file this tool wrote.
+        let stored = load_schedules(&workspace_root(&state, "buddy"));
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, sched_id);
+        assert_eq!(stored[0].schedule_expr, "*/5 * * * *");
+
+        // Cannot target another agent: unknown fields (such as agent_id) are rejected.
+        let (err, _) = call(
+            4,
+            "create_schedule",
+            json!({"name": "x", "prompt": "y", "every_minutes": 5, "agent_id": "other"}),
+        )
+        .await;
+        assert!(err);
+
+        // Giving both every_minutes and cron is rejected; giving neither is rejected.
+        for bad in [
+            json!({"name": "x", "prompt": "y"}),
+            json!({"name": "x", "prompt": "y", "every_minutes": 5, "cron": "*/5 * * * *"}),
+            json!({"name": "x", "prompt": "y", "every_minutes": 7}),
+            json!({"name": "x", "prompt": "y", "cron": "60 * * * *"}),
+        ] {
+            let (err, _) = call(5, "create_schedule", bad).await;
+            assert!(err);
+        }
+
+        // List sees it and rejects stray arguments; delete removes it; deleting again is an error.
+        let (err, _) = call(6, "list_schedules", json!({"agent_id": "other"})).await;
+        assert!(err);
+        let (err, text) = call(7, "list_schedules", json!({})).await;
+        assert!(!err && text.contains(&sched_id));
+        let (err, _) = call(8, "delete_schedule", json!({"id": sched_id})).await;
+        assert!(!err);
+        assert!(load_schedules(&workspace_root(&state, "buddy")).is_empty());
+        let (err, _) = call(9, "delete_schedule", json!({"id": sched_id})).await;
+        assert!(err);
+
+        // The per-agent cap prevents a looping turn from growing unbounded schedules.
+        for i in 0..MAX_SCHEDULES {
+            let (err, text) = call(
+                100 + i as u32,
+                "create_schedule",
+                json!({"name": format!("s{i}"), "prompt": "check", "every_minutes": 5}),
+            )
+            .await;
+            assert!(!err, "schedule {i} failed: {text}");
+        }
+        let (err, text) = call(
+            200,
+            "create_schedule",
+            json!({"name": "overflow", "prompt": "check", "every_minutes": 5}),
+        )
+        .await;
+        assert!(err && text.contains("50 schedules"), "{text}");
+    }
+
+    #[test]
+    fn an_entrypoint_can_opt_out() {
+        let on: cuemesh_manifest::Entrypoint =
+            serde_json::from_value(json!({"command":["codex"]})).unwrap();
+        let off: cuemesh_manifest::Entrypoint =
+            serde_json::from_value(json!({"command":["codex"],"automation_tools":false})).unwrap();
+        assert!(enabled(&on));
+        assert!(!enabled(&off));
+    }
+}

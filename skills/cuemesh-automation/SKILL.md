@@ -13,16 +13,31 @@ silently drop it.
 
 | The user wants | Create | Never |
 | --- | --- | --- |
-| "every 5 minutes" | A **bot schedule** with `interval_seconds: 300` | A Desktop "built-in automation"; that feature has a one-hour floor and is not CueMesh |
+| "every 5 minutes" | Call the `cuemesh_automation` MCP tool `create_schedule` (1-minute minimum, attached to every Codex/Claude turn), or a **bot schedule** with `interval_seconds: 300` for a workflow bot | A Desktop "built-in automation"; that feature has a one-hour floor and is not CueMesh |
 | "when something calls this URL" | A **trigger** + `/api/v1/work/ingress/{trigger}` | A raw HTTP listener of your own |
 | "when a file is exported / opened" | A trigger for `dcc.file.exported`, posted by the DCC host or the reference watcher | Polling the filesystem with a prompt |
 | "when Windows logs an event" | A trigger for `windows.event.*`, posted by a host-side watcher that owns the privilege | Reading the Event Log from inside CueMesh |
 
 If a user asks for minutes and you find yourself explaining a one-hour minimum,
-you are on the wrong mechanism. CueMesh schedules accept **5 to 31536000**
-seconds.
+you are on the wrong mechanism. CueMesh schedules accept **1 minute** via
+`create_schedule` (`cuemesh_automation` MCP, attached to every turn) and **5 to
+31536000** seconds for bot schedules.
 
 ## Create a five-minute check
+
+**For a prompt check run by this agent** (no workflow required): call the
+`cuemesh_automation` MCP tool `create_schedule` directly:
+
+```json
+{"name": "dcc-mcp-check", "every_minutes": 5,
+ "prompt": "Check DCC-MCP status; stay quiet if normal, notify on anomaly."}
+```
+
+The tool returns the saved schedule id and five-field cron (`*/5 * * * *`).
+Confirm with `list_schedules` or remove with `delete_schedule`. The tool is
+scoped to the running agent and cannot schedule work for another agent.
+
+**For a team workflow bot:**
 
 1. Find an existing bot for the agent and workflow; create or update one with
    `PUT /api/v1/bots/{bot_id}`.
