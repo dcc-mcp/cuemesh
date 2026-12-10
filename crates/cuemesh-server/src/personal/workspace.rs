@@ -188,20 +188,24 @@ pub(crate) fn sha256_hex(text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub(crate) fn atomic_write(path: &FsPath, content: &str) -> Result<(), ServerError> {
+pub(crate) fn atomic_write_raw(path: &FsPath, content: &str) -> Result<(), ServerError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| ServerError::InvalidRequest(format!("mkdir failed: {e}")))?;
     }
-    let sanitized = redact_secrets(content);
     let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, sanitized.as_bytes())
+    fs::write(&tmp, content.as_bytes())
         .map_err(|e| ServerError::InvalidRequest(format!("write failed: {e}")))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         ServerError::InvalidRequest(format!("atomic rename failed: {e}"))
     })?;
     Ok(())
+}
+
+pub(crate) fn atomic_write(path: &FsPath, content: &str) -> Result<(), ServerError> {
+    let sanitized = redact_secrets(content);
+    atomic_write_raw(path, &sanitized)
 }
 
 pub fn compute_gauge(memory_md: &str) -> MemoryGauge {
@@ -498,7 +502,10 @@ fn upsert_memory_identity_fact(content: &str, name: &str) -> String {
 /// `append_memory_fact`; if only undated bullets remain, they are archived too
 /// so the committed file never exceeds the active-memory budget. The generated
 /// record is reserved from eviction.
-fn enforce_identity_insert_budget(root: &FsPath, updated: &mut Vec<String>) -> Result<(), ServerError> {
+fn enforce_identity_insert_budget(
+    root: &FsPath,
+    updated: &mut Vec<String>,
+) -> Result<(), ServerError> {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let mut archived: Vec<String> = Vec::new();
     // First archive the oldest eligible dated facts, then undated bullets if
@@ -995,7 +1002,10 @@ pub fn sync_identity_across_memory(
         let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
         if rewritten != raw {
             atomic_write(&p, &rewritten)?;
-            updated_files.push(format!("memory/{}", p.file_name().unwrap().to_string_lossy()));
+            updated_files.push(format!(
+                "memory/{}",
+                p.file_name().unwrap().to_string_lossy()
+            ));
         }
     }
 
@@ -1026,10 +1036,7 @@ pub fn sync_identity_across_memory(
     let mem_synced = verify_mem.contains("[identity]") && verify_mem.contains(&target_name);
     // Every topic was read successfully before any write; an unreadable topic
     // fails the whole cascade up front, so verification never sees one.
-    let verified = parsed_after == target_name
-        && soul_synced
-        && mem_synced
-        && stale_refs == 0;
+    let verified = parsed_after == target_name && soul_synced && mem_synced && stale_refs == 0;
 
     let report = json!({
         "verified": verified,
@@ -1110,6 +1117,13 @@ pub fn is_silent_heartbeat_reply(text: &str) -> bool {
         || trimmed.starts_with("[NO_ACTION]")
 }
 
+/// Serializes read-modify-write updates to `schedules.json` between the HTTP
+/// API, the agent automation MCP server, and the scheduler tick.
+pub(crate) fn schedules_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub(crate) fn load_schedules(root: &FsPath) -> Vec<PersonalScheduleItem> {
     let p = root.join("schedules.json");
     fs::read_to_string(p)
@@ -1122,9 +1136,21 @@ pub(crate) fn save_schedules(
     root: &FsPath,
     items: &[PersonalScheduleItem],
 ) -> Result<(), ServerError> {
+    // Redact string fields *before* JSON serialization: running a whitespace-based
+    // redactor over raw JSON would strip closing quotes/commas after `token=...`.
+    let sanitized: Vec<PersonalScheduleItem> = items
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            item.name = redact_secrets(&item.name);
+            item.prompt = redact_secrets(&item.prompt);
+            item.target_dcc = item.target_dcc.map(|dcc| redact_secrets(&dcc));
+            item
+        })
+        .collect();
     let p = root.join("schedules.json");
-    let body = serde_json::to_string_pretty(items)?;
-    atomic_write(&p, &body)
+    let body = serde_json::to_string_pretty(&sanitized)?;
+    atomic_write_raw(&p, &body)
 }
 
 pub(crate) fn load_proactive_config(root: &FsPath) -> ProactiveConfig {
