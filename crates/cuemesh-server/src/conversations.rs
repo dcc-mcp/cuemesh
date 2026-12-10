@@ -408,12 +408,12 @@ pub(super) async fn enqueue_admitted_turn(
     Ok(task)
 }
 
-fn digest(value: &Value) -> String {
+pub(crate) fn digest(value: &Value) -> String {
     use sha2::Digest;
     hex::encode(Sha256::digest(value.to_string()))
 }
 
-fn utc_timestamp(value: &str) -> Result<String, ServerError> {
+pub(crate) fn utc_timestamp(value: &str) -> Result<String, ServerError> {
     chrono::DateTime::parse_from_rfc3339(value)
         .map(|value| value.with_timezone(&Utc).to_rfc3339())
         .map_err(|_| ServerError::InvalidRequest("timestamp must be RFC3339".into()))

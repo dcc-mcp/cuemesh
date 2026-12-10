@@ -291,6 +291,10 @@ pub(super) struct CreateLiveSessionRequest {
     /// workspace path, or extra instructions) injected before the call connects.
     #[serde(default)]
     pub context: Option<String>,
+    /// When true, cleanly closes any existing active call on the same session
+    /// instead of failing with `409 call_in_progress`.
+    #[serde(default)]
+    pub replace_existing: bool,
 }
 
 /// Request payload for `POST /api/v1/live/sessions/{call_id}/utterances`.
@@ -1092,6 +1096,41 @@ async fn build_live_voice_prompt(
         "- Workspace / Control Plane: `{workspace_dir}` (CueMesh `{}`)\n",
         state.bind
     ));
+    if let Ok((_, meta_map)) = super::load_session_threads_meta(state).await {
+        if let Some(meta) = meta_map.get(&session.id) {
+            let project_dir = meta
+                .get("project_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let git_branch = meta
+                .get("git_branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let worktree_path = meta
+                .get("worktree_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if project_dir.is_some() || git_branch.is_some() || worktree_path.is_some() {
+                let mut parts = Vec::new();
+                if let Some(p) = project_dir {
+                    parts.push(format!("project=`{p}`"));
+                }
+                if let Some(b) = git_branch {
+                    parts.push(format!("branch=`{b}`"));
+                }
+                if let Some(w) = worktree_path {
+                    parts.push(format!("worktree=`{w}`"));
+                }
+                prompt.push_str(&format!(
+                    "- Active Project Context: {}\n",
+                    parts.join(" · ")
+                ));
+            }
+        }
+    }
     let roster: Vec<String> = dir
         .team()
         .agents
@@ -1203,14 +1242,50 @@ pub(super) async fn create_session(
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
             .await?;
 
-    // Guard against two concurrent calls on the same session.
+    // Guard against two concurrent calls on the same session unless the caller
+    // explicitly asks to replace an abandoned/previous call handle.
     {
-        let by_session = state.live_calls.by_session.lock().await;
-        if let Some(existing_call_id) = by_session.get(&session.id) {
-            return Err(LiveCallError::CallInProgress(format!(
-                "session '{}' already has an active live call ({existing_call_id})",
-                session.id
-            )));
+        let existing_call_id = {
+            let by_session = state.live_calls.by_session.lock().await;
+            by_session.get(&session.id).cloned()
+        };
+        if let Some(existing_call_id) = existing_call_id {
+            if req.replace_existing {
+                let removed = {
+                    let mut by_session = state.live_calls.by_session.lock().await;
+                    if by_session.get(&session.id).map(String::as_str)
+                        == Some(existing_call_id.as_str())
+                    {
+                        by_session.remove(&session.id);
+                    }
+                    state
+                        .live_calls
+                        .calls
+                        .lock()
+                        .await
+                        .remove(&existing_call_id)
+                };
+                if let Some(old_call) = removed {
+                    old_call
+                        .closed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    old_call
+                        .emit(
+                            "live.closed",
+                            json!({
+                                "callId": existing_call_id,
+                                "reason": "replaced",
+                            }),
+                        )
+                        .await;
+                    old_call.upstream.stop().await;
+                }
+            } else {
+                return Err(LiveCallError::CallInProgress(format!(
+                    "session '{}' already has an active live call ({existing_call_id})",
+                    session.id
+                )));
+            }
         }
     }
 

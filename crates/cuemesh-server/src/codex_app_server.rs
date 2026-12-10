@@ -25,12 +25,12 @@ pub(super) async fn prompt(
         }
     }
     let mut process = initialize(&effective_entry).await?;
-    let run_sandbox = sink
+    let run_opts = sink
         .task
         .options_json
         .as_deref()
-        .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
-        .and_then(|opts| opts.codex_sandbox_mode());
+        .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok());
+    let run_sandbox = run_opts.as_ref().and_then(|opts| opts.codex_sandbox_mode());
     let sandbox_mode = run_sandbox
         .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str))
         .unwrap_or("read-only");
@@ -38,11 +38,20 @@ pub(super) async fn prompt(
         "cwd":entrypoint_cwd(entry), "ephemeral":true, "sandbox":sandbox_mode,
         "approvalPolicy":"never", "developerInstructions":instructions
     });
-    if let Some(selection) = selection {
-        thread_params["model"] = json!(selection.model);
-        if let Some(effort) = &selection.effort {
-            thread_params["config"] = json!({"model_reasoning_effort":effort});
-        }
+    let effective_model = selection.map(|s| s.model.as_str()).or_else(|| {
+        run_opts
+            .as_ref()
+            .and_then(|o| o.model.as_deref())
+            .filter(|m| !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default"))
+    });
+    let effective_effort = selection
+        .and_then(|s| s.effort.as_deref())
+        .or_else(|| run_opts.as_ref().and_then(|o| o.effort.as_deref()));
+    if let Some(model) = effective_model {
+        thread_params["model"] = json!(model);
+    }
+    if let Some(effort) = effective_effort {
+        thread_params["config"] = json!({"model_reasoning_effort": effort});
     }
     let thread = exchange(&mut process, 2, "thread/start", thread_params).await?;
     let thread_id = thread["thread"]["id"]
@@ -63,6 +72,8 @@ pub(super) async fn prompt(
             }
             turn_params["effort"] = json!(effort);
         }
+    } else if let Some(effort) = effective_effort {
+        turn_params["effort"] = json!(effort);
     }
     // An ephemeral thread without a turn is preflight, not a submitted prompt.
     sink.mark_dispatch(user).await?;

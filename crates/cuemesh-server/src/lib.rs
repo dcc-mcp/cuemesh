@@ -12,6 +12,7 @@ pub use backups::restore_backup;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod external_import;
 mod federation;
 mod feishu;
 mod images;
@@ -300,11 +301,8 @@ impl AppState {
         let sync = sync::SyncRuntime::from_env().map_err(AdapterError::Failed)?;
         let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
         let web_session_key = Uuid::new_v4();
-        let scope = accounts::AccountScope::new_root(
-            store,
-            web_session_key,
-            accounts::DEFAULT_ACCOUNT_ID,
-        );
+        let scope =
+            accounts::AccountScope::new_root(store, web_session_key, accounts::DEFAULT_ACCOUNT_ID);
         Ok(Self {
             directory: Arc::new(directory),
             instance_id: format!("instance_{}", Uuid::new_v4().simple()),
@@ -546,6 +544,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route("/api/v1/sessions/import", post(import_session))
+        .route("/api/v1/import/scan", post(external_import::scan))
+        .route("/api/v1/import/execute", post(external_import::execute))
         .route("/api/v1/dcc/instances", get(dcc_context::instances))
         .route("/api/v1/dcc/context", get(dcc_context::capture))
         .route(
@@ -1830,6 +1830,23 @@ fn project_session_with_meta(
         .and_then(|m| m.get("is_default_inbox"))
         .and_then(Value::as_bool)
         .unwrap_or(false));
+    for key in [
+        "project_dir",
+        "git_branch",
+        "worktree_path",
+        "source",
+        "external_id",
+    ] {
+        if let Some(val) = meta
+            .and_then(|m| m.get(key))
+            .filter(|v| !v.is_null())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            value[key] = json!(val);
+        }
+    }
     value
 }
 
@@ -1873,6 +1890,12 @@ struct CreateSessionRequest {
     pinned: Option<bool>,
     #[serde(default)]
     is_default_inbox: Option<bool>,
+    #[serde(default)]
+    project_dir: Option<String>,
+    #[serde(default)]
+    git_branch: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
 }
 
 async fn create_session(
@@ -1885,7 +1908,19 @@ async fn create_session(
         .as_deref()
         .is_some_and(|t| !t.trim().is_empty())
         || request.pinned.is_some()
-        || request.is_default_inbox.is_some();
+        || request.is_default_inbox.is_some()
+        || request
+            .project_dir
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        || request
+            .git_branch
+            .as_deref()
+            .is_some_and(|b| !b.trim().is_empty())
+        || request
+            .worktree_path
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty());
     if has_meta {
         let updated = apply_session_meta_patch(
             &state,
@@ -1895,6 +1930,11 @@ async fn create_session(
                 pinned: request.pinned,
                 archived: Some(false),
                 is_default_inbox: request.is_default_inbox,
+                project_dir: request.project_dir,
+                git_branch: request.git_branch,
+                worktree_path: request.worktree_path,
+                source: None,
+                external_id: None,
             },
         )
         .await?;
@@ -1933,18 +1973,28 @@ async fn get_session(
 }
 
 #[derive(Deserialize, Default)]
-struct UpdateSessionRequest {
+pub(crate) struct UpdateSessionRequest {
     #[serde(default)]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default)]
-    pinned: Option<bool>,
+    pub(crate) pinned: Option<bool>,
     #[serde(default)]
-    archived: Option<bool>,
+    pub(crate) archived: Option<bool>,
     #[serde(default)]
-    is_default_inbox: Option<bool>,
+    pub(crate) is_default_inbox: Option<bool>,
+    #[serde(default)]
+    pub(crate) project_dir: Option<String>,
+    #[serde(default)]
+    pub(crate) git_branch: Option<String>,
+    #[serde(default)]
+    pub(crate) worktree_path: Option<String>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(default)]
+    pub(crate) external_id: Option<String>,
 }
 
-async fn apply_session_meta_patch(
+pub(crate) async fn apply_session_meta_patch(
     state: &AppState,
     session: &SessionRecord,
     request: UpdateSessionRequest,
@@ -1980,6 +2030,22 @@ async fn apply_session_meta_patch(
         entry.insert("archived".into(), json!(archived));
         if archived {
             entry.insert("is_default_inbox".into(), json!(false));
+        }
+    }
+    for (key, value) in [
+        ("project_dir", request.project_dir),
+        ("git_branch", request.git_branch),
+        ("worktree_path", request.worktree_path),
+        ("source", request.source),
+        ("external_id", request.external_id),
+    ] {
+        if let Some(raw) = value {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                entry.insert(key.into(), Value::Null);
+            } else {
+                entry.insert(key.into(), json!(trimmed));
+            }
         }
     }
     let mut patch = serde_json::Map::new();
@@ -2287,15 +2353,7 @@ async fn prompt_acp_session(
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
     if model_api::is_model_api_agent(agent) {
-        return model_api::execute_prompt(
-            state,
-            &directory,
-            agent,
-            task,
-            session_id,
-            user,
-        )
-        .await;
+        return model_api::execute_prompt(state, &directory, agent, task, session_id, user).await;
     }
     let entrypoint = agent
         .entrypoints
@@ -3177,7 +3235,12 @@ async fn spawn_agent_process(
         }
         if let Some(permission_mode) = run_options
             .and_then(|opts| opts.permission_mode.as_deref())
-            .or_else(|| entrypoint.extra.get("permission_mode").and_then(Value::as_str))
+            .or_else(|| {
+                entrypoint
+                    .extra
+                    .get("permission_mode")
+                    .and_then(Value::as_str)
+            })
         {
             process.args(["--permission-mode", permission_mode]);
         }
@@ -4410,9 +4473,7 @@ fn agent_uses_acp(state: &AppState, agent_id: &str) -> bool {
     state
         .directory
         .agent(agent_id)
-        .map(|agent| {
-            agent.entrypoints.contains_key("acp") || model_api::is_model_api_agent(agent)
-        })
+        .map(|agent| agent.entrypoints.contains_key("acp") || model_api::is_model_api_agent(agent))
         .unwrap_or(false)
 }
 

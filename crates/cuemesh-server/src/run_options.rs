@@ -111,13 +111,34 @@ pub(super) fn catalog_in_team(
 }
 
 pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
-    let Some(entrypoint) = agent
-        .entrypoints
-        .get("acp")
-        .filter(|entrypoint| is_claude_cli(entrypoint))
-    else {
+    let Some(entrypoint) = agent.entrypoints.get("acp") else {
         return json!({"models": [], "efforts": [], "tiers": []});
     };
+    if codex_app_server::matches(entrypoint) {
+        let models = if entrypoint
+            .extra
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some()
+        {
+            allowed_models(entrypoint)
+                .into_iter()
+                .map(|item| item.model)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        return json!({
+            "models": models,
+            "model_labels": {},
+            "efforts": EFFORT,
+            "tiers": ["standard"],
+            "fast_models": [],
+        });
+    }
+    if !is_claude_cli(entrypoint) {
+        return json!({"models": [], "efforts": [], "tiers": []});
+    }
     let models = allowed_models(entrypoint);
     let fast = fast_models(entrypoint, &models);
     let tiers = if !fast.is_empty() {
@@ -142,7 +163,10 @@ pub(super) async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
-    Ok(Json(catalog_in_team(directory.team(), directory.agent(&id)?)))
+    Ok(Json(catalog_in_team(
+        directory.team(),
+        directory.agent(&id)?,
+    )))
 }
 
 impl RunOptions {
@@ -163,7 +187,10 @@ impl RunOptions {
                 || model.len() > 128
                 || model.chars().any(char::is_control)
                 || (!resolved.allowed_models.is_empty()
-                    && !resolved.allowed_models.iter().any(|allowed| allowed == model))
+                    && !resolved
+                        .allowed_models
+                        .iter()
+                        .any(|allowed| allowed == model))
             {
                 return Err(ServerError::InvalidRequest(format!(
                     "Model '{model}' is not in the gateway allowlist for this agent"
@@ -227,32 +254,62 @@ impl RunOptions {
                 )));
             }
         }
-        let has_claude_only_opts = self.model.is_some()
+        let has_model_or_effort_opts = self.model.is_some()
             || self.effort.is_some()
             || self.tier.is_some()
             || self.skill_ids.is_some();
-        if has_claude_only_opts {
-            let models = allowed_models(entrypoint);
-            if !is_claude_cli(entrypoint)
-                || self
-                    .model
-                    .as_deref()
-                    .is_some_and(|model| !models.iter().any(|item| item.model == model))
-                || self
+        if has_model_or_effort_opts {
+            if codex_app_server::matches(entrypoint) {
+                if let Some(model) = self.model.as_deref() {
+                    if model.is_empty()
+                        || model.starts_with('-')
+                        || model.len() > 128
+                        || !model
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+                    {
+                        return Err(ServerError::InvalidRequest(format!(
+                            "Model '{model}' is invalid for this agent"
+                        )));
+                    }
+                }
+                if self
                     .effort
                     .as_deref()
                     .is_some_and(|effort| !EFFORT.contains(&effort))
-                || self.tier.as_deref().is_some_and(|tier| {
-                    tier != "standard"
-                        && !(tier == "fast"
-                            && self.model.as_deref().is_some_and(|model| {
-                                fast_models(entrypoint, &models).contains(&model)
-                            }))
-                })
-            {
-                return Err(ServerError::InvalidRequest(
-                    "Model, effort or tier is unavailable for this agent".into(),
-                ));
+                {
+                    return Err(ServerError::InvalidRequest(
+                        "Effort is unavailable for this agent".into(),
+                    ));
+                }
+                if self.tier.as_deref().is_some_and(|tier| tier != "standard") {
+                    return Err(ServerError::InvalidRequest(
+                        "Tier is unavailable for this agent".into(),
+                    ));
+                }
+            } else {
+                let models = allowed_models(entrypoint);
+                if !is_claude_cli(entrypoint)
+                    || self
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| !models.iter().any(|item| item.model == model))
+                    || self
+                        .effort
+                        .as_deref()
+                        .is_some_and(|effort| !EFFORT.contains(&effort))
+                    || self.tier.as_deref().is_some_and(|tier| {
+                        tier != "standard"
+                            && !(tier == "fast"
+                                && self.model.as_deref().is_some_and(|model| {
+                                    fast_models(entrypoint, &models).contains(&model)
+                                }))
+                    })
+                {
+                    return Err(ServerError::InvalidRequest(
+                        "Model, effort or tier is unavailable for this agent".into(),
+                    ));
+                }
             }
         }
         if let Some(skill_ids) = &self.skill_ids {
