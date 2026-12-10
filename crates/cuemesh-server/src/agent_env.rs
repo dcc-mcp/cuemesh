@@ -29,7 +29,7 @@ const SERVICE_PREFIXES: [&str; 4] = [
     "CUEMESH_SYNC_",
 ];
 
-fn withheld(name: &str) -> bool {
+pub(crate) fn withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     SERVICE_VARIABLES.contains(&name.as_str())
         || SERVICE_PREFIXES

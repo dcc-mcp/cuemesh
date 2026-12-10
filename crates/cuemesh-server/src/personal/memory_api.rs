@@ -25,11 +25,21 @@ pub(crate) async fn put_personal_identity(
     Path(agent_id): Path<String>,
     Json(req): Json<PutPersonalIdentityRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    // An identity name is written into several single-line Markdown fields.
+    // Reject embedded line breaks so `parse_identity_name` cannot read back a
+    // different value than the profile stores.
+    let clean_name = req.name.trim();
+    if clean_name.is_empty() || clean_name.chars().any(|c| c == '\n' || c == '\r') {
+        return Err(ServerError::InvalidRequest(
+            "identity name must be a single non-empty line".into(),
+        ));
+    }
     // Validate the profile fields we are about to write before touching the
     // workspace, so an invalid field cannot leave a partial rename behind.
     // The field order matches profile PATCH: name, avatar, description,
     // instructions (the identity PUT writes name + description only).
     validate_profile([Some(&req.name), None, req.description.as_ref(), None])?;
+
     // Serialize the whole update for this agent: the workspace rename and the
     // profile commit must not interleave with another identity PUT, or an older
     // request could commit its profile name after a newer workspace write.
@@ -37,6 +47,18 @@ pub(crate) async fn put_personal_identity(
     let _identity_guard = identity_guard.lock().await;
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
+
+    // Resolve every profile input before mutating the workspace. If the
+    // settings read or profile lookup fails, the operation stays retryable and
+    // never reports `profile_synced: true` for a partially applied rename.
+    let (revision, current_settings) = state
+        .store
+        .settings(&format!("agent:{agent_id}"))
+        .await?;
+    let directory = custom_agents::for_agent(&state, &agent_id).await?;
+    let (_, manifest_view) =
+        settings::profile_in_directory(&state, &directory, &agent_id).await?;
+
     let (synced_name, memory_sync) = sync_identity_across_memory(&root, &req.name)?;
     let identity_path = root.join("IDENTITY.md");
     if req.role.is_some() || req.character.is_some() || req.vibe.is_some() {
@@ -67,43 +89,46 @@ pub(crate) async fn put_personal_identity(
 
     // Keep CueMesh agent profile settings aligned so every downstream turn & client view
     // reflects the renamed companion immediately.
-    let mut profile_synced = false;
-    if let Ok((revision, current_settings)) =
-        state.store.settings(&format!("agent:{agent_id}")).await
+    // Start from the effective profile, not just stored overrides: when a
+    // manifest fallback mentions the old name and no override exists, the
+    // runtime would otherwise keep serving the stale text. Rewrite both the
+    // memory name and the effective pre-rename profile name (they can differ).
+    let mut prev_names: Vec<String> = Vec::new();
+    if let Some(name) = memory_sync["previous_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
     {
-        let prev_names: Vec<String> = memory_sync["previous_name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| vec![s.to_string()])
-            .unwrap_or_default();
-        let mut patch = serde_json::Map::new();
-        patch.insert("name".into(), json!(synced_name));
+        prev_names.push(name.to_string());
+    }
+    if let Some(name) = manifest_view
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !prev_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            prev_names.push(name.to_string());
+        }
+    }
 
-        // Start from the effective profile, not just stored overrides: when a
-        // manifest fallback mentions the old name and no override exists, the
-        // runtime would otherwise keep serving the stale text. Write an
-        // override whenever a rename changes an effective value.
-        let manifest_view = match custom_agents::for_agent(&state, &agent_id).await {
-            Ok(dir) => settings::profile_in_directory(&state, &dir, &agent_id)
-                .await
-                .ok()
-                .map(|(_, view)| view),
-            Err(_) => None,
-        };
-        if let Some(desc) = req
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            // An explicitly requested description stays authoritative.
+    let mut patch = serde_json::Map::new();
+    patch.insert("name".into(), json!(synced_name));
+    match req
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // An explicitly requested description stays authoritative.
+        Some(desc) => {
             patch.insert("description".into(), json!(desc));
-        } else if !prev_names.is_empty() {
+        }
+        None if !prev_names.is_empty() => {
             let effective_desc = current_settings["description"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| manifest_view.as_ref().and_then(|v| v.description.clone()));
+                .or_else(|| manifest_view.description.clone());
             if let Some(effective_desc) = effective_desc {
                 let rewritten =
                     replace_self_name_in_prose(&effective_desc, &prev_names, &synced_name);
@@ -112,29 +137,40 @@ pub(crate) async fn put_personal_identity(
                 }
             }
         }
-        if !prev_names.is_empty() {
-            let effective_inst = current_settings["instructions"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| manifest_view.as_ref().and_then(|v| v.instructions.clone()));
-            if let Some(effective_inst) = effective_inst {
-                let rewritten =
-                    replace_self_name_in_prose(&effective_inst, &prev_names, &synced_name);
-                if rewritten != effective_inst {
-                    patch.insert("instructions".into(), json!(rewritten));
-                }
+        None => {}
+    }
+    if !prev_names.is_empty() {
+        let effective_inst = current_settings["instructions"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| manifest_view.instructions.clone());
+        if let Some(effective_inst) = effective_inst {
+            let rewritten =
+                replace_self_name_in_prose(&effective_inst, &prev_names, &synced_name);
+            if rewritten != effective_inst {
+                patch.insert("instructions".into(), json!(rewritten));
             }
         }
-        if state
-            .store
-            .merge_settings(&format!("agent:{agent_id}"), revision, Value::Object(patch))
-            .await
-            .is_ok()
-        {
-            profile_synced = true;
-        }
     }
+
+    // Validate the effective patch with the same field limits as PATCH before
+    // committing, so a rewritten description cannot exceed persistence limits.
+    let eff_name = patch.get("name").and_then(Value::as_str).map(str::to_string);
+    let eff_desc = patch
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let eff_inst = patch
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    validate_profile([eff_name.as_ref(), None, eff_desc.as_ref(), eff_inst.as_ref()])?;
+    let profile_synced = state
+        .store
+        .merge_settings(&format!("agent:{agent_id}"), revision, Value::Object(patch))
+        .await
+        .is_ok();
 
     let identity_md = fs::read_to_string(&identity_path).unwrap_or_default();
     Ok(Json(json!({
@@ -155,18 +191,44 @@ pub(crate) async fn get_memory_overview(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
 
-    if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
-        if let Ok(manifest_agent) = dir.agent(&agent_id) {
-            let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
-            if !manifest_name.is_empty() {
-                let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
-                let cur_name = parse_identity_name(&cur_id);
-                if (cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
-                    || cur_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME))
-                    && !manifest_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
-                    && !manifest_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME)
-                {
-                    let _ = sync_identity_name(&root, manifest_name);
+    // Hold the same lock as PUT while checking and adopting the manifest name.
+    // A concurrent rename cannot slip between the check and the sync, so the
+    // overview never overwrites a freshly chosen name with the manifest one.
+    {
+        let identity_guard = state.identity_lock(&agent_id).await;
+        let _guard = identity_guard.lock().await;
+        if let Ok(dir) = custom_agents::for_agent(&state, &agent_id).await {
+            if let Ok(manifest_agent) = dir.agent(&agent_id) {
+                let manifest_name = manifest_agent.name.as_deref().unwrap_or_default().trim();
+                if !manifest_name.is_empty() {
+                    // Re-read the current name under the lock.
+                    let cur_id = fs::read_to_string(root.join("IDENTITY.md")).unwrap_or_default();
+                    let cur_name = parse_identity_name(&cur_id);
+                    // A non-empty stored name override means the user explicitly
+                    // chose a name (including an explicit `DCC Buddy`); leave it
+                    // untouched. Without an override the current name is an
+                    // untouched generated default that may adopt the manifest.
+                    let explicit_choice = state
+                        .store
+                        .settings(&format!("agent:{agent_id}"))
+                        .await
+                        .ok()
+                        .and_then(|(_, s)| {
+                            s["name"]
+                                .as_str()
+                                .filter(|v| !v.trim().is_empty())
+                                .map(str::to_string)
+                        });
+                    let generated_default = cur_name.eq_ignore_ascii_case(DEFAULT_PERSONAL_NAME)
+                        || cur_name.eq_ignore_ascii_case(LEGACY_PERSONAL_NAME);
+                    // Any distinct nonblank manifest target is valid, including
+                    // `DCC Buddy` when migrating a legacy `Voxy` workspace.
+                    if generated_default
+                        && explicit_choice.is_none()
+                        && !manifest_name.eq_ignore_ascii_case(&cur_name)
+                    {
+                        let _ = sync_identity_name(&root, manifest_name);
+                    }
                 }
             }
         }
@@ -283,6 +345,8 @@ pub(crate) async fn write_memory_file(
             }
         }
     }
+    let memory_lock = memory_mutation_guard(&root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     atomic_write(&full, &req.text)?;
     let saved = fs::read_to_string(&full).unwrap_or_default();
     append_trace_event(

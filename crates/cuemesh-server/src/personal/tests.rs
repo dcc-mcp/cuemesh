@@ -11,6 +11,16 @@ use serde_json::json;
 use std::fs;
 use uuid::Uuid;
 
+/// Workspace root two levels below a temporary fixture. `append_trace_event`
+/// writes a shared trace to the workspace's grandparent, so this keeps both
+/// the workspace and that shared log inside an auto-cleaned TempDir.
+fn test_workspace(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cuemesh").join("personal").join(name);
+    ensure_workspace_dirs(&root).unwrap();
+    (tmp, root)
+}
+
 #[test]
 fn memory_budget_archives_oldest_and_recalls_from_archive() {
     let dir =
@@ -80,12 +90,12 @@ fn cron_and_dcc_lock_inference_remain_parameterized() {
 
 #[test]
 fn personal_identity_defaults_to_dcc_buddy_and_cascades_rename_across_memory() {
-    let dir = std::env::temp_dir().join(format!(
-        "cuemesh_identity_sync_test_{}",
-        Uuid::new_v4().simple()
-    ));
-    ensure_workspace_dirs(&dir).unwrap();
+    let (_tmp, dir) = test_workspace("workspace");
     let initial_id = fs::read_to_string(dir.join("IDENTITY.md")).unwrap();
+    assert!(
+        initial_id.contains("- **Name**: DCC Buddy"),
+        "the identity template must carry the Name field"
+    );
     assert_eq!(parse_identity_name(&initial_id), DEFAULT_PERSONAL_NAME);
     assert_eq!(DEFAULT_PERSONAL_NAME, "DCC Buddy");
 
@@ -144,11 +154,7 @@ fn rename_replaces_old_name_that_is_a_prefix_of_the_new_name() {
 
 #[test]
 fn identity_sync_replaces_old_name_contained_in_new_name_across_memory() {
-    let dir = std::env::temp_dir().join(format!(
-        "cuemesh_identity_prefix_test_{}",
-        Uuid::new_v4().simple()
-    ));
-    ensure_workspace_dirs(&dir).unwrap();
+    let (_tmp, dir) = test_workspace("prefix");
     atomic_write(
         &dir.join("IDENTITY.md"),
         "# IDENTITY.md\n\n- **Name**: Nova\n",
@@ -203,11 +209,7 @@ fn rename_preserves_code_fences_identifiers_and_terminal_punctuation() {
 
 #[test]
 fn rename_preserves_indentation_after_generated_identity_policy() {
-    let dir = std::env::temp_dir().join(format!(
-        "cuemesh_identity_indent_test_{}",
-        Uuid::new_v4().simple()
-    ));
-    ensure_workspace_dirs(&dir).unwrap();
+    let (_tmp, dir) = test_workspace("indent");
     atomic_write(
         &dir.join("SOUL.md"),
         "# SOUL.md\n\n<!-- BEGIN_GLOBAL_BUDDY_IDENTITY -->\nold policy\n<!-- END_GLOBAL_BUDDY_IDENTITY -->\n\n    indented code\n",
@@ -226,12 +228,137 @@ fn rename_preserves_indentation_after_generated_identity_policy() {
 }
 
 #[test]
+fn reverse_rename_rewrites_longer_old_name_and_preserves_shorter_target() {
+    // Nova Studio -> Nova: the longer old name must be matched before the
+    // shorter protected target, or "Ask Nova Studio" would stay stale and the
+    // verifier would falsely report zero stale references.
+    let old = vec!["Nova Studio".to_string()];
+    let text = "Ask Nova Studio for help. Existing Nova stays.\n";
+    let rewritten = replace_self_name_in_prose(text, &old, "Nova");
+    assert_eq!(rewritten, "Ask Nova for help. Existing Nova stays.\n");
+}
+
+#[test]
+fn case_only_rename_updates_prose_and_keeps_exact_target() {
+    let old = vec!["Nova".to_string()];
+    let text = "Nova leads. NOVA already runs. `Nova` is code.\n";
+    let rewritten = replace_self_name_in_prose(text, &old, "NOVA");
+    assert_eq!(rewritten, "NOVA leads. NOVA already runs. `Nova` is code.\n");
+}
+
+#[test]
+fn prose_rewrite_preserves_indented_code_blocks() {
+    let old = vec!["Nova".to_string()];
+    let text = "Intro:\n\n    Nova = 1\n\nNova leads the team.\n";
+    let rewritten = replace_self_name_in_prose(text, &old, "Nova Studio");
+    assert_eq!(
+        rewritten,
+        "Intro:\n\n    Nova = 1\n\nNova Studio leads the team.\n"
+    );
+}
+
+#[test]
+fn remember_dedup_keeps_generated_identity_fact() {
+    let (_tmp, dir) = test_workspace("dedup");
+    let (synced_name, _) = sync_identity_across_memory(&dir, "Studio Buddy").unwrap();
+    assert_eq!(synced_name, "Studio Buddy");
+    let before = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert_eq!(before.matches("[cuemesh-generated-name]").count(), 1);
+
+    // A later remember with text equal to the generated fact must not remove
+    // the generated record through substring deduplication.
+    append_memory_fact(
+        &dir,
+        "Studio Buddy is the unified companion name",
+        "maya",
+        None,
+    )
+    .unwrap();
+    let after = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert_eq!(
+        after.matches("[cuemesh-generated-name]").count(),
+        1,
+        "the generated identity fact must survive ordinary remember dedup"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn identity_insert_archives_displaced_fact_within_budget() {
+    let (_tmp, dir) = test_workspace("budget_insert");
+    // Fill MEMORY.md with exactly the line budget, no generated fact yet.
+    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    for i in 0..(MEMORY_MAX_LINES - 3) {
+        lines.push(format!("- 2026-12-01 · [maya] Routine fact {i}"));
+    }
+    atomic_write(&dir.join("MEMORY.md"), &format!("{}\n", lines.join("\n"))).unwrap();
+
+    let (_, report) = sync_identity_across_memory(&dir, "Studio Buddy").unwrap();
+    assert_eq!(report["verified"], true);
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(
+        mem.lines().count() <= MEMORY_MAX_LINES,
+        "insert must keep the active memory within the line budget"
+    );
+    assert!(mem.contains("[cuemesh-generated-name]"));
+    let archive = fs::read_to_string(dir.join("memory").join("archive.md")).unwrap();
+    assert!(
+        archive.contains("moved "),
+        "the displaced fact must be archived, not silently dropped"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ordinary_fact_mentioning_identity_is_evictable_but_generated_fact_is_not() {
+    let (_tmp, dir) = test_workspace("evict");
+    // A user-authored fact whose text mentions [identity] must still be a
+    // normal eviction candidate; only the generated record is exempt.
+    let fact = "- 2026-12-01 · [maya] Keep the [identity] label next to the global companion name.";
+    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    lines.push(fact.to_string());
+    for i in 0..(MEMORY_MAX_LINES + 5) {
+        lines.push(format!("- 2026-12-01 · [maya] Routine fact {i}"));
+    }
+    atomic_write(&dir.join("MEMORY.md"), &format!("{}\n", lines.join("\n"))).unwrap();
+
+    // Trigger the eviction path via remember; the loop must be able to evict
+    // facts mentioning [identity] and reach the line budget.
+    append_memory_fact(&dir, "A brand new fact", "maya", None).unwrap();
+    let mem = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
+    assert!(mem.lines().count() <= MEMORY_MAX_LINES);
+    let archive = fs::read_to_string(dir.join("memory").join("archive.md")).unwrap();
+    assert!(
+        archive.contains("Keep the [identity] label"),
+        "an ordinary fact mentioning [identity] must be evictable"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_topic_blocks_identity_commit_for_resumable_retry() {
+    let (_tmp, dir) = test_workspace("unreadable");
+    atomic_write(
+        &dir.join("IDENTITY.md"),
+        "# IDENTITY.md\n\n- **Name**: Nova\n",
+    )
+    .unwrap();
+    // An invalid UTF-8 topic cannot be rewritten; the rename must fail before
+    // committing IDENTITY.md so a retry still sees the original name.
+    fs::write(dir.join("memory").join("rigging.md"), [0xFF, 0xFE]).unwrap();
+    let result = sync_identity_across_memory(&dir, "Atlas");
+    assert!(result.is_err(), "an unreadable topic must fail the rename");
+    let id = fs::read_to_string(dir.join("IDENTITY.md")).unwrap();
+    assert!(
+        parse_identity_name(&id) == "Nova",
+        "IDENTITY.md must keep the source name for a resumable retry"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn memory_budget_keeps_generated_identity_fact_active() {
-    let dir = std::env::temp_dir().join(format!(
-        "cuemesh_identity_fact_eviction_test_{}",
-        Uuid::new_v4().simple()
-    ));
-    ensure_workspace_dirs(&dir).unwrap();
+    let (_tmp, dir) = test_workspace("fact_eviction");
     sync_identity_across_memory(&dir, "Studio Buddy").unwrap();
     for i in 0..(MEMORY_MAX_LINES + 10) {
         append_memory_fact(&dir, &format!("Routine fact number {i}"), "maya", None).unwrap();

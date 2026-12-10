@@ -371,6 +371,17 @@ pub(super) fn resolved_remote_servers(
                         plugin.id
                     ))
                 })?;
+            // The ACP HTTP path forwards the literal token value into
+            // `session/new` headers. Reject reserved CueMesh service
+            // credentials here so agents cannot receive the instance-wide
+            // owner token through a plugin binding, matching the withheld
+            // boundary enforced by agent_env for spawned processes.
+            if crate::agent_env::withheld(variable) {
+                return Err(ServerError::InvalidRequest(format!(
+                    "plugin {} cannot forward CueMesh service credential {variable} to agents",
+                    plugin.id
+                )));
+            }
             let transport_safe =
                 endpoint.scheme() == "https" || is_literal_loopback_http(&endpoint);
             if !transport_safe
@@ -434,9 +445,11 @@ pub(super) fn codex_config_args(
     let mut used_keys = std::collections::BTreeMap::<String, usize>::new();
     let mut args = Vec::new();
     for entry in servers {
-        let Some(base_key) = sanitize_codex_toml_key(&entry.id) else {
-            continue;
-        };
+        // An ID such as `...` sanitizes to an empty string. Fall back to a
+        // deterministic, nonempty key derived from the full ID so an enabled
+        // server is never silently dropped from the Codex configuration.
+        let base_key = sanitize_codex_toml_key(&entry.id)
+            .unwrap_or_else(|| format!("server_{}", &hex::encode(Sha256::digest(entry.id.as_bytes()))[..16]));
         // Distinct catalog IDs can sanitize to the same TOML key (e.g. `a.b`
         // and `ab`). Append a short digest of the full ID on collision so both
         // bindings remain distinct and stable across restarts; IDs with no
@@ -705,6 +718,90 @@ agents:
         let servers = acp_http_servers(&directory, selected, &BTreeMap::new()).unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0]["headers"], json!([]));
+    }
+
+    #[test]
+    fn token_env_rejects_reserved_service_credentials() {
+        let env_var = "CUEMESH_TOKEN";
+        unsafe {
+            std::env::set_var(env_var, "instance-wide-owner-token");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            format!(
+                r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  mcpServers:
+    - id: sidebar-browser
+      transport: streamable-http
+      endpoint: http://127.0.0.1:45123/mcp
+      token_env: {env_var}
+agents:
+  - id: selected
+    type: claude
+    mcpServers:
+      items: [{{ ref: sidebar-browser, enabled: true }}]
+"#
+            ),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
+        let selected = directory.agent("selected").unwrap();
+        let overrides = BTreeMap::new();
+
+        // Every projection that consumes the token must refuse the reserved
+        // name before reading its value, so ACP cannot hand the owner token
+        // to an agent through session/new headers.
+        assert!(
+            claude_config(&directory, selected, &overrides).is_err(),
+            "reserved service credentials must be rejected as token_env"
+        );
+        assert!(codex_config_args(&directory, selected, &overrides).is_err());
+        assert!(acp_http_servers(&directory, selected, &overrides).is_err());
+
+        unsafe {
+            std::env::remove_var(env_var);
+        }
+    }
+
+    #[test]
+    fn codex_config_args_keeps_empty_sanitized_ids_without_dropping_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  mcpServers:
+    - id: '...'
+      transport: streamable-http
+      endpoint: https://example.com/mcp
+agents:
+  - id: selected
+    type: claude
+    mcpServers:
+      items: [{ ref: '...', enabled: true }]
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap());
+        let selected = directory.agent("selected").unwrap();
+        let args = codex_config_args(&directory, selected, &BTreeMap::new()).unwrap();
+        let urls: Vec<&String> = args.iter().filter(|a| a.contains(".url=")).collect();
+        assert_eq!(
+            urls.len(),
+            1,
+            "an enabled server with an empty sanitized key must not be dropped"
+        );
+        let key = urls[0].split(".url=").next().unwrap();
+        assert!(
+            key.starts_with("mcp_servers.server_") && key.len() > "mcp_servers.server_".len(),
+            "the fallback key must be deterministic and nonempty: {key}"
+        );
     }
 
     #[test]

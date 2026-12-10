@@ -3,10 +3,27 @@ use crate::{now, redact_secrets, AppState, ServerError, Sha256};
 use chrono::Utc;
 use serde_json::{json, Value};
 use sha2::Digest;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use uuid::Uuid;
+
+/// One mutation guard per workspace serializes every MEMORY.md read–modify–
+/// write path (remember, forget, identity rename, raw file edit). Atomic
+/// replacement alone prevents partial reads but not a stale writer clobbering
+/// a newer one, so all writers hold this guard from read through write.
+static MEMORY_MUTATION_GUARDS: OnceLock<StdMutex<HashMap<PathBuf, std::sync::Arc<StdMutex<()>>>>> =
+    OnceLock::new();
+
+pub(crate) fn memory_mutation_guard(root: &FsPath) -> std::sync::Arc<StdMutex<()>> {
+    let guards = MEMORY_MUTATION_GUARDS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = guards.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(root.to_path_buf())
+        .or_insert_with(|| std::sync::Arc::new(StdMutex::new(())))
+        .clone()
+}
 
 pub fn personal_session_id(agent_id: &str) -> String {
     let clean: String = agent_id
@@ -105,6 +122,11 @@ pub const DEFAULT_PERSONAL_NAME: &str = "DCC Buddy";
 /// carrying this name should adopt a nonblank manifest name, just like the
 /// current default, while explicitly chosen user names stay untouched.
 pub const LEGACY_PERSONAL_NAME: &str = "Voxy";
+/// Reserved marker embedded only in the generated identity fact line. It keeps
+/// the `[identity]` literal used by the sync verifier while giving dedup,
+/// eviction, and upsert an unambiguous way to spot the generated record: an
+/// ordinary user fact that merely mentions `[identity]` lacks this marker.
+const IDENTITY_FACT_MARKER: &str = "[identity] [cuemesh-generated-name]";
 const IDENTITY_POLICY_BEGIN: &str = "<!-- BEGIN_GLOBAL_BUDDY_IDENTITY -->";
 const IDENTITY_POLICY_END: &str = "<!-- END_GLOBAL_BUDDY_IDENTITY -->";
 
@@ -202,6 +224,13 @@ pub fn compute_gauge(memory_md: &str) -> MemoryGauge {
     }
 }
 
+/// True only for the generated companion-name record. Ordinary facts that
+/// happen to mention `[identity]` are deliberately excluded.
+fn is_generated_identity_fact(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("- ") && trimmed.contains(IDENTITY_FACT_MARKER)
+}
+
 pub fn load_bounded_memory_md(root: &FsPath) -> String {
     let path = root.join("MEMORY.md");
     let Ok(raw) = fs::read_to_string(path) else {
@@ -259,12 +288,14 @@ pub fn append_memory_fact(
         entry.push_str(&format!(" · until {}", u.trim()));
     }
 
+    let memory_lock = memory_mutation_guard(root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mem_path = root.join("MEMORY.md");
     let existing = fs::read_to_string(&mem_path).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
 
     let normalized_new = clipped.to_lowercase();
-    lines.retain(|l| !l.to_lowercase().contains(&normalized_new));
+    lines.retain(|l| is_generated_identity_fact(l) || !l.to_lowercase().contains(&normalized_new));
     lines.push(entry.clone());
 
     let mut archived: Vec<String> = Vec::new();
@@ -276,7 +307,7 @@ pub fn append_memory_fact(
         // keeps the current companion name.
         let candidate_idx = lines[..lines.len().saturating_sub(1)]
             .iter()
-            .position(|l| l.starts_with("- 20") && !l.contains("[identity]"));
+            .position(|l| l.starts_with("- 20") && !is_generated_identity_fact(l));
         if let Some(idx) = candidate_idx {
             let removed = lines.remove(idx);
             archived.push(format!("{removed} · moved {today}"));
@@ -318,6 +349,8 @@ pub fn forget_memory_keyword(root: &FsPath, keyword: &str) -> Result<usize, Serv
     if kw.is_empty() {
         return Ok(0);
     }
+    let memory_lock = memory_mutation_guard(root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut removed_count = 0usize;
     let mem_path = root.join("MEMORY.md");
     if let Ok(raw) = fs::read_to_string(&mem_path) {
@@ -434,19 +467,13 @@ fn upsert_soul_identity_policy(content: &str, name: &str) -> String {
 fn upsert_memory_identity_fact(content: &str, name: &str) -> String {
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let fact = format!(
-        "- {today} · [identity] 全局智能体名称统一为「{name}」；跨桌面端、DCC 面板、IM 渠道、Feed 订阅与长期记忆文档均以「{name}」自称并同步配置。"
+        "- {today} · {IDENTITY_FACT_MARKER} 全局智能体名称统一为「{name}」；跨桌面端、DCC 面板、IM 渠道、Feed 订阅与长期记忆文档均以「{name}」自称并同步配置。"
     );
-    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
-    lines.retain(|line| {
-        let trimmed = line.trim();
-        !(trimmed.starts_with('-')
-            && trimmed.contains("[identity]")
-            && (trimmed.contains("全局智能体名称")
-                || trimmed
-                    .to_ascii_lowercase()
-                    .contains("global companion name")
-                || trimmed.to_ascii_lowercase().contains("identity name")))
-    });
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|line| !is_generated_identity_fact(line))
+        .map(str::to_string)
+        .collect();
     if let Some(idx) = lines
         .iter()
         .position(|line| line.trim().eq_ignore_ascii_case("## Facts"))
@@ -460,6 +487,39 @@ fn upsert_memory_identity_fact(content: &str, name: &str) -> String {
         lines.push(fact);
     }
     format!("{}\n", lines.join("\n").trim_end())
+}
+
+/// Archive dated facts displaced by the generated identity record so an
+/// over-budget file stays within the turn loader's window and no fact is lost
+/// without an archive copy. The generated fact and the current tail entry are
+/// reserved from eviction, mirroring the policy in `append_memory_fact`.
+fn enforce_identity_insert_budget(root: &FsPath, updated: &mut Vec<String>) -> Result<(), ServerError> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let mut archived: Vec<String> = Vec::new();
+    while updated.len() > MEMORY_MAX_LINES
+        || updated.iter().map(|l| l.len() + 1).sum::<usize>() > MEMORY_MAX_BYTES
+    {
+        let candidate_idx = updated[..updated.len().saturating_sub(1)]
+            .iter()
+            .rposition(|l| l.starts_with("- 20") && !is_generated_identity_fact(l));
+        if let Some(idx) = candidate_idx {
+            let removed = updated.remove(idx);
+            archived.push(format!("{removed} · moved {today}"));
+        } else {
+            break;
+        }
+    }
+    if !archived.is_empty() {
+        let archive_path = root.join("memory").join("archive.md");
+        let mut arch_text = fs::read_to_string(&archive_path)
+            .unwrap_or_else(|_| "# Archived Memory\n\n".to_string());
+        for a in &archived {
+            arch_text.push_str(a);
+            arch_text.push('\n');
+        }
+        atomic_write(&archive_path, &arch_text)?;
+    }
+    Ok(())
 }
 
 fn is_ascii_ident_boundary(ch: char) -> bool {
@@ -549,10 +609,17 @@ fn replace_name_tokens(
     if clean_protected.is_empty() || old_names.is_empty() {
         return text.to_string();
     }
+    // A case-only rename (`Nova` -> `NOVA`) keeps the old spelling as a
+    // replacement target; the exact new spelling is protected verbatim so
+    // existing correctly-cased text is left alone.
+    let case_only = old_names.iter().any(|s| {
+        let t = s.trim();
+        !t.is_empty() && t.eq_ignore_ascii_case(clean_protected) && t != clean_protected
+    });
     let mut targets: Vec<String> = old_names
         .iter()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(clean_protected))
+        .filter(|s| !s.is_empty() && s != clean_protected)
         .collect();
     targets.sort_by(|a, b| b.len().cmp(&a.len()));
     targets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -562,19 +629,42 @@ fn replace_name_tokens(
 
     let mut out_lines = Vec::new();
     let mut open_fence: Option<(u8, usize)> = None;
+    let mut in_indented_code = false;
+    let mut prev_blank = true;
     for line in text.split('\n') {
         if let Some((marker, len)) = open_fence {
             out_lines.push(line.to_string());
             if closes_fence(line, marker, len) {
                 open_fence = None;
             }
+            prev_blank = line.trim().is_empty();
             continue;
         }
         if let Some(fence) = fence_marker(line) {
             open_fence = Some(fence);
+            in_indented_code = false;
             out_lines.push(line.to_string());
+            prev_blank = false;
             continue;
         }
+        let blank = line.trim().is_empty();
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        if in_indented_code && (blank || indented) {
+            out_lines.push(line.to_string());
+            prev_blank = blank;
+            continue;
+        }
+        if in_indented_code {
+            in_indented_code = false;
+        } else if indented && !blank && prev_blank {
+            // Markdown indented code block: four spaces (or a tab) after a
+            // blank line. Keep its contents verbatim like fenced blocks.
+            out_lines.push(line.to_string());
+            in_indented_code = true;
+            prev_blank = false;
+            continue;
+        }
+        prev_blank = blank;
         let mut out = String::with_capacity(line.len() + 16);
         let mut i = 0usize;
         let bytes = line.as_bytes();
@@ -612,31 +702,68 @@ fn replace_name_tokens(
                 i = end;
                 continue;
             }
-            // Preserve an existing target name verbatim. A dotted continuation
-            // (`Nova Studio.config`) is still part of the target identifier.
-            if starts_with_ci(rest, clean_protected)
-                && token_boundary_ok_with(line, i, i + clean_protected.len(), clean_protected, true)
-            {
-                out.push_str(&line[i..i + clean_protected.len()]);
-                i += clean_protected.len();
-                continue;
+            // Compare every complete match at this position before advancing.
+            // A longer old name must win over a shorter protected/target name
+            // so a reverse rename (`Nova Studio` -> `Nova`) still rewrites the
+            // longer text while preserving existing `Nova` references.
+            enum Hit {
+                Protected(usize),
+                Target(usize),
             }
-            let mut matched = None;
+            let protected_valid = starts_with_ci(rest, clean_protected)
+                && token_boundary_ok_with(
+                    line,
+                    i,
+                    i + clean_protected.len(),
+                    clean_protected,
+                    true,
+                );
+            let mut best: Option<Hit> = if protected_valid {
+                Some(Hit::Protected(clean_protected.len()))
+            } else {
+                None
+            };
+            // For case-only renames, only an exact-cased protected match is
+            // kept verbatim; a differently-cased target is still rewritten.
+            let protect_is_exact = !case_only
+                || !protected_valid
+                || line[i..i + clean_protected.len()] == *clean_protected;
+            let mut target_len = 0usize;
             for target in &targets {
                 if starts_with_ci(rest, target)
                     && token_boundary_ok(line, i, i + target.len(), target)
+                    && target.len() > target_len
                 {
-                    matched = Some(i + target.len());
-                    break;
+                    target_len = target.len();
                 }
             }
-            if let Some(end) = matched {
-                out.push_str(replacement);
-                i = end;
-            } else {
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+            if target_len > 0 {
+                match &best {
+                    Some(Hit::Protected(plen)) if *plen >= target_len => {}
+                    _ => best = Some(Hit::Target(target_len)),
+                }
+            }
+            // Resolve the decision before moving out of `best`.
+            let decision = match best {
+                Some(Hit::Protected(len)) if protect_is_exact => Some((true, len)),
+                Some(Hit::Protected(len)) => Some((false, len)),
+                Some(Hit::Target(len)) => Some((false, len)),
+                None => None,
+            };
+            match decision {
+                Some((keep_verbatim, len)) if keep_verbatim => {
+                    out.push_str(&line[i..i + len]);
+                    i += len;
+                }
+                Some((_, len)) => {
+                    out.push_str(replacement);
+                    i += len;
+                }
+                None => {
+                    let ch = rest.chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
             }
         }
         out_lines.push(out);
@@ -693,7 +820,9 @@ pub fn sync_identity_across_memory(
     };
 
     let mut old_names: Vec<String> = Vec::new();
-    if !previous_name.trim().is_empty() && !previous_name.eq_ignore_ascii_case(&target_name) {
+    // Include case-only renames (`Nova` -> `NOVA`): the scanner protects the
+    // exact new spelling while rewriting the old spelling in prose.
+    if !previous_name.trim().is_empty() && previous_name != target_name {
         old_names.push(previous_name.clone());
     }
 
@@ -752,44 +881,61 @@ pub fn sync_identity_across_memory(
         updated_files.push("HEARTBEAT.md".to_string());
     }
 
-    // 3. MEMORY.md
+    // 3. MEMORY.md — hold the shared memory guard from read through write so a
+    // concurrent remember/forget cannot be clobbered by this stale snapshot.
+    let memory_lock = memory_mutation_guard(root);
+    let _memory_guard = memory_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mem_path = root.join("MEMORY.md");
     let current_mem = read_existing_doc(&mem_path)?;
-    let next_mem = upsert_memory_identity_fact(
+    let upserted = upsert_memory_identity_fact(
         &replace_self_name_in_prose(&current_mem, &old_names, &target_name),
         &target_name,
     );
+    let mut mem_lines: Vec<String> = upserted.lines().map(str::to_string).collect();
+    enforce_identity_insert_budget(root, &mut mem_lines)?;
+    let next_mem = format!("{}\n", mem_lines.join("\n").trim_end());
     if next_mem != current_mem {
         atomic_write(&mem_path, &next_mem)?;
         updated_files.push("MEMORY.md".to_string());
     }
 
     // 4. Curated topic notes (`memory/*.md`, excluding `archive.md` and `memory/log/*.md`)
+    // Any enumeration or read failure is fatal before the final IDENTITY.md
+    // commit: IDENTITY.md holds the source name, so leaving it untouched keeps
+    // an identical retry able to finish updating the topics once they recover.
     let mem_dir = root.join("memory");
+    let entries = fs::read_dir(&mem_dir)
+        .map_err(|e| ServerError::InvalidRequest(format!("cannot read memory dir: {e}")))?;
     let mut unreadable_topics = Vec::new();
-    if let Ok(entries) = fs::read_dir(&mem_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !fname.ends_with(".md") || fname.eq_ignore_ascii_case("archive.md") {
-                continue;
-            }
-            match fs::read_to_string(&p) {
-                Ok(raw) => {
-                    let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
-                    if rewritten != raw {
-                        atomic_write(&p, &rewritten)?;
-                        updated_files.push(format!("memory/{fname}"));
-                    }
-                }
-                Err(_) => unreadable_topics.push(format!("memory/{fname}")),
-            }
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| ServerError::InvalidRequest(format!("cannot read memory entry: {e}")))?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
         }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".md") || fname.eq_ignore_ascii_case("archive.md") {
+            continue;
+        }
+        match fs::read_to_string(&p) {
+            Ok(raw) => {
+                let rewritten = replace_self_name_in_prose(&raw, &old_names, &target_name);
+                if rewritten != raw {
+                    atomic_write(&p, &rewritten)?;
+                    updated_files.push(format!("memory/{fname}"));
+                }
+            }
+            Err(_) => unreadable_topics.push(format!("memory/{fname}")),
+        }
+    }
+    if !unreadable_topics.is_empty() {
+        return Err(ServerError::InvalidRequest(format!(
+            "cannot rewrite identity in unreadable topic(s): {}",
+            unreadable_topics.join(", ")
+        )));
     }
 
     // 5. IDENTITY.md — committed last so a failed earlier step leaves the old
