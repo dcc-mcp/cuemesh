@@ -25,10 +25,14 @@ pub(super) async fn prompt(
         }
     }
     let mut process = initialize(&effective_entry).await?;
-    let sandbox_mode = entry
-        .extra
-        .get("sandbox")
-        .and_then(Value::as_str)
+    let run_sandbox = sink
+        .task
+        .options_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
+        .and_then(|opts| opts.codex_sandbox_mode());
+    let sandbox_mode = run_sandbox
+        .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str))
         .unwrap_or("read-only");
     let mut thread_params = json!({
         "cwd":entrypoint_cwd(entry), "ephemeral":true, "sandbox":sandbox_mode,

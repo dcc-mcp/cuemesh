@@ -87,6 +87,12 @@ self-hosted integrations, mount a directory of your own manifests at
 See the [real environment checks](docs/real-e2e.md) for the local Desktop
 handshake and provider-specific checks.
 
+### Supported runtimes and Magpie bridge
+
+CueMesh focuses on a small set of widely used runtimes—**Claude Code**, **Codex**, and **WorkBuddy** (plus **OpenAI Realtime** as a fallback for Live Call)—because their protocol behavior, session recovery, and tool contracts are well-tested and reliable.
+
+If you need to connect other models, custom endpoints, or third-party gateways, we recommend bridging them through **[Magpie](https://github.com/dcc-mcp/magpie)** as a local relay rather than adding ad-hoc provider overrides directly to CueMesh. Magpie handles model catalog mapping and protocol translation while keeping CueMesh's runtime contract clean.
+
 ### Integration gateway and personal agent state
 
 Web and Desktop clients can use the [integration catalog](docs/integration-api.md) to discover configured operations rather than guessing what a provider supports. The [activity, recall and session recovery APIs](docs/activity-and-recall.md) let clients reopen saved state and render the same durable feed without contacting an upstream agent. Use [subscriptions and terminal caches](docs/subscriptions.md) to share a saved view across devices or let a scoped consumer follow it. For workstations that must keep working offline against a central server, see [hybrid local/hub sync](docs/hybrid-sync.md). These are single-owner APIs; workspace grants are not an authorization model for a shared personal feed.

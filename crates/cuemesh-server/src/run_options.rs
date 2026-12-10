@@ -8,11 +8,22 @@ pub(super) struct RunOptions {
     pub(super) effort: Option<String>,
     pub(super) tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) permission_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) skill_ids: Option<Vec<String>>,
 }
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
 const EFFORT: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const PERMISSION_MODES: &[&str] = &[
+    "default",
+    "acceptEdits",
+    "plan",
+    "bypassPermissions",
+    "read-only",
+    "workspace-write",
+    "danger-full-access",
+];
 
 fn allowed_models(
     entrypoint: &cuemesh_manifest::Entrypoint,
@@ -204,32 +215,45 @@ impl RunOptions {
         if self.model.is_none()
             && self.effort.is_none()
             && self.tier.is_none()
+            && self.permission_mode.is_none()
             && self.skill_ids.is_none()
         {
             return Ok(None);
         }
-        let models = allowed_models(entrypoint);
-        if !is_claude_cli(entrypoint)
-            || self
-                .model
-                .as_deref()
-                .is_some_and(|model| !models.iter().any(|item| item.model == model))
-            || self
-                .effort
-                .as_deref()
-                .is_some_and(|effort| !EFFORT.contains(&effort))
-            || self.tier.as_deref().is_some_and(|tier| {
-                tier != "standard"
-                    && !(tier == "fast"
-                        && self
-                            .model
-                            .as_deref()
-                            .is_some_and(|model| fast_models(entrypoint, &models).contains(&model)))
-            })
-        {
-            return Err(ServerError::InvalidRequest(
-                "Model, effort or tier is unavailable for this agent".into(),
-            ));
+        if let Some(mode) = self.permission_mode.as_deref() {
+            if !PERMISSION_MODES.contains(&mode) {
+                return Err(ServerError::InvalidRequest(format!(
+                    "Unsupported permission_mode '{mode}'"
+                )));
+            }
+        }
+        let has_claude_only_opts = self.model.is_some()
+            || self.effort.is_some()
+            || self.tier.is_some()
+            || self.skill_ids.is_some();
+        if has_claude_only_opts {
+            let models = allowed_models(entrypoint);
+            if !is_claude_cli(entrypoint)
+                || self
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| !models.iter().any(|item| item.model == model))
+                || self
+                    .effort
+                    .as_deref()
+                    .is_some_and(|effort| !EFFORT.contains(&effort))
+                || self.tier.as_deref().is_some_and(|tier| {
+                    tier != "standard"
+                        && !(tier == "fast"
+                            && self.model.as_deref().is_some_and(|model| {
+                                fast_models(entrypoint, &models).contains(&model)
+                            }))
+                })
+            {
+                return Err(ServerError::InvalidRequest(
+                    "Model, effort or tier is unavailable for this agent".into(),
+                ));
+            }
         }
         if let Some(skill_ids) = &self.skill_ids {
             if skill_ids.len() > 16 {
@@ -264,6 +288,15 @@ impl RunOptions {
         if let Some(tier) = &self.tier {
             let settings = json!({"fastMode": tier == "fast"});
             command.args(["--settings", &settings.to_string()]);
+        }
+    }
+
+    pub(super) fn codex_sandbox_mode(&self) -> Option<&'static str> {
+        match self.permission_mode.as_deref()? {
+            "read-only" | "plan" => Some("read-only"),
+            "workspace-write" | "acceptEdits" | "default" => Some("workspace-write"),
+            "danger-full-access" | "bypassPermissions" => Some("danger-full-access"),
+            _ => None,
         }
     }
 }

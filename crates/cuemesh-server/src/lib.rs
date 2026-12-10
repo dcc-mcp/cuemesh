@@ -18,6 +18,7 @@ mod images;
 mod inbox;
 mod integrations;
 mod leader_recall;
+pub mod live_call;
 mod manifest_changes;
 mod mcp_apps;
 mod model_api;
@@ -114,6 +115,7 @@ pub struct AppState {
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
+    pub(crate) live_calls: live_call::LiveCallRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
     /// Pluggable audit destination for sensitive account operations (ADR 0001).
     pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
@@ -337,6 +339,7 @@ impl AppState {
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
+            live_calls: live_call::LiveCallRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             audit: accounts::noop_audit_sink(),
             accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
@@ -633,6 +636,26 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/channels/{id}/ingress", post(ingest_bridge_event))
         .route("/api/v1/channels/feishu/events", post(ingest_feishu))
         .route("/api/v1/channels/wecom/events", post(ingest_wecom))
+        .route(
+            "/api/v1/live/config",
+            get(live_call::get_config).patch(live_call::patch_config),
+        )
+        .route(
+            "/api/v1/live/sessions",
+            get(live_call::list_sessions).post(live_call::create_session),
+        )
+        .route(
+            "/api/v1/live/sessions/{call_id}",
+            get(live_call::get_session).delete(live_call::delete_session),
+        )
+        .route(
+            "/api/v1/live/sessions/{call_id}/utterances",
+            post(live_call::post_utterance),
+        )
+        .route(
+            "/api/v1/live/sessions/{call_id}/events",
+            get(live_call::events),
+        )
         .route("/api/v1/agents/{id}/acp", post(acp_request))
         .route("/a2a", post(a2a_message))
         .route("/agui", post(agui_run))
@@ -3152,10 +3175,9 @@ async fn spawn_agent_process(
         } else if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
             process.args(["--tools", tools]);
         }
-        if let Some(permission_mode) = entrypoint
-            .extra
-            .get("permission_mode")
-            .and_then(Value::as_str)
+        if let Some(permission_mode) = run_options
+            .and_then(|opts| opts.permission_mode.as_deref())
+            .or_else(|| entrypoint.extra.get("permission_mode").and_then(Value::as_str))
         {
             process.args(["--permission-mode", permission_mode]);
         }

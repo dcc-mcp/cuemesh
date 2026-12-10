@@ -1,0 +1,2258 @@
+//! Server-side Live Call control plane.
+//!
+//! Moves real-time voice negotiation, session binding, utterance delegation,
+//! SSE event streaming, and voice-approval guardrails into CueMesh so any
+//! frontend (desktop, web, mobile) can reuse phone-style voice calls while
+//! inheriting the existing session's conversation history, memory, tools, and
+//! approvals.
+
+use super::*;
+use std::future::Future;
+use std::pin::Pin;
+use tokio::sync::broadcast;
+
+const LIVE_CONFIG_SCOPE: &str = "live:config";
+const DEFAULT_VOICE: &str = "juniper";
+const DEFAULT_ALWAYS_UI: &[&str] = &["delete", "overwrite", "format", "publish", "payment"];
+
+const DISABLED_VOICE_FEATURES: &[(&str, bool)] = &[
+    ("shell_tool", false),
+    ("apply_patch_freeform", false),
+    ("unified_exec", false),
+    ("web_search_request", false),
+    ("web_search_cached", false),
+    ("view_image", false),
+];
+
+/// Structured error codes returned by `/api/v1/live/*` so clients can show
+/// actionable UI states (e.g. "Sign in to Codex" or "Gateway override").
+#[derive(Debug, Clone)]
+pub enum LiveCallError {
+    AuthRequired(String),
+    ProviderMisconfigured(String),
+    CallInProgress(String),
+    BadOffer(String),
+    RateLimited(String),
+    NotFound(String),
+    InvalidRequest(String),
+    Upstream(String),
+}
+
+impl LiveCallError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::AuthRequired(_) => "auth_required",
+            Self::ProviderMisconfigured(_) => "provider_misconfigured",
+            Self::CallInProgress(_) => "call_in_progress",
+            Self::BadOffer(_) => "bad_offer",
+            Self::RateLimited(_) => "rate_limited",
+            Self::NotFound(_) => "not_found",
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::Upstream(_) => "upstream_error",
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
+            Self::ProviderMisconfigured(_) | Self::CallInProgress(_) => StatusCode::CONFLICT,
+            Self::BadOffer(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::AuthRequired(m)
+            | Self::ProviderMisconfigured(m)
+            | Self::CallInProgress(m)
+            | Self::BadOffer(m)
+            | Self::RateLimited(m)
+            | Self::NotFound(m)
+            | Self::InvalidRequest(m)
+            | Self::Upstream(m) => m,
+        }
+    }
+}
+
+impl IntoResponse for LiveCallError {
+    fn into_response(self) -> Response {
+        (
+            self.status(),
+            Json(json!({
+                "code": self.code(),
+                "error": self.message(),
+            })),
+        )
+            .into_response()
+    }
+}
+
+impl From<ServerError> for LiveCallError {
+    fn from(err: ServerError) -> Self {
+        match err {
+            ServerError::NotFound(m) | ServerError::Directory(DirectoryError::AgentNotFound(m)) => {
+                Self::NotFound(m)
+            }
+            ServerError::InvalidRequest(m) => Self::InvalidRequest(m),
+            ServerError::Unauthorized => Self::AuthRequired("unauthorized".into()),
+            other => Self::Upstream(other.to_string()),
+        }
+    }
+}
+
+impl From<DirectoryError> for LiveCallError {
+    fn from(err: DirectoryError) -> Self {
+        Self::NotFound(err.to_string())
+    }
+}
+
+impl From<PersistError> for LiveCallError {
+    fn from(err: PersistError) -> Self {
+        match err {
+            PersistError::NotFound(m) => Self::NotFound(m),
+            PersistError::InvalidInput(m) => Self::InvalidRequest(m.to_string()),
+            other => Self::Upstream(other.to_string()),
+        }
+    }
+}
+
+/// Global live-call approval configuration stored in `live:config`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LiveApprovalConfig {
+    /// `ui` | `voice` | `auto`
+    pub mode: String,
+    /// `none` | `read` | `write`
+    pub voice_max_risk: String,
+    /// Operations that can never be approved by voice.
+    pub always_ui: Vec<String>,
+}
+
+impl Default for LiveApprovalConfig {
+    fn default() -> Self {
+        Self {
+            mode: "ui".into(),
+            voice_max_risk: "read".into(),
+            always_ui: DEFAULT_ALWAYS_UI.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LiveConfig {
+    pub approval: LiveApprovalConfig,
+}
+
+impl LiveConfig {
+    fn validate(&self) -> Result<(), LiveCallError> {
+        if !matches!(self.approval.mode.as_str(), "ui" | "voice" | "auto") {
+            return Err(LiveCallError::InvalidRequest(
+                "approval.mode must be one of: ui, voice, auto".into(),
+            ));
+        }
+        if !matches!(
+            self.approval.voice_max_risk.as_str(),
+            "none" | "read" | "write"
+        ) {
+            return Err(LiveCallError::InvalidRequest(
+                "approval.voice_max_risk must be one of: none, read, write".into(),
+            ));
+        }
+        if self.approval.always_ui.len() > 64 {
+            return Err(LiveCallError::InvalidRequest(
+                "approval.always_ui must contain at most 64 entries".into(),
+            ));
+        }
+        for item in &self.approval.always_ui {
+            if item.trim().is_empty() || item.len() > 64 || item.chars().any(char::is_control) {
+                return Err(LiveCallError::InvalidRequest(
+                    "approval.always_ui entries must be 1..=64 printable characters".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalRisk {
+    Read,
+    Write,
+    AlwaysUi,
+}
+
+impl ApprovalRisk {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::AlwaysUi => "always_ui",
+        }
+    }
+}
+
+pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -> ApprovalRisk {
+    let combined = format!("{title} {detail}").to_lowercase();
+    if always_ui
+        .iter()
+        .any(|kw| !kw.trim().is_empty() && combined.contains(&kw.trim().to_lowercase()))
+    {
+        return ApprovalRisk::AlwaysUi;
+    }
+    const WRITE_KEYWORDS: &[&str] = &[
+        "write", "edit", "modify", "create", "save", "exec", "command", "bash", "shell",
+        "install", "commit", "push", "patch", "apply", "update", "move", "rename",
+    ];
+    if WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+        return ApprovalRisk::Write;
+    }
+    ApprovalRisk::Read
+}
+
+pub fn voice_may_approve(config: &LiveApprovalConfig, risk: ApprovalRisk) -> bool {
+    if risk == ApprovalRisk::AlwaysUi {
+        return false;
+    }
+    match config.mode.as_str() {
+        "ui" => false,
+        "auto" => true,
+        "voice" => match config.voice_max_risk.as_str() {
+            "none" => false,
+            "read" => risk == ApprovalRisk::Read,
+            "write" => matches!(risk, ApprovalRisk::Read | ApprovalRisk::Write),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceApprovalIntent {
+    Approve,
+    Deny,
+    Other,
+}
+
+fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
+    let normalized = text
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ',' | '，'))
+        .to_lowercase();
+    const APPROVE: &[&str] = &[
+        "yes",
+        "approve",
+        "approved",
+        "allow",
+        "confirm",
+        "ok",
+        "okay",
+        "go ahead",
+        "proceed",
+        "确定",
+        "确认",
+        "同意",
+        "允许",
+        "批准",
+        "可以",
+        "好的",
+        "放行",
+    ];
+    const DENY: &[&str] = &[
+        "no", "deny", "reject", "cancel", "stop", "abort", "don't", "do not", "拒绝", "取消",
+        "不同意", "不允许", "停止", "别做",
+    ];
+    if APPROVE.iter().any(|phrase| normalized == *phrase) {
+        return VoiceApprovalIntent::Approve;
+    }
+    if DENY.iter().any(|phrase| normalized == *phrase) {
+        return VoiceApprovalIntent::Deny;
+    }
+    VoiceApprovalIntent::Other
+}
+
+/// Request payload for `POST /api/v1/live/sessions`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CreateLiveSessionRequest {
+    pub sdp: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Optional caller-supplied pre-call context (e.g. active DCC scene,
+    /// workspace path, or extra instructions) injected before the call connects.
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/live/sessions/{call_id}/utterances`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UtteranceRequest {
+    pub text: String,
+    pub utterance_id: String,
+    #[serde(default = "default_true")]
+    pub r#final: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct LiveEventsQuery {
+    pub after: Option<u64>,
+}
+
+/// A single sequenced SSE event emitted for a live call.
+#[derive(Clone, Debug, Serialize)]
+pub struct LiveEvent {
+    pub seq: u64,
+    pub event: String,
+    pub data: Value,
+}
+
+/// Negotiation request handed to an upstream voice provider backend.
+#[derive(Clone, Debug)]
+pub struct NegotiateRequest {
+    pub offer_sdp: String,
+    pub provider: String,
+    pub voice: String,
+    pub session_id: String,
+    pub system_prompt: String,
+}
+
+/// Result returned by a successfully negotiated upstream voice provider.
+pub struct NegotiatedUpstream {
+    pub provider: String,
+    pub answer_sdp: String,
+    pub voice: String,
+    pub handle: Arc<dyn LiveUpstreamHandle>,
+    /// Optional server-side user-transcript stream (e.g. from `codex app-server`
+    /// `thread/realtime/transcript/done` notifications) so delegation works even
+    /// when the client data channel doesn't emit a final-transcript frame.
+    pub server_utterances: Option<mpsc::UnboundedReceiver<String>>,
+}
+
+/// Uniform control surface over any upstream voice runtime (Codex realtime,
+/// Gemini Live, OpenAI Realtime, or a test double).
+pub trait LiveUpstreamHandle: Send + Sync {
+    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Factory that runs preflight + provider negotiation for a new live call.
+pub trait LiveCallBackend: Send + Sync {
+    fn negotiate<'a>(
+        &'a self,
+        req: NegotiateRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>>;
+}
+
+/// Codex preflight evaluation extracted as a pure function for unit testing.
+///
+/// Since `thread/start` explicitly sets `modelProvider: "openai"`, a local
+/// `model_provider` (e.g. `magpie`) or `openai_base_url` in `~/.codex/config.toml`
+/// does NOT prevent ChatGPT subscription live voice from routing to OpenAI's
+/// realtime endpoint. Upfront preflight therefore only requires a ChatGPT
+/// subscription login; if a gateway genuinely intercepts and 404s the realtime
+/// handshake, `wait_for_sdp` classifies it as `provider_misconfigured`.
+pub fn evaluate_codex_preflight(
+    account: &Value,
+    _config: &Value,
+) -> Result<(), LiveCallError> {
+    let account_type = account
+        .get("account")
+        .and_then(|a| a.get("type"))
+        .and_then(Value::as_str);
+    if account_type != Some("chatgpt") {
+        let msg = match account_type {
+            None => "Codex is not signed in. Sign in with a ChatGPT subscription (`codex login`) to use live voice.",
+            Some(other) => {
+                return Err(LiveCallError::AuthRequired(format!(
+                    "Codex live voice requires a ChatGPT subscription account (current account type: {other})."
+                )));
+            }
+        };
+        return Err(LiveCallError::AuthRequired(msg.into()));
+    }
+    Ok(())
+}
+
+/// Default production backend: prefers Codex subscription WebRTC, then falls
+/// back to user-supplied Gemini / OpenAI keys when `provider == "auto"`.
+#[derive(Default)]
+pub struct DefaultLiveCallBackend;
+
+impl DefaultLiveCallBackend {
+    async fn negotiate_codex(
+        &self,
+        req: &NegotiateRequest,
+    ) -> Result<NegotiatedUpstream, LiveCallError> {
+        let program = runtime_discovery::find_command("codex").ok_or_else(|| {
+            LiveCallError::AuthRequired(
+                "Codex CLI is not installed or not on PATH; cannot start Codex live voice.".into(),
+            )
+        })?;
+        let mut cmd = runtime_discovery::runtime_command(&program.to_string_lossy());
+        // Strip API-key overrides so Codex uses the ChatGPT subscription.
+        cmd.env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_CHATGPT_TOKEN");
+        cmd.args(["app-server"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            LiveCallError::Upstream(format!("failed to spawn codex app-server: {e}"))
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| LiveCallError::Upstream("codex stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| LiveCallError::Upstream("codex stdout unavailable".into()))?;
+
+        let mut proc = CodexLiveRpc {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+        };
+
+        proc.call(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "cuemesh-live",
+                    "title": "CueMesh Live",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "experimentalApi": true,
+                    "requestAttestation": false
+                }
+            }),
+        )
+        .await?;
+        proc.notify("initialized", json!({})).await?;
+
+        // Upfront preflight: distinguish auth_required vs provider_misconfigured
+        // BEFORE attempting thread/realtime/start.
+        let account = proc.call("account/read", json!({ "refreshToken": false })).await?;
+        let config = proc.call("config/read", json!({ "includeLayers": false })).await?;
+        evaluate_codex_preflight(&account, &config)?;
+
+        let mut features = serde_json::Map::new();
+        for (name, enabled) in DISABLED_VOICE_FEATURES {
+            features.insert((*name).to_owned(), json!(enabled));
+        }
+        let thread = proc
+            .call(
+                "thread/start",
+                json!({
+                    "ephemeral": true,
+                    "environments": [],
+                    "sandbox": "read-only",
+                    "approvalPolicy": "never",
+                    "modelProvider": "openai",
+                    "developerInstructions": req.system_prompt,
+                    "config": { "features": features },
+                }),
+            )
+            .await?;
+        let thread_id = thread["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| LiveCallError::Upstream("codex thread/start returned no thread id".into()))?
+            .to_owned();
+
+        let voice_session_id = format!("live_{}", Uuid::new_v4().simple());
+        proc.call(
+            "thread/realtime/start",
+            json!({
+                "threadId": thread_id,
+                "outputModality": "audio",
+                "version": "v3",
+                "voice": req.voice,
+                "voiceSessionId": voice_session_id,
+                "includeStartupContext": false,
+                "clientManagedHandoffs": true,
+                "transport": {
+                    "type": "webrtc",
+                    "sdp": req.offer_sdp,
+                },
+                "prompt": req.system_prompt
+            }),
+        )
+        .await?;
+
+        // Codex v3 delivers the SDP answer asynchronously via `thread/realtime/sdp`
+        // and confirms startup via `thread/realtime/started`.
+        let answer_sdp = proc.wait_for_sdp(&thread_id).await?;
+
+        // Split stdout into a background pump so `thread/realtime/transcript/done`
+        // (user utterances) are delegated into CueMesh even if the WebRTC data
+        // channel only emits partial deltas.
+        let (utt_tx, utt_rx) = mpsc::unbounded_channel::<String>();
+        let CodexLiveRpc {
+            child,
+            stdin,
+            mut stdout,
+            next_id,
+        } = proc;
+        let pump_thread_id = thread_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut raw = String::new();
+                match stdout.read_line(&mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let params = frame.get("params").unwrap_or(&Value::Null);
+                if let Some(tid) = params.get("threadId").and_then(Value::as_str) {
+                    if tid != pump_thread_id {
+                        continue;
+                    }
+                }
+                if method == "thread/realtime/transcript/done" {
+                    let role = params.get("role").and_then(Value::as_str).unwrap_or("");
+                    let text = params
+                        .get("text")
+                        .or_else(|| params.get("delta"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if role == "user" && !text.is_empty() {
+                        let _ = utt_tx.send(text.to_owned());
+                    }
+                } else if method == "thread/realtime/closed" {
+                    break;
+                }
+            }
+        });
+
+        let handle = Arc::new(CodexLiveHandle {
+            thread_id,
+            writer: Mutex::new(Some(CodexLiveWriter {
+                child,
+                stdin,
+                next_id,
+            })),
+        });
+
+        Ok(NegotiatedUpstream {
+            provider: "codex".into(),
+            answer_sdp,
+            voice: req.voice.clone(),
+            handle,
+            server_utterances: Some(utt_rx),
+        })
+    }
+
+    async fn negotiate_openai(
+        &self,
+        req: &NegotiateRequest,
+    ) -> Result<NegotiatedUpstream, LiveCallError> {
+        let api_key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                LiveCallError::AuthRequired(
+                    "OPENAI_API_KEY is not configured on CueMesh for OpenAI Realtime fallback."
+                        .into(),
+                )
+            })?;
+        let model = std::env::var("CUEMESH_OPENAI_REALTIME_MODEL")
+            .unwrap_or_else(|_| "gpt-4o-realtime-preview".into());
+        let url = format!("https://api.openai.com/v1/realtime?model={model}");
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(&url)
+            .bearer_auth(api_key)
+            .header("Content-Type", "application/sdp")
+            .body(req.offer_sdp.clone())
+            .send()
+            .await
+            .map_err(|e| LiveCallError::Upstream(format!("OpenAI Realtime request failed: {e}")))?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(LiveCallError::AuthRequired(
+                "OpenAI Realtime rejected OPENAI_API_KEY (401).".into(),
+            ));
+        }
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(LiveCallError::RateLimited(
+                "OpenAI Realtime rate limited the session request (429).".into(),
+            ));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LiveCallError::Upstream(format!(
+                "OpenAI Realtime returned {status}: {body}"
+            )));
+        }
+        let answer_sdp = resp
+            .text()
+            .await
+            .map_err(|e| LiveCallError::Upstream(format!("failed reading SDP answer: {e}")))?;
+        Ok(NegotiatedUpstream {
+            provider: "openai".into(),
+            answer_sdp,
+            voice: req.voice.clone(),
+            handle: Arc::new(NoopUpstreamHandle),
+            server_utterances: None,
+        })
+    }
+}
+
+impl LiveCallBackend for DefaultLiveCallBackend {
+    fn negotiate<'a>(
+        &'a self,
+        req: NegotiateRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>> {
+        Box::pin(async move {
+            match req.provider.as_str() {
+                "codex" => self.negotiate_codex(&req).await,
+                "openai" => self.negotiate_openai(&req).await,
+                "gemini" => Err(LiveCallError::AuthRequired(
+                    "Gemini Live requires GEMINI_API_KEY and WebSocket audio bridging (not yet configured).".into(),
+                )),
+                "auto" => match self.negotiate_codex(&req).await {
+                    Ok(res) => Ok(res),
+                    Err(codex_err) => {
+                        if std::env::var("OPENAI_API_KEY")
+                            .ok()
+                            .is_some_and(|v| !v.trim().is_empty())
+                        {
+                            self.negotiate_openai(&req).await
+                        } else {
+                            Err(codex_err)
+                        }
+                    }
+                },
+                other => Err(LiveCallError::InvalidRequest(format!(
+                    "unsupported live provider '{other}'; expected auto, codex, gemini, or openai"
+                ))),
+            }
+        })
+    }
+}
+
+struct CodexLiveRpc {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl CodexLiveRpc {
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), LiveCallError> {
+        let mut line = serde_json::to_vec(&json!({ "method": method, "params": params }))
+            .map_err(|e| LiveCallError::Upstream(e.to_string()))?;
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .await
+            .map_err(|e| LiveCallError::Upstream(format!("codex write failed: {e}")))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| LiveCallError::Upstream(format!("codex flush failed: {e}")))
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, LiveCallError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
+            .map_err(|e| LiveCallError::Upstream(e.to_string()))?;
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .await
+            .map_err(|e| LiveCallError::Upstream(format!("codex write failed: {e}")))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| LiveCallError::Upstream(format!("codex flush failed: {e}")))?;
+
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let mut raw = String::new();
+                let n = self
+                    .stdout
+                    .read_line(&mut raw)
+                    .await
+                    .map_err(|e| LiveCallError::Upstream(format!("codex read failed: {e}")))?;
+                if n == 0 {
+                    return Err(LiveCallError::Upstream(
+                        "codex app-server closed stdout unexpectedly".into(),
+                    ));
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if frame.get("id").and_then(Value::as_u64) == Some(id)
+                    && frame.get("method").is_none()
+                {
+                    if let Some(err) = frame.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("codex RPC error");
+                        if msg.contains("429") || msg.to_lowercase().contains("rate limit") {
+                            return Err(LiveCallError::RateLimited(msg.to_owned()));
+                        }
+                        if msg.contains("401") || msg.to_lowercase().contains("unauthorized") {
+                            return Err(LiveCallError::AuthRequired(msg.to_owned()));
+                        }
+                        return Err(LiveCallError::Upstream(format!("{method}: {msg}")));
+                    }
+                    return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        })
+        .await
+        .map_err(|_| LiveCallError::Upstream(format!("codex {method} timed out")))?
+    }
+
+    async fn wait_for_sdp(&mut self, thread_id: &str) -> Result<String, LiveCallError> {
+        timeout(Duration::from_secs(25), async {
+            let mut answer_sdp: Option<String> = None;
+            let mut confirmed = false;
+            loop {
+                let mut raw = String::new();
+                let n = self
+                    .stdout
+                    .read_line(&mut raw)
+                    .await
+                    .map_err(|e| LiveCallError::Upstream(format!("codex read failed: {e}")))?;
+                if n == 0 {
+                    return Err(LiveCallError::Upstream(
+                        "codex app-server closed before sending SDP answer".into(),
+                    ));
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let params = frame.get("params").unwrap_or(&Value::Null);
+                if let Some(tid) = params.get("threadId").and_then(Value::as_str) {
+                    if tid != thread_id {
+                        continue;
+                    }
+                }
+                match method {
+                    "thread/realtime/sdp" => {
+                        if let Some(sdp) = params.get("sdp").and_then(Value::as_str) {
+                            answer_sdp = Some(sdp.to_owned());
+                        }
+                    }
+                    "thread/realtime/started" => {
+                        confirmed = true;
+                    }
+                    "thread/realtime/error" => {
+                        let msg = params
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex live call failed during startup");
+                        if msg.contains("404") && msg.to_lowercase().contains("serves") {
+                            return Err(LiveCallError::ProviderMisconfigured(msg.to_owned()));
+                        }
+                        if msg.contains("429") || msg.to_lowercase().contains("rate limit") {
+                            return Err(LiveCallError::RateLimited(msg.to_owned()));
+                        }
+                        if msg.contains("401") || msg.to_lowercase().contains("unauthorized") {
+                            return Err(LiveCallError::AuthRequired(msg.to_owned()));
+                        }
+                        return Err(LiveCallError::Upstream(msg.to_owned()));
+                    }
+                    "thread/realtime/closed" => {
+                        let reason = params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Codex live call closed during startup");
+                        return Err(LiveCallError::Upstream(reason.to_owned()));
+                    }
+                    _ => {}
+                }
+                if confirmed {
+                    if let Some(sdp) = answer_sdp.take() {
+                        return Ok(sdp);
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| LiveCallError::Upstream("Codex did not send an SDP answer in time".into()))?
+    }
+}
+
+struct CodexLiveWriter {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    next_id: u64,
+}
+
+impl CodexLiveWriter {
+    async fn send_request(&mut self, method: &str, params: Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Ok(mut line) =
+            serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
+        {
+            line.push(b'\n');
+            let _ = self.stdin.write_all(&line).await;
+            let _ = self.stdin.flush().await;
+        }
+    }
+}
+
+struct CodexLiveHandle {
+    thread_id: String,
+    writer: Mutex<Option<CodexLiveWriter>>,
+}
+
+impl LiveUpstreamHandle for CodexLiveHandle {
+    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut guard = self.writer.lock().await;
+            if let Some(writer) = guard.as_mut() {
+                writer
+                    .send_request(
+                        "thread/realtime/appendSpeech",
+                        json!({
+                            "threadId": self.thread_id,
+                            "text": text,
+                        }),
+                    )
+                    .await;
+            }
+        })
+    }
+
+    fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut guard = self.writer.lock().await;
+            if let Some(mut writer) = guard.take() {
+                writer
+                    .send_request("thread/realtime/stop", json!({ "threadId": self.thread_id }))
+                    .await;
+                drop(writer.stdin);
+                let _ = timeout(Duration::from_secs(2), writer.child.wait()).await;
+                let _ = writer.child.kill().await;
+            }
+        })
+    }
+}
+
+struct NoopUpstreamHandle;
+
+impl LiveUpstreamHandle for NoopUpstreamHandle {
+    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+    fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}
+
+struct ActiveCall {
+    call_id: String,
+    session_id: String,
+    agent_id: String,
+    provider: String,
+    voice: String,
+    context_receipt: Value,
+    prompt_preview: String,
+    upstream: Arc<dyn LiveUpstreamHandle>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    /// Bounded replay buffer + monotonic sequence counter.
+    history: Mutex<(u64, Vec<LiveEvent>)>,
+    /// Idempotent `utteranceId -> runId` mapping.
+    utterances: Mutex<HashMap<String, String>>,
+    /// Short-window text deduplication (`normalized_text -> unix_ms`) so
+    /// frontend `POST /utterances` and server-side `codex` transcript pump
+    /// never execute the same spoken sentence twice.
+    recent_texts: Mutex<HashMap<String, i64>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl ActiveCall {
+    async fn emit(&self, event: &str, data: Value) -> LiveEvent {
+        let mut guard = self.history.lock().await;
+        guard.0 += 1;
+        let seq = guard.0;
+        let mut payload = data;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.entry("seq".to_owned()).or_insert_with(|| json!(seq));
+        }
+        let item = LiveEvent {
+            seq,
+            event: event.to_owned(),
+            data: payload,
+        };
+        guard.1.push(item.clone());
+        if guard.1.len() > 256 {
+            let drain = guard.1.len() - 256;
+            guard.1.drain(0..drain);
+        }
+        drop(guard);
+        let _ = self.events_tx.send(item.clone());
+        item
+    }
+}
+
+#[derive(Clone)]
+pub struct LiveCallRegistry {
+    backend: Arc<dyn LiveCallBackend>,
+    calls: Arc<Mutex<HashMap<String, Arc<ActiveCall>>>>,
+    by_session: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Default for LiveCallRegistry {
+    fn default() -> Self {
+        Self::with_backend(Arc::new(DefaultLiveCallBackend))
+    }
+}
+
+impl LiveCallRegistry {
+    pub fn with_backend(backend: Arc<dyn LiveCallBackend>) -> Self {
+        Self {
+            backend,
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            by_session: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError> {
+    let (_, raw) = state.store.settings(LIVE_CONFIG_SCOPE).await?;
+    if raw.is_null() || raw.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(LiveConfig::default());
+    }
+    Ok(serde_json::from_value::<LiveConfig>(raw).unwrap_or_default())
+}
+
+pub(super) async fn get_config(
+    State(state): State<AppState>,
+) -> Result<Json<LiveConfig>, LiveCallError> {
+    Ok(Json(load_live_config(&state).await?))
+}
+
+pub(super) async fn patch_config(
+    State(state): State<AppState>,
+    Json(patch): Json<LiveConfig>,
+) -> Result<Json<LiveConfig>, LiveCallError> {
+    patch.validate()?;
+    let (revision, _) = state.store.settings(LIVE_CONFIG_SCOPE).await?;
+    let value = serde_json::to_value(&patch)
+        .map_err(|e| LiveCallError::InvalidRequest(e.to_string()))?;
+    state
+        .store
+        .merge_settings(LIVE_CONFIG_SCOPE, revision, value)
+        .await?;
+    Ok(Json(patch))
+}
+
+async fn resolve_or_create_session(
+    state: &AppState,
+    session_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<SessionRecord, LiveCallError> {
+    if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(ensure_session(state, id).await?);
+    }
+    let directory = custom_agents::directory(state).await?;
+    let chosen_agent = match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            directory.agent(id)?;
+            id.to_owned()
+        }
+        None => directory
+            .team()
+            .agents
+            .first()
+            .map(|a| a.id.clone())
+            .ok_or_else(|| LiveCallError::NotFound("no agents configured".into()))?,
+    };
+    Ok(open_session_for_agent(state, &chosen_agent).await?)
+}
+
+/// Build a bounded voice system prompt that carries the agent's 5-layer
+/// Personal Agent memory (`IDENTITY.md`, `SOUL.md`, `MEMORY.md`, episodes)
+/// plus the recent conversation tail from the bound CueMesh session.
+async fn build_live_voice_prompt(
+    state: &AppState,
+    session: &SessionRecord,
+    caller_context: Option<&str>,
+) -> (String, Value) {
+    let history = state
+        .store
+        .list_messages(&session.id)
+        .await
+        .unwrap_or_default();
+    let (tail_msgs, memory_block, receipt) =
+        personal::compile_turn_context(state, &session.agent_id, &history, "live voice call");
+
+    let mut prompt = String::from(
+        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nTOOL & TASK DELEGATION RULE: Your voice channel is connected to the CueMesh agent backend which has full access to workspace files, DCC-MCP tools (Blender/Maya/Houdini/3ds Max/Unreal/Godot), and CueMesh tasks. When the user asks you to run a command, inspect live files/scenes, or execute a task, give a brief one-sentence acknowledgement (e.g. '好的，我帮你查一下') — the backend agent will execute it and push the result to you to speak aloud. Never say you have no execution environment or cannot access tasks.\n\n",
+    );
+
+    // Agent persona, custom instructions, CueMesh team roster & execution environment
+    let dir = custom_agents::for_agent(state, &session.agent_id)
+        .await
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(state.directory.as_ref()));
+    let agent_profile = settings::profile_in_directory(state, &dir, &session.agent_id)
+        .await
+        .ok()
+        .map(|(_, view)| view);
+    let workspace_dir = state
+        .manifest_dir
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()))
+        .unwrap_or_else(|| "local CueMesh workspace".into());
+
+    prompt.push_str("## CueMesh Setup & Agent Persona\n");
+    prompt.push_str(&format!("- Session ID: `{}`\n", session.id));
+    prompt.push_str(&format!("- Agent ID: `{}`", session.agent_id));
+    if let Some(ref view) = agent_profile {
+        if let Some(ref name) = view.name {
+            prompt.push_str(&format!(" ({name})"));
+        }
+        if let Some(ref model) = view.model {
+            prompt.push_str(&format!(" · model `{model}`"));
+        }
+        prompt.push('\n');
+        if let Some(ref desc) = view.description {
+            let trimmed = desc.trim();
+            if !trimmed.is_empty() {
+                prompt.push_str(&format!(
+                    "- Role / Description: {}\n",
+                    trimmed.chars().take(600).collect::<String>()
+                ));
+            }
+        }
+        if let Some(ref instr) = view.instructions {
+            let trimmed = instr.trim();
+            if !trimmed.is_empty() {
+                prompt.push_str("- Agent Custom Instructions & Personality:\n");
+                prompt.push_str(&trimmed.chars().take(1500).collect::<String>());
+                prompt.push('\n');
+            }
+        }
+    } else {
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!(
+        "- Workspace / Control Plane: `{workspace_dir}` (CueMesh `{}`)\n",
+        state.bind
+    ));
+    let roster: Vec<String> = dir
+        .team()
+        .agents
+        .iter()
+        .take(12)
+        .map(|a| {
+            let label = a.name.as_deref().unwrap_or(&a.id);
+            format!("{} (`{}`)", label, a.id)
+        })
+        .collect();
+    if !roster.is_empty() {
+        prompt.push_str(&format!("- CueMesh Team Roster: {}\n", roster.join(", ")));
+    }
+    if let Some(extra) = caller_context.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!(
+            "- Live Client Context: {}\n",
+            extra.chars().take(1000).collect::<String>()
+        ));
+    }
+    prompt.push('\n');
+
+    let tasks = state.store.list_tasks().await.unwrap_or_default();
+    let relevant_tasks: Vec<&TaskRecord> = tasks
+        .iter()
+        .filter(|t| t.source != "proactive" && t.source != "provider-check")
+        .rev()
+        .take(8)
+        .collect();
+    if !relevant_tasks.is_empty() {
+        prompt.push_str("## Active & Recent CueMesh Tasks\n");
+        for t in relevant_tasks {
+            let err_note = t
+                .last_error
+                .as_deref()
+                .map(|e| format!(" · error: {}", e.chars().take(80).collect::<String>()))
+                .unwrap_or_default();
+            prompt.push_str(&format!(
+                "- `{}` [status={}, source={}, agent={}{}]\n",
+                t.id, t.status, t.source, t.agent_id, err_note
+            ));
+        }
+        prompt.push('\n');
+    } else {
+        prompt.push_str("## Active & Recent CueMesh Tasks\n- No active background tasks right now.\n\n");
+    }
+
+    if let Some(block) = memory_block {
+        // Keep memory bounded so WebRTC session setup stays fast.
+        let trimmed: String = block.chars().take(7000).collect();
+        prompt.push_str(&trimmed);
+        prompt.push_str("\n\n");
+    }
+
+    let recent: Vec<&MessageRecord> = tail_msgs
+        .iter()
+        .filter(|m| {
+            let c = m.content.as_str();
+            !c.contains("[Proactive Check-in")
+                && !c.contains("World Sensor Snapshot:")
+                && !c.contains("HEARTBEAT.md")
+        })
+        .rev()
+        .take(10)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if !recent.is_empty() {
+        prompt.push_str("## Recent Conversation History (current session)\n");
+        for msg in recent {
+            let role = if msg.role == "user" { "User" } else { "Assistant" };
+            let snippet: String = msg.content.trim().chars().take(400).collect();
+            if !snippet.is_empty() {
+                prompt.push_str(&format!("- {role}: {snippet}\n"));
+            }
+        }
+        prompt.push('\n');
+    }
+
+    let receipt_json = serde_json::to_value(&receipt).unwrap_or_else(|_| json!({}));
+    (prompt, receipt_json)
+}
+
+pub(super) async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLiveSessionRequest>,
+) -> Result<Json<Value>, LiveCallError> {
+    let trimmed = req.sdp.trim();
+    if trimmed.is_empty() || !trimmed.starts_with("v=") || trimmed.len() > 64 * 1024 {
+        return Err(LiveCallError::BadOffer(
+            "sdp must be a valid WebRTC SDP offer starting with 'v='".into(),
+        ));
+    }
+    // Pion/RFC 4566 SDP parsers require CRLF line endings including a trailing CRLF,
+    // otherwise unmarshaling fails with `failed to unmarshal SDP: EOF`.
+    let offer = format!("{}\r\n", trimmed.replace("\r\n", "\n").replace('\n', "\r\n"));
+
+    let session =
+        resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
+            .await?;
+
+    // Guard against two concurrent calls on the same session.
+    {
+        let by_session = state.live_calls.by_session.lock().await;
+        if let Some(existing_call_id) = by_session.get(&session.id) {
+            return Err(LiveCallError::CallInProgress(format!(
+                "session '{}' already has an active live call ({existing_call_id})",
+                session.id
+            )));
+        }
+    }
+
+    let provider = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_lowercase();
+    let voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_VOICE)
+        .to_owned();
+
+    let (system_prompt, context_receipt) =
+        build_live_voice_prompt(&state, &session, req.context.as_deref()).await;
+    let prompt_preview: String = system_prompt.chars().take(600).collect();
+
+    let negotiated = state
+        .live_calls
+        .backend
+        .negotiate(NegotiateRequest {
+            offer_sdp: offer.to_owned(),
+            provider,
+            voice,
+            session_id: session.id.clone(),
+            system_prompt,
+        })
+        .await?;
+
+    let call_id = format!("call_{}", Uuid::new_v4().simple());
+    let (events_tx, _) = broadcast::channel(128);
+    let active = Arc::new(ActiveCall {
+        call_id: call_id.clone(),
+        session_id: session.id.clone(),
+        agent_id: session.agent_id.clone(),
+        provider: negotiated.provider.clone(),
+        voice: negotiated.voice.clone(),
+        context_receipt: context_receipt.clone(),
+        prompt_preview,
+        upstream: negotiated.handle,
+        events_tx,
+        history: Mutex::new((0, Vec::new())),
+        utterances: Mutex::new(HashMap::new()),
+        recent_texts: Mutex::new(HashMap::new()),
+        closed: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    if let Some(mut server_utts) = negotiated.server_utterances {
+        let pump_state = state.clone();
+        let pump_call_id = call_id.clone();
+        tokio::spawn(async move {
+            while let Some(text) = server_utts.recv().await {
+                let utt_id = format!("srv_{}", Uuid::new_v4().simple());
+                let _ = post_utterance(
+                    State(pump_state.clone()),
+                    Path(pump_call_id.clone()),
+                    Json(UtteranceRequest {
+                        text,
+                        utterance_id: utt_id,
+                        r#final: true,
+                    }),
+                )
+                .await;
+            }
+        });
+    }
+
+    {
+        let mut by_session = state.live_calls.by_session.lock().await;
+        if let Some(existing) = by_session.get(&session.id) {
+            let existing = existing.clone();
+            drop(by_session);
+            active.upstream.stop().await;
+            return Err(LiveCallError::CallInProgress(format!(
+                "session '{}' already has an active live call ({existing})",
+                session.id
+            )));
+        }
+        by_session.insert(session.id.clone(), call_id.clone());
+        state
+            .live_calls
+            .calls
+            .lock()
+            .await
+            .insert(call_id.clone(), active.clone());
+    }
+
+    active
+        .emit(
+            "live.connected",
+            json!({
+                "callId": call_id,
+                "sessionId": session.id,
+                "agentId": session.agent_id,
+                "provider": active.provider,
+                "source": req.source.as_deref().unwrap_or("unknown"),
+                "contextReceipt": context_receipt,
+            }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "callId": call_id,
+        "sessionId": session.id,
+        "agentId": session.agent_id,
+        "provider": active.provider,
+        "sdp": negotiated.answer_sdp,
+        "eventsUrl": format!("/api/v1/live/sessions/{call_id}/events"),
+        "voice": active.voice,
+        "contextReceipt": context_receipt,
+    })))
+}
+
+pub(super) async fn list_sessions(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, LiveCallError> {
+    let calls: Vec<Arc<ActiveCall>> = state.live_calls.calls.lock().await.values().cloned().collect();
+    let mut items = Vec::with_capacity(calls.len());
+    for call in calls {
+        let (last_seq, _) = {
+            let h = call.history.lock().await;
+            (h.0, h.1.len())
+        };
+        let utterance_count = call.utterances.lock().await.len();
+        items.push(json!({
+            "callId": call.call_id,
+            "sessionId": call.session_id,
+            "agentId": call.agent_id,
+            "provider": call.provider,
+            "voice": call.voice,
+            "contextReceipt": call.context_receipt,
+            "utteranceCount": utterance_count,
+            "lastSeq": last_seq,
+        }));
+    }
+    Ok(Json(json!({ "sessions": items })))
+}
+
+pub(super) async fn get_session(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Result<Json<Value>, LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .get(&call_id)
+        .cloned()
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+    let (last_seq, recent_events) = {
+        let h = call.history.lock().await;
+        let tail: Vec<LiveEvent> = h.1.iter().rev().take(30).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        (h.0, tail)
+    };
+    let utterances = call.utterances.lock().await.clone();
+    Ok(Json(json!({
+        "callId": call.call_id,
+        "sessionId": call.session_id,
+        "agentId": call.agent_id,
+        "provider": call.provider,
+        "voice": call.voice,
+        "contextReceipt": call.context_receipt,
+        "promptPreview": call.prompt_preview,
+        "utterances": utterances,
+        "lastSeq": last_seq,
+        "recentEvents": recent_events,
+    })))
+}
+
+pub(super) async fn post_utterance(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(req): Json<UtteranceRequest>,
+) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .get(&call_id)
+        .cloned()
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+
+    if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(LiveCallError::NotFound(format!(
+            "live call '{call_id}' is closed"
+        )));
+    }
+
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(LiveCallError::InvalidRequest(
+            "utterance text must not be empty".into(),
+        ));
+    }
+    conversations::identifier(&req.utterance_id, "utteranceId")?;
+
+    // Partial transcript: broadcast delta and wait for the final utterance.
+    if !req.r#final {
+        call.emit(
+            "live.transcript.delta",
+            json!({ "role": "user", "delta": text, "utteranceId": req.utterance_id }),
+        )
+        .await;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "accepted": true, "buffered": true })),
+        ));
+    }
+
+    // Idempotent replay check: retries with the same utteranceId must not re-run.
+    {
+        let seen = call.utterances.lock().await;
+        if let Some(existing_run_id) = seen.get(&req.utterance_id) {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "accepted": true, "runId": existing_run_id })),
+            ));
+        }
+    }
+
+    // Short-window text dedup between client POST /utterances and server-side
+    // Codex transcript pump so one spoken sentence never spawns two runs.
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        let norm = text.to_lowercase();
+        let mut recent = call.recent_texts.lock().await;
+        recent.retain(|_, ts| now_ms - *ts < 6_000);
+        if recent.contains_key(&norm) {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "accepted": true, "deduplicated": true })),
+            ));
+        }
+        recent.insert(norm, now_ms);
+    }
+
+    call.emit(
+        "live.transcript.done",
+        json!({ "role": "user", "text": text, "utteranceId": req.utterance_id }),
+    )
+    .await;
+
+    // Check pending approvals for this session before starting a new turn.
+    // Multi-turn approvals are handled one-by-one (peek oldest pending).
+    if let Some(pending) = state
+        .pending_run_approvals
+        .peek_for_session(&call.session_id)
+        .await
+    {
+        let config = load_live_config(&state).await?;
+        let risk =
+            classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
+        match parse_voice_approval_intent(text) {
+            VoiceApprovalIntent::Approve => {
+                if voice_may_approve(&config.approval, risk) {
+                    if let Some(opt_id) = pending.allow_option_id.as_deref() {
+                        if state
+                            .pending_run_approvals
+                            .resolve_pending(&pending.run_id, &pending.approval_id, opt_id)
+                            .await
+                        {
+                            let audit = json!({
+                                "approvalId": pending.approval_id,
+                                "runId": pending.run_id,
+                                "decision": "approved",
+                                "optionId": opt_id,
+                                "risk": risk.as_str(),
+                                "rawTranscript": text,
+                                "source": "voice",
+                            });
+                            call.emit("live.approval.audit", audit.clone()).await;
+                            let _ = state
+                                .store
+                                .append_event(&event(
+                                    &call.session_id,
+                                    "live.approval.audit",
+                                    audit,
+                                ))
+                                .await;
+                            return Ok((
+                                StatusCode::ACCEPTED,
+                                Json(json!({
+                                    "accepted": true,
+                                    "approvalResolved": true,
+                                    "decision": "approved",
+                                    "approvalId": pending.approval_id,
+                                })),
+                            ));
+                        }
+                    }
+                } else {
+                    let audit = json!({
+                        "approvalId": pending.approval_id,
+                        "runId": pending.run_id,
+                        "decision": "blocked_ui_required",
+                        "risk": risk.as_str(),
+                        "rawTranscript": text,
+                        "source": "voice",
+                    });
+                    call.emit("live.approval.audit", audit.clone()).await;
+                    let _ = state
+                        .store
+                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                        .await;
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "accepted": true,
+                            "approvalResolved": false,
+                            "requiresUi": true,
+                            "approvalId": pending.approval_id,
+                            "risk": risk.as_str(),
+                        })),
+                    ));
+                }
+            }
+            VoiceApprovalIntent::Deny => {
+                if let Some(opt_id) = pending.deny_option_id.as_deref() {
+                    let _ = state
+                        .pending_run_approvals
+                        .resolve_pending(&pending.run_id, &pending.approval_id, opt_id)
+                        .await;
+                } else {
+                    let _ = state
+                        .pending_run_approvals
+                        .cancel_for_session(&call.session_id)
+                        .await;
+                }
+                let audit = json!({
+                    "approvalId": pending.approval_id,
+                    "runId": pending.run_id,
+                    "decision": "denied",
+                    "risk": risk.as_str(),
+                    "rawTranscript": text,
+                    "source": "voice",
+                });
+                call.emit("live.approval.audit", audit.clone()).await;
+                let _ = state
+                    .store
+                    .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                    .await;
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "accepted": true,
+                        "approvalResolved": true,
+                        "decision": "denied",
+                        "approvalId": pending.approval_id,
+                    })),
+                ));
+            }
+            VoiceApprovalIntent::Other => {
+                // Barge-in cancels any pending approval before executing the new request.
+                let cancelled = state
+                    .pending_run_approvals
+                    .cancel_for_session(&call.session_id)
+                    .await;
+                if cancelled > 0 {
+                    let audit = json!({
+                        "approvalId": pending.approval_id,
+                        "runId": pending.run_id,
+                        "decision": "cancelled_by_barge_in",
+                        "risk": risk.as_str(),
+                        "rawTranscript": text,
+                        "source": "voice",
+                    });
+                    call.emit("live.approval.audit", audit.clone()).await;
+                    let _ = state
+                        .store
+                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                        .await;
+                }
+            }
+        }
+    }
+
+    // Delegate the utterance into the existing CueMesh session via the standard
+    // run pipeline so history, memory, tools, and approvals are inherited.
+    let session = ensure_session(&state, &call.session_id).await?;
+    let task = enqueue_admitted_turn(
+        &state,
+        &session,
+        TurnRequest {
+            content: text,
+            context: None,
+            source: "live",
+            key: Some(&req.utterance_id),
+            options: run_options::RunOptions::default(),
+            thread_id: None,
+            max_attempts: 1,
+            run_after: None,
+        },
+        &Default::default(),
+    )
+    .await?;
+
+    call.utterances
+        .lock()
+        .await
+        .insert(req.utterance_id.clone(), task.id.clone());
+
+    spawn_reply_follower(state.clone(), call.clone(), task.id.clone());
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": true, "runId": task.id })),
+    ))
+}
+
+fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) {
+    tokio::spawn(async move {
+        let mut stream =
+            conversations::subscribe(state.clone(), call.session_id.clone(), Some(run_id.clone()), -1);
+        let mut accumulated = String::new();
+        while let Some(item) = stream.next().await {
+            if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let Ok(ev) = item else {
+                break;
+            };
+            match ev.event_type.as_str() {
+                "prompt.delta" => {
+                    if let Some(delta) = ev.data.get("delta").and_then(Value::as_str) {
+                        accumulated.push_str(delta);
+                        call.emit(
+                            "live.reply.delta",
+                            json!({
+                                "role": "assistant",
+                                "runId": run_id,
+                                "delta": delta,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                "prompt.approval.requested" => {
+                    call.emit("live.approval.requested", ev.data.clone())
+                        .await;
+                }
+                "prompt.completed" => {
+                    let final_text = if !accumulated.trim().is_empty() {
+                        accumulated.clone()
+                    } else if let Ok(Some(task)) = state.store.get_task(&run_id).await {
+                        run_output(&state, &task).await.ok().flatten().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if !final_text.trim().is_empty() {
+                        call.emit(
+                            "live.reply.done",
+                            json!({
+                                "role": "assistant",
+                                "runId": run_id,
+                                "text": final_text,
+                            }),
+                        )
+                        .await;
+                        call.upstream.append_speech(final_text).await;
+                    }
+                    break;
+                }
+                "prompt.failed" | "prompt.cancelled" => {
+                    let msg = ev
+                        .data
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("run did not complete");
+                    call.emit(
+                        "live.reply.done",
+                        json!({
+                            "role": "assistant",
+                            "runId": run_id,
+                            "text": msg,
+                            "failed": true,
+                        }),
+                    )
+                    .await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+pub(super) async fn events(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Query(query): Query<LiveEventsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .get(&call_id)
+        .cloned()
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+
+    let after = query.after.unwrap_or(0);
+    let rx = call.events_tx.subscribe();
+    let replay: Vec<LiveEvent> = {
+        let guard = call.history.lock().await;
+        guard
+            .1
+            .iter()
+            .filter(|ev| ev.seq > after)
+            .cloned()
+            .collect()
+    };
+
+    let (tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        let mut last_seq = after;
+        for ev in replay {
+            last_seq = ev.seq;
+            let sse_ev = Event::default()
+                .id(ev.seq.to_string())
+                .event(ev.event.clone())
+                .data(ev.data.to_string());
+            if tx.send(Ok(sse_ev)).await.is_err() {
+                return;
+            }
+            if ev.event == "live.closed" {
+                return;
+            }
+        }
+        let mut rx = rx;
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if ev.seq <= last_seq {
+                        continue;
+                    }
+                    last_seq = ev.seq;
+                    let closed = ev.event == "live.closed";
+                    let sse_ev = Event::default()
+                        .id(ev.seq.to_string())
+                        .event(ev.event)
+                        .data(ev.data.to_string());
+                    if tx.send(Ok(sse_ev)).await.is_err() || closed {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Ok(Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+pub(super) async fn delete_session(
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Result<Json<Value>, LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .remove(&call_id)
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+
+    call.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut by_session = state.live_calls.by_session.lock().await;
+        if by_session.get(&call.session_id).map(String::as_str) == Some(call_id.as_str()) {
+            by_session.remove(&call.session_id);
+        }
+    }
+
+    call.emit(
+        "live.closed",
+        json!({ "callId": call_id, "reason": "client_hangup" }),
+    )
+    .await;
+    call.upstream.stop().await;
+
+    Ok(Json(json!({ "closed": true, "callId": call_id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::SqliteStore;
+    use tower::ServiceExt;
+
+    struct StubUpstream {
+        spoken: Arc<Mutex<Vec<String>>>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LiveUpstreamHandle for StubUpstream {
+        fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                self.spoken.lock().await.push(text);
+            })
+        }
+        fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                self.stopped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct StubBackend {
+        result: Mutex<Option<Result<String, LiveCallError>>>,
+        spoken: Arc<Mutex<Vec<String>>>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StubBackend {
+        fn ok(answer_sdp: &str) -> (Arc<Self>, Arc<Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
+            let spoken = Arc::new(Mutex::new(Vec::new()));
+            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let b = Arc::new(Self {
+                result: Mutex::new(Some(Ok(answer_sdp.to_owned()))),
+                spoken: spoken.clone(),
+                stopped: stopped.clone(),
+            });
+            (b, spoken, stopped)
+        }
+
+        fn err(error: LiveCallError) -> Arc<Self> {
+            Arc::new(Self {
+                result: Mutex::new(Some(Err(error))),
+                spoken: Arc::new(Mutex::new(Vec::new())),
+                stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        }
+    }
+
+    impl LiveCallBackend for StubBackend {
+        fn negotiate<'a>(
+            &'a self,
+            req: NegotiateRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let res = self
+                    .result
+                    .lock()
+                    .await
+                    .clone()
+                    .unwrap_or_else(|| Ok("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n".into()));
+                match res {
+                    Ok(sdp) => Ok(NegotiatedUpstream {
+                        provider: if req.provider == "auto" {
+                            "codex".into()
+                        } else {
+                            req.provider
+                        },
+                        answer_sdp: sdp,
+                        voice: req.voice,
+                        handle: Arc::new(StubUpstream {
+                            spoken: self.spoken.clone(),
+                            stopped: self.stopped.clone(),
+                        }),
+                        server_utterances: None,
+                    }),
+                    Err(e) => Err(e),
+                }
+            })
+        }
+    }
+
+    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+agents:
+  - id: voxy
+    type: generic
+    name: Voxy
+    provider: codex
+    model: gpt-5
+    entrypoints:
+      acp:
+        command: [echo]
+"#,
+        )
+        .expect("write manifest");
+        let directory = Directory::new(ManifestSet::load(dir.path()).expect("load manifest"));
+        let store = Arc::new(SqliteStore::open_memory().expect("in-memory sqlite"));
+        store.migrate().await.expect("migrate");
+        let mut state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .expect("app state");
+        state.live_calls = LiveCallRegistry::with_backend(backend);
+        state
+    }
+
+    #[test]
+    fn codex_preflight_distinguishes_auth_and_gateway_override() {
+        let err = evaluate_codex_preflight(&json!({ "account": null }), &json!({}))
+            .expect_err("null account must fail");
+        assert_eq!(err.code(), "auth_required");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        // With ChatGPT login, both `model_provider = "magpie"` and `openai_base_url`
+        // pass preflight because `thread/start` explicitly sets `modelProvider: "openai"`.
+        evaluate_codex_preflight(
+            &json!({ "account": { "type": "chatgpt" } }),
+            &json!({ "config": { "model_provider": "magpie", "openai_base_url": "http://127.0.0.1:3425/backend-api/codex" } }),
+        )
+        .expect("chatgpt subscription with magpie config should pass preflight");
+
+        evaluate_codex_preflight(
+            &json!({ "account": { "type": "chatgpt" } }),
+            &json!({ "config": { "model_provider": "openai" } }),
+        )
+        .expect("official chatgpt config should pass");
+    }
+
+    #[test]
+    fn approval_guardrails_block_always_ui_and_respect_risk_ceiling() {
+        let cfg = LiveApprovalConfig {
+            mode: "voice".into(),
+            voice_max_risk: "read".into(),
+            always_ui: vec!["delete".into(), "publish".into()],
+        };
+        assert_eq!(
+            classify_approval_risk("List scene objects", "inspect camera", &cfg.always_ui),
+            ApprovalRisk::Read
+        );
+        assert!(voice_may_approve(&cfg, ApprovalRisk::Read));
+        assert!(!voice_may_approve(&cfg, ApprovalRisk::Write));
+
+        let delete_risk =
+            classify_approval_risk("Delete material", "remove shader", &cfg.always_ui);
+        assert_eq!(delete_risk, ApprovalRisk::AlwaysUi);
+        assert!(!voice_may_approve(&cfg, delete_risk));
+
+        // Even in auto mode, always_ui is never approvable by voice.
+        let auto_cfg = LiveApprovalConfig {
+            mode: "auto".into(),
+            voice_max_risk: "write".into(),
+            always_ui: vec!["delete".into()],
+        };
+        assert!(!voice_may_approve(&auto_cfg, ApprovalRisk::AlwaysUi));
+        assert!(voice_may_approve(&auto_cfg, ApprovalRisk::Write));
+    }
+
+    #[tokio::test]
+    async fn live_session_lifecycle_binds_existing_session_and_is_idempotent() {
+        let (backend, _spoken, stopped) = StubBackend::ok("v=0\r\ns=answer\r\n");
+        let state = test_state(backend).await;
+        let existing_session = open_session_for_agent(&state, "voxy").await.unwrap();
+        let existing_id = existing_session.id.clone();
+
+        let app = router(state.clone());
+
+        // 1. Bad SDP offer -> 422 bad_offer
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "sdp": "not-an-sdp", "sessionId": existing_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "bad_offer");
+
+        // 2. Valid SDP offer -> 200 with callId & bound sessionId
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+                            "sessionId": existing_id,
+                            "source": "desktop"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let created: Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        let call_id = created["callId"].as_str().unwrap().to_owned();
+        assert_eq!(created["sessionId"], existing_id);
+        assert_eq!(created["provider"], "codex");
+        assert_eq!(created["sdp"], "v=0\r\ns=answer\r\n");
+
+        // 3. Duplicate call on the same session -> 409 call_in_progress
+        let dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n",
+                            "sessionId": existing_id
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+        let dup_body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(dup.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(dup_body["code"], "call_in_progress");
+
+        // 4. Utterance delegates into existing_id and is idempotent on utteranceId
+        let utt_req = json!({
+            "text": "Switch the camera to 24mm",
+            "utteranceId": "utt_001",
+            "final": true
+        })
+        .to_string();
+        let u1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/utterances"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(utt_req.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u1.status(), StatusCode::ACCEPTED);
+        let u1_body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(u1.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        let run_id = u1_body["runId"].as_str().unwrap().to_owned();
+
+        // Replay returns the exact same runId
+        let u2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/utterances"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(utt_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u2.status(), StatusCode::ACCEPTED);
+        let u2_body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(u2.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(u2_body["runId"], run_id);
+
+        // Verify the run was created on the existing session
+        let task = state.store.get_task(&run_id).await.unwrap().unwrap();
+        assert_eq!(task.session_id.as_deref(), Some(existing_id.as_str()));
+        assert_eq!(task.source, "live");
+
+        // 5. Hang up -> closes upstream and frees the session
+        let del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/live/sessions/{call_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn provider_misconfigured_surfaces_as_409() {
+        let backend = StubBackend::err(LiveCallError::ProviderMisconfigured(
+            "magpie override".into(),
+        ));
+        let app = router(test_state(backend).await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "provider_misconfigured");
+    }
+
+    #[tokio::test]
+    async fn live_config_roundtrips_and_patch_agent_persists_model() {
+        let (backend, _, _) = StubBackend::ok("v=0\r\n");
+        let app = router(test_state(backend).await);
+
+        // Default live config is ui + read
+        let get_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/live/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_cfg.status(), StatusCode::OK);
+        let cfg: LiveConfig = serde_json::from_slice(
+            &axum::body::to_bytes(get_cfg.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg.approval.mode, "ui");
+        assert_eq!(cfg.approval.voice_max_risk, "read");
+
+        // Update live config to voice + write
+        let updated = LiveConfig {
+            approval: LiveApprovalConfig {
+                mode: "voice".into(),
+                voice_max_risk: "write".into(),
+                always_ui: vec!["delete".into(), "publish".into()],
+            },
+        };
+        let patch_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&updated).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_cfg.status(), StatusCode::OK);
+
+        // PATCH /api/v1/agents/voxy with { model } persists and returns updated model
+        let get_agent = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/agents/voxy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let etag = get_agent
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let patch_agent = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/agents/voxy")
+                    .header(header::IF_MATCH, etag)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "model": "gpt-5.4" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_agent.status(), StatusCode::OK);
+        let agent: Value = serde_json::from_slice(
+            &axum::body::to_bytes(patch_agent.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agent["model"], "gpt-5.4");
+    }
+
+    #[tokio::test]
+    async fn run_options_accept_permission_mode_for_non_claude_agents() {
+        let (backend, _, _) = StubBackend::ok("v=0\r\n");
+        let state = test_state(backend).await;
+        let session = open_session_for_agent(&state, "voxy").await.unwrap();
+        let app = router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{}/runs", session.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "content": "Update the scene",
+                            "options": { "permission_mode": "workspace-write" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(body["options"]["permission_mode"], "workspace-write");
+
+        // Invalid permission_mode is rejected with 400
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{}/runs", session.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "content": "Update the scene",
+                            "options": { "permission_mode": "sudo-everything" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+}
