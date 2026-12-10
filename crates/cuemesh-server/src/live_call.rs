@@ -546,6 +546,19 @@ impl DefaultLiveCallBackend {
                     if role == "user" && !text.is_empty() {
                         let _ = utt_tx.send(text.to_owned());
                     }
+                } else if method == "thread/realtime/handoffRequested"
+                    || method == "thread/realtime/handoff"
+                {
+                    let text = params
+                        .get("inputTranscript")
+                        .or_else(|| params.get("prompt"))
+                        .or_else(|| params.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        let _ = utt_tx.send(text.to_owned());
+                    }
                 } else if method == "thread/realtime/closed" {
                     break;
                 }
@@ -1022,7 +1035,7 @@ async fn build_live_voice_prompt(
         personal::compile_turn_context(state, &session.agent_id, &history, "live voice call");
 
     let mut prompt = String::from(
-        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nTOOL & TASK DELEGATION RULE: Your voice channel is connected to the CueMesh agent backend which has full access to workspace files, DCC-MCP tools (Blender/Maya/Houdini/3ds Max/Unreal/Godot), and CueMesh tasks. When the user asks you to run a command, inspect live files/scenes, or execute a task, give a brief one-sentence acknowledgement (e.g. '好的，我帮你查一下') — the backend agent will execute it and push the result to you to speak aloud. Never say you have no execution environment or cannot access tasks.\n\n",
+        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nCRITICAL TOOL & LOCAL DATA RULE: You are the voice interface of a full-capability CueMesh agent that CAN read/write local files, run commands, query live tasks, and control DCC software (Blender/Maya/Houdini/3ds Max/Unreal/Godot). Whenever the user asks you to inspect local data, query tasks, check files/scenes, or perform any action, NEVER say you cannot access local files or have no tools. Instead, immediately say one very short acknowledgement (e.g. '好的，我帮你查一下' / 'Sure, checking now'). The CueMesh backend agent is executing the real tools in parallel and will send you `[CueMesh Agent Result]` — as soon as you receive that result, report it clearly and naturally to the user.\n\n",
     );
 
     // Agent persona, custom instructions, CueMesh team roster & execution environment
