@@ -23,7 +23,10 @@ fn template<'a>(
     id: &str,
 ) -> Result<&'a cuemesh_manifest::AgentManifest, ServerError> {
     let agent = directory.agent(id)?;
-    if agent.capabilities.acp != Capability::Supported || !agent.entrypoints.contains_key("acp") {
+    let model_api = crate::model_api::is_model_api_agent(agent);
+    let acp_ready =
+        agent.capabilities.acp == Capability::Supported && agent.entrypoints.contains_key("acp");
+    if !acp_ready && !model_api {
         return Err(ServerError::InvalidRequest(
             "Choose a configured chat agent as the runtime template".into(),
         ));

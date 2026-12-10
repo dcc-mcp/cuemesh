@@ -248,12 +248,24 @@ impl RelayHub {
     }
 }
 
-/// Verify outbound workstation tunnel handshake:
-/// 1. Matches `state.token` via `Authorization: Bearer <token>` or `x-cuemesh-token`, OR
-/// 2. Matches local `federation.json` `shared_secret` via `cmfed1` HMAC-SHA256 headers
-///    (`x-cuemesh-node-id`, `x-cuemesh-agent-uid`, `x-cuemesh-timestamp`, `x-cuemesh-signature`), OR
-/// 3. Unauthenticated dev relay without `state.token`.
-fn verify_tunnel_handshake(state: &AppState, headers: &HeaderMap) -> Result<String, StatusCode> {
+/// Verify outbound workstation tunnel handshake and resolve the tenant it may
+/// register under.
+///
+/// Authentication accepts, in order:
+/// 1. `state.token` via `Authorization: Bearer <token>` or `x-cuemesh-token` — the
+///    relay operator, who may register a tunnel under any tenant.
+/// 2. Local `federation.json` `shared_secret` via `cmfed1` HMAC-SHA256 headers
+///    (`x-cuemesh-node-id`, `x-cuemesh-agent-uid`, `x-cuemesh-timestamp`,
+///    `x-cuemesh-signature`) — a sovereign peer, whose tenant is pinned to the
+///    tenant recorded in its own federation config.
+/// 3. An unauthenticated dev relay when `state.token` is unset.
+///
+/// The tenant is **never** taken from a client header on its own: a header can
+/// only select a tenant the presented credential already authorizes.
+fn verify_tunnel_handshake(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(String, String), StatusCode> {
     let node_id = headers
         .get("x-cuemesh-node-id")
         .and_then(|v| v.to_str().ok())
@@ -262,8 +274,20 @@ fn verify_tunnel_handshake(state: &AppState, headers: &HeaderMap) -> Result<Stri
         .ok_or(StatusCode::BAD_REQUEST)?
         .to_string();
 
+    let requested_tenant = headers
+        .get("x-cuemesh-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| valid_relay_node_id(s))
+        .map(str::to_string);
+
     if crate::has_api_token(state, headers) {
-        return Ok(node_id);
+        // The relay operator token authorizes any tenant.
+        return Ok((
+            node_id,
+            requested_tenant
+                .unwrap_or_else(|| cuemesh_core::platform::DEFAULT_TENANT_ID.to_string()),
+        ));
     }
 
     if let (Some(agent_uid), Some(ts_str), Some(sig_hex)) = (
@@ -291,7 +315,24 @@ fn verify_tunnel_handshake(state: &AppState, headers: &HeaderMap) -> Result<Stri
                         let expected = mac.finalize().into_bytes();
                         if provided.len() == expected.len() && bool::from(provided.ct_eq(&expected))
                         {
-                            return Ok(node_id);
+                            // A federation peer may only register under the tenant
+                            // its own local relay configuration declares; a header
+                            // cannot escalate it to another account's namespace.
+                            let pinned = super::connector::load_relay_config(state)
+                                .tenant_id
+                                .trim()
+                                .to_string();
+                            let pinned = if valid_relay_node_id(&pinned) {
+                                pinned
+                            } else {
+                                cuemesh_core::platform::DEFAULT_TENANT_ID.to_string()
+                            };
+                            if let Some(requested) = requested_tenant {
+                                if requested != pinned {
+                                    return Err(StatusCode::FORBIDDEN);
+                                }
+                            }
+                            return Ok((node_id, pinned));
                         }
                     }
                 }
@@ -300,7 +341,11 @@ fn verify_tunnel_handshake(state: &AppState, headers: &HeaderMap) -> Result<Stri
     }
 
     if state.token.is_none() {
-        return Ok(node_id);
+        return Ok((
+            node_id,
+            requested_tenant
+                .unwrap_or_else(|| cuemesh_core::platform::DEFAULT_TENANT_ID.to_string()),
+        ));
     }
 
     Err(StatusCode::UNAUTHORIZED)
@@ -312,8 +357,8 @@ pub async fn accept_tunnel_upgrade(
     State(state): State<AppState>,
     mut request: Request<Body>,
 ) -> Response<Body> {
-    let node_id = match verify_tunnel_handshake(&state, request.headers()) {
-        Ok(id) => id,
+    let (node_id, tenant_id) = match verify_tunnel_handshake(&state, request.headers()) {
+        Ok(pair) => pair,
         Err(code) => {
             return (code, Json(json!({ "error": "unauthorized relay tunnel" }))).into_response();
         }
@@ -332,14 +377,6 @@ pub async fn accept_tunnel_upgrade(
             .into_response();
     };
 
-    let tenant_id = request
-        .headers()
-        .get("x-cuemesh-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| valid_relay_node_id(s))
-        .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID)
-        .to_string();
     let alias = request
         .headers()
         .get("x-cuemesh-node-alias")

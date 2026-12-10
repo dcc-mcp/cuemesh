@@ -27,7 +27,7 @@ mod tests;
 
 pub use context::{compile_turn_context, record_turn_diary};
 pub(crate) use lanes::ensure_personal_session;
-pub use scheduler::tick_scheduler;
+pub use scheduler::{tick_scheduler, tick_scheduler_for};
 pub use types::*;
 pub use workspace::{
     append_trace_event, is_silent_heartbeat_reply, personal_session_id, workspace_root,

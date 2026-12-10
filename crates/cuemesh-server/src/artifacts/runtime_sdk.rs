@@ -11,34 +11,56 @@ use uuid::Uuid;
 
 const CAP_TOKEN_TTL_SECS: i64 = 6 * 60 * 60;
 
-/// Sign a capability token strictly scoped to `(artifact_id, version)` so an
-/// untrusted `<iframe sandbox="allow-scripts">` page running in an opaque `null`
-/// origin can invoke ONLY its declared capabilities and never touch `/api/v1/*`
-/// management endpoints or read `HttpOnly` host cookies.
-pub fn mint_capability_token(secret: Uuid, artifact_id: &str, version: i64) -> String {
-    let expiry = Utc::now().timestamp() + CAP_TOKEN_TTL_SECS;
-    let payload = format!("{artifact_id}:{version}:{expiry}");
+fn cap_token_payload(account_id: &str, artifact_id: &str, version: i64, expiry: i64) -> String {
+    format!("{account_id}:{artifact_id}:{version}:{expiry}")
+}
+
+fn cap_token_mac(secret: Uuid, payload: &str) -> Vec<u8> {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("UUID is valid HMAC key");
-    mac.update(b"cuemesh-artifact-cap-v1:");
+    mac.update(b"cuemesh-artifact-cap-v2:");
     mac.update(payload.as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
-    format!("{artifact_id}.{version}.{expiry}.{sig}")
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Sign a capability token strictly scoped to `(account_id, artifact_id, version)`
+/// so an untrusted `<iframe sandbox="allow-scripts">` page running in an opaque
+/// `null` origin can invoke ONLY its declared capabilities, never touch
+/// `/api/v1/*` management endpoints or read `HttpOnly` host cookies, and never
+/// be replayed against a different account.
+///
+/// The HMAC key must be the account's derived key
+/// (`accounts::derive_capability_key`), never the process master key.
+pub fn mint_capability_token(
+    secret: Uuid,
+    account_id: &str,
+    artifact_id: &str,
+    version: i64,
+) -> String {
+    let expiry = Utc::now().timestamp() + CAP_TOKEN_TTL_SECS;
+    let payload = cap_token_payload(account_id, artifact_id, version, expiry);
+    let sig = hex::encode(cap_token_mac(secret, &payload));
+    format!("{account_id}.{artifact_id}.{version}.{expiry}.{sig}")
 }
 
 /// Verify a scoped capability token and return `(artifact_id, version)` on match.
+///
+/// The token must name `expected_account` and `expected_id`, and its signature
+/// must verify under that account's derived key.
 pub fn verify_capability_token(
     secret: Uuid,
     token: &str,
+    expected_account: &str,
     expected_id: &str,
 ) -> Option<(String, i64)> {
-    let mut parts = token.trim().splitn(4, '.');
+    let mut parts = token.trim().splitn(5, '.');
+    let account = parts.next()?;
     let id = parts.next()?;
     let ver_str = parts.next()?;
     let exp_str = parts.next()?;
     let sig_hex = parts.next()?;
 
-    if id != expected_id {
+    if account != expected_account || id != expected_id {
         return None;
     }
     let version = ver_str.parse::<i64>().ok()?;
@@ -48,18 +70,19 @@ pub fn verify_capability_token(
     }
 
     let provided = hex::decode(sig_hex).ok()?;
-    let payload = format!("{id}:{version}:{expiry}");
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("UUID is valid HMAC key");
-    mac.update(b"cuemesh-artifact-cap-v1:");
-    mac.update(payload.as_bytes());
-    let expected = mac.finalize().into_bytes();
-
+    let expected = cap_token_mac(secret, &cap_token_payload(account, id, version, expiry));
     if provided.len() == expected.len() && bool::from(provided.ct_eq(&expected)) {
         Some((id.to_string(), version))
     } else {
         None
     }
+}
+
+/// Read the account segment of a presented capability token without verifying
+/// it. Only used to route a sandboxed artifact request to the right account
+/// scope; the handler still verifies the HMAC with that account's key.
+pub fn peek_capability_token_account(token: &str) -> Option<&str> {
+    token.trim().split('.').next().filter(|s| !s.is_empty())
 }
 
 /// Inject the bootstrap `<base>` and Magpie-compatible `cuemesh.use` / `claude.use`
@@ -389,7 +412,9 @@ pub const RUNTIME_JS: &str = r#"(function () {
                 let binary = "";
                 for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
                 const res = await apiCall("/assets", "POST", { base64: btoa(binary), mime: blob.type || "application/octet-stream" });
-                return { id: res.sha256, url: origin + "/_blob/" + res.sha256 };
+                // The opaque-origin iframe cannot send host cookies, so the
+                // content-addressed blob URL carries the scoped capability token.
+                return { id: res.sha256, url: origin + "/_blob/" + res.sha256 + "?token=" + encodeURIComponent(token) };
               }
             };
           case "comments":

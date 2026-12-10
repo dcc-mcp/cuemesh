@@ -77,7 +77,11 @@ fn is_in_quiet_hours(hour: u32, start: Option<u8>, end: Option<u8>) -> bool {
     }
 }
 
-static LAST_PERSONAL_TICK_MS: OnceLock<std::sync::Mutex<u128>> = OnceLock::new();
+/// Per-account throttle so every account's personal scheduler ticks
+/// independently instead of sharing one process-global timestamp.
+static LAST_PERSONAL_TICK_MS: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u128>>,
+> = OnceLock::new();
 
 fn summarize_live_dcc_topology(instances: &[Value]) -> (String, usize) {
     if instances.is_empty() {
@@ -106,18 +110,31 @@ fn summarize_live_dcc_topology(instances: &[Value]) -> (String, usize) {
     (parts.join(" | "), instances.len())
 }
 
+/// Tick the personal scheduler for the root (`"default"`) scope.
 pub async fn tick_scheduler(state: &AppState) {
+    tick_scheduler_for(state).await;
+}
+
+/// Tick the personal scheduler for one account scope.
+///
+/// The 10s throttle is keyed by `account_id` so an isolated account's cron
+/// schedules, script watchers and sensor loop are never suppressed by the
+/// root account's tick (and vice versa).
+pub async fn tick_scheduler_for(state: &AppState) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     {
-        let mtx = LAST_PERSONAL_TICK_MS.get_or_init(|| std::sync::Mutex::new(0));
-        let mut guard = mtx.lock().unwrap();
-        if now_ms.saturating_sub(*guard) < 10_000 {
+        let mtx = LAST_PERSONAL_TICK_MS.get_or_init(|| {
+            std::sync::Mutex::new(std::collections::HashMap::new())
+        });
+        let mut guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last = guard.entry(state.account_id.clone()).or_insert(0);
+        if now_ms.saturating_sub(*last) < 10_000 {
             return;
         }
-        *guard = now_ms;
+        *last = now_ms;
     }
 
     // Background ecosystem auto-updater check (respects user `auto_upgrade_enabled` toggle!)

@@ -13,6 +13,16 @@ pub(super) async fn profile_in_directory(
     id: &str,
 ) -> Result<(i64, AgentView), ServerError> {
     let mut agent = directory.agent_view(id)?;
+    if let Ok(manifest) = directory.agent(id) {
+        if model_api::is_model_api_agent(manifest) {
+            agent.transport = Some("model-api".to_string());
+            agent.available = Some(model_api::is_available(
+                directory.team(),
+                manifest,
+                &state.scope,
+            ));
+        }
+    }
     let (revision, settings) = state.store.settings(&format!("agent:{id}")).await?;
     for (key, target) in [
         ("name", &mut agent.name),
@@ -28,7 +38,7 @@ pub(super) async fn profile_in_directory(
 }
 
 pub(super) async fn get_agent(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Response, ServerError> {
     let (revision, agent) = profile(&state, &id).await?;
@@ -69,7 +79,7 @@ pub(super) struct AgentPatch {
 }
 
 pub(super) async fn patch_agent(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(patch): Json<AgentPatch>,
@@ -92,7 +102,7 @@ pub(super) async fn patch_agent(
         .store
         .merge_settings(&format!("agent:{id}"), revision, patch)
         .await?;
-    get_agent(State(state), Path(id)).await
+    get_agent(accounts::ScopedState(state), Path(id)).await
 }
 
 pub(super) fn validate_profile(fields: [Option<&String>; 4]) -> Result<(), ServerError> {
@@ -148,9 +158,47 @@ async fn operation(state: &AppState, task: &TaskRecord) -> Result<Value, ServerE
 
 async fn provider(
     state: &AppState,
+    directory: &Directory,
     agent: &AgentManifest,
     tasks: &[TaskRecord],
 ) -> Result<Value, ServerError> {
+    if model_api::is_model_api_agent(agent) {
+        let configured = directory.team().resolve_model_api(agent).is_ok();
+        let available = model_api::is_available(directory.team(), agent, &state.scope);
+        let latest = tasks
+            .iter()
+            .filter(|task| task.agent_id == agent.id && task.source == PROBE_SOURCE)
+            .max_by_key(|task| (&task.created_at, &task.id));
+        let operation = match latest {
+            Some(task) => operation(state, task).await?,
+            None => Value::Null,
+        };
+        let ready = available && operation["state"] == "succeeded";
+        let health = if !available {
+            "unavailable"
+        } else if ready {
+            "ready"
+        } else if operation["state"] == "failed" {
+            "unhealthy"
+        } else {
+            "unknown"
+        };
+        return Ok(json!({
+            "id": agent.id,
+            "agent_id": agent.id,
+            "provider": agent.provider,
+            "name": agent.name.as_deref().unwrap_or(&agent.id),
+            "device_id": "local",
+            "runtime_kind": "model-api",
+            "installed": available,
+            "configuration_status": if configured { "configured" } else { "unconfigured" },
+            "health_status": health,
+            "auth_status": if ready { "ready" } else if available { "configured" } else { "missing_token" },
+            "checked_at": operation["checked_at"],
+            "last_operation": operation,
+            "actions": if available { vec!["check"] } else { vec![] },
+        }));
+    }
     let entrypoint = launched_provider(agent)?;
     let installed = command_installed(entrypoint);
     let configured = installed.is_some() || entrypoint_endpoint(entrypoint).is_some();
@@ -184,14 +232,14 @@ async fn provider(
 }
 
 pub(super) async fn list_providers(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
     let tasks = state.store.list_tasks().await?;
     let mut providers = Vec::new();
     let directory = custom_agents::directory(&state).await?;
     for agent in &directory.team().agents {
-        if agent.entrypoints.contains_key("acp") {
-            providers.push(provider(&state, agent, &tasks).await?);
+        if agent.entrypoints.contains_key("acp") || model_api::is_model_api_agent(agent) {
+            providers.push(provider(&state, &directory, agent, &tasks).await?);
         }
     }
     Ok(Json(
@@ -200,29 +248,39 @@ pub(super) async fn list_providers(
 }
 
 pub(super) async fn get_provider(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
     Ok(Json(
-        provider(&state, agent, &state.store.list_tasks().await?).await?,
+        provider(&state, &directory, agent, &state.store.list_tasks().await?).await?,
     ))
 }
 
 pub(super) async fn check_provider(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
-    let entrypoint = launched_provider(directory.agent(&id)?)?;
-    if command_installed(entrypoint).map_or_else(
-        || entrypoint_endpoint(entrypoint).is_none(),
-        |installed| !installed,
-    ) {
-        return Err(ServerError::InvalidRequest(
-            "provider has no available runtime".into(),
-        ));
+    let agent = directory.agent(&id)?;
+    if model_api::is_model_api_agent(agent) {
+        let available = model_api::is_available(directory.team(), agent, &state.scope);
+        if !available {
+            return Err(ServerError::InvalidRequest(
+                "model-api provider is missing valid config or token".into(),
+            ));
+        }
+    } else {
+        let entrypoint = launched_provider(agent)?;
+        if command_installed(entrypoint).map_or_else(
+            || entrypoint_endpoint(entrypoint).is_none(),
+            |installed| !installed,
+        ) {
+            return Err(ServerError::InvalidRequest(
+                "provider has no available runtime".into(),
+            ));
+        }
     }
     let session = open_session_for_agent(&state, &id).await?;
     let task = enqueue_prompt(
@@ -237,7 +295,7 @@ pub(super) async fn check_provider(
 }
 
 pub(super) async fn get_operation(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let task = state
@@ -262,7 +320,7 @@ pub(super) async fn list_devices(State(state): State<AppState>) -> Json<Value> {
 }
 
 pub(super) async fn get_device(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     if id != "local" {
@@ -272,7 +330,7 @@ pub(super) async fn get_device(
 }
 
 pub(super) async fn export_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let session = ensure_session(&state, &id).await?;
@@ -336,7 +394,7 @@ async fn connection(
 }
 
 pub(super) async fn list_connections(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
     let mut connections = Vec::new();
     let directory = custom_agents::directory(&state).await?;
@@ -354,7 +412,7 @@ pub(super) async fn list_connections(
 }
 
 pub(super) async fn get_connection(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let (agent_id, plugin_id) = decode_connection(&id)?;
@@ -362,7 +420,7 @@ pub(super) async fn get_connection(
 }
 
 pub(super) async fn connect(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(input): Json<ConnectionInput>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &input.agent_id).await?;
@@ -377,7 +435,7 @@ pub(super) async fn connect(
 }
 
 pub(super) async fn disconnect(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ServerError> {
     let (agent_id, plugin_id) = decode_connection(&id)?;
@@ -436,14 +494,14 @@ fn preferences_response(revision: i64, stored: Value) -> Response {
 }
 
 pub(super) async fn get_preferences(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Response, ServerError> {
     let (revision, stored) = state.store.settings("preferences").await?;
     Ok(preferences_response(revision, stored))
 }
 
 pub(super) async fn patch_preferences(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     headers: HeaderMap,
     Json(input): Json<WorkspacePreferences>,
 ) -> Result<Response, ServerError> {

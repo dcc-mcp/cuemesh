@@ -77,35 +77,66 @@ pub(super) fn start(state: &AppState) {
                     fault = Some(Fault::ScheduleDispatch);
                 }
                 personal::tick_scheduler(&state).await;
-                while lanes.available_permits() > 0 {
-                    // Each claim carries its own deadline: a claim that waited on
-                    // a database lock must not shorten the next run's lease.
-                    let lease_until = timestamp_after_seconds(LEASE_SECONDS);
-                    let task = match state
-                        .store
-                        // The claim's own clock, not the tick's: schedule dispatch and
-                        // earlier claims can run past a goal deadline in between.
-                        .claim_next_task(&now(), &lease_until, &state.instance_id)
-                        .await
-                    {
-                        Ok(task) => task,
-                        Err(_) => {
-                            fault = Some(Fault::Claim);
-                            None
+                // Every active isolated account gets its own claim loop, bot
+                // dispatch, personal tick and lane quota inside its own scoped
+                // AppState, so schedules never cross account boundaries and one
+                // noisy account cannot starve the others.
+                let mut scoped_states = vec![state.clone()];
+                for account_id in state.accounts.active_account_ids() {
+                    match state.for_account_id(&account_id).await {
+                        Ok(acct_state) => {
+                            let _ = acct_state.store.recover_running_tasks(&tick).await;
+                            if bots::dispatch_due(&acct_state, Utc::now().timestamp())
+                                .await
+                                .is_err()
+                            {
+                                fault = Some(Fault::ScheduleDispatch);
+                            }
+                            personal::tick_scheduler_for(&acct_state).await;
+                            scoped_states.push(acct_state);
                         }
-                    };
-                    let Some(task) = task else { break };
-                    // The permit is released only when the lane finishes, so the
-                    // loop stops claiming once every lane is busy.
-                    let Ok(permit) = lanes.clone().try_acquire_owned() else {
-                        break;
-                    };
-                    let lane_state = state.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        execute_task(&lane_state, task).await;
-                        lane_state.scheduler_notify.notify_one();
-                    });
+                        Err(_) => {
+                            fault = Some(Fault::Recovery);
+                        }
+                    }
+                }
+                for scoped in scoped_states {
+                    let account_lanes = scoped.lanes.clone();
+                    while lanes.available_permits() > 0 && account_lanes.available_permits() > 0 {
+                        // Each claim carries its own deadline: a claim that waited on
+                        // a database lock must not shorten the next run's lease.
+                        let lease_until = timestamp_after_seconds(LEASE_SECONDS);
+                        let task = match scoped
+                            .store
+                            // The claim's own clock, not the tick's: schedule dispatch and
+                            // earlier claims can run past a goal deadline in between.
+                            .claim_next_task(&now(), &lease_until, &scoped.instance_id)
+                            .await
+                        {
+                            Ok(task) => task,
+                            Err(_) => {
+                                fault = Some(Fault::Claim);
+                                None
+                            }
+                        };
+                        let Some(task) = task else { break };
+                        // Both permits are released only when the lane finishes, so
+                        // the loop stops claiming once the host or the account quota
+                        // is saturated.
+                        let Ok(permit) = lanes.clone().try_acquire_owned() else {
+                            break;
+                        };
+                        let Ok(account_permit) = account_lanes.clone().try_acquire_owned() else {
+                            break;
+                        };
+                        let lane_state = scoped.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _account_permit = account_permit;
+                            execute_task(&lane_state, task).await;
+                            lane_state.scheduler_notify.notify_one();
+                        });
+                    }
                 }
             } else {
                 fault = Some(Fault::Recovery);

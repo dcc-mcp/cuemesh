@@ -40,6 +40,9 @@ pub fn personal_session_id(agent_id: &str) -> String {
 }
 
 pub fn personal_base_dir(state: &AppState) -> PathBuf {
+    if let Some(override_dir) = &state.personal_dir_override {
+        return override_dir.clone();
+    }
     std::env::var("CUEMESH_PERSONAL_DIR")
         .ok()
         .filter(|v| !v.trim().is_empty())

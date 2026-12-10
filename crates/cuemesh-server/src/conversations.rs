@@ -63,7 +63,7 @@ pub(super) async fn check_parent(
 }
 
 pub(super) async fn create_session_run(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<CreateRunRequest>,
@@ -327,14 +327,26 @@ pub(super) async fn enqueue_admitted_turn(
     }
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
-    let entrypoint = agent
-        .entrypoints
-        .get("acp")
-        .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
-    let options_json = request
-        .options
-        .encode_with_skills(entrypoint, &allowed_skills)?;
+    let (options_json, execution_dir) = if model_api::is_model_api_agent(agent) {
+        let resolved = directory
+            .team()
+            .resolve_model_api(agent)
+            .map_err(ServerError::InvalidRequest)?;
+        let opts = request
+            .options
+            .encode_for_model_api(&resolved, &allowed_skills)?;
+        (opts, None)
+    } else {
+        let entrypoint = agent
+            .entrypoints
+            .get("acp")
+            .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
+        let opts = request
+            .options
+            .encode_with_skills(entrypoint, &allowed_skills)?;
+        (opts, entrypoint_cwd(entrypoint))
+    };
     let timestamp = now();
     let scheduled = request
         .run_after
@@ -367,7 +379,7 @@ pub(super) async fn enqueue_admitted_turn(
         source: request.source.into(),
         thread_id: Some(thread_id),
         worker_id: None,
-        execution_dir: entrypoint_cwd(entrypoint),
+        execution_dir,
         prompt: redact_secrets(request.content),
         options_json,
         context,
@@ -425,7 +437,7 @@ pub(super) struct ImportSessionRequest {
 }
 
 pub(super) async fn import_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(request): Json<ImportSessionRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     custom_agents::for_agent(&state, &request.agent_id)
@@ -512,7 +524,7 @@ pub(super) fn message_record(session_id: &str, role: &str, content: &str) -> Mes
 }
 
 pub(super) async fn cancel_run(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(prompt_run(&request_cancel(&state, &id).await?)))
@@ -612,13 +624,34 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
                 discard_upstream(state, &task.agent_id, runtime_key).await;
             }
-            task.last_error = Some(redact_secrets(&error.to_string()));
-            if task.attempts < task.max_attempts {
-                task.status = "retry_wait".into();
-                task.run_after = timestamp_after_seconds((task.attempts * 2).min(60));
-            } else {
-                task.status = "failed".into();
-                task.completed_at = Some(timestamp);
+            let error_text = redact_secrets(&error.to_string());
+            // Retry policy branches on the structured error, never on message text.
+            match &error {
+                ServerError::ReconciliationRequired(_) => {
+                    task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+                    task.status = "failed".into();
+                    task.completed_at = Some(timestamp);
+                }
+                ServerError::ModelApi { retryable, .. } => {
+                    task.last_error = Some(error_text);
+                    if *retryable && task.attempts < task.max_attempts {
+                        task.status = "retry_wait".into();
+                        task.run_after = timestamp_after_seconds((task.attempts * 2).min(60));
+                    } else {
+                        task.status = "failed".into();
+                        task.completed_at = Some(timestamp);
+                    }
+                }
+                _ => {
+                    task.last_error = Some(error_text);
+                    if task.attempts < task.max_attempts {
+                        task.status = "retry_wait".into();
+                        task.run_after = timestamp_after_seconds((task.attempts * 2).min(60));
+                    } else {
+                        task.status = "failed".into();
+                        task.completed_at = Some(timestamp);
+                    }
+                }
             }
             (None, None)
         }
@@ -723,7 +756,7 @@ pub(super) struct EventQuery {
 }
 
 pub(super) async fn session_events(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
@@ -733,7 +766,7 @@ pub(super) async fn session_events(
 }
 
 pub(super) async fn run_events(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
@@ -774,7 +807,7 @@ pub(super) fn cursor(query: EventQuery, headers: &HeaderMap) -> Result<i64, Serv
 }
 
 pub(super) async fn session_events_json(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<EventQuery>,
 ) -> Result<Json<Value>, ServerError> {

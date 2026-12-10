@@ -68,7 +68,9 @@ try {
   assert.equal(catalog.execution_host, "service");
   assert.equal(catalog.default_agent_id, null);
   assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.availability),
-    ["missing", "missing", "missing"]);
+    ["missing", "missing", "missing", "missing"]);
+  assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.id),
+    ["claude-code", "codex", "workbuddy", "grok-bot"]);
   const { data: agents } = await service.request("/agents");
   assert.equal(agents.default_agent_id, null);
   assert.ok(agents.agents.every((agent) => agent.capabilities.acp !== "supported"));

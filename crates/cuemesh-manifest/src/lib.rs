@@ -7,6 +7,10 @@ use thiserror::Error;
 
 pub const API_VERSION: &str = "cuemesh.dev/v1";
 pub const TEAM_KIND: &str = "Team";
+/// Default tool-step budget for the `model-api` v1 execution path. The v1 path
+/// performs a single provider turn and does not run a tool loop, so a manifest
+/// may only omit this field or declare this exact value.
+pub const DEFAULT_MAX_TOOL_STEPS: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -29,8 +33,84 @@ pub enum AgentType {
     Claude,
     #[serde(rename = "workbuddy")]
     WorkBuddy,
+    #[serde(rename = "model-api")]
+    ModelApi,
     #[default]
     Generic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelApiProtocol {
+    #[default]
+    Responses,
+    Chat,
+    Messages,
+}
+
+impl ModelApiProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::Chat => "chat",
+            Self::Messages => "messages",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEntrypoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub protocol: ModelApiProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_private_base_url: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModelApi {
+    pub gateway_id: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: String,
+    pub token_env: Option<String>,
+    pub protocol: ModelApiProtocol,
+    pub model: Option<String>,
+    pub allowed_models: Vec<String>,
+    pub effort: Option<String>,
+    pub stream: bool,
+    pub timeout_ms: u64,
+    pub max_tool_steps: u32,
+    pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub headers_env: BTreeMap<String, String>,
+    pub proxy: Option<String>,
+    pub allow_private_base_url: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -118,6 +198,24 @@ impl Entrypoint {
         self.command == other.command
             && self.endpoint == other.endpoint
             && self.extra == other.extra
+    }
+
+    pub fn as_model_entrypoint(&self) -> Result<ModelEntrypoint, String> {
+        let mut map = serde_json::Map::new();
+        if let Some(command) = &self.command {
+            map.insert(
+                "command".into(),
+                serde_json::to_value(command).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(endpoint) = &self.endpoint {
+            map.insert("endpoint".into(), Value::String(endpoint.clone()));
+        }
+        for (key, value) in &self.extra {
+            map.insert(key.clone(), value.clone());
+        }
+        serde_json::from_value::<ModelEntrypoint>(Value::Object(map))
+            .map_err(|err| format!("invalid entrypoints.model: {err}"))
     }
 }
 
@@ -361,6 +459,20 @@ impl ManifestSet {
             .iter()
             .find(|server| server.id == id)
     }
+
+    pub fn resolve_model_api(&self, agent: &AgentManifest) -> Result<ResolvedModelApi, String> {
+        self.team.resolve_model_api(agent)
+    }
+}
+
+impl TeamManifest {
+    pub fn gateway(&self, id: &str) -> Option<&GatewayManifest> {
+        self.gateways.iter().find(|gateway| gateway.id == id)
+    }
+
+    pub fn resolve_model_api(&self, agent: &AgentManifest) -> Result<ResolvedModelApi, String> {
+        resolve_model_api_from_gateways(agent, &self.gateways)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -404,6 +516,8 @@ pub enum ComposeError {
     EntrypointConflict { id: String, protocol: String },
     #[error("agent {id} entrypoint {protocol} cannot define both command and endpoint")]
     EntrypointShapeConflict { id: String, protocol: String },
+    #[error("invalid model-api agent {id}: {message}")]
+    InvalidModelAgent { id: String, message: String },
     #[error("duplicate agent id: {0}")]
     DuplicateAgentId(String),
     #[error("duplicate catalog {kind} id: {id}")]
@@ -621,6 +735,267 @@ fn validate_document(path: &Path, document: &TeamDocument) -> Result<(), Compose
     Ok(())
 }
 
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if name.len() > 128 || !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let lowered = host.trim().to_ascii_lowercase();
+    let unbracketed = lowered
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lowered);
+    if unbracketed == "localhost" || unbracketed == "::1" {
+        return true;
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn extract_authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &authority[..=end + 1];
+        }
+        return authority;
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+fn validate_model_base_url(base_url: &str) -> Result<(), &'static str> {
+    let base = base_url.trim();
+    if base.is_empty() || base.chars().any(char::is_whitespace) {
+        return Err("base_url must be an absolute URL without credentials");
+    }
+    let (is_http, rest) = if let Some(rest) = base.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err("base_url must start with https:// or http://");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err("base_url must be an absolute URL without credentials");
+    }
+    let host = extract_authority_host(authority);
+    if host.is_empty() {
+        return Err("base_url must include a host");
+    }
+    if is_http && !is_loopback_host(host) {
+        return Err("non-loopback base_url must use https://");
+    }
+    Ok(())
+}
+
+fn validate_proxy_url(proxy: &str) -> Result<(), &'static str> {
+    let trimmed = proxy.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err("proxy must be a valid URL without whitespace");
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .or_else(|| trimmed.strip_prefix("socks5h://"))
+        .ok_or("proxy must start with http://, https://, socks5://, or socks5h://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("proxy must include a host");
+    }
+    Ok(())
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn resolve_model_api_from_gateways(
+    agent: &AgentManifest,
+    gateways: &[GatewayManifest],
+) -> Result<ResolvedModelApi, String> {
+    if agent.agent_type != AgentType::ModelApi {
+        return Err(format!("agent {} is not type model-api", agent.id));
+    }
+    if agent
+        .entrypoints
+        .get("acp")
+        .and_then(|entry| entry.command.as_ref())
+        .is_some()
+    {
+        return Err("a model-api agent must not declare an ACP command".into());
+    }
+    let raw_model_entrypoint = agent
+        .entrypoints
+        .get("model")
+        .ok_or_else(|| "missing entrypoints.model".to_string())?;
+    let model_ep = raw_model_entrypoint.as_model_entrypoint()?;
+
+    let (gateway_id, gateway_ref) = match model_ep.gateway.as_deref().map(str::trim) {
+        Some(id) if !id.is_empty() => {
+            if model_ep.base_url.is_some() {
+                return Err("entrypoints.model cannot set both gateway and inline base_url".into());
+            }
+            let gw = gateways
+                .iter()
+                .find(|g| g.id == id)
+                .ok_or_else(|| format!("gateway '{id}' does not exist"))?;
+            (Some(gw.id.clone()), Some(gw))
+        }
+        Some(_) => return Err("entrypoints.model.gateway cannot be empty".into()),
+        None => (None, None),
+    };
+
+    let base_url = match gateway_ref {
+        Some(gw) => gw.base_url.trim().to_string(),
+        None => model_ep
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "entrypoints.model must declare either gateway or base_url".to_string())?
+            .to_string(),
+    };
+    validate_model_base_url(&base_url).map_err(str::to_string)?;
+
+    let token_env = model_ep
+        .token_env
+        .as_deref()
+        .or_else(|| gateway_ref.and_then(|gw| gw.token_env.as_deref()))
+        .map(str::trim)
+        .map(str::to_string);
+    if let Some(ref var) = token_env {
+        if !is_valid_env_var_name(var) {
+            return Err(format!("token_env '{var}' must be a valid environment variable name"));
+        }
+    }
+
+    for (header, env_name) in &model_ep.headers_env {
+        if !is_valid_http_header_name(header) {
+            return Err(format!("headers_env contains invalid header name '{header}'"));
+        }
+        if !is_valid_env_var_name(env_name) {
+            return Err(format!(
+                "headers_env['{header}'] '{env_name}' must be a valid environment variable name"
+            ));
+        }
+    }
+
+    if let Some(proxy) = model_ep.proxy.as_deref() {
+        validate_proxy_url(proxy).map_err(str::to_string)?;
+    }
+
+    // The v1 execution path implements `responses` and `chat` only. Rejecting an
+    // unsupported protocol here keeps a manifest that would always fail at
+    // runtime from passing `cuemesh check`.
+    if model_ep.protocol == ModelApiProtocol::Messages {
+        return Err(
+            "entrypoints.model.protocol 'messages' is not yet supported; use 'responses' or 'chat'"
+                .into(),
+        );
+    }
+
+    // `max_tool_steps` is accepted by the contract but no tool loop is executed
+    // in v1, so a non-default value would silently do nothing.
+    if model_ep.max_tool_steps.is_some_and(|steps| steps != DEFAULT_MAX_TOOL_STEPS) {
+        return Err(format!(
+            "entrypoints.model.max_tool_steps is not implemented in v1; omit it or set {DEFAULT_MAX_TOOL_STEPS}"
+        ));
+    }
+
+    if let Some(timeout_ms) = model_ep.timeout_ms {
+        if timeout_ms == 0 {
+            return Err("timeout_ms must be greater than 0".into());
+        }
+    }
+    if let Some(max_output_tokens) = model_ep.max_output_tokens {
+        if max_output_tokens == 0 {
+            return Err("max_output_tokens must be greater than 0".into());
+        }
+    }
+    if let Some(temperature) = model_ep.temperature {
+        if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+            return Err("temperature must be between 0.0 and 2.0".into());
+        }
+    }
+
+    let gateway_models = gateway_ref.map(|gw| gw.models.as_slice()).unwrap_or(&[]);
+    if !gateway_models.is_empty() && !model_ep.models.is_empty() {
+        for m in &model_ep.models {
+            if !gateway_models.iter().any(|allowed| allowed == m) {
+                return Err(format!(
+                    "model '{m}' in entrypoints.model.models is not in gateway allowlist"
+                ));
+            }
+        }
+    }
+
+    let allowed_models = if !model_ep.models.is_empty() {
+        model_ep.models.clone()
+    } else {
+        gateway_models.to_vec()
+    };
+
+    let effective_model = model_ep
+        .model
+        .as_deref()
+        .or(agent.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if !allowed_models.is_empty() {
+        if let Some(ref m) = effective_model {
+            if !allowed_models.iter().any(|allowed| allowed == m) {
+                return Err(format!(
+                    "model '{m}' is not in the declared allowlist [{}]",
+                    allowed_models.join(", ")
+                ));
+            }
+        }
+    }
+
+    let provider = agent
+        .provider
+        .clone()
+        .or_else(|| gateway_id.clone());
+
+    Ok(ResolvedModelApi {
+        gateway_id,
+        provider,
+        base_url,
+        token_env,
+        protocol: model_ep.protocol,
+        model: effective_model,
+        allowed_models,
+        effort: model_ep.effort,
+        stream: model_ep.stream.unwrap_or(true),
+        timeout_ms: model_ep.timeout_ms.unwrap_or(300_000),
+        max_tool_steps: model_ep.max_tool_steps.unwrap_or(DEFAULT_MAX_TOOL_STEPS),
+        max_output_tokens: model_ep.max_output_tokens,
+        temperature: model_ep.temperature,
+        headers_env: model_ep.headers_env,
+        proxy: model_ep.proxy,
+        allow_private_base_url: model_ep.allow_private_base_url.unwrap_or(false),
+    })
+}
+
 fn validate_gateway(path: &Path, gateway: &GatewayManifest) -> Result<(), ComposeError> {
     let invalid = |message: &str| ComposeError::InvalidDocument {
         path: path.display().to_string(),
@@ -750,6 +1125,16 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
     let api_version = API_VERSION.to_string();
     let kind = TEAM_KIND.to_string();
     agents.retain(|agent| agent.enabled != Some(false));
+    for agent in &agents {
+        if agent.agent_type == AgentType::ModelApi {
+            resolve_model_api_from_gateways(agent, &gateways).map_err(|message| {
+                ComposeError::InvalidModelAgent {
+                    id: agent.id.clone(),
+                    message,
+                }
+            })?;
+        }
+    }
     Ok(ManifestSet {
         team: TeamManifest {
             api_version,
@@ -1212,5 +1597,202 @@ gateways:
             error.to_string().contains("environment variable name"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn model_api_manifest_with_gateway_validates_and_resolves() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cloud
+gateways:
+  - id: meta
+    name: Meta Model API
+    base_url: https://api.meta.ai/v1
+    token_env: MODEL_API_KEY
+    models: ["muse-wonder-1.0", "muse-spark-1.3"]
+agents:
+  - id: muse
+    type: model-api
+    name: Muse Wonder
+    provider: meta
+    model: muse-wonder-1.0
+    entrypoints:
+      model:
+        gateway: meta
+        protocol: responses
+        effort: high
+        stream: true
+        timeout_ms: 300000
+        max_tool_steps: 16
+    capabilities:
+      sessions: supported
+      tools: supported
+      mcp: supported
+"#,
+        )
+        .unwrap();
+
+        let set = ManifestSet::load(dir.path()).unwrap();
+        let agent = set.agent("muse").unwrap();
+        assert_eq!(agent.agent_type, AgentType::ModelApi);
+        let resolved = set.resolve_model_api(agent).unwrap();
+        assert_eq!(resolved.gateway_id.as_deref(), Some("meta"));
+        assert_eq!(resolved.base_url, "https://api.meta.ai/v1");
+        assert_eq!(resolved.token_env.as_deref(), Some("MODEL_API_KEY"));
+        assert_eq!(resolved.protocol, ModelApiProtocol::Responses);
+        assert_eq!(resolved.model.as_deref(), Some("muse-wonder-1.0"));
+        assert_eq!(resolved.allowed_models, vec!["muse-wonder-1.0", "muse-spark-1.3"]);
+        assert_eq!(resolved.effort.as_deref(), Some("high"));
+        assert!(resolved.stream);
+        assert_eq!(resolved.timeout_ms, 300_000);
+        assert_eq!(resolved.max_tool_steps, 16);
+    }
+
+    #[test]
+    fn model_api_rejects_unknown_gateway_and_disallowed_model_and_unknown_field() {
+        let dir = tempdir().unwrap();
+        // 1. Unknown gateway
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: muse
+    type: model-api
+    entrypoints:
+      model:
+        gateway: nonexistent
+"#,
+        )
+        .unwrap();
+        let err = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        // 2. Model outside allowlist
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+gateways:
+  - id: meta
+    base_url: https://api.meta.ai/v1
+    token_env: MODEL_API_KEY
+    models: ["muse-wonder-1.0"]
+agents:
+  - id: muse
+    type: model-api
+    model: gpt-99
+    entrypoints:
+      model:
+        gateway: meta
+"#,
+        )
+        .unwrap();
+        let err = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("allowlist"), "{err}");
+
+        // 3. Unknown field in entrypoints.model (deny_unknown_fields)
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: muse
+    type: model-api
+    entrypoints:
+      model:
+        base_url: https://api.meta.ai/v1
+        api_key: secret-inline-key
+"#,
+        )
+        .unwrap();
+        let err = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        // 4. Non-loopback http:// rejected
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: muse
+    type: model-api
+    entrypoints:
+      model:
+        base_url: http://api.meta.ai/v1
+        token_env: MODEL_API_KEY
+"#,
+        )
+        .unwrap();
+        let err = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("https://"), "{err}");
+
+        // 5. Loopback http:// allowed
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: local-llm
+    type: model-api
+    entrypoints:
+      model:
+        base_url: http://127.0.0.1:8080/v1
+        protocol: chat
+        allow_private_base_url: true
+"#,
+        )
+        .unwrap();
+        assert!(ManifestSet::load(dir.path()).is_ok());
+
+        // 6. ACP command forbidden on model-api agent
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: muse
+    type: model-api
+    entrypoints:
+      acp:
+        command: [claude]
+      model:
+        base_url: https://api.meta.ai/v1
+        token_env: MODEL_API_KEY
+"#,
+        )
+        .unwrap();
+        let err = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("ACP command"), "{err}");
+
+        // 7. Invalid token_env name rejected
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: muse
+    type: model-api
+    entrypoints:
+      model:
+        base_url: https://api.meta.ai/v1
+        token_env: 123-BAD
+"#,
+        )
+        .unwrap();
+        let err = ManifestSet::load(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("environment variable name"), "{err}");
     }
 }
