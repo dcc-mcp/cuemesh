@@ -650,6 +650,11 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
                 }
+                ServerError::ProviderTurnFailed(_) => {
+                    task.last_error = Some(error_text);
+                    task.status = "failed".into();
+                    task.completed_at = Some(timestamp);
+                }
                 ServerError::ModelApi { retryable, .. } => {
                     task.last_error = Some(error_text);
                     if *retryable && task.attempts < task.max_attempts {
@@ -702,7 +707,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     }
 }
 
-async fn discard_upstream(state: &AppState, agent_id: &str, session_id: &str) {
+pub(super) async fn discard_upstream(state: &AppState, agent_id: &str, session_id: &str) {
+    state.codex_warm.close(session_id).await;
     let runtime = state.runtime_sessions.get(session_id).await;
     runtime
         .session
