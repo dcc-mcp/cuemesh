@@ -312,6 +312,7 @@ async fn spawn_managed_child(
         model: options.and_then(|o| o.model.clone()),
         effort: options.and_then(|o| o.effort.clone()),
         tier: None,
+        permission_mode: None,
         skill_ids: (!recipient.skill_ids.is_empty()).then(|| recipient.skill_ids.clone()),
     };
     let entrypoint = target

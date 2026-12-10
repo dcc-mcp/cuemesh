@@ -27,6 +27,7 @@ pub(super) async fn profile_in_directory(
     for (key, target) in [
         ("name", &mut agent.name),
         ("avatar", &mut agent.avatar),
+        ("model", &mut agent.model),
         ("description", &mut agent.description),
         ("instructions", &mut agent.instructions),
     ] {
@@ -73,6 +74,8 @@ pub(super) struct AgentPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     avatar: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
@@ -91,6 +94,13 @@ pub(super) async fn patch_agent(
         patch.description.as_ref(),
         patch.instructions.as_ref(),
     ])?;
+    if let Some(model) = patch.model.as_deref() {
+        if model.len() > 160 || model.chars().any(char::is_control) {
+            return Err(ServerError::InvalidRequest(
+                "agent model is too long or contains control characters".into(),
+            ));
+        }
+    }
     let revision = inbox::revision_header(&headers)?;
     let patch = serde_json::to_value(patch)?;
     if patch.as_object().is_some_and(serde_json::Map::is_empty) {

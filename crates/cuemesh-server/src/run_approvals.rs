@@ -7,10 +7,23 @@ pub(crate) struct PendingRunApprovals(Arc<Mutex<HashMap<(String, String), Pendin
 
 struct PendingApprovalEntry {
     session_id: String,
+    title: String,
+    detail: String,
     expires_at: String,
     expires_at_unix: i64,
     allowed_option_ids: Vec<String>,
+    options: Vec<ApprovalOptionView>,
     sender: tokio::sync::oneshot::Sender<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingApprovalInspect {
+    pub(crate) run_id: String,
+    pub(crate) approval_id: String,
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) allow_option_id: Option<String>,
+    pub(crate) deny_option_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +71,86 @@ impl PendingRunApprovals {
     pub(crate) async fn cancel_for_run(&self, run_id: &str) {
         let mut guard = self.0.lock().await;
         guard.retain(|(rid, _), _| rid != run_id);
+    }
+
+    pub(crate) async fn cancel_for_session(&self, session_id: &str) -> usize {
+        let mut guard = self.0.lock().await;
+        let before = guard.len();
+        guard.retain(|_, entry| entry.session_id != session_id);
+        before.saturating_sub(guard.len())
+    }
+
+    pub(crate) async fn peek_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<PendingApprovalInspect> {
+        let now_unix = Utc::now().timestamp();
+        let guard = self.0.lock().await;
+        guard
+            .iter()
+            .filter(|(_, entry)| entry.session_id == session_id && entry.expires_at_unix > now_unix)
+            .min_by_key(|(_, entry)| entry.expires_at_unix)
+            .map(|((run_id, approval_id), entry)| {
+                let allow_option_id = entry
+                    .options
+                    .iter()
+                    .find(|o| {
+                        o.kind
+                            .as_deref()
+                            .is_some_and(|k| k.contains("allow") || k.contains("approve"))
+                            || o.id.to_lowercase().contains("allow")
+                            || o.id.to_lowercase().contains("approve")
+                    })
+                    .or_else(|| entry.options.first())
+                    .map(|o| o.id.clone());
+                let deny_option_id = entry
+                    .options
+                    .iter()
+                    .find(|o| {
+                        o.kind
+                            .as_deref()
+                            .is_some_and(|k| k.contains("reject") || k.contains("deny"))
+                            || o.id.to_lowercase().contains("reject")
+                            || o.id.to_lowercase().contains("deny")
+                            || o.id.to_lowercase().contains("cancel")
+                    })
+                    .or_else(|| {
+                        entry
+                            .options
+                            .last()
+                            .filter(|o| Some(&o.id) != allow_option_id.as_ref())
+                    })
+                    .map(|o| o.id.clone());
+                PendingApprovalInspect {
+                    run_id: run_id.clone(),
+                    approval_id: approval_id.clone(),
+                    title: entry.title.clone(),
+                    detail: entry.detail.clone(),
+                    allow_option_id,
+                    deny_option_id,
+                }
+            })
+    }
+
+    pub(crate) async fn resolve_pending(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        option_id: &str,
+    ) -> bool {
+        let mut guard = self.0.lock().await;
+        let key = (run_id.to_owned(), approval_id.to_owned());
+        let Some(existing) = guard.get(&key) else {
+            return false;
+        };
+        if !existing.allowed_option_ids.iter().any(|id| id == option_id) {
+            return false;
+        }
+        if let Some(entry) = guard.remove(&key) {
+            let _ = entry.sender.send(option_id.to_owned());
+            return true;
+        }
+        false
     }
 
     pub(crate) async fn for_session(&self, session_id: &str) -> Vec<PendingApprovalSummary> {
@@ -148,9 +241,12 @@ pub(super) async fn request_acp_permission(
         key.clone(),
         PendingApprovalEntry {
             session_id: session_id.to_owned(),
+            title: title.to_owned(),
+            detail: detail.to_owned(),
             expires_at: expires_at.clone(),
             expires_at_unix,
             allowed_option_ids,
+            options: options.clone(),
             sender,
         },
     );
