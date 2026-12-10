@@ -2091,32 +2091,12 @@ pub(super) async fn post_utterance(
 }
 
 async fn clear_stale_live_reconciliation(state: &AppState, session_id: &str) {
-    let Ok(resume) = state.store.session_resume(session_id).await else {
-        return;
-    };
-    if resume.get("needs_reconciliation").and_then(Value::as_bool) != Some(true) {
-        return;
-    }
-    let Some(tasks) = resume
-        .get("recent_terminal_tasks")
-        .and_then(Value::as_array)
-    else {
-        return;
-    };
-    for t in tasks {
-        if t.get("needs_reconciliation").and_then(Value::as_bool) == Some(true) {
-            if let Some(run_id) = t.get("id").and_then(Value::as_str) {
-                let _ = state
-                    .store
-                    .acknowledge_uncertain(
-                        session_id,
-                        run_id,
-                        "Auto-acknowledged interrupted run on active live voice call",
-                    )
-                    .await;
-            }
-        }
-    }
+    let _ = thread_recall::reconcile_all_uncertain_runs(
+        state,
+        session_id,
+        "Auto-acknowledged interrupted run on active live voice call",
+    )
+    .await;
 }
 
 fn is_live_progress_query(text: &str) -> bool {

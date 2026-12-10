@@ -329,6 +329,148 @@ pub(super) async fn session_context_handler(
     Ok(Json(result))
 }
 
+/// Acknowledge all unresolved uncertain runs on `session_id` (bounded multi-pass
+/// loop covering both `unresolved_run_ids` and `recent_terminal_tasks`).
+pub(crate) async fn reconcile_all_uncertain_runs(
+    state: &AppState,
+    session_id: &str,
+    note: &str,
+) -> usize {
+    let clean_note = redact_secrets(note);
+    let mut acknowledged = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let Ok(resume) = state.store.session_resume(session_id).await else {
+            break;
+        };
+        if resume.get("needs_reconciliation").and_then(Value::as_bool) != Some(true) {
+            break;
+        }
+        let mut ids: Vec<String> = resume
+            .get("unresolved_run_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(tasks) = resume
+            .get("recent_terminal_tasks")
+            .and_then(Value::as_array)
+        {
+            for t in tasks {
+                if t.get("needs_reconciliation").and_then(Value::as_bool) == Some(true) {
+                    if let Some(run_id) = t.get("id").and_then(Value::as_str) {
+                        if !ids.iter().any(|existing| existing == run_id) {
+                            ids.push(run_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut pass_progress = 0usize;
+        for run_id in ids {
+            if !seen.insert(run_id.clone()) {
+                continue;
+            }
+            if state
+                .store
+                .acknowledge_uncertain(session_id, &run_id, &clean_note)
+                .await
+                .is_ok()
+            {
+                acknowledged += 1;
+                pass_progress += 1;
+            }
+        }
+        if pass_progress == 0 {
+            break;
+        }
+    }
+    acknowledged
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct ResetSessionBody {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Start Fresh (`POST /api/v1/sessions/{id}/reset`): discards warm upstream
+/// engine state, reconciles any stale uncertain runs, and writes a durable
+/// fresh-start divider while preserving visible history and agent memory.
+pub(super) async fn reset_session_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+    body: Option<Json<ResetSessionBody>>,
+) -> Result<Json<Value>, ServerError> {
+    let session = state
+        .store
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("session '{id}' not found")))?;
+    let note = body
+        .and_then(|Json(b)| b.note)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Start fresh: operator reset session context".into());
+
+    conversations::discard_upstream(&state, &session.agent_id, &id).await;
+    let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, &note).await;
+
+    let reset_at = now();
+    let _ = state
+        .store
+        .append_event(&EventRecord {
+            id: format!("evt_fresh_{}", Uuid::new_v4().simple()),
+            session_id: id.clone(),
+            seq: 0,
+            event_type: "session.fresh_start".into(),
+            data: json!({
+                "session_id": id,
+                "agent_id": session.agent_id,
+                "acknowledged_runs": acknowledged_runs,
+                "reset_at": reset_at,
+            }),
+            created_at: reset_at.clone(),
+        })
+        .await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": id,
+        "acknowledged_runs": acknowledged_runs,
+        "warm_reset": true,
+        "reset_at": reset_at,
+    })))
+}
+
+/// One-click recovery for fenced sessions (`POST /api/v1/sessions/{id}/reconcile`).
+pub(super) async fn reconcile_session_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+    body: Option<Json<ResetSessionBody>>,
+) -> Result<Json<Value>, ServerError> {
+    let _session = state
+        .store
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("session '{id}' not found")))?;
+    let note = body
+        .and_then(|Json(b)| b.note)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Verified safe to continue from desktop workbench".into());
+    let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, &note).await;
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": id,
+        "acknowledged_runs": acknowledged_runs,
+    })))
+}
+
 pub(super) async fn cleanup_empty_sessions_handler(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
@@ -496,5 +638,49 @@ mod tests {
             .0;
         assert_eq!(cleaned["deleted_count"], 1);
         assert_eq!(cleaned["deleted_ids"][0], "ses_empty_stub");
+
+        // Start Fresh (`reset_session_handler`) clears stale needs_reconciliation fences
+        // and records a durable `session.fresh_start` divider event.
+        let at = now();
+        let mut stuck: TaskRecord = serde_json::from_value(json!({
+            "id": "run_stuck_uncertain",
+            "agent_id": "voxy-lead",
+            "session_id": s1.id,
+            "kind": "prompt",
+            "source": "web",
+            "prompt": "old turn",
+            "status": "failed",
+            "attempts": 1,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+            "completed_at": at,
+            "last_error": cuemesh_core::RECONCILIATION_REQUIRED_ERROR,
+        }))
+        .unwrap();
+        stuck.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+        store.upsert_task(&stuck).await.unwrap();
+        assert_eq!(
+            store.session_resume(&s1.id).await.unwrap()["needs_reconciliation"],
+            true
+        );
+
+        let reset = reset_session_handler(
+            accounts::ScopedState(state.clone()),
+            Path(s1.id.clone()),
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reset["ok"], true);
+        assert_eq!(reset["acknowledged_runs"], 1);
+        assert_eq!(
+            store.session_resume(&s1.id).await.unwrap()["needs_reconciliation"],
+            false
+        );
+        let evs = store.event_page(&s1.id, None, -1).await.unwrap();
+        assert!(evs.iter().any(|e| e.event_type == "session.fresh_start"));
     }
 }

@@ -112,6 +112,7 @@ pub struct AppState {
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
     runtime_options: runtime_options::Registry,
     codex_catalogs: codex_app_server::Catalogs,
+    codex_warm: codex_app_server::WarmSessions,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
     wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
     scheduler_notify: Arc<Notify>,
@@ -361,6 +362,7 @@ impl AppState {
             local_discovery: None,
             runtime_options: runtime_options::Registry::default(),
             codex_catalogs: codex_app_server::Catalogs::default(),
+            codex_warm: codex_app_server::WarmSessions::default(),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
             wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),
             scheduler_notify: Arc::new(Notify::new()),
@@ -628,6 +630,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{id}/context",
             get(thread_recall::session_context_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/reset",
+            post(thread_recall::reset_session_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/reconcile",
+            post(thread_recall::reconcile_session_handler),
         )
         .route(
             "/api/v1/runtime/rate-limits",
@@ -1038,6 +1048,8 @@ pub enum ServerError {
         retryable: bool,
     },
     #[error("{0}")]
+    ProviderTurnFailed(String),
+    #[error("{0}")]
     BadGateway(String),
     #[error("resource not found: {0}")]
     NotFound(String),
@@ -1068,7 +1080,7 @@ impl IntoResponse for ServerError {
                 "timeout" => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::BAD_GATEWAY,
             },
-            Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            Self::ProviderTurnFailed(_) | Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
             Self::Persist(PersistError::BackupBackend) => StatusCode::NOT_IMPLEMENTED,
             Self::Persist(_) | Self::Adapter(_) | Self::Serialization(_) => {
@@ -2600,6 +2612,7 @@ async fn prompt_acp_session(
             &prompt,
             sink,
             user,
+            Some(&state.codex_warm),
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
@@ -2622,13 +2635,24 @@ async fn prompt_acp_session(
     )
     .await?;
     if let Some(error) = response.get("error") {
-        return Err(ServerError::InvalidRequest(
+        let msg = redact_secrets(
             error
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("ACP runtime rejected the prompt")
-                .into(),
-        ));
+                .unwrap_or("ACP runtime rejected the prompt"),
+        );
+        let ev = event(
+            session_id,
+            "prompt.provider_failed",
+            json!({
+                "run_id": task.id,
+                "provider": "acp",
+                "status": "failed",
+                "error": msg,
+            }),
+        );
+        let _ = sink.store.append_prompt_delta(task, &ev).await;
+        return Err(ServerError::ProviderTurnFailed(msg));
     }
     runtime.prompt_succeeded();
     let output = response

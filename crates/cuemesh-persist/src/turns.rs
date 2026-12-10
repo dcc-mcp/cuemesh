@@ -309,6 +309,7 @@ pub(super) fn finish(
     }
     if matches!(task.status.as_str(), "retry_wait" | "failed" | "cancelled")
         && started(&transaction, &task)?
+        && !(task.status == "failed" && confirmed_provider_failure(&transaction, &task)?)
     {
         mark_uncertain(&mut task);
     }
@@ -478,6 +479,17 @@ fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
         return Ok(false);
     }
     connection.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.started' AND json_extract(data_json,'$.run_id')=?2)", params![task.session_id,task.id], |row| row.get(0))
+}
+
+fn confirmed_provider_failure(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+    if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
+        return Ok(false);
+    }
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.provider_failed' AND json_extract(data_json,'$.run_id')=?2)",
+        params![task.session_id, task.id],
+        |row| row.get(0),
+    )
 }
 
 fn mark_uncertain(task: &mut TaskRecord) {

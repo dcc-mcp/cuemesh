@@ -510,3 +510,73 @@ async fn a_claimed_lane_does_not_dispatch_once_the_session_needs_reconciliation(
         PersistError::Conflict(_)
     ));
 }
+
+#[tokio::test]
+async fn confirmed_provider_failure_preserves_error_and_does_not_fence_session() {
+    let store = SqliteStore::open_memory().unwrap();
+    store.migrate().await.unwrap();
+    session(&store, "confirmed-fail").await;
+    store
+        .enqueue_task(&task("run-fail", "confirmed-fail"), None)
+        .await
+        .unwrap();
+    let queued_followup = task("run-followup", "confirmed-fail");
+    store.enqueue_task(&queued_followup, None).await.unwrap();
+
+    let first = claim(&store, START, EXPIRE).await;
+    assert_eq!(first.id, "run-fail");
+    assert!(store
+        .prepare_prompt_attempt(&first, &msg(&first, START))
+        .await
+        .unwrap());
+    assert!(store
+        .start_prompt_attempt(&first, &msg(&first, START))
+        .await
+        .unwrap());
+
+    // Provider explicitly confirmed turn failure (e.g., Codex turn/completed status=failed).
+    let provider_ev = cuemesh_core::EventRecord {
+        id: "evt_provider_failed_1".into(),
+        session_id: "confirmed-fail".into(),
+        seq: 0,
+        event_type: "prompt.provider_failed".into(),
+        data: json!({
+            "run_id": first.id,
+            "provider": "codex-app-server",
+            "status": "failed",
+            "error": "model quota exceeded",
+        }),
+        created_at: LIVE.into(),
+    };
+    assert!(store
+        .append_prompt_delta(&first, &provider_ev)
+        .await
+        .unwrap());
+
+    let mut failed = first.clone();
+    failed.status = "failed".into();
+    failed.last_error = Some("model quota exceeded".into());
+    failed.updated_at = LIVE.into();
+    failed.completed_at = Some(LIVE.into());
+    assert!(store
+        .finish_claimed_task(&failed, None, None)
+        .await
+        .unwrap());
+
+    let settled = store.get_task("run-fail").await.unwrap().unwrap();
+    assert_eq!(settled.status, "failed");
+    assert!(!settled.needs_reconciliation());
+    assert_eq!(settled.last_error.as_deref(), Some("model quota exceeded"));
+
+    // Queued follow-up must NOT be cancelled with blocked_by_uncertain_predecessor,
+    // and new submissions must remain unblocked.
+    let followup = store.get_task("run-followup").await.unwrap().unwrap();
+    assert_eq!(followup.status, "queued");
+    assert!(
+        store
+            .enqueue_task(&task("run-next", "confirmed-fail"), None)
+            .await
+            .unwrap()
+            .1
+    );
+}

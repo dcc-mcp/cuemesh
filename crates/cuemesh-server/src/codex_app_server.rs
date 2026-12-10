@@ -1,13 +1,172 @@
 use super::*;
 
 use super::session_runtime::SetAcpOption;
+use sha2::Digest;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
+
+const DEFAULT_WARM_IDLE_SECS: u64 = 300;
+const MAX_WARM_SESSIONS: usize = 8;
+
+struct WarmCodexEntry {
+    process: AcpProcess,
+    thread_id: String,
+    thread_model: Value,
+    thread_effort: Value,
+    contract_hash: String,
+    next_rpc_id: u32,
+    last_used: Instant,
+}
+
+/// Per-session warm `codex app-server` process pool. Security invariant: a warm
+/// process is strictly scoped to a single CueMesh `session_id` and is never
+/// reused across sessions or across changed model/effort/sandbox/cwd/instruction/MCP
+/// contracts.
+#[derive(Clone, Default)]
+pub(super) struct WarmSessions(Arc<Mutex<HashMap<String, WarmCodexEntry>>>);
+
+impl WarmSessions {
+    fn keep_enabled() -> bool {
+        std::env::var("CUEMESH_CODEX_SESSION_KEEP").ok().as_deref() != Some("0")
+    }
+
+    fn idle_limit() -> Duration {
+        let secs = std::env::var("CUEMESH_CODEX_KEEP_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v >= 30)
+            .unwrap_or(DEFAULT_WARM_IDLE_SECS)
+            .min(3600);
+        Duration::from_secs(secs)
+    }
+
+    async fn reap_expired(&self) {
+        let limit = Self::idle_limit();
+        let expired: Vec<WarmCodexEntry> = {
+            let mut guard = self.0.lock().await;
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| e.last_used.elapsed() >= limit)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for mut entry in expired {
+            entry.process.terminate().await;
+        }
+    }
+
+    async fn take(&self, session_id: &str, contract_hash: &str) -> Option<WarmCodexEntry> {
+        if !Self::keep_enabled() || session_id.is_empty() {
+            return None;
+        }
+        self.reap_expired().await;
+        let removed = {
+            let mut guard = self.0.lock().await;
+            guard.remove(session_id)
+        };
+        let mut entry = removed?;
+        if entry.contract_hash == contract_hash && entry.last_used.elapsed() < Self::idle_limit() {
+            return Some(entry);
+        }
+        entry.process.terminate().await;
+        None
+    }
+
+    async fn put(&self, session_id: String, mut entry: WarmCodexEntry) {
+        if !Self::keep_enabled() || session_id.is_empty() {
+            entry.process.terminate().await;
+            return;
+        }
+        self.reap_expired().await;
+        let mut to_terminate = Vec::new();
+        {
+            let mut guard = self.0.lock().await;
+            if let Some(prev) = guard.insert(session_id, entry) {
+                to_terminate.push(prev);
+            }
+            while guard.len() > MAX_WARM_SESSIONS {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest_key {
+                    if let Some(evicted) = guard.remove(&key) {
+                        to_terminate.push(evicted);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for mut stale in to_terminate {
+            stale.process.terminate().await;
+        }
+    }
+
+    pub(super) async fn close(&self, session_id: &str) {
+        let removed = {
+            let mut guard = self.0.lock().await;
+            guard.remove(session_id)
+        };
+        if let Some(mut entry) = removed {
+            entry.process.terminate().await;
+        }
+    }
+}
+
+fn compute_contract_hash(
+    command: Option<&Vec<String>>,
+    cwd: Option<&str>,
+    sandbox: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    instructions: Option<&str>,
+    mcp_config_args: &[String],
+) -> String {
+    let mut hasher = sha2::Sha256::new();
+    let payload = json!({
+        "command": command,
+        "cwd": cwd,
+        "sandbox": sandbox,
+        "model": model,
+        "effort": effort,
+        "instructions": instructions,
+        "mcp": mcp_config_args,
+    });
+    hasher.update(payload.to_string().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub(super) fn resolve_effective_model_and_effort<'a>(
+    selection: Option<&'a Selection>,
+    run_opts: Option<&'a run_options::RunOptions>,
+) -> (Option<&'a str>, Option<&'a str>, bool, bool) {
+    let explicit_model = run_opts
+        .and_then(|o| o.model.as_deref())
+        .map(str::trim)
+        .filter(|m| {
+            !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default")
+        });
+    let explicit_effort = run_opts
+        .and_then(|o| o.effort.as_deref())
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"));
+    let model = explicit_model.or_else(|| selection.map(|s| s.model.as_str()));
+    let effort = explicit_effort.or_else(|| selection.and_then(|s| s.effort.as_deref()));
+    (
+        model,
+        effort,
+        explicit_model.is_none() && selection.is_some(),
+        explicit_effort.is_none() && selection.and_then(|s| s.effort.as_deref()).is_some(),
+    )
+}
 
 pub(super) fn matches(entry: &cuemesh_manifest::Entrypoint) -> bool {
     entry.extra.get("protocol").and_then(Value::as_str) == Some("codex-app-server")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prompt(
     selection: Option<&Selection>,
     entry: &cuemesh_manifest::Entrypoint,
@@ -16,6 +175,7 @@ pub(super) async fn prompt(
     blocks: &Value,
     sink: DeltaSink<'_>,
     user: &MessageRecord,
+    warm: Option<&WarmSessions>,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
     let mut effective_entry = entry.clone();
@@ -24,7 +184,6 @@ pub(super) async fn prompt(
             command.extend(mcp_config_args.iter().cloned());
         }
     }
-    let mut process = initialize(&effective_entry).await?;
     let run_opts = sink
         .task
         .options_json
@@ -42,52 +201,138 @@ pub(super) async fn prompt(
         .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
         .map(str::to_owned)
         .or_else(|| entrypoint_cwd(entry));
-    let mut thread_params = json!({
-        "cwd": effective_cwd, "ephemeral":true, "sandbox":sandbox_mode,
-        "approvalPolicy":"never", "developerInstructions":instructions
-    });
-    let effective_model = selection.map(|s| s.model.as_str()).or_else(|| {
-        run_opts
-            .as_ref()
-            .and_then(|o| o.model.as_deref())
-            .filter(|m| !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default"))
-    });
-    let effective_effort = selection
-        .and_then(|s| s.effort.as_deref())
-        .or_else(|| run_opts.as_ref().and_then(|o| o.effort.as_deref()));
-    if let Some(model) = effective_model {
-        thread_params["model"] = json!(model);
-    }
-    if let Some(effort) = effective_effort {
-        thread_params["config"] = json!({"model_reasoning_effort": effort});
-    }
-    let thread = exchange(&mut process, 2, "thread/start", thread_params).await?;
-    let thread_id = thread["thread"]["id"]
-        .as_str()
-        .ok_or_else(invalid_response)?;
-    let mut turn_params = json!({"threadId":thread_id,"input":input});
-    if let Some(selection) = selection {
-        if thread["model"] != selection.model {
-            return Err(ServerError::InvalidRequest(
-                "Codex did not start with the selected model".into(),
-            ));
+    let (effective_model, effective_effort, enforce_selection_model, enforce_selection_effort) =
+        resolve_effective_model_and_effort(selection, run_opts.as_ref());
+
+    let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
+    let contract_hash = compute_contract_hash(
+        effective_entry.command.as_ref(),
+        effective_cwd.as_deref(),
+        sandbox_mode,
+        effective_model,
+        effective_effort,
+        instructions,
+        mcp_config_args,
+    );
+
+    // Try reusing a healthy warm `codex app-server` for this exact session & contract.
+    // A lightweight pre-dispatch `config/read` confirms the warm child is alive before
+    // `mark_dispatch`; if it exited while idle, cleanly fall back to a cold start.
+    let mut warm_candidate = match warm {
+        Some(pool) => pool.take(&session_id_owned, &contract_hash).await,
+        None => None,
+    };
+    if let Some(mut entry_warm) = warm_candidate.take() {
+        let ping_id = entry_warm.next_rpc_id;
+        entry_warm.next_rpc_id = entry_warm.next_rpc_id.wrapping_add(1).max(4);
+        let alive = exchange(
+            &mut entry_warm.process,
+            ping_id,
+            "config/read",
+            json!({ "cwd": effective_cwd, "includeLayers": false }),
+        )
+        .await
+        .is_ok();
+        if alive {
+            warm_candidate = Some(entry_warm);
+        } else {
+            entry_warm.process.terminate().await;
         }
-        if let Some(effort) = &selection.effort {
-            if thread["reasoningEffort"] != *effort {
-                return Err(ServerError::InvalidRequest(
-                    "Codex did not start with the selected reasoning effort".into(),
-                ));
+    }
+
+    let (mut process, thread_id, thread_model, thread_effort, mut next_rpc_id) =
+        if let Some(reused) = warm_candidate {
+            (
+                reused.process,
+                reused.thread_id,
+                reused.thread_model,
+                reused.thread_effort,
+                reused.next_rpc_id,
+            )
+        } else {
+            let mut proc = initialize(&effective_entry).await?;
+            let mut thread_params = json!({
+                "cwd": effective_cwd, "ephemeral": true, "sandbox": sandbox_mode,
+                "approvalPolicy": "never", "developerInstructions": instructions
+            });
+            if let Some(model) = effective_model {
+                thread_params["model"] = json!(model);
             }
-            turn_params["effort"] = json!(effort);
-        }
-    } else if let Some(effort) = effective_effort {
+            if let Some(effort) = effective_effort {
+                thread_params["config"] = json!({"model_reasoning_effort": effort});
+            }
+            let thread = exchange(&mut proc, 2, "thread/start", thread_params).await?;
+            let tid = thread["thread"]["id"]
+                .as_str()
+                .ok_or_else(invalid_response)?
+                .to_owned();
+            if enforce_selection_model {
+                if let Some(sel) = selection {
+                    if thread["model"] != sel.model {
+                        proc.terminate().await;
+                        return Err(ServerError::InvalidRequest(
+                            "Codex did not start with the selected model".into(),
+                        ));
+                    }
+                }
+            }
+            if enforce_selection_effort {
+                if let Some(effort) = selection.and_then(|s| s.effort.as_deref()) {
+                    if thread["reasoningEffort"] != effort {
+                        proc.terminate().await;
+                        return Err(ServerError::InvalidRequest(
+                            "Codex did not start with the selected reasoning effort".into(),
+                        ));
+                    }
+                }
+            }
+            (
+                proc,
+                tid,
+                thread["model"].clone(),
+                thread["reasoningEffort"].clone(),
+                3u32,
+            )
+        };
+
+    let mut turn_params = json!({"threadId": &thread_id, "input": input});
+    if let Some(effort) = effective_effort {
         turn_params["effort"] = json!(effort);
     }
+    let turn_rpc_id = next_rpc_id;
+    next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
     // An ephemeral thread without a turn is preflight, not a submitted prompt.
     sink.mark_dispatch(user).await?;
-    let turn = exchange(&mut process, 3, "turn/start", turn_params).await?;
-    let turn_id = turn["turn"]["id"].as_str().ok_or_else(invalid_response)?;
-    if thread["model"].is_string() {
+    let turn = match exchange(&mut process, turn_rpc_id, "turn/start", turn_params).await {
+        Ok(turn) => turn,
+        Err(err) => {
+            process.terminate().await;
+            if let ServerError::ProviderTurnFailed(ref detail) = err {
+                if !session_id_owned.is_empty() {
+                    let ev = super::event(
+                        &session_id_owned,
+                        "prompt.provider_failed",
+                        json!({
+                            "run_id": sink.task.id,
+                            "provider": "codex-app-server",
+                            "status": "rejected",
+                            "error": detail,
+                        }),
+                    );
+                    let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                }
+            }
+            return Err(err);
+        }
+    };
+    let turn_id = match turn["turn"]["id"].as_str() {
+        Some(id) => id.to_owned(),
+        None => {
+            process.terminate().await;
+            return Err(invalid_response());
+        }
+    };
+    if thread_model.is_string() {
         let session = sink
             .task
             .session_id
@@ -97,11 +342,12 @@ pub(super) async fn prompt(
             session,
             "prompt.options.accepted",
             json!({
-                "run_id":sink.task.id, "attempt":sink.task.attempts, "model":thread["model"],
-                "effort":thread["reasoningEffort"], "provider":"codex-app-server", "turn_id":turn_id
+                "run_id": sink.task.id, "attempt": sink.task.attempts, "model": &thread_model,
+                "effort": &thread_effort, "provider": "codex-app-server", "turn_id": &turn_id
             }),
         );
         if !sink.store.append_prompt_delta(sink.task, &receipt).await? {
+            process.terminate().await;
             return Err(ServerError::InvalidRequest("run stopped".into()));
         }
     }
@@ -110,185 +356,268 @@ pub(super) async fn prompt(
     let progress = Arc::new(tokio::sync::Notify::new());
     // A tool call is silent while it runs; an open one earns the longer limit.
     let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
     let agent_id_owned = sink.task.agent_id.clone();
-    let turn = async {
-        let mut output = String::new();
-        loop {
-            let value = receive(&mut process).await?;
-            if !session_id_owned.is_empty() {
-                if let Ok(raw) = serde_json::to_string(&value) {
-                    context_budget::append_wire_frame(&session_id_owned, "rx", &raw);
-                }
-            }
-            // Any frame, including one for another thread, proves the runtime is alive.
-            progress.notify_one();
-            let event = &value["params"];
-            if value["method"].as_str() == Some("account/rateLimits/updated") {
-                let limits = context_budget::parse_codex_rate_limits(event);
-                if !limits.is_empty() {
-                    context_budget::record_native_rate_limits(&agent_id_owned, limits);
-                }
-                continue;
-            }
-            if event["threadId"] != thread_id {
-                continue;
-            }
-            match value["method"].as_str() {
-                Some("thread/tokenUsage/updated") => {
-                    let usage_obj = &event["tokenUsage"];
-                    let window = usage_obj["modelContextWindow"].as_u64();
-                    let last = &usage_obj["last"];
-                    let total = &usage_obj["total"];
-                    let payload = json!({
-                        "run_id": sink.task.id,
-                        "model": thread["model"],
-                        "contextWindow": window,
-                        "last": {
-                            "inputTokens": last["inputTokens"].as_u64(),
-                            "cachedInputTokens": last["cachedInputTokens"].as_u64(),
-                            "outputTokens": last["outputTokens"].as_u64(),
-                            "reasoningTokens": last["reasoningOutputTokens"].as_u64(),
-                            "contextWindow": window,
-                        },
-                        "total": {
-                            "inputTokens": total["inputTokens"].as_u64(),
-                            "cachedInputTokens": total["cachedInputTokens"].as_u64(),
-                            "outputTokens": total["outputTokens"].as_u64(),
-                            "reasoningTokens": total["reasoningOutputTokens"].as_u64(),
-                            "contextWindow": window,
-                        },
-                    });
-                    if !session_id_owned.is_empty() {
-                        let ev = super::event(&session_id_owned, "session.usage.updated", payload);
-                        let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+    let turn_result = {
+        let turn_future = async {
+            let mut output = String::new();
+            let mut last_turn_error: Option<String> = None;
+            let mut last_error_info: Value = Value::Null;
+            let mut retry_error: Option<String> = None;
+            loop {
+                let value = receive(&mut process).await?;
+                if !session_id_owned.is_empty() {
+                    if let Ok(raw) = serde_json::to_string(&value) {
+                        context_budget::append_wire_frame(&session_id_owned, "rx", &raw);
                     }
                 }
-                Some("thread/compacted") => {
-                    if !session_id_owned.is_empty() {
-                        let ev = super::event(
-                            &session_id_owned,
-                            "session.compacted",
-                            json!({
-                                "mode": "native-codex",
-                                "turnId": event["turnId"],
-                                "compactedAt": now(),
-                            }),
-                        );
-                        let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                // Any frame, including one for another thread, proves the runtime is alive.
+                progress.notify_one();
+                let event = &value["params"];
+                if value["method"].as_str() == Some("account/rateLimits/updated") {
+                    let limits = context_budget::parse_codex_rate_limits(event);
+                    if !limits.is_empty() {
+                        context_budget::record_native_rate_limits(&agent_id_owned, limits);
                     }
+                    continue;
                 }
-                Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta")
-                    if event["turnId"] == turn_id =>
-                {
-                    if let Some(delta) = event["delta"].as_str() {
-                        emit_thought_delta(Some(sink), delta, "reasoning").await?;
-                    }
-                }
-                Some("item/started") if event["turnId"] == turn_id => {
-                    let item = &event["item"];
-                    let item_type = item["type"].as_str().unwrap_or("");
-                    if matches!(
-                        item_type,
-                        "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
-                    ) {
-                        open_tools.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if !output.trim().is_empty() {
-                            emit_reply_promote_to_thought(Some(sink), &output).await?;
-                            output.clear();
-                        }
-                        let tid = item["id"].as_str().unwrap_or("codex_tool");
-                        let raw_name = item["tool"]
-                            .as_str()
-                            .or_else(|| item["command"].as_str())
-                            .unwrap_or(item_type);
-                        let srv = item["server"].as_str();
-                        let label = match srv {
-                            Some(s) => format!("{s} · {raw_name}"),
-                            None => format_tool_label(raw_name, None),
+                if value["method"].as_str() == Some("error") {
+                    let err_thread = event["threadId"].as_str();
+                    if err_thread.is_none() || err_thread == Some(thread_id.as_str()) {
+                        let err_obj = if event.get("error").is_some_and(Value::is_object) {
+                            &event["error"]
+                        } else {
+                            event
                         };
-                        emit_tool_event(
-                            Some(sink),
-                            "prompt.tool.started",
-                            tid,
-                            raw_name,
-                            &label,
-                            "running",
-                        )
-                        .await?;
+                        if let Some(msg) = err_obj
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if event.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                                retry_error = Some(msg.to_owned());
+                            } else {
+                                last_turn_error = Some(msg.to_owned());
+                                if let Some(info) = err_obj.get("codexErrorInfo") {
+                                    last_error_info = info.clone();
+                                }
+                            }
+                        }
                     }
+                    continue;
                 }
-                Some("item/completed") if event["turnId"] == turn_id => {
-                    let item = &event["item"];
-                    let item_type = item["type"].as_str().unwrap_or("");
-                    if item_type == "contextCompaction" && !session_id_owned.is_empty() {
-                        let ev = super::event(
-                            &session_id_owned,
-                            "session.compacted",
-                            json!({
-                                "mode": "native-codex",
-                                "turnId": turn_id,
-                                "compactedAt": now(),
-                            }),
-                        );
-                        let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                if event["threadId"] != thread_id {
+                    continue;
+                }
+                match value["method"].as_str() {
+                    Some("thread/tokenUsage/updated") => {
+                        let usage_obj = &event["tokenUsage"];
+                        let window = usage_obj["modelContextWindow"].as_u64();
+                        let last = &usage_obj["last"];
+                        let total = &usage_obj["total"];
+                        let payload = json!({
+                            "run_id": sink.task.id,
+                            "model": &thread_model,
+                            "contextWindow": window,
+                            "last": {
+                                "inputTokens": last["inputTokens"].as_u64(),
+                                "cachedInputTokens": last["cachedInputTokens"].as_u64(),
+                                "outputTokens": last["outputTokens"].as_u64(),
+                                "reasoningTokens": last["reasoningOutputTokens"].as_u64(),
+                                "contextWindow": window,
+                            },
+                            "total": {
+                                "inputTokens": total["inputTokens"].as_u64(),
+                                "cachedInputTokens": total["cachedInputTokens"].as_u64(),
+                                "outputTokens": total["outputTokens"].as_u64(),
+                                "reasoningTokens": total["reasoningOutputTokens"].as_u64(),
+                                "contextWindow": window,
+                            },
+                        });
+                        if !session_id_owned.is_empty() {
+                            let ev =
+                                super::event(&session_id_owned, "session.usage.updated", payload);
+                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        }
                     }
-                    if matches!(
-                        item_type,
-                        "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
-                    ) {
-                        let _ = open_tools.fetch_update(
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::SeqCst,
-                            |open| open.checked_sub(1),
-                        );
-                        let tid = item["id"].as_str().unwrap_or("codex_tool");
-                        let failed = item["status"].as_str() == Some("failed")
-                            || item.get("error").is_some_and(|e| !e.is_null());
-                        emit_tool_event(
-                            Some(sink),
-                            "prompt.tool.completed",
-                            tid,
+                    Some("thread/compacted") => {
+                        if !session_id_owned.is_empty() {
+                            let ev = super::event(
+                                &session_id_owned,
+                                "session.compacted",
+                                json!({
+                                    "mode": "native-codex",
+                                    "turnId": event["turnId"],
+                                    "compactedAt": now(),
+                                }),
+                            );
+                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        }
+                    }
+                    Some("item/reasoning/summaryTextDelta") | Some("item/reasoning/textDelta")
+                        if event["turnId"] == turn_id =>
+                    {
+                        if let Some(delta) = event["delta"].as_str() {
+                            emit_thought_delta(Some(sink), delta, "reasoning").await?;
+                        }
+                    }
+                    Some("item/started") if event["turnId"] == turn_id => {
+                        let item = &event["item"];
+                        let item_type = item["type"].as_str().unwrap_or("");
+                        if matches!(
                             item_type,
-                            "",
-                            if failed { "failed" } else { "done" },
-                        )
-                        .await?;
+                            "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
+                        ) {
+                            open_tools.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if !output.trim().is_empty() {
+                                emit_reply_promote_to_thought(Some(sink), &output).await?;
+                                output.clear();
+                            }
+                            let tid = item["id"].as_str().unwrap_or("codex_tool");
+                            let raw_name = item["tool"]
+                                .as_str()
+                                .or_else(|| item["command"].as_str())
+                                .unwrap_or(item_type);
+                            let srv = item["server"].as_str();
+                            let label = match srv {
+                                Some(s) => format!("{s} · {raw_name}"),
+                                None => format_tool_label(raw_name, None),
+                            };
+                            emit_tool_event(
+                                Some(sink),
+                                "prompt.tool.started",
+                                tid,
+                                raw_name,
+                                &label,
+                                "running",
+                            )
+                            .await?;
+                        }
                     }
-                }
-                Some("item/agentMessage/delta") if event["turnId"] == turn_id => {
-                    if let Some(delta) = event["delta"].as_str() {
-                        output.push_str(delta);
-                        emit_prompt_delta(Some(sink), delta).await?;
+                    Some("item/completed") if event["turnId"] == turn_id => {
+                        let item = &event["item"];
+                        let item_type = item["type"].as_str().unwrap_or("");
+                        if item_type == "contextCompaction" && !session_id_owned.is_empty() {
+                            let ev = super::event(
+                                &session_id_owned,
+                                "session.compacted",
+                                json!({
+                                    "mode": "native-codex",
+                                    "turnId": &turn_id,
+                                    "compactedAt": now(),
+                                }),
+                            );
+                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        }
+                        if matches!(
+                            item_type,
+                            "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
+                        ) {
+                            let _ = open_tools.fetch_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |open| open.checked_sub(1),
+                            );
+                            let tid = item["id"].as_str().unwrap_or("codex_tool");
+                            let failed = item["status"].as_str() == Some("failed")
+                                || item.get("error").is_some_and(|e| !e.is_null());
+                            emit_tool_event(
+                                Some(sink),
+                                "prompt.tool.completed",
+                                tid,
+                                item_type,
+                                "",
+                                if failed { "failed" } else { "done" },
+                            )
+                            .await?;
+                        }
                     }
+                    Some("item/agentMessage/delta") if event["turnId"] == turn_id => {
+                        if let Some(delta) = event["delta"].as_str() {
+                            output.push_str(delta);
+                            emit_prompt_delta(Some(sink), delta).await?;
+                        }
+                    }
+                    Some("turn/completed") if event["turn"]["id"] == turn_id => {
+                        let status = event["turn"]["status"].as_str().unwrap_or("failed");
+                        if status == "completed" {
+                            return Ok(output);
+                        }
+                        let turn_err = event["turn"]["error"]["message"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let detail = turn_err
+                            .or(last_turn_error.take())
+                            .or(retry_error.take())
+                            .unwrap_or_else(|| format!("Codex turn ended with status '{status}'"));
+                        let clean_detail = redact_secrets(&detail);
+                        // Provider explicitly confirmed terminal failure: record `prompt.provider_failed`
+                        // so `turns::finish` preserves the real cause instead of masking it as an
+                        // unconfirmed crash (`needs_reconciliation`) and fencing the entire session.
+                        if !session_id_owned.is_empty() {
+                            let ev = super::event(
+                                &session_id_owned,
+                                "prompt.provider_failed",
+                                json!({
+                                    "run_id": sink.task.id,
+                                    "provider": "codex-app-server",
+                                    "status": status,
+                                    "error": clean_detail,
+                                    "codex_error_info": last_error_info,
+                                }),
+                            );
+                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        }
+                        return Err(ServerError::ProviderTurnFailed(clean_detail));
+                    }
+                    _ => {}
                 }
-                Some("turn/completed") if event["turn"]["id"] == turn_id => {
-                    return if event["turn"]["status"] == "completed" {
-                        Ok(output)
-                    } else {
-                        Err(ServerError::InvalidRequest(
-                            "Codex turn did not complete".into(),
-                        ))
-                    };
-                }
-                _ => {}
             }
+        };
+        let quiet = silence_watch(progress.clone(), open_tools.clone(), idle, tool_idle);
+        let watchdog = async move {
+            tokio::time::timeout(absolute, quiet)
+                .await
+                .unwrap_or_else(|_| {
+                    ServerError::Timeout(format!(
+                        "Codex turn exceeded its {}s limit",
+                        absolute.as_secs()
+                    ))
+                })
+        };
+        tokio::select! {
+            result = turn_future => result,
+            error = watchdog => Err(error),
         }
     };
-    let quiet = silence_watch(progress.clone(), open_tools.clone(), idle, tool_idle);
-    let watchdog = async move {
-        tokio::time::timeout(absolute, quiet)
-            .await
-            .unwrap_or_else(|_| {
-                ServerError::Timeout(format!(
-                    "Codex turn exceeded its {}s limit",
-                    absolute.as_secs()
-                ))
-            })
-    };
-    tokio::select! {
-        result = turn => result,
-        error = watchdog => Err(error),
+
+    match turn_result {
+        Ok(output) => {
+            if let Some(pool) = warm {
+                pool.put(
+                    session_id_owned,
+                    WarmCodexEntry {
+                        process,
+                        thread_id,
+                        thread_model,
+                        thread_effort,
+                        contract_hash,
+                        next_rpc_id,
+                        last_used: Instant::now(),
+                    },
+                )
+                .await;
+            } else {
+                process.terminate().await;
+            }
+            Ok(output)
+        }
+        Err(err) => {
+            process.terminate().await;
+            Err(err)
+        }
     }
 }
 
@@ -404,6 +733,16 @@ async fn exchange(
             let response = receive(process).await?;
             if response["id"] == id && response.get("method").is_none() {
                 return response.get("result").cloned().ok_or_else(|| {
+                    let rpc_msg = response["error"]["message"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(redact_secrets);
+                    if let Some(msg) = rpc_msg {
+                        return ServerError::ProviderTurnFailed(format!(
+                            "Codex {method} failed: {msg}"
+                        ));
+                    }
                     if method == "turn/start" {
                         return ServerError::InvalidRequest("Codex rejected the turn input".into());
                     }
@@ -938,6 +1277,7 @@ mod image_tests {
                 approvals: &approvals,
             },
             &user,
+            None,
         )
         .await
         .unwrap_err();
@@ -981,5 +1321,41 @@ mod image_tests {
         ] {
             assert!(turn_input(&json!([invalid])).is_err());
         }
+    }
+
+    #[test]
+    fn explicit_run_options_override_stale_session_codex_selection() {
+        let stale = Selection {
+            model: "provider-a/stale-model".into(),
+            effort: Some("ultra".into()),
+        };
+        let explicit = run_options::RunOptions {
+            model: Some("provider-b/active-model".into()),
+            effort: Some("medium".into()),
+            tier: None,
+            permission_mode: None,
+            skill_ids: None,
+        };
+        let (model, effort, enforce_sel_model, enforce_sel_effort) =
+            resolve_effective_model_and_effort(Some(&stale), Some(&explicit));
+        assert_eq!(model, Some("provider-b/active-model"));
+        assert_eq!(effort, Some("medium"));
+        assert!(!enforce_sel_model);
+        assert!(!enforce_sel_effort);
+
+        // When run_opts uses "default"/"auto", fall back to the saved session selection.
+        let fallback = run_options::RunOptions {
+            model: Some("default".into()),
+            effort: None,
+            tier: None,
+            permission_mode: None,
+            skill_ids: None,
+        };
+        let (model, effort, enforce_sel_model, enforce_sel_effort) =
+            resolve_effective_model_and_effort(Some(&stale), Some(&fallback));
+        assert_eq!(model, Some("provider-a/stale-model"));
+        assert_eq!(effort, Some("ultra"));
+        assert!(enforce_sel_model);
+        assert!(enforce_sel_effort);
     }
 }
