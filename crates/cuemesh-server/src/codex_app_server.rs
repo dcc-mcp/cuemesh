@@ -9,6 +9,7 @@ const DEFAULT_WARM_IDLE_SECS: u64 = 300;
 const MAX_WARM_SESSIONS: usize = 8;
 
 struct WarmCodexEntry {
+    account_id: String,
     process: AcpProcess,
     thread_id: String,
     thread_model: Value,
@@ -113,6 +114,35 @@ impl WarmSessions {
             entry.process.terminate().await;
         }
     }
+
+    pub(super) async fn stats_for_account(&self, account_id: &str) -> Value {
+        self.reap_expired().await;
+        let guard = self.0.lock().await;
+        let active_sessions: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| entry.account_id == account_id)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        json!({
+            "enabled": Self::keep_enabled(),
+            "active_warm_sessions": active_sessions.len(),
+            "max_warm_sessions": MAX_WARM_SESSIONS,
+            "idle_ttl_secs": Self::idle_limit().as_secs(),
+            "session_ids": active_sessions,
+        })
+    }
+}
+
+/// `GET /api/v1/codex/warm-pool` — observe active warm Codex sessions scoped to the caller's account.
+pub(super) async fn warm_pool_status_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(
+        state
+            .codex_warm
+            .stats_for_account(&state.scope.account_id)
+            .await,
+    ))
 }
 
 fn compute_contract_hash(
@@ -175,7 +205,7 @@ pub(super) async fn prompt(
     blocks: &Value,
     sink: DeltaSink<'_>,
     user: &MessageRecord,
-    warm: Option<&WarmSessions>,
+    warm: Option<(&WarmSessions, &str)>,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
     let mut effective_entry = entry.clone();
@@ -219,7 +249,7 @@ pub(super) async fn prompt(
     // A lightweight pre-dispatch `config/read` confirms the warm child is alive before
     // `mark_dispatch`; if it exited while idle, cleanly fall back to a cold start.
     let mut warm_candidate = match warm {
-        Some(pool) => pool.take(&session_id_owned, &contract_hash).await,
+        Some((pool, _)) => pool.take(&session_id_owned, &contract_hash).await,
         None => None,
     };
     if let Some(mut entry_warm) = warm_candidate.take() {
@@ -595,10 +625,11 @@ pub(super) async fn prompt(
 
     match turn_result {
         Ok(output) => {
-            if let Some(pool) = warm {
+            if let Some((pool, account_id)) = warm {
                 pool.put(
                     session_id_owned,
                     WarmCodexEntry {
+                        account_id: account_id.to_owned(),
                         process,
                         thread_id,
                         thread_model,

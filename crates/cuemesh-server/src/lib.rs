@@ -33,6 +33,7 @@ mod run_options;
 mod runtime_discovery;
 mod runtime_options;
 mod scheduler;
+mod session_provenance;
 mod session_runtime;
 mod settings;
 mod studio;
@@ -42,6 +43,7 @@ mod subscriptions;
 mod surface_bridge;
 mod sync;
 mod thread_recall;
+mod turn_admission;
 mod web_chat;
 mod work;
 mod workflows;
@@ -638,6 +640,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{id}/reconcile",
             post(thread_recall::reconcile_session_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/admit",
+            post(turn_admission::evaluate_admission_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/provenance",
+            get(session_provenance::get_provenance_handler),
+        )
+        .route(
+            "/api/v1/codex/warm-pool",
+            get(codex_app_server::warm_pool_status_handler),
         )
         .route(
             "/api/v1/runtime/rate-limits",
@@ -2612,7 +2626,7 @@ async fn prompt_acp_session(
             &prompt,
             sink,
             user,
-            Some(&state.codex_warm),
+            Some((&state.codex_warm, state.scope.account_id.as_str())),
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
