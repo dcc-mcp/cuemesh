@@ -1179,7 +1179,7 @@ async fn build_live_voice_prompt(
         personal::compile_turn_context(state, &session.agent_id, &history, "live voice call");
 
     let mut prompt = String::from(
-        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nCRITICAL TOOL & LOCAL DATA RULE: You are the voice interface of a full-capability CueMesh agent that CAN read/write local files, run commands, query live tasks, and control DCC software (Blender/Maya/Houdini/3ds Max/Unreal/Godot). Whenever the user asks you to inspect local data, query tasks, check files/scenes, or perform any action, NEVER say you cannot access local files or have no tools. Instead, immediately say one very short acknowledgement (e.g. '好的，我帮你查一下' / 'Sure, checking now'). The CueMesh backend agent is executing the real tools in parallel and will send you `[CueMesh Agent Result]` — as soon as you receive that result, report it clearly and naturally to the user.\n\n",
+        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nCRITICAL TOOL, DESKTOP UI & LOCAL DATA RULE: You are the voice interface of a full-capability CueMesh agent connected via `cuemesh_automation` MCP tools that CAN:\n- inspect the live Desktop environment (`get_workspace_environment`),\n- read today's curated Feed / Hotspots (`list_hotspots`),\n- directly control the Desktop UI (`control_desktop_ui`: open URLs, local files, reports, or artifacts in the right split pane; switch sidebar views like `feed`/`automations`/`memory`/`settings`; toggle panels or workspace modes),\n- create, list, and delete recurring CueMesh scheduled tasks (`create_schedule`, `list_schedules`, `delete_schedule`),\n- search & recall earlier conversations (`search_conversations`, `read_conversation`), and\n- read/write local files, run commands, and control DCC software (Blender/Maya/Houdini/3ds Max/Unreal/Godot).\nWhenever the user asks you to check hotspots, open something in the sidebar/right pane, create a scheduled task, inspect local data, or control DCC software, NEVER say you cannot access Desktop UI or local tools. Instead, immediately say one very short acknowledgement (e.g. '好的，我马上处理' / 'Sure, on it'). The CueMesh backend agent is executing the real tools in parallel and will send you `[CueMesh Agent Result]` — as soon as you receive that result, report it clearly and naturally to the user.\n\n",
     );
 
     // Agent persona, custom instructions, CueMesh team roster & execution environment
@@ -1289,6 +1289,25 @@ async fn build_live_voice_prompt(
             "- Live Client Context: {}\n",
             extra.chars().take(1000).collect::<String>()
         ));
+    }
+    if let Some(snap) = state.surface_bridge.snapshot().await {
+        prompt.push_str(&format!(
+            "- Connected Desktop Surface: {} (mode={}, view={}, rightPaneOpen={}, openTabs={}, onlineDccs={}, hotspots={})\n",
+            snap.app_name,
+            snap.workspace_mode.as_deref().unwrap_or("default"),
+            snap.active_view.as_deref().unwrap_or("home"),
+            !snap.right_pane_collapsed,
+            snap.open_tabs.len(),
+            snap.online_dccs.len(),
+            snap.hotspots.len(),
+        ));
+        if !snap.hotspots.is_empty() {
+            prompt.push_str("- Latest Desktop Hotspots (top 5):\n");
+            for item in snap.hotspots.iter().take(5) {
+                let topic = item.topic_tag.as_deref().unwrap_or("Feed");
+                prompt.push_str(&format!("  * [{}] {}\n", topic, item.title));
+            }
+        }
     }
     prompt.push('\n');
 

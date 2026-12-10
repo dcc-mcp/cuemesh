@@ -28,6 +28,7 @@ struct Scope {
     state: AppState,
     agent: String,
     run: String,
+    session_id: Option<String>,
     active: Arc<AtomicBool>,
 }
 
@@ -50,8 +51,15 @@ impl Drop for Connection {
 /// a client's hourly built-in automation.
 pub(super) fn append_instructions(existing: Option<&str>) -> String {
     const NOTE: &str = "CueMesh tools (`cuemesh_automation`: `create_schedule`, \
-        `list_schedules`, `delete_schedule`, `search_conversations`, `read_conversation`) are \
-        connected for this turn. When the user asks for a recurring check or scheduled task \
+        `list_schedules`, `delete_schedule`, `search_conversations`, `read_conversation`, \
+        `get_workspace_environment`, `list_hotspots`, `control_desktop_ui`) are connected for \
+        this turn. Use `get_workspace_environment` to inspect the active DCC Buddy Desktop \
+        environment (mode, current view, open right-pane tabs, online DCC instances, and \
+        supported UI actions). Use `list_hotspots` whenever the user asks about today's feed, \
+        news, or hotspots. Use `control_desktop_ui` whenever the user asks to open a web link, \
+        local file, markdown report, or artifact in the right split pane, switch sidebar views \
+        (`home`/`feed`/`memory`/`automations`/`files`/`plugins`/`settings`), toggle panels, or \
+        switch workspace mode. When the user asks for a recurring check or scheduled task \
         (including intervals in minutes, down to 1 minute), create it with `create_schedule` \
         rather than any client built-in automation or OS task scheduler; report the created \
         schedule id and cron expression back to the user. When the user refers to an earlier \
@@ -97,6 +105,7 @@ impl Connection {
             state: state.clone(),
             agent: task.agent_id.clone(),
             run: task.id.clone(),
+            session_id: task.session_id.clone(),
             active: active.clone(),
         });
         let listener = tokio::spawn(async move {
@@ -235,6 +244,41 @@ struct ReadConversationArgs {
     max_chars: Option<usize>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ListHotspotsArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlDesktopUiArgs {
+    action: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    markdown: Option<String>,
+    #[serde(default)]
+    artifact_id: Option<String>,
+    #[serde(default)]
+    view: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    open: Option<bool>,
+    #[serde(default)]
+    query: Option<String>,
+}
+
 fn invalid(message: impl Into<String>) -> ServerError {
     ServerError::InvalidRequest(message.into())
 }
@@ -334,6 +378,17 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         json!({ "id": item.id, "schedule_expr": item.schedule_expr, "created_by_run": scope.run }),
     );
     scope.state.scheduler_notify.notify_one();
+    let _ = scope
+        .state
+        .surface_bridge
+        .dispatch(
+            "schedules_updated",
+            json!({ "agentId": scope.agent, "schedule": schedule_view(&item), "op": "created" }),
+            Some(scope.agent.clone()),
+            Some(scope.run.clone()),
+            scope.session_id.clone(),
+        )
+        .await;
     Ok(json!({
         "schedule": schedule_view(&item),
         "note": "Times use the CueMesh host's local clock. Each occurrence sends the prompt to this agent as a new turn.",
@@ -371,6 +426,17 @@ async fn delete(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         &format!("Run {} deleted schedule {}", scope.run, request.id),
         json!({ "id": request.id, "deleted_by_run": scope.run }),
     );
+    let _ = scope
+        .state
+        .surface_bridge
+        .dispatch(
+            "schedules_updated",
+            json!({ "agentId": scope.agent, "scheduleId": request.id, "op": "deleted" }),
+            Some(scope.agent.clone()),
+            Some(scope.run.clone()),
+            scope.session_id.clone(),
+        )
+        .await;
     Ok(json!({ "deleted": request.id }))
 }
 
@@ -407,6 +473,141 @@ async fn read_conversation_tool(scope: &Scope, args: Value) -> Result<Value, Ser
         request.max_chars.unwrap_or(6_000),
     )
     .await
+}
+
+async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let _: EmptyArgs = serde_json::from_value(args).map_err(|error| {
+        invalid(format!(
+            "get_workspace_environment accepts no arguments: {error}"
+        ))
+    })?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let snap = scope.state.surface_bridge.snapshot().await;
+    let root = workspace_root(&scope.state, &scope.agent);
+    let schedule_count = {
+        let _guard = schedules_lock().lock().await;
+        load_schedules(&root).len()
+    };
+    let mut project_context = Value::Null;
+    if let Some(sid) = scope.session_id.as_deref() {
+        if let Ok((_, meta_map)) = super::load_session_threads_meta(&scope.state).await {
+            if let Some(meta) = meta_map.get(sid) {
+                project_context = json!({
+                    "projectDir": meta.get("project_dir").cloned().unwrap_or(Value::Null),
+                    "gitBranch": meta.get("git_branch").cloned().unwrap_or(Value::Null),
+                    "worktreePath": meta.get("worktree_path").cloned().unwrap_or(Value::Null),
+                });
+            }
+        }
+    }
+    Ok(json!({
+        "cuemesh": {
+            "bind": scope.state.bind,
+            "mode": scope.state.mode,
+            "agentId": scope.agent,
+            "sessionId": scope.session_id,
+            "scheduleCount": schedule_count,
+            "projectContext": project_context,
+        },
+        "clientConnected": scope.state.surface_bridge.subscriber_count() > 0 || snap.is_some(),
+        "liveSubscribers": scope.state.surface_bridge.subscriber_count(),
+        "desktopState": snap.as_ref().map(|s| json!({
+            "clientId": s.client_id,
+            "appName": s.app_name,
+            "appVersion": s.app_version,
+            "workspaceMode": s.workspace_mode,
+            "activeView": s.active_view,
+            "activeSessionId": s.active_session_id,
+            "activeAgentId": s.active_agent_id,
+            "sidebarCollapsed": s.sidebar_collapsed,
+            "rightPaneCollapsed": s.right_pane_collapsed,
+            "openTabs": s.open_tabs,
+            "onlineDccs": s.online_dccs,
+            "hotspotCount": s.hotspots.len(),
+            "supportedActions": s.supported_actions,
+            "updatedAt": s.updated_at,
+        })),
+        "availableUiActions": [
+            "open_url",
+            "open_file",
+            "open_report",
+            "open_artifact",
+            "navigate_view",
+            "toggle_right_pane",
+            "toggle_sidebar",
+            "switch_workspace_mode",
+            "refresh_feed"
+        ]
+    }))
+}
+
+async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ListHotspotsArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid list_hotspots arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    Ok(surface_bridge::query_hotspots_core(
+        &scope.state,
+        request.query.as_deref(),
+        request.topic.as_deref(),
+        request.limit.unwrap_or(15),
+    )
+    .await)
+}
+
+async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
+    let request: ControlDesktopUiArgs = serde_json::from_value(args)
+        .map_err(|error| invalid(format!("Invalid control_desktop_ui arguments: {error}")))?;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
+    let action = request.action.trim();
+    if action == "schedules_updated" {
+        return Err(invalid("schedules_updated is an internal system event"));
+    }
+    let params = json!({
+        "url": request.url,
+        "file_path": request.file_path,
+        "title": request.title,
+        "markdown": request.markdown,
+        "artifact_id": request.artifact_id,
+        "view": request.view,
+        "mode": request.mode,
+        "open": request.open,
+        "query": request.query,
+    });
+    let (ev, delivered) = scope
+        .state
+        .surface_bridge
+        .dispatch(
+            action,
+            params,
+            Some(scope.agent.clone()),
+            Some(scope.run.clone()),
+            scope.session_id.clone(),
+        )
+        .await?;
+    let root = workspace_root(&scope.state, &scope.agent);
+    append_trace_event(
+        &root,
+        "desktop_ui",
+        "client.action.dispatched",
+        &format!(
+            "Run {} dispatched desktop UI action '{}'",
+            scope.run, ev.action
+        ),
+        json!({ "seq": ev.seq, "action": ev.action, "params": ev.params, "delivered": delivered }),
+    );
+    Ok(json!({
+        "dispatched": true,
+        "seq": ev.seq,
+        "action": ev.action,
+        "params": ev.params,
+        "deliveredSubscribers": delivered,
+    }))
 }
 
 fn tools() -> Value {
@@ -475,6 +676,50 @@ fn tools() -> Value {
                 "additionalProperties": false
             },
             "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "get_workspace_environment",
+            "description": "Inspect the live DCC Buddy Desktop environment: current workspace mode (muse/grok-bots/codex-dots), active sidebar view, open right-pane tabs, online DCC instances, project directory/branch, schedule count, hotspot count, and available UI control actions.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "list_hotspots",
+            "description": "Read the user's current curated Feed / Hotspots synced from DCC Buddy Desktop and CueMesh (news, releases, GitHub/community items). Supports optional keyword `query`, `topic` filter, and `limit`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional keyword filter across hotspot title, summary, topic, and source"},
+                    "topic": {"type": "string", "description": "Optional topic tag filter (e.g. Blender, Maya, AI, MCP)"},
+                    "limit": {"type": "integer", "description": "Maximum hotspot items to return (1-60, default 15)"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "control_desktop_ui",
+            "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); or refresh hotspots (`refresh_feed`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open_url", "open_file", "open_report", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"]
+                    },
+                    "url": {"type": "string", "description": "HTTP(S) URL for `open_url`"},
+                    "file_path": {"type": "string", "description": "Local file path for `open_file`"},
+                    "title": {"type": "string", "description": "Optional tab title for `open_url`, `open_file`, `open_report`, or `open_artifact`"},
+                    "markdown": {"type": "string", "description": "Markdown body for `open_report`"},
+                    "artifact_id": {"type": "string", "description": "Optional artifact id for `open_artifact`"},
+                    "view": {"type": "string", "enum": ["home", "feed", "memory", "automations", "files", "plugins", "settings"]},
+                    "mode": {"type": "string", "enum": ["muse", "grok-bots", "codex-dots"]},
+                    "open": {"type": "boolean", "description": "Explicit open/collapsed state for `toggle_right_pane` or `toggle_sidebar`"},
+                    "query": {"type": "string", "description": "Optional prompt/topic focus for `refresh_feed`"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
         }
     ]})
 }
@@ -521,6 +766,9 @@ async fn rpc(
                 "delete_schedule" => delete(&scope, args).await,
                 "search_conversations" => search_conversations_tool(&scope, args).await,
                 "read_conversation" => read_conversation_tool(&scope, args).await,
+                "get_workspace_environment" => get_workspace_environment_tool(&scope, args).await,
+                "list_hotspots" => list_hotspots_tool(&scope, args).await,
+                "control_desktop_ui" => control_desktop_ui_tool(&scope, args).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
             let (text, is_error) = match outcome {
@@ -692,7 +940,10 @@ mod tests {
                 "list_schedules",
                 "delete_schedule",
                 "search_conversations",
-                "read_conversation"
+                "read_conversation",
+                "get_workspace_environment",
+                "list_hotspots",
+                "control_desktop_ui"
             ]
         );
 
@@ -791,6 +1042,7 @@ mod tests {
             state: state.clone(),
             agent: "buddy".into(),
             run: "run_1".into(),
+            session_id: Some("ses_1".into()),
             active: conn.active.clone(),
         };
         drop(conn);
