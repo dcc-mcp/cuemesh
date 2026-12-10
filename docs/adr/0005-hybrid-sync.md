@@ -40,8 +40,8 @@ Enabling sync on a database with existing data runs a resumable **backfill** tha
 | `feed.append` | push + pull | NewFeedEntry + `observed_at_ms` + `created_at` | Insert by natural key `(agent_id, source, event_key)` preserving the original observation time. Identical → `duplicate`; different content → `conflict` (informational; immutable entries are never rewritten). |
 | `memory.add` | push + pull | `{agent_id, source, event_key, content, priority, created_at}` | Natural key. Identical → duplicate; retired → stays retired (`duplicate`, code `retired`); different content → conflict. |
 | `memory.retire` | push + pull | `{agent_id, source, event_key}` | Retire (or insert a retired tombstone). Retire always wins. |
-| `subscription.put` | push + pull | `{id, base_revision, config}` | Hub: `base_revision` must equal the hub's current revision (or both absent for create; identical existing config with null base → duplicate). Otherwise `conflict` with `current`. On success returns the new `hub_revision`. |
-| `subscription.delete` | push + pull | `{id, base_revision}` | Same version rule. |
+| `subscription.put` | push + pull | `{id, base_revision, config}` | Hub: `base_revision` must equal the hub's current revision (or both absent for create). A config identical to the hub's current one is a `duplicate` whatever the base and returns the current `hub_revision`. Otherwise `conflict` with `current`. On success returns the new `hub_revision`. |
+| `subscription.delete` | push + pull | `{id, base_revision}` | Same version rule. Deleting a subscription the hub no longer has is a `duplicate`. |
 
 Validation failures return `rejected` with a stable code; they are acknowledged (not retried forever) and recorded locally as conflicts for visibility.
 
@@ -58,7 +58,7 @@ The node applies a push response atomically: delete outbox rows ≤ `acked_throu
 ## Node behavior
 
 - Background loop: backfill step → push one batch → pull one batch. Idle polling every 2 s (also woken by local writes); exponential backoff to 60 s on failure. Never blocks or fails a local request.
-- Pulled subscription changes for an entity with an unpushed local edit or an open conflict are **not** applied; they become a conflict (`server` = hub value).
+- Pulled subscription changes for an entity with an unpushed local edit or an open conflict are **not** applied; they become a conflict (`server` = hub value). A pulled value equal to the unpushed local value is not a conflict: the pending push settles as a `duplicate`.
 - Local subscription revisions remain a local namespace (local consumers and terminal caches pin them). `sync_subscription_map(id, hub_revision)` records the last known hub revision used as the next `base_revision`.
 - `GET /api/v1/sync/status` (owner): `{role, node_id, hub_origin, pending, pushed_through, pull_after, backfill_done, open_conflicts, last_success_at, last_error_code, hub_lineage}`.
 - `GET /api/v1/sync/conflicts?open=true` and `POST /api/v1/sync/conflicts/{id}` with `{"resolution": "keep_server" | "keep_local" | "acknowledge"}`. `keep_local` re-enqueues the local subscription value with the hub's current revision as base; `keep_server` applies the hub value locally without re-capturing; `acknowledge` closes informational feed/memory/rejected conflicts.

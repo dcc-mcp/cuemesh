@@ -582,6 +582,139 @@ async fn contract(hub: &dyn Store, dir: &Path) {
     hub.remove_subscription(&x, x_rev).await.unwrap();
 }
 
+/// Concurrent edits that leave both sides with the same value converge without
+/// a conflict. Different values and delete-versus-update still conflict.
+async fn identical_outcomes(hub: &dyn Store, dir: &Path) {
+    let run = format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    hub.set_sync_role(SyncRole::Hub, None).await.unwrap();
+    let n = node(dir, "identical").await;
+    let label = |store_label: Option<String>| store_label.unwrap_or_default();
+    async fn edit(store: &dyn Store, id: &str, value: &str) {
+        let revision = store.subscription(id).await.unwrap().revision;
+        store
+            .put_subscription(id, Some(revision), config(value))
+            .await
+            .unwrap();
+    }
+    async fn remove(store: &dyn Store, id: &str) {
+        let revision = store.subscription(id).await.unwrap().revision;
+        store.remove_subscription(id, revision).await.unwrap();
+    }
+
+    // The same edit on both sides while disconnected: the push is a duplicate.
+    let same = format!("same-{run}");
+    n.put_subscription(&same, None, config("one"))
+        .await
+        .unwrap();
+    sync(&n, hub).await;
+    edit(hub, &same, "two").await;
+    edit(&n, &same, "two").await;
+    let merged = sync(&n, hub).await;
+    assert_eq!(
+        statuses(&merged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("duplicate", None)]
+    );
+    let shared = hub.subscription(&same).await.unwrap().revision;
+    assert_eq!(merged[0].1.hub_revision, Some(shared));
+    assert!(open_conflicts(&n, &same).await.is_empty());
+    // Later edits build on the shared hub revision.
+    edit(&n, &same, "three").await;
+    let next = sync(&n, hub).await;
+    assert_eq!(
+        statuses(&next.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("applied", None)]
+    );
+    assert_eq!(
+        label(hub.subscription(&same).await.unwrap().config.label),
+        "three"
+    );
+
+    // A pulled value equal to an unpushed local edit is not a conflict.
+    let pulled = format!("pulled-{run}");
+    n.put_subscription(&pulled, None, config("one"))
+        .await
+        .unwrap();
+    sync(&n, hub).await;
+    edit(hub, &pulled, "two").await;
+    edit(&n, &pulled, "two").await;
+    pull(&n, hub).await;
+    assert!(open_conflicts(&n, &pulled).await.is_empty());
+    let settled = push(&n, hub).await;
+    assert_eq!(
+        statuses(&settled.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("duplicate", None)]
+    );
+    assert!(open_conflicts(&n, &pulled).await.is_empty());
+    assert_eq!(n.sync_status().await.unwrap().pending, 0);
+
+    // Deleted on both sides: the push is a duplicate.
+    let gone = format!("gone-{run}");
+    n.put_subscription(&gone, None, config("one"))
+        .await
+        .unwrap();
+    sync(&n, hub).await;
+    remove(hub, &gone).await;
+    remove(&n, &gone).await;
+    let deleted = sync(&n, hub).await;
+    assert_eq!(
+        statuses(&deleted.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("duplicate", None)]
+    );
+    assert!(open_conflicts(&n, &gone).await.is_empty());
+    assert!(hub.subscription(&gone).await.is_err());
+    assert!(n.subscription(&gone).await.is_err());
+
+    // Different values on the same subscription still conflict, and each side
+    // keeps its own value until the owner decides.
+    let differ = format!("differ-{run}");
+    n.put_subscription(&differ, None, config("one"))
+        .await
+        .unwrap();
+    sync(&n, hub).await;
+    edit(hub, &differ, "hub").await;
+    edit(&n, &differ, "node").await;
+    let raced = sync(&n, hub).await;
+    assert_eq!(
+        statuses(&raced.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("conflict", Some("revision_mismatch"))]
+    );
+    assert_eq!(open_conflicts(&n, &differ).await.len(), 1);
+    assert_eq!(
+        label(n.subscription(&differ).await.unwrap().config.label),
+        "node"
+    );
+    assert_eq!(
+        label(hub.subscription(&differ).await.unwrap().config.label),
+        "hub"
+    );
+
+    // Delete on one side and update on the other still conflict.
+    let mixed = format!("mixed-{run}");
+    n.put_subscription(&mixed, None, config("one"))
+        .await
+        .unwrap();
+    sync(&n, hub).await;
+    remove(hub, &mixed).await;
+    edit(&n, &mixed, "node").await;
+    let raced = sync(&n, hub).await;
+    assert_eq!(
+        statuses(&raced.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()),
+        vec![("conflict", Some("revision_mismatch"))]
+    );
+    assert_eq!(open_conflicts(&n, &mixed).await.len(), 1);
+    assert_eq!(
+        label(n.subscription(&mixed).await.unwrap().config.label),
+        "node"
+    );
+    assert!(hub.subscription(&mixed).await.is_err());
+}
+
 #[tokio::test]
 async fn the_widest_legal_feed_key_still_fits_the_hub_bound() {
     // A review flagged that a 256-byte event key could expand past the hub's
@@ -618,6 +751,7 @@ async fn sqlite_sync_contract() {
     let hub = SqliteStore::open(&dir.path().join("hub.db")).unwrap();
     hub.migrate().await.unwrap();
     contract(&hub, dir.path()).await;
+    identical_outcomes(&hub, dir.path()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -628,4 +762,5 @@ async fn postgres_sync_contract() {
     hub.migrate().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     contract(&hub, dir.path()).await;
+    identical_outcomes(&hub, dir.path()).await;
 }
