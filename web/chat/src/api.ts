@@ -7,6 +7,8 @@ export interface Agent {
   model?: string;
   description?: string;
   instructions?: string;
+  available?: boolean;
+  available_pending?: boolean;
   capabilities: Record<string, string>;
 }
 

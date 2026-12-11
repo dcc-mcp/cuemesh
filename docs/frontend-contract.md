@@ -64,6 +64,11 @@ and manifest sources. Use the capability status before rendering a feature.
 `supported` with an empty `items` array means confirmed empty. `unknown` means
 the frontend should show an unconfirmed state and wait for discovery.
 
+Each agent in `GET /api/v1/agents` also carries `available` (and
+`available_pending` while a local runtime probe is in flight). This is the same
+availability that `/api/v1/runtimes` reports for the agent's entrypoints; it is
+independent of the declared `capabilities`.
+
 `GET /api/v1/agents` also returns `templates`, the IDs of registered agents that
 can serve as a runtime template. `POST /api/v1/agents` accepts `template_id`,
 `name`, and optional `avatar`, `description`, and `instructions`. It returns a

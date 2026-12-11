@@ -26,6 +26,10 @@ pub struct AgentView {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
+    /// True while a local runtime probe is in flight. `available` still holds
+    /// the last known answer during that window so callers can act in parallel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_pending: Option<bool>,
     pub capabilities: Capabilities,
     pub manifests: Vec<ManifestView>,
 }
@@ -181,6 +185,7 @@ impl Directory {
             instructions: agent.instructions.clone(),
             transport,
             available: None,
+            available_pending: None,
             capabilities: agent.capabilities.clone(),
             manifests: self
                 .set
