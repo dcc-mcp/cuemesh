@@ -96,7 +96,7 @@ export function useWorkspace(searchHistory: boolean) {
           ?? (hostScope || managed ? undefined : visible[0]);
         const automatic = managed
           ? agentData.default_agent_id
-          : (agentData.agents.find((item) => item.capabilities.acp === "supported") ?? agentData.agents[0])?.id;
+          : (agentData.agents.find((item) => item.available) ?? agentData.agents[0])?.id;
         const chosen = explicitAgent.current;
         select({
           agentId: session?.agent_id ?? (chosen && agentIds.has(chosen) ? chosen : automatic ?? undefined),
