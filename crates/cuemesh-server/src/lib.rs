@@ -3390,16 +3390,17 @@ async fn spawn_agent_process(
         } else if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
             process.args(["--tools", tools]);
         }
-        if let Some(permission_mode) = run_options
+        if run_options
             .and_then(|opts| opts.permission_mode.as_deref())
-            .or_else(|| {
-                entrypoint
-                    .extra
-                    .get("permission_mode")
-                    .and_then(Value::as_str)
-            })
+            .is_none()
         {
-            process.args(["--permission-mode", permission_mode]);
+            if let Some(permission_mode) = entrypoint
+                .extra
+                .get("permission_mode")
+                .and_then(Value::as_str)
+            {
+                process.args(["--permission-mode", permission_mode]);
+            }
         }
         if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
             let slim = entrypoint

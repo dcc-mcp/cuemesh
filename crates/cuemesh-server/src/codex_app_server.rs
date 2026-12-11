@@ -949,13 +949,21 @@ fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let detail = match cwd {
-                Some(dir) => format!("{reason} · cwd: {dir}"),
-                None => reason.to_owned(),
-            };
+            let perms_summary = params
+                .get("permissions")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok())
+                .map(|s| s.chars().take(240).collect::<String>());
+            let mut details = vec![reason.to_owned()];
+            if let Some(perms) = perms_summary {
+                details.push(format!("permissions: {perms}"));
+            }
+            if let Some(dir) = cwd {
+                details.push(format!("cwd: {dir}"));
+            }
             Some(json!({
                 "title": "Approve elevated permissions",
-                "detail": detail,
+                "detail": details.join(" · "),
                 "options": [
                     { "optionId": "turn", "name": "Allow this turn", "kind": "allow_once" },
                     { "optionId": "session", "name": "Allow this session", "kind": "allow_always" },
@@ -968,6 +976,7 @@ fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
                 .get("serverName")
                 .and_then(Value::as_str)
                 .unwrap_or("MCP server");
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
             let msg = params
                 .get("title")
                 .or_else(|| params.get("message"))
@@ -976,6 +985,38 @@ fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("MCP tool requires interactive confirmation");
+            if mode == "url" {
+                let target_url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                return Some(json!({
+                    "title": format!("Confirm external URL ({server})"),
+                    "detail": format!("{msg} · Open URL: {target_url}"),
+                    "options": [
+                        { "optionId": "accept", "name": "I opened URL & Allow", "kind": "allow_once" },
+                        { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                    ]
+                }));
+            }
+            // Binary Allow/Decline cards cannot supply form inputs; decline schemas that request fields.
+            let requests_form_fields = params
+                .get("requestedSchema")
+                .and_then(Value::as_object)
+                .is_some_and(|schema| {
+                    schema
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty())
+                        || schema
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .is_some_and(|props| !props.is_empty())
+                });
+            if requests_form_fields {
+                return None;
+            }
             Some(json!({
                 "title": format!("Approve MCP action ({server})"),
                 "detail": msg,
@@ -1715,5 +1756,53 @@ mod image_tests {
             Some("accept"),
         );
         assert_eq!(mcp_reply["result"]["action"], "accept");
+
+        let perm_req = build_codex_approval_request(
+            "item/permissions/requestApproval",
+            &json!({
+                "reason": "Need access",
+                "cwd": "/work",
+                "permissions": { "fileSystem": { "write": true } }
+            }),
+        )
+        .expect("permissions approval request");
+        assert!(perm_req["detail"]
+            .as_str()
+            .unwrap()
+            .contains("permissions:"));
+        assert!(perm_req["detail"].as_str().unwrap().contains("fileSystem"));
+
+        let url_req = build_codex_approval_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "mode": "url",
+                "serverName": "oauth-mcp",
+                "message": "Sign in to continue",
+                "url": "https://example.com/authorize"
+            }),
+        )
+        .expect("url elicitation request");
+        assert!(url_req["detail"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.com/authorize"));
+
+        let form_with_fields = build_codex_approval_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "mode": "form",
+                "serverName": "custom-mcp",
+                "message": "Enter token",
+                "requestedSchema": {
+                    "type": "object",
+                    "required": ["confirmed"],
+                    "properties": { "confirmed": { "type": "boolean" } }
+                }
+            }),
+        );
+        assert!(
+            form_with_fields.is_none(),
+            "form elicitation requiring fields must decline cleanly instead of sending empty content"
+        );
     }
 }
