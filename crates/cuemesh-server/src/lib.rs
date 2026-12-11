@@ -65,7 +65,7 @@ use cuemesh_core::{
     AdapterError, ApprovalRecord, Directory, DirectoryError, EventRecord, MessageRecord, RunRecord,
     SessionRecord, TaskRecord, UsageRecord,
 };
-use cuemesh_manifest::{AgentType, Capability, ManifestRecord};
+use cuemesh_manifest::{AgentManifest, AgentType, Capability, ManifestRecord};
 use cuemesh_persist::{now, PersistError, Store};
 use futures_util::{Sink, SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
@@ -1314,6 +1314,82 @@ async fn local_runtime_discovery(state: &AppState) -> Option<runtime_discovery::
     Some(runtime_discovery::LocalDiscovery::snapshot(state.local_discovery.as_ref()?).await)
 }
 
+/// Availability of a single agent entrypoint. This is the single source of
+/// truth shared by `/api/v1/agents` and `/api/v1/runtimes` so both endpoints
+/// give the same answer for the same agent runtime.
+fn entrypoint_availability(
+    state: &AppState,
+    directory: &Directory,
+    discovery: Option<&runtime_discovery::LocalDiscovery>,
+    agent: &AgentManifest,
+    protocol: &str,
+    entrypoint: &cuemesh_manifest::Entrypoint,
+) -> runtime_discovery::RuntimeAvailability {
+    if agent.agent_type == AgentType::ModelApi && protocol == "model" {
+        return runtime_discovery::RuntimeAvailability {
+            available: model_api::is_available(directory.team(), agent, &state.scope),
+            pending: false,
+        };
+    }
+    let command = entrypoint
+        .command
+        .as_ref()
+        .filter(|items| !items.is_empty());
+    if let Some(command) = command {
+        discovery
+            .and_then(|value| value.availability(&agent.id))
+            .unwrap_or_else(|| {
+                // Spawn resolves a relative command against the entrypoint cwd.
+                // Mirror that here so `./agent` is not reported missing just
+                // because the service process runs elsewhere. A bare program
+                // name still resolves through PATH.
+                let program = std::path::Path::new(&command[0]);
+                let candidate = if program.components().count() > 1 && !program.is_absolute() {
+                    entrypoint_cwd(entrypoint)
+                        .map(|cwd| std::path::Path::new(&cwd).join(program))
+                        .unwrap_or_else(|| program.to_path_buf())
+                } else {
+                    program.to_path_buf()
+                };
+                runtime_discovery::RuntimeAvailability {
+                    available: runtime_discovery::find_command(&candidate.to_string_lossy())
+                        .is_some(),
+                    pending: false,
+                }
+            })
+    } else {
+        runtime_discovery::RuntimeAvailability {
+            available: entrypoint_endpoint(entrypoint).is_some(),
+            pending: false,
+        }
+    }
+}
+
+/// Agent-level availability, aggregated from every declared entrypoint: an
+/// agent is available when any of its runtimes is usable. Returns `None` for
+/// agents that declare no entrypoint at all (nothing to judge).
+fn agent_availability(
+    state: &AppState,
+    directory: &Directory,
+    discovery: Option<&runtime_discovery::LocalDiscovery>,
+    agent: &AgentManifest,
+) -> Option<runtime_discovery::RuntimeAvailability> {
+    if agent.entrypoints.is_empty() {
+        return None;
+    }
+    let mut result = runtime_discovery::RuntimeAvailability {
+        available: false,
+        pending: false,
+    };
+    for (protocol, entrypoint) in &agent.entrypoints {
+        let value =
+            entrypoint_availability(state, directory, discovery, agent, protocol, entrypoint);
+        result.available |= value.available;
+        result.pending |= value.pending;
+    }
+    Some(result)
+}
+
 async fn list_runtimes(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
@@ -1336,26 +1412,22 @@ async fn list_runtimes(
                         .as_ref()
                         .filter(|items| !items.is_empty());
                     let endpoint = entrypoint_endpoint(entrypoint);
-                    let (transport, configured, available, controls) = if is_model_api {
+                    let availability = entrypoint_availability(
+                        &state,
+                        &directory,
+                        discovery.as_ref(),
+                        agent,
+                        protocol,
+                        entrypoint,
+                    );
+                    let (transport, configured, controls) = if is_model_api {
                         let valid = directory.team().resolve_model_api(agent).is_ok();
-                        let avail = model_api::is_available(directory.team(), agent, &state.scope);
                         (
                             "model-api",
                             valid,
-                            avail,
                             json!({"model": "run_options", "effort": "run_options", "instructions": "system"}),
                         )
                     } else {
-                        let available = if let Some(command) = command {
-                            discovery
-                                .as_ref()
-                                .and_then(|item| item.available(&agent.id))
-                                .unwrap_or_else(|| {
-                                    runtime_discovery::find_command(&command[0]).is_some()
-                                })
-                        } else {
-                            endpoint.is_some()
-                        };
                         let controls = if protocol != "acp" {
                             Value::Null
                         } else if codex_app_server::matches(entrypoint) {
@@ -1374,7 +1446,6 @@ async fn list_runtimes(
                                 "endpoint"
                             },
                             command.is_some() || endpoint.is_some(),
-                            available,
                             controls,
                         )
                     };
@@ -1383,7 +1454,7 @@ async fn list_runtimes(
                         json!({
                             "transport": transport,
                             "configured": configured,
-                            "available": available,
+                            "available": availability.available,
                             "controls": controls,
                         }),
                     )
@@ -1547,10 +1618,20 @@ async fn list_agents(
 ) -> Result<Json<Value>, ServerError> {
     let discovery = local_runtime_discovery(&state).await;
     let mut agents = settings::agent_views(&state).await?;
-    if let Some(discovery) = &discovery {
-        for agent in &mut agents {
-            if discovery.available(&agent.id) == Some(false) {
-                agent.capabilities.acp = Capability::Unknown;
+    let directory = custom_agents::directory(&state).await?;
+    for agent in &mut agents {
+        // Preserve the availability already resolved for model-api agents in
+        // `settings::profile_in_directory`; fill it for every other agent from
+        // the same source of truth used by `/api/v1/runtimes`.
+        if agent.available.is_some() {
+            continue;
+        }
+        if let Ok(manifest) = directory.agent(&agent.id) {
+            if let Some(value) =
+                agent_availability(&state, &directory, discovery.as_ref(), manifest)
+            {
+                agent.available = Some(value.available);
+                agent.available_pending = Some(value.pending);
             }
         }
     }
@@ -5760,6 +5841,163 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    /// Agents with a local command or endpoint must report availability on the
+    /// agents list, consistent with the runtimes list, without repurposing
+    /// `capabilities.acp` as an availability signal (issue #73).
+    #[tokio::test]
+    async fn agents_list_reports_runtime_availability_consistently() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+agents:
+  - id: missing-cmd
+    type: generic
+    entrypoints:
+      acp:
+        command: [cuemesh-runtime-that-does-not-exist-9f3a]
+    capabilities:
+      sessions: supported
+      acp: supported
+  - id: endpoint-agent
+    type: dcc-mcp
+    entrypoints:
+      mcp:
+        endpoint: http://127.0.0.1:59999
+    capabilities:
+      mcp: supported
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let app = router(
+            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
+        );
+
+        async fn get_json(app: &axum::Router, uri: &str) -> Value {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri} failed");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+
+        let agents = get_json(&app, "/api/v1/agents").await;
+        let missing = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "missing-cmd")
+            .unwrap()
+            .clone();
+        let endpoint = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "endpoint-agent")
+            .unwrap()
+            .clone();
+
+        // A missing local command is surfaced directly and does not rewrite the
+        // declared capability.
+        assert_eq!(missing["available"], json!(false));
+        assert_eq!(missing["available_pending"], json!(false));
+        assert_eq!(missing["capabilities"]["acp"], json!("supported"));
+        // An ACP agent stays chat-eligible even when its command is missing.
+        assert_eq!(missing["can_chat"], json!(true));
+        // A reachable endpoint is available, but an MCP-only agent cannot serve
+        // chat turns: eligibility follows prompt admission, not availability.
+        assert_eq!(endpoint["available"], json!(true));
+        assert_eq!(endpoint["available_pending"], json!(false));
+        assert_eq!(endpoint["can_chat"], json!(false));
+
+        // Both endpoints agree on availability for the same agent.
+        let runtimes = get_json(&app, "/api/v1/runtimes").await;
+        let runtime_missing = runtimes["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["agent_id"] == "missing-cmd")
+            .unwrap();
+        let runtime_endpoint = runtimes["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["agent_id"] == "endpoint-agent")
+            .unwrap();
+        assert_eq!(runtime_missing["entrypoints"]["acp"]["available"], missing["available"]);
+        assert_eq!(runtime_endpoint["entrypoints"]["mcp"]["available"], endpoint["available"]);
+    }
+
+    /// A relative command is spawned with `entrypoint.cwd`, so availability
+    /// must resolve it from that directory instead of the service cwd.
+    #[tokio::test]
+    async fn relative_command_availability_uses_entrypoint_cwd() {
+        let dir = tempdir().unwrap();
+        let program = dir.path().join("agent");
+        fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = json!({
+            "apiVersion": "cuemesh.dev/v1",
+            "kind": "Team",
+            "metadata": { "name": "local" },
+            "agents": [{
+                "id": "cwd-agent",
+                "type": "generic",
+                "entrypoints": {
+                    "acp": { "command": ["./agent"], "cwd": dir.path() }
+                },
+                "capabilities": { "sessions": "supported", "acp": "supported" }
+            }]
+        });
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let app = router(
+            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agents")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let agents: Value = serde_json::from_slice(&bytes).unwrap();
+        let agent = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "cwd-agent")
+            .unwrap();
+        assert_eq!(agent["available"], json!(true));
+        assert_eq!(agent["can_chat"], json!(true));
+    }
 
     #[test]
     fn tool_calls_and_approvals_reach_agui_clients() {

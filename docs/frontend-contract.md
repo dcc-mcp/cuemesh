@@ -64,6 +64,15 @@ and manifest sources. Use the capability status before rendering a feature.
 `supported` with an empty `items` array means confirmed empty. `unknown` means
 the frontend should show an unconfirmed state and wait for discovery.
 
+Each agent in `GET /api/v1/agents` may carry `available` (and
+`available_pending` while a local runtime probe is in flight); both fields are
+optional and omitted when the server has no answer. When present, this is the
+same availability that `/api/v1/runtimes` reports for the agent's entrypoints;
+it is independent of the declared `capabilities`. Use `can_chat` to decide
+whether to offer a prompt composer: it mirrors prompt admission (a model API
+transport or an ACP entrypoint) and stays false for MCP-only agents even when
+`available` is true. `available` is for display and probe state only.
+
 `GET /api/v1/agents` also returns `templates`, the IDs of registered agents that
 can serve as a runtime template. `POST /api/v1/agents` accepts `template_id`,
 `name`, and optional `avatar`, `description`, and `instructions`. It returns a

@@ -73,7 +73,23 @@ try {
     ["claude-code", "codex", "workbuddy", "grok-bot"]);
   const { data: agents } = await service.request("/agents");
   assert.equal(agents.default_agent_id, null);
-  assert.ok(agents.agents.every((agent) => agent.capabilities.acp !== "supported"));
+  // Local availability is reported by the dedicated probe fields, not by the
+  // declared capabilities: with an empty PATH every runtime is missing, but the
+  // built-in agents still declare ACP support.
+  assert.ok(agents.agents.every((agent) => agent.available === false));
+  assert.ok(agents.agents.every((agent) => agent.available_pending === false));
+  assert.ok(agents.agents.every((agent) => agent.capabilities.acp === "supported"));
+  // Chat eligibility is independent of availability: built-in ACP agents stay
+  // promptable even when their runtime is missing on this host.
+  assert.ok(agents.agents.every((agent) => agent.can_chat === true));
+  const { data: runtimes } = await service.request("/runtimes");
+  assert.deepEqual(
+    agents.agents.map((agent) => agent.available),
+    agents.agents.map((agent) => {
+      const runtime = runtimes.runtimes.find((item) => item.agent_id === agent.id);
+      return runtime.entrypoints.acp.available;
+    }),
+  );
   await service.request("/sessions", "POST", { agent_id: "claude-code" }, { status: 400 });
   const { etag } = await service.request("/settings/preferences");
   const path = "/settings/preferences";
@@ -123,6 +139,18 @@ try {
   const { data: agents } = await service.request("/agents");
   assert.deepEqual(agents.agents.map((agent) => agent.id), ["fixture", "native-one", "native-two"]);
   assert.equal(agents.default_agent_id, undefined);
+  // Declared agents backed by an existing command are available, and the agent
+  // list agrees with the runtime list for every entrypoint.
+  assert.ok(agents.agents.every((agent) => agent.available === true));
+  assert.ok(agents.agents.every((agent) => agent.available_pending === false));
+  const { data: declaredRuntimes } = await service.request("/runtimes");
+  assert.deepEqual(
+    agents.agents.map((agent) => agent.available),
+    agents.agents.map((agent) => {
+      const runtime = declaredRuntimes.runtimes.find((item) => item.agent_id === agent.id);
+      return runtime.entrypoints.acp.available;
+    }),
+  );
   const open = async (agent_id) => (await service.request("/sessions", "POST", { agent_id })).data.id;
   const nativeFirst = await open("native-one");
   const nativeSecond = await open("native-one");

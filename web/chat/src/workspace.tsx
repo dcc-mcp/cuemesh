@@ -122,7 +122,9 @@ export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
     ));
     return { agent: item, chats, groupMatches };
   }).filter((group) => !query || group.groupMatches || group.chats.length > 0);
-  const canPrompt = agent?.capabilities.acp === "supported";
+  // Chat eligibility follows prompt admission (ACP entrypoint or model API),
+  // not runtime availability. Availability only drives display and probe state.
+  const canPrompt = agent?.can_chat === true;
   const hydrating = Boolean(session && (thread.loading || (!thread.loaded && !thread.error)));
   const blocked = !canPrompt || hydrating || creating || Boolean(thread.pending)
     || (workspace.running && !thread.pending) || Boolean(session && !thread.loaded);
@@ -235,7 +237,8 @@ export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
             )}
             <div className="connection-status" role="status">
               <span className={`connection-dot${bootstrapError ? " offline" : loading ? " loading" : ""}`} />
-              {bootstrapError ? "连接中断" : loading ? "正在连接 CueMesh" : "CueMesh 已连接"}
+              {bootstrapError ? "连接中断" : loading ? "正在连接 CueMesh"
+                : agent?.available_pending ? "正在探测本机运行时" : "CueMesh 已连接"}
             </div>
           </div>
         </aside>

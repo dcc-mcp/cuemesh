@@ -113,6 +113,14 @@ impl DetectedRuntime {
     }
 }
 
+/// Resolved availability for one agent runtime, shared by the agents and
+/// runtimes endpoints so both report the same answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RuntimeAvailability {
+    pub(super) available: bool,
+    pub(super) pending: bool,
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct LocalDiscovery {
     runtimes: [DetectedRuntime; 4],
@@ -189,13 +197,21 @@ impl LocalDiscovery {
     }
 
     pub(super) fn available(&self, id: &str) -> Option<bool> {
+        self.availability(id).map(|value| value.available)
+    }
+
+    /// Availability plus a pending marker for one discovered runtime.
+    /// `pending` is true while a (re)probe is in flight; `available` keeps the
+    /// last known good answer during that window so callers can still act.
+    pub(super) fn availability(&self, id: &str) -> Option<RuntimeAvailability> {
         self.runtimes
             .iter()
             .find(|runtime| runtime.id == id)
-            .map(|runtime| {
-                runtime.availability == Availability::Available
+            .map(|runtime| RuntimeAvailability {
+                available: runtime.availability == Availability::Available
                     || (runtime.availability == Availability::Checking
-                        && runtime.last_availability == Some(Availability::Available))
+                        && runtime.last_availability == Some(Availability::Available)),
+                pending: runtime.availability == Availability::Checking,
             })
     }
 
@@ -648,6 +664,54 @@ fn executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `availability` keeps the last known good answer while a reprobe is in
+    /// flight and marks the result pending; a missing runtime is never pending.
+    #[test]
+    fn availability_distinguishes_pending_from_missing() {
+        use Availability::*;
+        let discovery = LocalDiscovery {
+            runtimes: std::array::from_fn::<_, 4, _>(|index| {
+                let (availability, last) = match index {
+                    0 => (Checking, Some(Available)),
+                    1 => (Checking, None),
+                    2 => (Missing, None),
+                    _ => (Available, None),
+                };
+                let mut runtime = DetectedRuntime::new(LOCAL_RUNTIMES[index], availability);
+                runtime.last_availability = last;
+                runtime
+            }),
+            workspace: PathBuf::new(),
+            started: None,
+        };
+        assert_eq!(
+            discovery.availability("claude-code"),
+            Some(RuntimeAvailability {
+                available: true,
+                pending: true
+            })
+        );
+        assert_eq!(
+            discovery.availability("codex"),
+            Some(RuntimeAvailability {
+                available: false,
+                pending: true
+            })
+        );
+        assert_eq!(
+            discovery.availability("workbuddy"),
+            Some(RuntimeAvailability {
+                available: false,
+                pending: false
+            })
+        );
+        assert_eq!(
+            discovery.available("claude-code"),
+            Some(true),
+            "the bool helper must keep its previous behaviour"
+        );
+    }
 
     #[test]
     fn capability_overrides_do_not_widen_the_model_catalog() {
