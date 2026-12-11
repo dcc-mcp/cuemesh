@@ -350,3 +350,20 @@ pub(super) async fn decide(
         "status": "resolved",
     })))
 }
+
+/// `GET /api/v1/sessions/{id}/approvals` — list active pending approvals for a session.
+pub(super) async fn list_for_session(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let session = state
+        .store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("session '{session_id}' not found")))?;
+    let approvals = state.pending_run_approvals.for_session(&session.id).await;
+    Ok(Json(json!({
+        "session_id": session.id,
+        "approvals": approvals,
+    })))
+}
