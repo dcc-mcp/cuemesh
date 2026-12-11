@@ -49,8 +49,12 @@ pub(super) fn client(hub: &HubTarget) -> reqwest::Result<reqwest::Client> {
     builder.build()
 }
 
-pub(super) fn spawn(state: AppState, hub: HubTarget, token: NodeToken) {
-    tokio::spawn(run(state, hub, token));
+pub(super) fn spawn(
+    state: AppState,
+    hub: HubTarget,
+    token: NodeToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run(state, hub, token))
 }
 
 async fn run(state: AppState, hub: HubTarget, token: NodeToken) {

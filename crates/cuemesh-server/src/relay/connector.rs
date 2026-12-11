@@ -191,7 +191,7 @@ pub async fn relay_status_snapshot(state: &AppState) -> RelayStatusSnapshot {
 }
 
 /// Starts the background outbound Cloud Relay supervisor task.
-pub fn start_relay_connector(state: &AppState) {
+pub fn start_relay_connector(state: &AppState) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {
         let notify = state.relay_runtime.notify.clone();
@@ -249,7 +249,7 @@ pub fn start_relay_connector(state: &AppState) {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
-    });
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,6 +341,26 @@ async fn run_single_tunnel_session(
         guard.last_error = None;
     }
 
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    struct AbortAllOnDrop(Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>);
+    impl Drop for AbortAllOnDrop {
+        fn drop(&mut self) {
+            let handles = {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
+
     let writer = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             let Ok(text) = serde_json::to_string(&frame) else {
@@ -351,6 +371,7 @@ async fn run_single_tunnel_session(
             }
         }
     });
+    let _writer_guard = AbortOnDrop(writer.abort_handle());
 
     let ping_tx = out_tx.clone();
     let pinger = tokio::spawn(async move {
@@ -368,6 +389,10 @@ async fn run_single_tunnel_session(
             }
         }
     });
+    let _pinger_guard = AbortOnDrop(pinger.abort_handle());
+
+    let request_tasks = Arc::new(std::sync::Mutex::new(Vec::<tokio::task::AbortHandle>::new()));
+    let _requests_guard = AbortAllOnDrop(request_tasks.clone());
 
     let active_streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -386,8 +411,6 @@ async fn run_single_tunnel_session(
                 let msg = match msg_res {
                     Ok(m) => m,
                     Err(e) => {
-                        writer.abort();
-                        pinger.abort();
                         return Err(format!("relay tunnel dropped: {e}"));
                     }
                 };
@@ -408,7 +431,7 @@ async fn run_single_tunnel_session(
                                 let state_clone = state.clone();
                                 let reply_tx = out_tx.clone();
                                 let streams_map = active_streams.clone();
-                                tokio::spawn(async move {
+                                let req_task = tokio::spawn(async move {
                                     dispatch_local_request(
                                         state_clone,
                                         reply_tx,
@@ -422,6 +445,10 @@ async fn run_single_tunnel_session(
                                     )
                                     .await;
                                 });
+                                let mut guard =
+                                    request_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.retain(|h| !h.is_finished());
+                                guard.push(req_task.abort_handle());
                             }
                             RelayFrame::HttpStreamAbort { request_id } => {
                                 if let Some(cancel) = active_streams.lock().await.remove(&request_id) {
@@ -445,8 +472,6 @@ async fn run_single_tunnel_session(
         }
     }
 
-    writer.abort();
-    pinger.abort();
     Ok(())
 }
 

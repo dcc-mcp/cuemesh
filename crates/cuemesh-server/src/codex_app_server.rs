@@ -115,6 +115,17 @@ impl WarmSessions {
         }
     }
 
+    /// Terminate every warm `codex app-server` process tree held by this instance.
+    pub(super) async fn close_all(&self) {
+        let entries: Vec<WarmCodexEntry> = {
+            let mut guard = self.0.lock().await;
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for mut entry in entries {
+            entry.process.terminate().await;
+        }
+    }
+
     pub(super) async fn stats_for_account(&self, account_id: &str) -> Value {
         self.reap_expired().await;
         let guard = self.0.lock().await;
