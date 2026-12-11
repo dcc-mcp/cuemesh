@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.8.0](https://github.com/dcc-mcp/cuemesh/compare/v0.7.0...v0.8.0) (2026-12-11)
+
+
+### Features
+
+* **agents:** expose local runtime availability in agent list ([f36e8bb](https://github.com/dcc-mcp/cuemesh/commit/f36e8bbd13ac9290dc5de5099ce0363ffeaa0163))
+
+
+### Bug Fixes
+
+* align agent availability consumers with runtime probe fields ([c1c75df](https://github.com/dcc-mcp/cuemesh/commit/c1c75df0e764e072ea92542fe3d0bb84d8d5ae7c))
+* **cli:** treat an explicitly empty local manifest directory as an empty workspace ([a1bcf20](https://github.com/dcc-mcp/cuemesh/commit/a1bcf203c26682617d14f72d0b1f455f3f729fc5))
+* **cli:** treat explicitly empty local manifest dirs as empty workspace ([b8631ec](https://github.com/dcc-mcp/cuemesh/commit/b8631ec6cd98bba0849d29ccbb97ca7cc8220bf7))
+* keep subscription checkpoint writes on the writer connection ([b125abb](https://github.com/dcc-mcp/cuemesh/commit/b125abbb827f38dd19c96ff05e5433d8659fd5e4))
+* **manifest:** propagate directory access errors during manifest discovery ([7c0c561](https://github.com/dcc-mcp/cuemesh/commit/7c0c5615f3ce57ced1bf59334f7826862bdc8568))
+* separate chat eligibility from runtime availability ([c66d934](https://github.com/dcc-mcp/cuemesh/commit/c66d93430d0023865d58e7ccf9dc204f14a7af64))
+
+
+### Performance Improvements
+
+* reduce concurrent read latency with a SQLite reader pool ([d5ac2bf](https://github.com/dcc-mcp/cuemesh/commit/d5ac2bf5077fb2b3ad6b47fdbe16f7c30d8f3e21))
+* reduce concurrent read latency with a SQLite reader pool ([a288023](https://github.com/dcc-mcp/cuemesh/commit/a2880234a70052f7376f52823f79b41086fbb106))
+
 ## [0.7.0](https://github.com/dcc-mcp/cuemesh/compare/v0.6.0...v0.7.0) (2026-12-11)
 
 
