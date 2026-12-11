@@ -182,6 +182,7 @@ jobs:
     if: needs.release-please.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    environment: pypi
     permissions:
       id-token: write
     steps:
