@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.7.0](https://github.com/dcc-mcp/cuemesh/compare/v0.6.0...v0.7.0) (2026-12-11)
+
+
+### Features
+
+* add bidirectional Surface Bridge and agent MCP tools for hotspots, workspace env, and desktop UI control ([#67](https://github.com/dcc-mcp/cuemesh/issues/67)) ([84f01f7](https://github.com/dcc-mcp/cuemesh/commit/84f01f7401d506655b6fdad8f0c39893b2c8d932))
+* add cross-session search, context digest, empty-thread cleanup, and agent recall MCP tools ([#65](https://github.com/dcc-mcp/cuemesh/issues/65)) ([2591e00](https://github.com/dcc-mcp/cuemesh/commit/2591e00fd98a8beda3f093b793999c3331e224a0))
+* add server-side live voice sessions, permission_mode, and agent model sync ([#61](https://github.com/dcc-mcp/cuemesh/issues/61)) ([0ef2e6a](https://github.com/dcc-mcp/cuemesh/commit/0ef2e6acea6e2d1c2b318de4dcca4870c0b92cb9))
+* add session project context, read-only importers, and codex run options ([#62](https://github.com/dcc-mcp/cuemesh/issues/62)) ([12f2faa](https://github.com/dcc-mcp/cuemesh/commit/12f2faade400064bd12b9130661ed489cc4ca771))
+* add warm Codex sessions, confirmed provider failure handling, and Start Fresh session reset ([#68](https://github.com/dcc-mcp/cuemesh/issues/68)) ([dd1c0a4](https://github.com/dcc-mcp/cuemesh/commit/dd1c0a4498573adb39dcac542c4f440ccad48769))
+* fix live voice task dispatch, add context budget/compaction, and tag voice threads ([#64](https://github.com/dcc-mcp/cuemesh/issues/64)) ([66b46c9](https://github.com/dcc-mcp/cuemesh/commit/66b46c97cb83e54654acbf3959f271b49824f684))
+* goals bound a run tree (ADR 0007) ([#53](https://github.com/dcc-mcp/cuemesh/issues/53)) ([a0e528f](https://github.com/dcc-mcp/cuemesh/commit/a0e528f85c757c5e6e80c4fbd3a47a6056e97ef8))
+* **live-call:** propagate and hot-swap execution brain model, effort, and permission mode ([#66](https://github.com/dcc-mcp/cuemesh/issues/66)) ([bddd488](https://github.com/dcc-mcp/cuemesh/commit/bddd48813a38a5e1312aeeb49ac7278410137424))
+* model-api runtime ([#57](https://github.com/dcc-mcp/cuemesh/issues/57), [#58](https://github.com/dcc-mcp/cuemesh/issues/58)), Grok Bot discovery ([#50](https://github.com/dcc-mcp/cuemesh/issues/50)), and local multi-account isolation (ADR 0008) ([#60](https://github.com/dcc-mcp/cuemesh/issues/60)) ([df4da2d](https://github.com/dcc-mcp/cuemesh/commit/df4da2d7a689ed31a6837e308d64c75d4850861b))
+* **personal:** add zero-token script watchers with event-driven agent wake ([894eaab](https://github.com/dcc-mcp/cuemesh/commit/894eaab70921787ce75fa0b492b0ab60c22bbecf))
+* **personal:** zero-token script watchers with event-driven agent wake ([7b7bdb8](https://github.com/dcc-mcp/cuemesh/commit/7b7bdb8757c7df8c457a97b6fe221ba79e5db164))
+* **plugins:** allow token_env bearer auth on literal loopback HTTP MCP endpoints ([3159e93](https://github.com/dcc-mcp/cuemesh/commit/3159e93ae94e2354aeba476b726b294246782425))
+* pure functional turn admission, follow-up coalescing, immutable session provenance, and warm-pool telemetry ([#69](https://github.com/dcc-mcp/cuemesh/issues/69)) ([115c1f3](https://github.com/dcc-mcp/cuemesh/commit/115c1f3702c28bae42f42e1afc8234c200ff82e7))
+* real-time voice progress & approval bridge, Codex model/permission passthrough, and separated voice/execution model config ([#70](https://github.com/dcc-mcp/cuemesh/issues/70)) ([d3d63be](https://github.com/dcc-mcp/cuemesh/commit/d3d63beb277e3853b5bc646475fc1316e80e731c))
+* **server:** expose per-run cuemesh_automation MCP tools to Codex and Claude turns ([#59](https://github.com/dcc-mcp/cuemesh/issues/59)) ([75798f0](https://github.com/dcc-mcp/cuemesh/commit/75798f0666c9e4f959a7f307e99102cc1ddfcf81))
+* **server:** loopback MCP bearer auth, zero-legacy DCC Buddy identity, and session thread CRUD ([8cfa8ab](https://github.com/dcc-mcp/cuemesh/commit/8cfa8ab68367eaac67a8ccaa60d31048260971cb))
+* **server:** unify DCC Buddy personal identity sync and mount HTTP MCP for Codex and ACP ([afdf942](https://github.com/dcc-mcp/cuemesh/commit/afdf9428d51d4b2f56eb15f11e0c9dada8ce2e3d))
+
+
+### Bug Fixes
+
+* **codex:** do not time out a tool call that is silent while it runs ([#54](https://github.com/dcc-mcp/cuemesh/issues/54)) ([3a88e04](https://github.com/dcc-mcp/cuemesh/commit/3a88e040018e3dc791cbb8bc818f06a0b5289773))
+* contain live voice processes, tear down background tasks on shutdown, and make proactive heartbeats opt-in ([#71](https://github.com/dcc-mcp/cuemesh/issues/71)) ([2e9bbe2](https://github.com/dcc-mcp/cuemesh/commit/2e9bbe29589e6f02203545a2a9e8e5a2f2e6b704))
+* isolate relay requests and converge identical sync edits ([#63](https://github.com/dcc-mcp/cuemesh/issues/63)) ([a90be80](https://github.com/dcc-mcp/cuemesh/commit/a90be8023b087df4df6f580f73a3ea9b64c2e38c))
+* **personal:** replace contained old names and restore release markers ([6626ed8](https://github.com/dcc-mcp/cuemesh/commit/6626ed800071fe1e7e7225e5ccf2afe265cbb28b))
+* **server:** address review findings on identity sync and loopback MCP config ([c8b8584](https://github.com/dcc-mcp/cuemesh/commit/c8b858475c52d826b984f7bcdb24e5b651c0a547))
+* **server:** harden identity cascade locking and archive safety ([21de99a](https://github.com/dcc-mcp/cuemesh/commit/21de99aab940ad310e83534ee93224946c57b3be))
+* **server:** harden identity sync and block withheld token_env forwarding ([8b906bf](https://github.com/dcc-mcp/cuemesh/commit/8b906bf00f81e9ec1641f4937366c48664989198))
+* **watcher:** address review findings in script watcher implementation ([eb2db98](https://github.com/dcc-mcp/cuemesh/commit/eb2db981a32d69cb491cd8759836e061224714d2))
+
 ## [0.6.0](https://github.com/dcc-mcp/cuemesh/compare/v0.5.0...v0.6.0) (2026-12-09)
 
 
