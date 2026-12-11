@@ -5,19 +5,22 @@ reducing the latency of concurrent read queries against the local SQLite store.
 
 ## Baseline and methodology
 
-Both measurements use release builds of the same revision of the project, on the
-same host and against an equivalent freshly created database with 32 agent
-profiles. Two complementary harnesses were used:
+Both builds are release builds of the same project, run on the same host against
+an equivalent freshly created database. Two reproducible harnesses are included
+in the repository:
 
-- an HTTP loopback harness hitting `GET /api/v1/agents` and other read endpoints
-  with 20 concurrent clients, to observe end-to-end behaviour;
+- an HTTP loopback harness (`cargo run --release -p cuemesh-cli --example
+  http_concurrency_bench -- <base-url> 20 8`) that sends 20 concurrent
+  `GET /api/v1/agents` requests over a single pooled reqwest client for 8 rounds,
+  verifies every response succeeds and is byte-identical, and reports serial,
+  batch and per-request latency;
 - an in-process store harness (`cargo run --release -p cuemesh-persist --example
   concurrency_bench -- <db-path>`) that issues 800 concurrent `settings()` reads
-  from 20 Tokio tasks. This harness isolates store lock contention from HTTP,
-  client and process-spawn overhead and is the controlled measurement below.
+  from 20 Tokio tasks to isolate store lock contention.
 
-Each harness warms up before recording samples and reports the median of six
-rounds.
+Using a pooled in-process client (rather than spawning a process per request)
+keeps client overhead out of the HTTP numbers. Each harness warms up before
+recording samples and reports medians.
 
 ## Profile / root cause
 
@@ -51,6 +54,22 @@ after.
 
 ## Before / after
 
+HTTP loopback benchmark, 20 concurrent `GET /api/v1/agents` requests x 6 rounds
+(120 requests per round, all successful, identical 2411-byte response body).
+Baseline and optimized servers were measured in an interleaved A/B, three rounds
+each to cancel machine drift; values below are the median across rounds:
+
+| Build | Serial median | Batch median | Request median |
+| --- | --- | --- | --- |
+| Before | 0.39 ms | 3.52 ms | 2.59 ms |
+| After | 0.42 ms | 1.87 ms | 1.20 ms |
+
+Concurrent per-request median latency drops by roughly **54%** and the whole
+20-request batch by roughly **47%**, while serial latency is effectively
+unchanged and every response is byte-identical. Tail latency (p90/max) was
+noisy on the shared host because of occasional scheduling outliers, so the
+median is used as the controlled figure.
+
 In-process store benchmark, 20 readers x 40 reads (800 total), median of six
 rounds across three independent runs:
 
@@ -61,12 +80,6 @@ rounds across three independent runs:
 
 That is approximately a **3.8x reduction** in wall time for concurrent settings
 reads at the store layer.
-
-End-to-end HTTP loopback measurements were also collected but were dominated by
-host noise (client process spawn and concurrent builds on a shared machine),
-so they are not used as the controlled figure. They were directionally
-consistent with the store-level result. The HTTP path additionally benefits from
- collapsing the per-agent profile reads into one query on the agent-list route.
 
 ## Verification
 

@@ -618,7 +618,9 @@ impl Store for RelationalStore {
         after: Option<i64>,
         limit: usize,
     ) -> Result<SubscriptionPage, PersistError> {
-        subscriptions::events(&*self.read_connection()?, id, revision, consumer, after, limit)
+        // `events` advances the consumer checkpoint on its write pass, so it must
+        // stay on the single writer connection to preserve write serialization.
+        subscriptions::events(&*self.connection()?, id, revision, consumer, after, limit)
     }
     async fn subscription_checkpoint(
         &self,
