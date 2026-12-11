@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.1](https://github.com/dcc-mcp/cuemesh/compare/v0.8.0...v0.8.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ci:** bind PyPI trusted publishing to the pypi environment ([2a9458d](https://github.com/dcc-mcp/cuemesh/commit/2a9458df67a132f9d00f678b45cab1ad1c973a11))
+* **ci:** bind PyPI trusted publishing to the pypi environment ([599bea1](https://github.com/dcc-mcp/cuemesh/commit/599bea16cdb09ef58572ffdb78c3cb5164971af8))
+
 ## [0.8.0](https://github.com/dcc-mcp/cuemesh/compare/v0.7.0...v0.8.0) (2026-12-11)
 
 
