@@ -78,6 +78,7 @@ fn run_worker(
     let engine = match connector.connect() {
         Ok(connection) => RelationalStore {
             connection: Arc::new(Mutex::new(connection)),
+            reads: None,
         },
         Err(error) => {
             let _ = started.blocking_send(Err(error));
@@ -450,6 +451,11 @@ impl Store for PostgresStore {
     async fn settings(&self, key: &str) -> Result<(i64, Value), PersistError> {
         let key = key.to_owned();
         dispatch!(self, Store::settings, &key)
+    }
+
+    async fn settings_many(&self, keys: &[String]) -> Result<Vec<Value>, PersistError> {
+        let keys = keys.to_vec();
+        dispatch!(self, Store::settings_many, &keys)
     }
 
     async fn merge_settings(

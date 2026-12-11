@@ -465,6 +465,11 @@ async fn hub_push_replays_stored_results_and_detects_lineage_mismatch() {
 
     let hub = instance(Some(HUB_OWNER), hub_runtime(&nodes)).await;
     sync::start(&hub.state).await.unwrap();
+    // Let the hub's backfill finish before pushing. Otherwise its feed stage
+    // can log the pushed entries a second time with no origin node, which the
+    // changes endpoint cannot suppress as an echo and makes this assertion
+    // flaky on faster/slower runners.
+    backfilled(&hub.state.store).await;
     let auth = bearer(NODE_TOKEN);
     let body = json!({ "records": records });
     let (code, first) = call(

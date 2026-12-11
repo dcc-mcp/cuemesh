@@ -356,3 +356,48 @@ async fn sqlite_legacy_offsets_millisecond_bounds_and_reopen() {
     }
     assert_eq!(reopened.subscription("range").await.unwrap().revision, rev);
 }
+
+/// Consumer checkpoints are advanced by `subscription_events` on its write
+/// pass. Many concurrent first polls each register a new progress row, so these
+/// writes must stay serialized on the single writer connection. A read-pool
+/// regression would run several connections writing at once and can surface as
+/// `database is locked` or a lost checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sqlite_concurrent_subscription_events_serialize_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sqlite.db");
+    let store = SqliteStore::open(&path).unwrap();
+    store.migrate().await.unwrap();
+    let sub = store.put_subscription("news", None, config()).await.unwrap();
+    let rev = sub.revision;
+    store
+        .append_feed(event(0, "subscription-tests", "wire-a", "released", Some("alert")))
+        .await
+        .unwrap();
+
+    let consumers: Vec<String> = (0..16).map(|i| format!("consumer-{i}")).collect();
+    let mut tasks = Vec::new();
+    for consumer in &consumers {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&path).unwrap());
+        let consumer = consumer.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .subscription_events("news", rev, &consumer, None, 8)
+                .await
+        }));
+    }
+    for (task, consumer) in tasks.into_iter().zip(&consumers) {
+        let page = task.await.expect("task panicked").expect("event read/write");
+        assert_eq!(page.items.len(), 1);
+        // Every consumer must have its own registered checkpoint after the poll.
+        // Reading is not acknowledging, so the ACK cursor stays at zero; the
+        // important contract is that the checkpoint row exists and the call
+        // succeeds without a lock/lost-write error under concurrency.
+        let checkpoint = store
+            .subscription_checkpoint("news", rev, consumer)
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.seq, 0);
+        assert_eq!(checkpoint.revision, rev);
+    }
+}
