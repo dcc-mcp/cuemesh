@@ -912,7 +912,7 @@ where
     for handle in wecom_handles {
         handle.abort();
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), scheduler_handle).await;
+    scheduler_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.codex_warm.close_all().await;
 

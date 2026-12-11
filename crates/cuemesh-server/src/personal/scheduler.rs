@@ -371,6 +371,7 @@ pub async fn tick_scheduler_for(state: &AppState) {
                         state,
                         &agent_id,
                         &format!("world_delta:{delta_desc}"),
+                        false,
                     )
                     .await;
                     session_busy = true;
@@ -388,7 +389,8 @@ pub async fn tick_scheduler_for(state: &AppState) {
                 };
                 if due && session_idle_secs >= 60 {
                     let _ =
-                        dispatch_proactive_pulse_inner(state, &agent_id, "auto_heartbeat").await;
+                        dispatch_proactive_pulse_inner(state, &agent_id, "auto_heartbeat", false)
+                            .await;
                 }
             }
         }
@@ -460,6 +462,7 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
     state: &AppState,
     agent_id: &str,
     trigger_reason: &str,
+    is_manual: bool,
 ) -> Result<TaskRecord, ServerError> {
     let session = ensure_personal_session(state, agent_id).await?;
     let root = workspace_root(state, agent_id);
@@ -478,7 +481,6 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
     } else {
         pending_tasks.join("\n")
     };
-    let is_manual = trigger_reason.contains("manual");
     let silent_instruction = if !is_manual && proactive_cfg.silent_when_ok {
         "重要静默规则：这是一次例行后台心跳巡检，**禁止执行多步 shell 扫描或反复调用工具**；仅根据上方 World Sensor Snapshot 与挂起待办判断。如果当前没有任何新变化、异常或值得打扰用户的价值事项，请**直接回复 `[HEARTBEAT_OK]`**（系统会自动静默折叠）；只有在确实发现环境新变化、异常或有价值建议时，才输出不超过 120 字的精简状态简报。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。"
     } else {

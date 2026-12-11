@@ -35,6 +35,7 @@ pub enum LiveCallError {
     RateLimited(String),
     NotFound(String),
     InvalidRequest(String),
+    ServiceUnavailable(String),
     Upstream(String),
 }
 
@@ -48,6 +49,7 @@ impl LiveCallError {
             Self::RateLimited(_) => "rate_limited",
             Self::NotFound(_) => "not_found",
             Self::InvalidRequest(_) => "invalid_request",
+            Self::ServiceUnavailable(_) => "service_unavailable",
             Self::Upstream(_) => "upstream_error",
         }
     }
@@ -60,6 +62,7 @@ impl LiveCallError {
             Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -73,6 +76,7 @@ impl LiveCallError {
             | Self::RateLimited(m)
             | Self::NotFound(m)
             | Self::InvalidRequest(m)
+            | Self::ServiceUnavailable(m)
             | Self::Upstream(m) => m,
         }
     }
@@ -745,11 +749,8 @@ impl DefaultLiveCallBackend {
         let handle = Arc::new(CodexLiveHandle {
             session_id: req.session_id.clone(),
             thread_id,
-            writer: Mutex::new(Some(CodexLiveWriter {
-                child,
-                stdin,
-                next_id,
-            })),
+            writer: Mutex::new(Some(CodexLiveWriter { stdin, next_id })),
+            child: Mutex::new(Some(child)),
         });
 
         Ok(NegotiatedUpstream {
@@ -1011,7 +1012,6 @@ impl CodexLiveRpc {
 }
 
 struct CodexLiveWriter {
-    child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     next_id: u64,
 }
@@ -1038,8 +1038,11 @@ impl CodexLiveWriter {
             context_budget::append_wire_frame(session_id, "tx-live", &wire_meta);
             let mut line = payload.into_bytes();
             line.push(b'\n');
-            let _ = self.stdin.write_all(&line).await;
-            let _ = self.stdin.flush().await;
+            let _ = timeout(Duration::from_secs(2), async {
+                let _ = self.stdin.write_all(&line).await;
+                let _ = self.stdin.flush().await;
+            })
+            .await;
         }
     }
 }
@@ -1048,6 +1051,7 @@ struct CodexLiveHandle {
     session_id: String,
     thread_id: String,
     writer: Mutex<Option<CodexLiveWriter>>,
+    child: Mutex<Option<cuemesh_lifecycle::ContainedChild>>,
 }
 
 impl LiveUpstreamHandle for CodexLiveHandle {
@@ -1090,18 +1094,32 @@ impl LiveUpstreamHandle for CodexLiveHandle {
 
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            let mut guard = self.writer.lock().await;
-            if let Some(mut writer) = guard.take() {
-                writer
-                    .send_request(
-                        &self.session_id,
-                        "thread/realtime/stop",
-                        json!({ "threadId": self.thread_id }),
-                    )
-                    .await;
-                drop(writer.stdin);
-                let _ = timeout(Duration::from_secs(2), writer.child.wait()).await;
-                let _ = writer.child.kill().await;
+            // Bound polite RPC shutdown so a blocked stdin pipe or concurrent writer can never
+            // stall termination; `self.child` is locked independently and always killed.
+            let polite_ok = timeout(Duration::from_millis(400), async {
+                let mut guard = self.writer.lock().await;
+                if let Some(mut writer) = guard.take() {
+                    writer
+                        .send_request(
+                            &self.session_id,
+                            "thread/realtime/stop",
+                            json!({ "threadId": self.thread_id }),
+                        )
+                        .await;
+                    drop(writer.stdin);
+                    true
+                } else {
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+            if let Some(mut child) = self.child.lock().await.take() {
+                if polite_ok {
+                    let _ = timeout(Duration::from_millis(800), child.wait()).await;
+                }
+                let _ = child.kill().await;
             }
         })
     }
@@ -1197,6 +1215,7 @@ pub struct LiveCallRegistry {
     backend: Arc<dyn LiveCallBackend>,
     calls: Arc<Mutex<HashMap<String, Arc<ActiveCall>>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for LiveCallRegistry {
@@ -1211,7 +1230,12 @@ impl LiveCallRegistry {
             backend,
             calls: Arc::new(Mutex::new(HashMap::new())),
             by_session: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
@@ -1220,9 +1244,14 @@ impl LiveCallRegistry {
 
     /// Gracefully stop every active live call and terminate its upstream voice process tree.
     pub(crate) async fn stop_all(&self) {
+        // Keep lock acquisition order identical to `create_session` (`by_session` then `calls`)
+        // and mark `shutting_down` under `by_session` so in-flight negotiations cannot register
+        // after shutdown starts.
         let active_calls: Vec<Arc<ActiveCall>> = {
-            let mut calls = self.calls.lock().await;
             let mut by_session = self.by_session.lock().await;
+            self.shutting_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut calls = self.calls.lock().await;
             by_session.clear();
             calls.drain().map(|(_, call)| call).collect()
         };
@@ -1600,6 +1629,11 @@ pub(super) async fn create_session(
     State(state): State<AppState>,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
+    if state.live_calls.is_shutting_down() {
+        return Err(LiveCallError::ServiceUnavailable(
+            "CueMesh server is shutting down".into(),
+        ));
+    }
     let trimmed = req.sdp.trim();
     if trimmed.is_empty() || !trimmed.starts_with("v=") || trimmed.len() > 64 * 1024 {
         return Err(LiveCallError::BadOffer(
@@ -1765,6 +1799,36 @@ pub(super) async fn create_session(
         closed: std::sync::atomic::AtomicBool::new(false),
     });
 
+    {
+        let mut by_session = state.live_calls.by_session.lock().await;
+        if state.live_calls.is_shutting_down() {
+            drop(by_session);
+            active
+                .closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            active.upstream.stop().await;
+            return Err(LiveCallError::ServiceUnavailable(
+                "CueMesh server is shutting down".into(),
+            ));
+        }
+        if let Some(existing) = by_session.get(&session.id) {
+            let existing = existing.clone();
+            drop(by_session);
+            active.upstream.stop().await;
+            return Err(LiveCallError::CallInProgress(format!(
+                "session '{}' already has an active live call ({existing})",
+                session.id
+            )));
+        }
+        by_session.insert(session.id.clone(), call_id.clone());
+        state
+            .live_calls
+            .calls
+            .lock()
+            .await
+            .insert(call_id.clone(), active.clone());
+    }
+
     if let Some(mut server_utts) = negotiated.server_utterances {
         let pump_state = state.clone();
         let pump_call_id = call_id.clone();
@@ -1786,26 +1850,6 @@ pub(super) async fn create_session(
                 .await;
             }
         });
-    }
-
-    {
-        let mut by_session = state.live_calls.by_session.lock().await;
-        if let Some(existing) = by_session.get(&session.id) {
-            let existing = existing.clone();
-            drop(by_session);
-            active.upstream.stop().await;
-            return Err(LiveCallError::CallInProgress(format!(
-                "session '{}' already has an active live call ({existing})",
-                session.id
-            )));
-        }
-        by_session.insert(session.id.clone(), call_id.clone());
-        state
-            .live_calls
-            .calls
-            .lock()
-            .await
-            .insert(call_id.clone(), active.clone());
     }
 
     active
@@ -4459,5 +4503,25 @@ agents:
             stopped.load(std::sync::atomic::Ordering::SeqCst),
             "stop_all must terminate upstream live voice processes on server shutdown"
         );
+
+        let late_resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+                            "agentId": "voxy"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(late_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.live_calls.active_session_ids().await.is_empty());
     }
 }

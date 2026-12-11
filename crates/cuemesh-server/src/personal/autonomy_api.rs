@@ -350,7 +350,7 @@ pub(crate) async fn trigger_proactive_pulse(
         .and_then(|b| b.0.reason)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "manual_check_in".to_string());
-    let task = dispatch_proactive_pulse_inner(&state, &agent_id, &reason).await?;
+    let task = dispatch_proactive_pulse_inner(&state, &agent_id, &reason, true).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({

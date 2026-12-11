@@ -56,17 +56,49 @@ pub(super) async fn get(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+pub(super) struct SchedulerHandle {
+    task: tokio::task::JoinHandle<()>,
+    active_lanes: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl SchedulerHandle {
+    /// Stop the scheduler loop and deterministically abort every spawned lane task even if
+    /// the loop itself had to be aborted on timeout.
+    pub(super) async fn shutdown(self) {
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_millis(1500), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+        let lanes = {
+            let mut guard = self.active_lanes.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in lanes {
+            handle.abort();
+        }
+    }
+}
+
 pub(super) fn start(
     state: &AppState,
     mut stopping: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
+) -> SchedulerHandle {
     let state = state.clone();
     let lanes = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LANES));
-    tokio::spawn(async move {
+    let active_lanes: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lanes_for_task = active_lanes.clone();
+    let task = tokio::spawn(async move {
         let mut recovered = false;
-        let mut active_lanes: Vec<tokio::task::AbortHandle> = Vec::new();
         loop {
-            active_lanes.retain(|handle| !handle.is_finished());
+            {
+                let mut guard = lanes_for_task.lock().unwrap_or_else(|e| e.into_inner());
+                guard.retain(|handle| !handle.is_finished());
+            }
             if *stopping.borrow() {
                 break;
             }
@@ -78,38 +110,64 @@ pub(super) fn start(
             if recovered {
                 // A bot schedule failure should be visible but must not starve
                 // independent queued work. A failed claim takes precedence.
-                if bots::dispatch_due(&state, Utc::now().timestamp())
-                    .await
-                    .is_err()
-                {
+                let dispatch_res = tokio::select! {
+                    _ = stopping.wait_for(|s| *s) => break,
+                    res = bots::dispatch_due(&state, Utc::now().timestamp()) => res,
+                };
+                if dispatch_res.is_err() {
                     fault = Some(Fault::ScheduleDispatch);
                 }
-                personal::tick_scheduler(&state).await;
+                tokio::select! {
+                    _ = stopping.wait_for(|s| *s) => break,
+                    _ = personal::tick_scheduler(&state) => {}
+                }
                 // Every active isolated account gets its own claim loop, bot
                 // dispatch, personal tick and lane quota inside its own scoped
                 // AppState, so schedules never cross account boundaries and one
                 // noisy account cannot starve the others.
                 let mut scoped_states = vec![state.clone()];
+                let mut stop_requested = false;
                 for account_id in state.accounts.active_account_ids() {
                     if *stopping.borrow() {
+                        stop_requested = true;
                         break;
                     }
-                    match state.for_account_id(&account_id).await {
+                    let acct_res = tokio::select! {
+                        _ = stopping.wait_for(|s| *s) => {
+                            stop_requested = true;
+                            break;
+                        }
+                        res = state.for_account_id(&account_id) => res,
+                    };
+                    match acct_res {
                         Ok(acct_state) => {
                             let _ = acct_state.store.recover_running_tasks(&tick).await;
-                            if bots::dispatch_due(&acct_state, Utc::now().timestamp())
-                                .await
-                                .is_err()
-                            {
+                            let acct_dispatch = tokio::select! {
+                                _ = stopping.wait_for(|s| *s) => {
+                                    stop_requested = true;
+                                    break;
+                                }
+                                res = bots::dispatch_due(&acct_state, Utc::now().timestamp()) => res,
+                            };
+                            if acct_dispatch.is_err() {
                                 fault = Some(Fault::ScheduleDispatch);
                             }
-                            personal::tick_scheduler_for(&acct_state).await;
+                            tokio::select! {
+                                _ = stopping.wait_for(|s| *s) => {
+                                    stop_requested = true;
+                                    break;
+                                }
+                                _ = personal::tick_scheduler_for(&acct_state) => {}
+                            }
                             scoped_states.push(acct_state);
                         }
                         Err(_) => {
                             fault = Some(Fault::Recovery);
                         }
                     }
+                }
+                if stop_requested {
+                    break;
                 }
                 for scoped in scoped_states {
                     if *stopping.borrow() {
@@ -153,7 +211,10 @@ pub(super) fn start(
                             execute_task(&lane_state, task).await;
                             lane_state.scheduler_notify.notify_one();
                         });
-                        active_lanes.push(lane.abort_handle());
+                        lanes_for_task
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(lane.abort_handle());
                     }
                 }
             } else {
@@ -169,21 +230,22 @@ pub(super) fn start(
                 break;
             }
             tokio::select! {
-                _ = stopping.changed() => {
-                    if *stopping.borrow() {
-                        break;
-                    }
-                }
+                _ = stopping.wait_for(|s| *s) => break,
                 _ = state.scheduler_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
         }
         // Abort all in-flight lane tasks so every running `AcpProcess` / `ContainedChild`
         // drops immediately and tears down its OS process tree on server shutdown.
-        for handle in active_lanes {
+        let remaining = {
+            let mut guard = lanes_for_task.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in remaining {
             handle.abort();
         }
-    })
+    });
+    SchedulerHandle { task, active_lanes }
 }
 
 #[cfg(test)]
