@@ -14,8 +14,12 @@ pub(super) struct RunOptions {
 }
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
-const EFFORT: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORT: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 const PERMISSION_MODES: &[&str] = &[
+    "auto",
+    "approval",
     "default",
     "acceptEdits",
     "plan",
@@ -178,9 +182,17 @@ impl RunOptions {
         if self.model.is_none()
             && self.effort.is_none()
             && self.tier.is_none()
+            && self.permission_mode.is_none()
             && self.skill_ids.is_none()
         {
             return Ok(None);
+        }
+        if let Some(mode) = self.permission_mode.as_deref() {
+            if !PERMISSION_MODES.contains(&mode) {
+                return Err(ServerError::InvalidRequest(format!(
+                    "Unsupported permission_mode '{mode}'"
+                )));
+            }
         }
         if let Some(model) = self.model.as_deref() {
             if model.is_empty()
@@ -346,13 +358,36 @@ impl RunOptions {
             let settings = json!({"fastMode": tier == "fast"});
             command.args(["--settings", &settings.to_string()]);
         }
+        if let Some(claude_mode) = self.claude_permission_mode() {
+            command.args(["--permission-mode", claude_mode]);
+        }
+    }
+
+    pub(super) fn claude_permission_mode(&self) -> Option<&'static str> {
+        match self.permission_mode.as_deref()? {
+            "auto" | "danger-full-access" | "bypassPermissions" => Some("bypassPermissions"),
+            "approval" | "default" => Some("default"),
+            "workspace-write" | "acceptEdits" => Some("acceptEdits"),
+            "read-only" | "plan" => Some("plan"),
+            _ => None,
+        }
     }
 
     pub(super) fn codex_sandbox_mode(&self) -> Option<&'static str> {
         match self.permission_mode.as_deref()? {
             "read-only" | "plan" => Some("read-only"),
-            "workspace-write" | "acceptEdits" | "default" => Some("workspace-write"),
-            "danger-full-access" | "bypassPermissions" => Some("danger-full-access"),
+            "approval" | "workspace-write" | "acceptEdits" | "default" => Some("workspace-write"),
+            "auto" | "danger-full-access" | "bypassPermissions" => Some("danger-full-access"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn codex_approval_policy(&self) -> Option<&'static str> {
+        match self.permission_mode.as_deref()? {
+            "auto" | "danger-full-access" | "bypassPermissions" => Some("never"),
+            "approval" | "workspace-write" | "acceptEdits" | "default" | "read-only" | "plan" => {
+                Some("on-request")
+            }
             _ => None,
         }
     }

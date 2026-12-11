@@ -711,6 +711,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/runs/{run_id}/approvals/{approval_id}",
             post(run_approvals::decide),
         )
+        .route(
+            "/api/v1/sessions/{id}/approvals",
+            get(run_approvals::list_for_session),
+        )
         .route("/api/v1/approvals", get(list_approvals))
         .route("/api/v1/approvals/{id}", post(decide_approval))
         .route("/api/v1/plugins/search", get(plugins::search_plugins))
@@ -2610,6 +2614,12 @@ async fn prompt_acp_session(
     };
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
+        let agent_default_model = settings::profile_in_directory(state, &directory, agent_id)
+            .await
+            .ok()
+            .and_then(|(_, view)| view.model)
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         let mut instructions = settings::instructions(state, agent).await?;
         let overrides = state.store.plugin_overrides(agent_id).await?;
         let mut codex_mcp_args = plugins::codex_config_args(&directory, agent, &overrides)?;
@@ -2620,6 +2630,7 @@ async fn prompt_acp_session(
         }
         let output = codex_app_server::prompt(
             selection.as_ref(),
+            agent_default_model.as_deref(),
             entrypoint,
             instructions.as_deref(),
             &codex_mcp_args,
@@ -3379,16 +3390,17 @@ async fn spawn_agent_process(
         } else if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
             process.args(["--tools", tools]);
         }
-        if let Some(permission_mode) = run_options
+        if run_options
             .and_then(|opts| opts.permission_mode.as_deref())
-            .or_else(|| {
-                entrypoint
-                    .extra
-                    .get("permission_mode")
-                    .and_then(Value::as_str)
-            })
+            .is_none()
         {
-            process.args(["--permission-mode", permission_mode]);
+            if let Some(permission_mode) = entrypoint
+                .extra
+                .get("permission_mode")
+                .and_then(Value::as_str)
+            {
+                process.args(["--permission-mode", permission_mode]);
+            }
         }
         if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
             let slim = entrypoint

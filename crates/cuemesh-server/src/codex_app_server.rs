@@ -149,6 +149,7 @@ fn compute_contract_hash(
     command: Option<&Vec<String>>,
     cwd: Option<&str>,
     sandbox: &str,
+    approval_policy: &str,
     model: Option<&str>,
     effort: Option<&str>,
     instructions: Option<&str>,
@@ -159,6 +160,7 @@ fn compute_contract_hash(
         "command": command,
         "cwd": cwd,
         "sandbox": sandbox,
+        "approval_policy": approval_policy,
         "model": model,
         "effort": effort,
         "instructions": instructions,
@@ -171,6 +173,7 @@ fn compute_contract_hash(
 pub(super) fn resolve_effective_model_and_effort<'a>(
     selection: Option<&'a Selection>,
     run_opts: Option<&'a run_options::RunOptions>,
+    agent_default_model: Option<&'a str>,
 ) -> (Option<&'a str>, Option<&'a str>, bool, bool) {
     let explicit_model = run_opts
         .and_then(|o| o.model.as_deref())
@@ -178,11 +181,16 @@ pub(super) fn resolve_effective_model_and_effort<'a>(
         .filter(|m| {
             !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default")
         });
+    let fallback_agent_model = agent_default_model.map(str::trim).filter(|m| {
+        !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default")
+    });
     let explicit_effort = run_opts
         .and_then(|o| o.effort.as_deref())
         .map(str::trim)
         .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"));
-    let model = explicit_model.or_else(|| selection.map(|s| s.model.as_str()));
+    let model = explicit_model
+        .or_else(|| selection.map(|s| s.model.as_str()))
+        .or(fallback_agent_model);
     let effort = explicit_effort.or_else(|| selection.and_then(|s| s.effort.as_deref()));
     (
         model,
@@ -192,6 +200,49 @@ pub(super) fn resolve_effective_model_and_effort<'a>(
     )
 }
 
+fn is_codex_app_server_command(command: &[String]) -> bool {
+    let Some(first) = command.first() else {
+        return false;
+    };
+    let stem = std::path::Path::new(first)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    stem.contains("codex") || command.iter().any(|arg| arg == "app-server")
+}
+
+fn append_codex_cli_model_overrides(
+    command: &mut Vec<String>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    if !is_codex_app_server_command(command) {
+        return;
+    }
+    if let Some(m) = model.filter(|m| {
+        !m.is_empty()
+            && m.len() <= 128
+            && m.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+    }) {
+        if let Ok(encoded) = serde_json::to_string(m) {
+            command.push("-c".into());
+            command.push(format!("model={encoded}"));
+        }
+    }
+    if let Some(e) = effort.filter(|e| {
+        !e.is_empty()
+            && e.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    }) {
+        if let Ok(encoded) = serde_json::to_string(e) {
+            command.push("-c".into());
+            command.push(format!("model_reasoning_effort={encoded}"));
+        }
+    }
+}
+
 pub(super) fn matches(entry: &cuemesh_manifest::Entrypoint) -> bool {
     entry.extra.get("protocol").and_then(Value::as_str) == Some("codex-app-server")
 }
@@ -199,6 +250,7 @@ pub(super) fn matches(entry: &cuemesh_manifest::Entrypoint) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prompt(
     selection: Option<&Selection>,
+    agent_default_model: Option<&str>,
     entry: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
     mcp_config_args: &[String],
@@ -208,12 +260,6 @@ pub(super) async fn prompt(
     warm: Option<(&WarmSessions, &str)>,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
-    let mut effective_entry = entry.clone();
-    if !mcp_config_args.is_empty() {
-        if let Some(command) = effective_entry.command.as_mut() {
-            command.extend(mcp_config_args.iter().cloned());
-        }
-    }
     let run_opts = sink
         .task
         .options_json
@@ -223,6 +269,11 @@ pub(super) async fn prompt(
     let sandbox_mode = run_sandbox
         .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str))
         .unwrap_or("read-only");
+    let approval_policy = run_opts
+        .as_ref()
+        .and_then(|opts| opts.codex_approval_policy())
+        .or_else(|| entry.extra.get("approval_policy").and_then(Value::as_str))
+        .unwrap_or("never");
     let effective_cwd = sink
         .task
         .execution_dir
@@ -232,13 +283,22 @@ pub(super) async fn prompt(
         .map(str::to_owned)
         .or_else(|| entrypoint_cwd(entry));
     let (effective_model, effective_effort, enforce_selection_model, enforce_selection_effort) =
-        resolve_effective_model_and_effort(selection, run_opts.as_ref());
+        resolve_effective_model_and_effort(selection, run_opts.as_ref(), agent_default_model);
+
+    let mut effective_entry = entry.clone();
+    if let Some(command) = effective_entry.command.as_mut() {
+        if !mcp_config_args.is_empty() {
+            command.extend(mcp_config_args.iter().cloned());
+        }
+        append_codex_cli_model_overrides(command, effective_model, effective_effort);
+    }
 
     let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
     let contract_hash = compute_contract_hash(
         effective_entry.command.as_ref(),
         effective_cwd.as_deref(),
         sandbox_mode,
+        approval_policy,
         effective_model,
         effective_effort,
         instructions,
@@ -283,7 +343,7 @@ pub(super) async fn prompt(
             let mut proc = initialize(&effective_entry).await?;
             let mut thread_params = json!({
                 "cwd": effective_cwd, "ephemeral": true, "sandbox": sandbox_mode,
-                "approvalPolicy": "never", "developerInstructions": instructions
+                "approvalPolicy": approval_policy, "developerInstructions": instructions
             });
             if let Some(model) = effective_model {
                 thread_params["model"] = json!(model);
@@ -325,7 +385,14 @@ pub(super) async fn prompt(
             )
         };
 
-    let mut turn_params = json!({"threadId": &thread_id, "input": input});
+    let mut turn_params = json!({
+        "threadId": &thread_id,
+        "input": input,
+        "approvalPolicy": approval_policy,
+    });
+    if let Some(model) = effective_model {
+        turn_params["model"] = json!(model);
+    }
     if let Some(effort) = effective_effort {
         turn_params["effort"] = json!(effort);
     }
@@ -394,7 +461,13 @@ pub(super) async fn prompt(
             let mut last_error_info: Value = Value::Null;
             let mut retry_error: Option<String> = None;
             loop {
-                let value = receive(&mut process).await?;
+                let value = receive_with_approvals(
+                    &mut process,
+                    Some(sink),
+                    Some(&open_tools),
+                    Some(&progress),
+                )
+                .await?;
                 if !session_id_owned.is_empty() {
                     if let Ok(raw) = serde_json::to_string(&value) {
                         context_budget::append_wire_frame(&session_id_owned, "rx", &raw);
@@ -797,7 +870,234 @@ async fn send(process: &mut AcpProcess, value: Value) -> Result<(), ServerError>
     process.stdin.flush().await.map_err(|_| invalid_response())
 }
 
+fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
+    match method {
+        "item/commandExecution/requestApproval" => {
+            let cmd = params
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let title = match cmd {
+                Some(c) => format!("Run command: {}", c.chars().take(120).collect::<String>()),
+                None => "Approve command execution".into(),
+            };
+            let mut details = Vec::new();
+            if let Some(r) = reason {
+                details.push(r.to_owned());
+            }
+            if let Some(dir) = cwd {
+                details.push(format!("cwd: {dir}"));
+            }
+            Some(json!({
+                "title": title,
+                "detail": details.join(" · "),
+                "options": [
+                    { "optionId": "accept", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "acceptForSession", "name": "Allow for session", "kind": "allow_always" },
+                    { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                ]
+            }))
+        }
+        "item/fileChange/requestApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let grant_root = params
+                .get("grantRoot")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut details = Vec::new();
+            if let Some(r) = reason {
+                details.push(r.to_owned());
+            }
+            if let Some(root) = grant_root {
+                details.push(format!("path: {root}"));
+            }
+            Some(json!({
+                "title": "Approve file modification",
+                "detail": details.join(" · "),
+                "options": [
+                    { "optionId": "accept", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "acceptForSession", "name": "Allow for session", "kind": "allow_always" },
+                    { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                ]
+            }))
+        }
+        "item/permissions/requestApproval" => {
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Additional runtime permissions requested");
+            let cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let perms_summary = params
+                .get("permissions")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok())
+                .map(|s| s.chars().take(240).collect::<String>());
+            let mut details = vec![reason.to_owned()];
+            if let Some(perms) = perms_summary {
+                details.push(format!("permissions: {perms}"));
+            }
+            if let Some(dir) = cwd {
+                details.push(format!("cwd: {dir}"));
+            }
+            Some(json!({
+                "title": "Approve elevated permissions",
+                "detail": details.join(" · "),
+                "options": [
+                    { "optionId": "turn", "name": "Allow this turn", "kind": "allow_once" },
+                    { "optionId": "session", "name": "Allow this session", "kind": "allow_always" },
+                    { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                ]
+            }))
+        }
+        "mcpServer/elicitation/request" => {
+            let server = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP server");
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+            let msg = params
+                .get("title")
+                .or_else(|| params.get("message"))
+                .or_else(|| params.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MCP tool requires interactive confirmation");
+            if mode == "url" {
+                let target_url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                return Some(json!({
+                    "title": format!("Confirm external URL ({server})"),
+                    "detail": format!("{msg} · Open URL: {target_url}"),
+                    "options": [
+                        { "optionId": "accept", "name": "I opened URL & Allow", "kind": "allow_once" },
+                        { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                    ]
+                }));
+            }
+            // Binary Allow/Decline cards cannot supply form inputs; decline schemas that request fields.
+            let requests_form_fields = params
+                .get("requestedSchema")
+                .and_then(Value::as_object)
+                .is_some_and(|schema| {
+                    schema
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty())
+                        || schema
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .is_some_and(|props| !props.is_empty())
+                });
+            if requests_form_fields {
+                return None;
+            }
+            Some(json!({
+                "title": format!("Approve MCP action ({server})"),
+                "detail": msg,
+                "options": [
+                    { "optionId": "accept", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+                ]
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn format_codex_approval_reply(
+    id: &Value,
+    method: &str,
+    params: &Value,
+    selected_option: Option<&str>,
+) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let decision = match selected_option {
+                Some("accept") => "accept",
+                Some("acceptForSession") => "acceptForSession",
+                _ => "decline",
+            };
+            json!({ "id": id, "result": { "decision": decision } })
+        }
+        "item/permissions/requestApproval" => match selected_option {
+            Some("turn") => json!({
+                "id": id,
+                "result": {
+                    "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": "turn"
+                }
+            }),
+            Some("session") => json!({
+                "id": id,
+                "result": {
+                    "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": "session"
+                }
+            }),
+            _ => json!({
+                "id": id,
+                "result": { "permissions": {}, "scope": "turn" }
+            }),
+        },
+        "mcpServer/elicitation/request" => match selected_option {
+            Some("accept") => {
+                let is_url = params.get("mode").and_then(Value::as_str) == Some("url");
+                json!({
+                    "id": id,
+                    "result": {
+                        "action": "accept",
+                        "content": if is_url { Value::Null } else { json!({}) },
+                        "_meta": Value::Null
+                    }
+                })
+            }
+            _ => json!({
+                "id": id,
+                "result": { "action": "decline", "content": Value::Null, "_meta": Value::Null }
+            }),
+        },
+        _ => {
+            json!({ "id": id, "error": { "code": -32601, "message": "Interactive requests are unavailable" } })
+        }
+    }
+}
+
 async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
+    receive_with_approvals(process, None, None, None).await
+}
+
+async fn receive_with_approvals(
+    process: &mut AcpProcess,
+    sink: Option<DeltaSink<'_>>,
+    open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    progress: Option<&Arc<tokio::sync::Notify>>,
+) -> Result<Value, ServerError> {
     let mut line = String::new();
     if process
         .stdout
@@ -810,13 +1110,35 @@ async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
     }
     let value: Value = serde_json::from_str(&line)?;
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
-        let reply = match method {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                json!({"id":id,"result":{"decision":"decline"}})
+        let params = value.get("params").unwrap_or(&Value::Null);
+        let reply = if let (Some(delta_sink), Some(approval_req)) =
+            (sink, build_codex_approval_request(method, params))
+        {
+            if let Some(open) = open_tools {
+                open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            _ => {
-                json!({"id":id,"error":{"code":-32601,"message":"Interactive requests are unavailable"}})
+            if let Some(p) = progress {
+                p.notify_one();
             }
+            let outcome = run_approvals::request_acp_permission(delta_sink, &approval_req).await;
+            if let Some(open) = open_tools {
+                let _ = open.fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                );
+            }
+            if let Some(p) = progress {
+                p.notify_one();
+            }
+            let selected = outcome.ok().flatten().and_then(|v| {
+                (v.get("outcome").and_then(Value::as_str) == Some("selected"))
+                    .then(|| v.get("optionId").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            });
+            format_codex_approval_reply(id, method, params, selected.as_deref())
+        } else {
+            format_codex_approval_reply(id, method, params, None)
         };
         send(process, reply).await?;
     }
@@ -1298,6 +1620,7 @@ mod image_tests {
         let approvals = run_approvals::PendingRunApprovals::default();
         let error = prompt(
             None,
+            None,
             &entry,
             None,
             &[],
@@ -1368,7 +1691,7 @@ mod image_tests {
             skill_ids: None,
         };
         let (model, effort, enforce_sel_model, enforce_sel_effort) =
-            resolve_effective_model_and_effort(Some(&stale), Some(&explicit));
+            resolve_effective_model_and_effort(Some(&stale), Some(&explicit), None);
         assert_eq!(model, Some("provider-b/active-model"));
         assert_eq!(effort, Some("medium"));
         assert!(!enforce_sel_model);
@@ -1383,10 +1706,103 @@ mod image_tests {
             skill_ids: None,
         };
         let (model, effort, enforce_sel_model, enforce_sel_effort) =
-            resolve_effective_model_and_effort(Some(&stale), Some(&fallback));
+            resolve_effective_model_and_effort(
+                Some(&stale),
+                Some(&fallback),
+                Some("agent/default"),
+            );
         assert_eq!(model, Some("provider-a/stale-model"));
         assert_eq!(effort, Some("ultra"));
         assert!(enforce_sel_model);
         assert!(enforce_sel_effort);
+
+        // When both run_opts and selection are absent, fall back to agent_default_model.
+        let (model, effort, enforce_sel_model, enforce_sel_effort) =
+            resolve_effective_model_and_effort(None, None, Some("agent/default"));
+        assert_eq!(model, Some("agent/default"));
+        assert_eq!(effort, None);
+        assert!(!enforce_sel_model);
+        assert!(!enforce_sel_effort);
+    }
+
+    #[test]
+    fn codex_cli_model_overrides_and_approval_bridges_format_valid_payloads() {
+        let mut cmd = vec!["codex".into(), "app-server".into()];
+        append_codex_cli_model_overrides(&mut cmd, Some("provider-x/model-1"), Some("high"));
+        assert!(cmd.contains(&"-c".to_string()));
+        assert!(cmd.contains(&r#"model="provider-x/model-1""#.to_string()));
+        assert!(cmd.contains(&r#"model_reasoning_effort="high""#.to_string()));
+
+        let req = build_codex_approval_request(
+            "item/commandExecution/requestApproval",
+            &json!({ "command": "Get-Volume", "reason": "Inspect disk volumes", "cwd": "/work" }),
+        )
+        .expect("command approval request");
+        assert!(req["title"].as_str().unwrap().contains("Get-Volume"));
+        assert_eq!(req["options"].as_array().unwrap().len(), 3);
+
+        let reply = format_codex_approval_reply(
+            &json!(7),
+            "item/commandExecution/requestApproval",
+            &json!({}),
+            Some("acceptForSession"),
+        );
+        assert_eq!(reply["result"]["decision"], "acceptForSession");
+
+        let mcp_reply = format_codex_approval_reply(
+            &json!(8),
+            "mcpServer/elicitation/request",
+            &json!({ "mode": "form", "serverName": "dcc-cua" }),
+            Some("accept"),
+        );
+        assert_eq!(mcp_reply["result"]["action"], "accept");
+
+        let perm_req = build_codex_approval_request(
+            "item/permissions/requestApproval",
+            &json!({
+                "reason": "Need access",
+                "cwd": "/work",
+                "permissions": { "fileSystem": { "write": true } }
+            }),
+        )
+        .expect("permissions approval request");
+        assert!(perm_req["detail"]
+            .as_str()
+            .unwrap()
+            .contains("permissions:"));
+        assert!(perm_req["detail"].as_str().unwrap().contains("fileSystem"));
+
+        let url_req = build_codex_approval_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "mode": "url",
+                "serverName": "oauth-mcp",
+                "message": "Sign in to continue",
+                "url": "https://example.com/authorize"
+            }),
+        )
+        .expect("url elicitation request");
+        assert!(url_req["detail"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.com/authorize"));
+
+        let form_with_fields = build_codex_approval_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "mode": "form",
+                "serverName": "custom-mcp",
+                "message": "Enter token",
+                "requestedSchema": {
+                    "type": "object",
+                    "required": ["confirmed"],
+                    "properties": { "confirmed": { "type": "boolean" } }
+                }
+            }),
+        );
+        assert!(
+            form_with_fields.is_none(),
+            "form elicitation requiring fields must decline cleanly instead of sending empty content"
+        );
     }
 }

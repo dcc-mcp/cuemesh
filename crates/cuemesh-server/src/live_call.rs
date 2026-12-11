@@ -146,6 +146,31 @@ impl Default for LiveApprovalConfig {
 #[serde(default)]
 pub struct LiveConfig {
     pub approval: LiveApprovalConfig,
+    /// Optional realtime speech transport model override (separate from the execution brain model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_model: Option<String>,
+    /// Optional default voice persona (e.g. `juniper`, `alloy`, `coral`, `sage`, `shimmer`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Optional dedicated execution/brain model for voice-delegated turns; when unset, follows the
+    /// active composer or agent model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_model: Option<String>,
+    /// Optional dedicated reasoning effort for voice-delegated turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_effort: Option<String>,
+}
+
+fn validate_optional_config_token(value: Option<&str>, field: &str) -> Result<(), LiveCallError> {
+    if let Some(raw) = value {
+        let trimmed = raw.trim();
+        if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+            return Err(LiveCallError::InvalidRequest(format!(
+                "{field} must be at most 128 printable characters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl LiveConfig {
@@ -175,6 +200,18 @@ impl LiveConfig {
                 ));
             }
         }
+        validate_optional_config_token(self.voice_model.as_deref(), "voice_model")?;
+        validate_optional_config_token(self.voice.as_deref(), "voice")?;
+        validate_optional_config_token(self.execution_model.as_deref(), "execution_model")?;
+        if let Some(ref effort) = self.execution_effort {
+            let trimmed = effort.trim();
+            if !trimmed.is_empty() && normalize_optional_effort(Some(trimmed)).is_none() {
+                return Err(LiveCallError::InvalidRequest(
+                    "execution_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                        .into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -201,6 +238,18 @@ pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -
     if always_ui
         .iter()
         .any(|kw| !kw.trim().is_empty() && combined.contains(&kw.trim().to_lowercase()))
+    {
+        return ApprovalRisk::AlwaysUi;
+    }
+    const ELEVATED_UI_ONLY_MARKERS: &[&str] = &[
+        "elevated permissions",
+        "permissions:",
+        "open url:",
+        "confirm external url",
+    ];
+    if ELEVATED_UI_ONLY_MARKERS
+        .iter()
+        .any(|marker| combined.contains(marker))
     {
         return ApprovalRisk::AlwaysUi;
     }
@@ -244,8 +293,32 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
         .trim_end_matches(['.', '!', '?', '。', '！', '？', ',', '，'])
         .to_lowercase();
     const APPROVE: &[&str] = &[
-        "yes", "approve", "approved", "allow", "confirm", "ok", "okay", "go ahead", "proceed",
-        "确定", "确认", "同意", "允许", "批准", "可以", "好的", "放行",
+        "yes",
+        "approve",
+        "approved",
+        "allow",
+        "confirm",
+        "ok",
+        "okay",
+        "go ahead",
+        "proceed",
+        "grant",
+        "authorize",
+        "i authorize",
+        "i approve",
+        "确定",
+        "确认",
+        "同意",
+        "允许",
+        "批准",
+        "可以",
+        "好的",
+        "放行",
+        "授权",
+        "授权给你",
+        "我授权给你",
+        "给你授权",
+        "批准执行",
     ];
     const DENY: &[&str] = &[
         "no",
@@ -262,12 +335,49 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
         "不允许",
         "停止",
         "别做",
+        "不授权",
     ];
     if APPROVE.iter().any(|phrase| normalized == *phrase) {
         return VoiceApprovalIntent::Approve;
     }
     if DENY.iter().any(|phrase| normalized == *phrase) {
         return VoiceApprovalIntent::Deny;
+    }
+    if normalized.chars().count() <= 24 {
+        // Always check denial/negation markers first so negated phrases (e.g. "不同意执行", "暂不批准执行")
+        // never match approval substrings.
+        if [
+            "暂不",
+            "先不",
+            "不要",
+            "不能",
+            "不行",
+            "不同意",
+            "不允许",
+            "不批准",
+            "不授权",
+            "拒绝",
+            "否认",
+            "取消",
+            "别执行",
+            "别做",
+            "don't",
+            "do not",
+            "not ",
+            "never",
+            "hold off",
+        ]
+        .iter()
+        .any(|p| normalized.contains(p))
+        {
+            return VoiceApprovalIntent::Deny;
+        }
+        if ["我授权给你", "给你授权", "同意执行", "允许执行", "批准执行"]
+            .iter()
+            .any(|p| normalized.contains(p))
+        {
+            return VoiceApprovalIntent::Approve;
+        }
     }
     VoiceApprovalIntent::Other
 }
@@ -283,6 +393,9 @@ pub(super) struct CreateLiveSessionRequest {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub voice: Option<String>,
+    /// Optional realtime speech transport model override (separate from the execution brain `model`).
+    #[serde(default)]
+    pub voice_model: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -361,6 +474,7 @@ pub struct NegotiateRequest {
     pub offer_sdp: String,
     pub provider: String,
     pub voice: String,
+    pub voice_model: Option<String>,
     pub session_id: String,
     pub system_prompt: String,
 }
@@ -520,24 +634,24 @@ impl DefaultLiveCallBackend {
             .to_owned();
 
         let voice_session_id = format!("live_{}", Uuid::new_v4().simple());
-        proc.call(
-            "thread/realtime/start",
-            json!({
-                "threadId": thread_id,
-                "outputModality": "audio",
-                "version": "v3",
-                "voice": req.voice,
-                "voiceSessionId": voice_session_id,
-                "includeStartupContext": false,
-                "clientManagedHandoffs": true,
-                "transport": {
-                    "type": "webrtc",
-                    "sdp": req.offer_sdp,
-                },
-                "prompt": req.system_prompt
-            }),
-        )
-        .await?;
+        let mut realtime_start = json!({
+            "threadId": thread_id,
+            "outputModality": "audio",
+            "version": "v3",
+            "voice": req.voice,
+            "voiceSessionId": voice_session_id,
+            "includeStartupContext": false,
+            "clientManagedHandoffs": true,
+            "transport": {
+                "type": "webrtc",
+                "sdp": req.offer_sdp,
+            },
+            "prompt": req.system_prompt
+        });
+        if let Some(ref vm) = req.voice_model {
+            realtime_start["model"] = json!(vm);
+        }
+        proc.call("thread/realtime/start", realtime_start).await?;
 
         // Codex v3 delivers the SDP answer asynchronously via `thread/realtime/sdp`
         // and confirms startup via `thread/realtime/started`.
@@ -566,6 +680,10 @@ impl DefaultLiveCallBackend {
                 let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
+                if frame.get("method").is_none() && frame.get("error").is_some() {
+                    context_budget::append_wire_frame(&pump_session_id, "rx-live-err", &raw);
+                    continue;
+                }
                 let Some(method) = frame.get("method").and_then(Value::as_str) else {
                     continue;
                 };
@@ -625,6 +743,7 @@ impl DefaultLiveCallBackend {
         });
 
         let handle = Arc::new(CodexLiveHandle {
+            session_id: req.session_id.clone(),
             thread_id,
             writer: Mutex::new(Some(CodexLiveWriter {
                 child,
@@ -655,8 +774,15 @@ impl DefaultLiveCallBackend {
                         .into(),
                 )
             })?;
-        let model = std::env::var("CUEMESH_OPENAI_REALTIME_MODEL")
-            .unwrap_or_else(|_| "gpt-4o-realtime-preview".into());
+        let model = req
+            .voice_model
+            .clone()
+            .or_else(|| {
+                std::env::var("CUEMESH_OPENAI_REALTIME_MODEL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_else(|| "gpt-4o-realtime-preview".into());
         let url = format!("https://api.openai.com/v1/realtime?model={model}");
         let client = reqwest::Client::new();
         let resp = client
@@ -692,7 +818,8 @@ impl DefaultLiveCallBackend {
         Ok(NegotiatedUpstream {
             provider: "openai".into(),
             answer_sdp,
-            voice: req.voice.clone(),
+            // Direct OpenAI `/v1/realtime?model=...` SDP negotiation does not apply voice server-side.
+            voice: "default".into(),
             handle: Arc::new(NoopUpstreamHandle),
             server_utterances: None,
         })
@@ -890,12 +1017,26 @@ struct CodexLiveWriter {
 }
 
 impl CodexLiveWriter {
-    async fn send_request(&mut self, method: &str, params: Value) {
+    async fn send_request(&mut self, session_id: &str, method: &str, params: Value) {
         let id = self.next_id;
         self.next_id += 1;
-        if let Ok(mut line) =
-            serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
+        if let Ok(payload) =
+            serde_json::to_string(&json!({ "id": id, "method": method, "params": params }))
         {
+            let text_bytes = params
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0);
+            let wire_meta = json!({
+                "id": id,
+                "method": method,
+                "payloadBytes": payload.len(),
+                "textBytes": text_bytes,
+            })
+            .to_string();
+            context_budget::append_wire_frame(session_id, "tx-live", &wire_meta);
+            let mut line = payload.into_bytes();
             line.push(b'\n');
             let _ = self.stdin.write_all(&line).await;
             let _ = self.stdin.flush().await;
@@ -904,6 +1045,7 @@ impl CodexLiveWriter {
 }
 
 struct CodexLiveHandle {
+    session_id: String,
     thread_id: String,
     writer: Mutex<Option<CodexLiveWriter>>,
 }
@@ -915,6 +1057,7 @@ impl LiveUpstreamHandle for CodexLiveHandle {
             if let Some(writer) = guard.as_mut() {
                 writer
                     .send_request(
+                        &self.session_id,
                         "thread/realtime/appendSpeech",
                         json!({
                             "threadId": self.thread_id,
@@ -932,11 +1075,12 @@ impl LiveUpstreamHandle for CodexLiveHandle {
             if let Some(writer) = guard.as_mut() {
                 writer
                     .send_request(
+                        &self.session_id,
                         "thread/realtime/appendText",
                         json!({
                             "threadId": self.thread_id,
                             "text": text,
-                            "role": "user",
+                            "role": "developer",
                         }),
                     )
                     .await;
@@ -950,6 +1094,7 @@ impl LiveUpstreamHandle for CodexLiveHandle {
             if let Some(mut writer) = guard.take() {
                 writer
                     .send_request(
+                        &self.session_id,
                         "thread/realtime/stop",
                         json!({ "threadId": self.thread_id }),
                     )
@@ -979,6 +1124,7 @@ struct ActiveLiveRun {
     prompt_preview: String,
     started_at_ms: i64,
     last_tool: Option<String>,
+    latest_update: Option<String>,
     tool_count: u32,
 }
 
@@ -988,6 +1134,7 @@ struct ActiveCall {
     agent_id: String,
     provider: String,
     voice: String,
+    voice_model: Option<String>,
     /// Dynamic brain model override forwarded into delegated CueMesh runs
     /// (can be hot-swapped mid-call via `PATCH /api/v1/live/sessions/{call_id}`).
     run_model: Mutex<Option<String>>,
@@ -1008,6 +1155,15 @@ struct ActiveCall {
     /// Tracks the currently executing backend run so live progress queries and
     /// cancel/barge-in utterances resolve immediately without head-of-line blocking.
     active_run: Mutex<Option<ActiveLiveRun>>,
+    /// FIFO queue of runs submitted while another run was active, keeping queued runs
+    /// reachable by live `stop` / status controls before their `prompt.started` arrives.
+    queued_runs: Mutex<std::collections::VecDeque<ActiveLiveRun>>,
+    /// Run IDs that already emitted their terminal `live.reply.done` so delayed status
+    /// snapshots or duplicate events never overtake a completed reply.
+    finalized_runs: Mutex<std::collections::HashSet<String>>,
+    /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
+    /// follower cancellation events do not speak a duplicate announcement.
+    announced_cancelled: Mutex<std::collections::HashSet<String>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -1079,17 +1235,63 @@ pub(super) async fn get_config(
 
 pub(super) async fn patch_config(
     State(state): State<AppState>,
-    Json(patch): Json<LiveConfig>,
+    Json(raw_patch): Json<Value>,
 ) -> Result<Json<LiveConfig>, LiveCallError> {
-    patch.validate()?;
+    let Some(obj) = raw_patch.as_object() else {
+        return Err(LiveCallError::InvalidRequest(
+            "live config patch must be a JSON object".into(),
+        ));
+    };
     let (revision, _) = state.store.settings(LIVE_CONFIG_SCOPE).await?;
-    let value =
-        serde_json::to_value(&patch).map_err(|e| LiveCallError::InvalidRequest(e.to_string()))?;
-    state
-        .store
-        .merge_settings(LIVE_CONFIG_SCOPE, revision, value)
-        .await?;
-    Ok(Json(patch))
+    let mut merged = load_live_config(&state).await?;
+    let mut store_patch = serde_json::Map::new();
+
+    if let Some(approval_val) = obj.get("approval") {
+        let approval: LiveApprovalConfig = serde_json::from_value(approval_val.clone())
+            .map_err(|e| LiveCallError::InvalidRequest(format!("invalid approval config: {e}")))?;
+        merged.approval = approval;
+        store_patch.insert(
+            "approval".into(),
+            serde_json::to_value(&merged.approval)
+                .map_err(|e| LiveCallError::InvalidRequest(e.to_string()))?,
+        );
+    }
+
+    for (field, target) in [
+        ("voice_model", &mut merged.voice_model),
+        ("voice", &mut merged.voice),
+        ("execution_model", &mut merged.execution_model),
+        ("execution_effort", &mut merged.execution_effort),
+    ] {
+        if let Some(val) = obj.get(field) {
+            if val.is_null() {
+                *target = None;
+                store_patch.insert(field.into(), Value::Null);
+            } else if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    *target = None;
+                    store_patch.insert(field.into(), Value::Null);
+                } else {
+                    *target = Some(trimmed.to_owned());
+                    store_patch.insert(field.into(), json!(trimmed));
+                }
+            } else {
+                return Err(LiveCallError::InvalidRequest(format!(
+                    "{field} must be a string or null"
+                )));
+            }
+        }
+    }
+
+    merged.validate()?;
+    if !store_patch.is_empty() {
+        state
+            .store
+            .merge_settings(LIVE_CONFIG_SCOPE, revision, Value::Object(store_patch))
+            .await?;
+    }
+    Ok(Json(load_live_config(&state).await?))
 }
 
 async fn resolve_or_create_session(
@@ -1133,7 +1335,7 @@ fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
 fn normalize_optional_effort(raw: Option<&str>) -> Option<String> {
     let low = raw?.trim().to_lowercase();
     match low.as_str() {
-        "low" | "medium" | "high" | "xhigh" | "max" => Some(low),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some(low),
         _ => None,
     }
 }
@@ -1179,7 +1381,7 @@ async fn build_live_voice_prompt(
         personal::compile_turn_context(state, &session.agent_id, &history, "live voice call");
 
     let mut prompt = String::from(
-        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nCRITICAL TOOL, DESKTOP UI & LOCAL DATA RULE: You are the voice interface of a full-capability CueMesh agent connected via `cuemesh_automation` MCP tools that CAN:\n- inspect the live Desktop environment (`get_workspace_environment`),\n- read today's curated Feed / Hotspots (`list_hotspots`),\n- directly control the Desktop UI (`control_desktop_ui`: open URLs, local files, reports, or artifacts in the right split pane; switch sidebar views like `feed`/`automations`/`memory`/`settings`; toggle panels or workspace modes),\n- create, list, and delete recurring CueMesh scheduled tasks (`create_schedule`, `list_schedules`, `delete_schedule`),\n- search & recall earlier conversations (`search_conversations`, `read_conversation`), and\n- read/write local files, run commands, and control DCC software (Blender/Maya/Houdini/3ds Max/Unreal/Godot).\nWhenever the user asks you to check hotspots, open something in the sidebar/right pane, create a scheduled task, inspect local data, or control DCC software, NEVER say you cannot access Desktop UI or local tools. Instead, immediately say one very short acknowledgement (e.g. '好的，我马上处理' / 'Sure, on it'). The CueMesh backend agent is executing the real tools in parallel and will send you `[CueMesh Agent Result]` — as soon as you receive that result, report it clearly and naturally to the user.\n\n",
+        "You are on a live voice phone call with the user inside DCC Buddy (CueMesh desktop control plane). Speak concisely, naturally, and in the same language the user speaks. You MUST stay in character with your agent persona, personality, CueMesh configuration, shared memory, and recent conversation history below as your authoritative context.\n\nCRITICAL TOOL, DESKTOP UI & LIVE PROGRESS RULE: You are the voice interface of a full-capability CueMesh agent connected via `cuemesh_automation` MCP tools that CAN:\n- inspect the live Desktop environment (`get_workspace_environment`),\n- read today's curated Feed / Hotspots (`list_hotspots`),\n- directly control the Desktop UI (`control_desktop_ui`: open URLs, local files, reports, or artifacts in the right split pane; switch sidebar views like `feed`/`automations`/`memory`/`settings`; toggle panels or workspace modes),\n- create, list, and delete recurring CueMesh scheduled tasks (`create_schedule`, `list_schedules`, `delete_schedule`),\n- search & recall earlier conversations (`search_conversations`, `read_conversation`), and\n- read/write local files, run commands, and control DCC software (Blender/Maya/Houdini/3ds Max/Unreal/Godot).\nWhenever the user asks you to check hotspots, open something in the sidebar/right pane, create a scheduled task, inspect local data, or control DCC software, NEVER say you cannot access Desktop UI or local tools. Instead, immediately say one very short acknowledgement (e.g. '好的，我马上处理' / 'Sure, on it').\nWhile the CueMesh backend agent works, you will receive developer updates tagged `[CueMesh Live Progress]`, `[CueMesh Approval Needed]`, `[CueMesh Agent Result]`, or `[CueMesh Agent Failed]`:\n- When the user asks how it is going or what you see, ALWAYS cite the latest `[CueMesh Live Progress]` update concretely instead of saying vague filler like 'please wait' or '再等等'.\n- As soon as you receive `[CueMesh Approval Needed]`, immediately tell the user what action needs confirmation.\n- As soon as you receive `[CueMesh Agent Result]` or `[CueMesh Agent Failed]`, report the concrete result or failure reason immediately and concisely in natural spoken language.\n\n",
     );
 
     // Agent persona, custom instructions, CueMesh team roster & execution environment
@@ -1465,6 +1667,7 @@ pub(super) async fn create_session(
         }
     }
 
+    let live_cfg = load_live_config(&state).await.unwrap_or_default();
     let provider = req
         .provider
         .as_deref()
@@ -1477,14 +1680,26 @@ pub(super) async fn create_session(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_cfg
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(DEFAULT_VOICE)
         .to_owned();
+    let voice_model = normalize_optional_model(req.voice_model.as_deref())
+        .or_else(|| normalize_optional_model(live_cfg.voice_model.as_deref()));
 
-    let initial_model = match normalize_optional_model(req.model.as_deref()) {
+    let initial_model = match normalize_optional_model(req.model.as_deref())
+        .or_else(|| normalize_optional_model(live_cfg.execution_model.as_deref()))
+    {
         Some(m) => Some(m),
         None => resolve_agent_default_model(&state, &session.agent_id).await,
     };
-    let initial_effort = normalize_optional_effort(req.effort.as_deref());
+    let initial_effort = normalize_optional_effort(req.effort.as_deref())
+        .or_else(|| normalize_optional_effort(live_cfg.execution_effort.as_deref()));
     let initial_permission_mode =
         normalize_optional_permission_mode(req.permission_mode.as_deref());
 
@@ -1504,6 +1719,7 @@ pub(super) async fn create_session(
             offer_sdp: offer.to_owned(),
             provider,
             voice,
+            voice_model: voice_model.clone(),
             session_id: session.id.clone(),
             system_prompt,
         })
@@ -1517,6 +1733,7 @@ pub(super) async fn create_session(
         agent_id: session.agent_id.clone(),
         provider: negotiated.provider.clone(),
         voice: negotiated.voice.clone(),
+        voice_model: voice_model.clone(),
         run_model: Mutex::new(initial_model.clone()),
         run_effort: Mutex::new(initial_effort.clone()),
         run_permission_mode: Mutex::new(initial_permission_mode.clone()),
@@ -1528,6 +1745,9 @@ pub(super) async fn create_session(
         utterances: Mutex::new(HashMap::new()),
         recent_texts: Mutex::new(HashMap::new()),
         active_run: Mutex::new(None),
+        queued_runs: Mutex::new(std::collections::VecDeque::new()),
+        finalized_runs: Mutex::new(std::collections::HashSet::new()),
+        announced_cancelled: Mutex::new(std::collections::HashSet::new()),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
 
@@ -1584,6 +1804,8 @@ pub(super) async fn create_session(
                 "provider": active.provider,
                 "model": initial_model,
                 "effort": initial_effort,
+                "voice": active.voice,
+                "voiceModel": active.voice_model,
                 "source": req.source.as_deref().unwrap_or("unknown"),
                 "contextReceipt": context_receipt,
             }),
@@ -1600,6 +1822,7 @@ pub(super) async fn create_session(
         "sdp": negotiated.answer_sdp,
         "eventsUrl": format!("/api/v1/live/sessions/{call_id}/events"),
         "voice": active.voice,
+        "voiceModel": active.voice_model,
         "contextReceipt": context_receipt,
     })))
 }
@@ -1632,6 +1855,7 @@ pub(super) async fn list_sessions(
             "model": model,
             "effort": effort,
             "voice": call.voice,
+            "voiceModel": call.voice_model,
             "contextReceipt": call.context_receipt,
             "utteranceCount": utterance_count,
             "lastSeq": last_seq,
@@ -1678,6 +1902,7 @@ pub(super) async fn get_session(
         "effort": effort,
         "permissionMode": permission_mode,
         "voice": call.voice,
+        "voiceModel": call.voice_model,
         "contextReceipt": call.context_receipt,
         "promptPreview": call.prompt_preview,
         "utterances": utterances,
@@ -1847,6 +2072,25 @@ pub(super) async fn post_utterance(
                                     audit,
                                 ))
                                 .await;
+                            let _ = state
+                                .store
+                                .append_event(&event(
+                                    &call.session_id,
+                                    "prompt.approval.resolved",
+                                    json!({
+                                        "run_id": pending.run_id,
+                                        "approval_id": pending.approval_id,
+                                        "option_id": opt_id,
+                                        "source": "voice",
+                                    }),
+                                ))
+                                .await;
+                            call.upstream
+                                .append_text(format!(
+                                    "[CueMesh Approval Resolved] User approved '{}' by voice; the backend agent is resuming.",
+                                    pending.title
+                                ))
+                                .await;
                             return Ok((
                                 StatusCode::ACCEPTED,
                                 Json(json!({
@@ -1871,6 +2115,12 @@ pub(super) async fn post_utterance(
                     let _ = state
                         .store
                         .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                        .await;
+                    call.upstream
+                        .append_speech(format!(
+                            "[CueMesh Approval Policy — tell the user concisely that '{}' requires clicking Allow in the approval card inside the app UI]: {}",
+                            pending.title, pending.title
+                        ))
                         .await;
                     return Ok((
                         StatusCode::ACCEPTED,
@@ -1908,6 +2158,25 @@ pub(super) async fn post_utterance(
                 let _ = state
                     .store
                     .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                    .await;
+                let _ = state
+                    .store
+                    .append_event(&event(
+                        &call.session_id,
+                        "prompt.approval.resolved",
+                        json!({
+                            "run_id": pending.run_id,
+                            "approval_id": pending.approval_id,
+                            "option_id": pending.deny_option_id.as_deref().unwrap_or("decline"),
+                            "source": "voice",
+                        }),
+                    ))
+                    .await;
+                call.upstream
+                    .append_text(format!(
+                        "[CueMesh Approval Resolved] User declined '{}' by voice.",
+                        pending.title
+                    ))
                     .await;
                 return Ok((
                     StatusCode::ACCEPTED,
@@ -1949,23 +2218,74 @@ pub(super) async fn post_utterance(
     clear_stale_live_reconciliation(&state, &call.session_id).await;
 
     // Handle live progress queries and cancel/stop commands immediately when a
-    // backend run is already in flight on this session (prevents head-of-line
-    // queue deadlock while a long tool task is executing).
-    if let Some(in_flight) = call.active_run.lock().await.clone() {
+    // backend run is already in flight or queued on this session (prevents
+    // head-of-line queue deadlock while a long tool task is executing).
+    let maybe_in_flight = {
+        let mut candidate = call.active_run.lock().await.clone();
+        if candidate.is_none() {
+            candidate = call.queued_runs.lock().await.front().cloned();
+        }
+        if let Some(info) = candidate {
+            let still_live = match state.store.get_task(&info.run_id).await {
+                Ok(Some(t)) => !terminal(&t.status),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if still_live {
+                Some(info)
+            } else {
+                let mut active = call.active_run.lock().await;
+                if active.as_ref().is_some_and(|r| r.run_id == info.run_id) {
+                    *active = None;
+                }
+                call.queued_runs
+                    .lock()
+                    .await
+                    .retain(|r| r.run_id != info.run_id);
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(in_flight) = maybe_in_flight {
         if is_live_cancel_intent(text) {
             let _ = state.store.cancel_task(&in_flight.run_id, &now()).await;
-            *call.active_run.lock().await = None;
             let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
-            call.emit(
-                "live.reply.done",
-                json!({
-                    "role": "assistant",
-                    "runId": in_flight.run_id,
-                    "text": reply,
-                    "cancelled": true,
-                }),
-            )
-            .await;
+            {
+                let mut active = call.active_run.lock().await;
+                if active
+                    .as_ref()
+                    .is_some_and(|r| r.run_id == in_flight.run_id)
+                {
+                    *active = None;
+                }
+                call.queued_runs
+                    .lock()
+                    .await
+                    .retain(|r| r.run_id != in_flight.run_id);
+                call.finalized_runs
+                    .lock()
+                    .await
+                    .insert(in_flight.run_id.clone());
+                call.announced_cancelled
+                    .lock()
+                    .await
+                    .insert(in_flight.run_id.clone());
+                call.emit(
+                    "live.reply.done",
+                    json!({
+                        "role": "assistant",
+                        "runId": in_flight.run_id,
+                        "text": reply,
+                        "cancelled": true,
+                    }),
+                )
+                .await;
+            }
+            call.upstream
+                .append_text(format!("[CueMesh Agent Result] {reply}"))
+                .await;
             call.upstream.append_speech(reply).await;
             return Ok((
                 StatusCode::ACCEPTED,
@@ -1973,34 +2293,68 @@ pub(super) async fn post_utterance(
             ));
         }
         if is_live_progress_query(text) {
-            let elapsed_sec =
-                ((Utc::now().timestamp_millis() - in_flight.started_at_ms) / 1000).max(1);
-            let step_note = in_flight
-                .last_tool
-                .as_deref()
-                .map(|t| format!("，当前正在执行：{t}"))
-                .unwrap_or_default();
-            let reply = format!(
-                "任务「{}」正在执行中（已运行 {} 秒，已调用 {} 次工具{}），完成后我会立刻播报结果。",
-                in_flight.prompt_preview, elapsed_sec, in_flight.tool_count, step_note
-            );
-            call.emit(
-                "live.reply.done",
-                json!({
-                    "role": "assistant",
-                    "runId": in_flight.run_id,
-                    "text": reply,
-                    "statusSnapshot": true,
-                }),
-            )
-            .await;
-            call.upstream.append_speech(reply).await;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(
-                    json!({ "accepted": true, "activeRunId": in_flight.run_id, "statusSnapshot": true }),
-                ),
-            ));
+            let emitted_snapshot = {
+                let active = call.active_run.lock().await;
+                let finalized = call.finalized_runs.lock().await;
+                if finalized.contains(&in_flight.run_id) {
+                    None
+                } else {
+                    let live_info = active
+                        .as_ref()
+                        .filter(|r| r.run_id == in_flight.run_id)
+                        .cloned()
+                        .unwrap_or_else(|| in_flight.clone());
+                    let elapsed_sec =
+                        ((Utc::now().timestamp_millis() - live_info.started_at_ms) / 1000).max(1);
+                    let reply = if let Some(ref update) = live_info.latest_update {
+                        format!(
+                            "最新进展：{}（已运行 {} 秒，已执行 {} 步工具），完成后我会立刻播报最终结果。",
+                            update, elapsed_sec, live_info.tool_count
+                        )
+                    } else {
+                        let step_note = live_info
+                            .last_tool
+                            .as_deref()
+                            .map(|t| format!("，当前正在执行：{t}"))
+                            .unwrap_or_default();
+                        format!(
+                            "任务「{}」正在执行中（已运行 {} 秒，已调用 {} 次工具{}），完成后我会立刻播报结果。",
+                            live_info.prompt_preview, elapsed_sec, live_info.tool_count, step_note
+                        )
+                    };
+                    call.emit(
+                        "live.reply.done",
+                        json!({
+                            "role": "assistant",
+                            "runId": live_info.run_id,
+                            "text": reply,
+                            "statusSnapshot": true,
+                        }),
+                    )
+                    .await;
+                    Some(reply)
+                }
+            };
+            if let Some(reply) = emitted_snapshot {
+                if !call.finalized_runs.lock().await.contains(&in_flight.run_id) {
+                    call.upstream
+                        .append_text(format!("[CueMesh Live Progress] {reply}"))
+                        .await;
+                    call.upstream
+                        .append_speech(format!(
+                            "[CueMesh Live Progress — tell the user this exact progress update concisely right now]: {reply}"
+                        ))
+                        .await;
+                }
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "accepted": true,
+                        "activeRunId": in_flight.run_id,
+                        "statusSnapshot": true
+                    })),
+                ));
+            }
         }
     }
 
@@ -2070,19 +2424,32 @@ pub(super) async fn post_utterance(
     )
     .await?;
 
+    let prompt_preview: String = text.chars().take(48).collect();
     call.utterances
         .lock()
         .await
         .insert(req.utterance_id.clone(), task.id.clone());
-    *call.active_run.lock().await = Some(ActiveLiveRun {
-        run_id: task.id.clone(),
-        prompt_preview: text.chars().take(48).collect(),
-        started_at_ms: Utc::now().timestamp_millis(),
-        last_tool: None,
-        tool_count: 0,
-    });
+    // Never overwrite a currently executing active_run when a second utterance is queued;
+    // keep queued runs tracked in FIFO order so live `stop` / status queries can reach them
+    // before their `prompt.started` arrives.
+    {
+        let entry = ActiveLiveRun {
+            run_id: task.id.clone(),
+            prompt_preview: prompt_preview.clone(),
+            started_at_ms: Utc::now().timestamp_millis(),
+            last_tool: None,
+            latest_update: None,
+            tool_count: 0,
+        };
+        let mut active = call.active_run.lock().await;
+        if active.is_none() {
+            *active = Some(entry);
+        } else {
+            call.queued_runs.lock().await.push_back(entry);
+        }
+    }
 
-    spawn_reply_follower(state.clone(), call.clone(), task.id.clone());
+    spawn_reply_follower(state.clone(), call.clone(), task.id.clone(), prompt_preview);
 
     Ok((
         StatusCode::ACCEPTED,
@@ -2109,19 +2476,41 @@ fn is_live_progress_query(text: &str) -> bool {
     }
     const PATTERNS: &[&str] = &[
         "进展",
-        "怎么样了",
+        "怎么样",
         "好了吗",
+        "好了没",
+        "还没好",
+        "怎么还没",
         "查完了吗",
+        "查完没",
+        "到哪一步",
+        "到哪了",
+        "有结果",
+        "结果呢",
+        "看到什么",
+        "看到了吗",
+        "截到了吗",
+        "在干嘛",
+        "在做什么",
         "什么时候",
         "多久",
         "还在查",
+        "还在跑",
+        "卡住了",
         "task status",
         "current status",
         "what's the status",
         "progress",
         "any update",
         "how is it going",
+        "how far along",
+        "how far are you",
+        "where are we",
+        "what are you doing",
+        "still working",
         "done yet",
+        "finished yet",
+        "any luck",
     ];
     low == "status" || (low.chars().count() <= 48 && PATTERNS.iter().any(|p| low.contains(p)))
 }
@@ -2199,9 +2588,22 @@ async fn build_voice_run_options(
             ..Default::default()
         };
     };
-    if codex_app_server::matches(entry) || is_claude_cli(entry) {
+    let looks_like_codex = codex_app_server::matches(entry)
+        || entry
+            .command
+            .as_ref()
+            .is_some_and(|cmd| cmd.iter().any(|c| c.to_lowercase().contains("codex")));
+    if looks_like_codex || is_claude_cli(entry) {
         if candidate.encode_with_skills(entry, &[]).is_ok() {
             return candidate;
+        }
+        // Preserve the user-selected model independently even if effort fails validation.
+        let without_effort = run_options::RunOptions {
+            effort: None,
+            ..candidate.clone()
+        };
+        if without_effort.encode_with_skills(entry, &[]).is_ok() {
+            return without_effort;
         }
         let without_model = run_options::RunOptions {
             model: None,
@@ -2219,6 +2621,367 @@ async fn build_voice_run_options(
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
     }
+}
+
+/// Condense verbose shell command labels into calm, spoken-friendly tool progress descriptions.
+pub(crate) fn summarize_tool_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "tool".into();
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.contains("pwsh") || lowered.contains("powershell") || lowered.contains("cmd.exe") {
+        if let Some(idx) = lowered.find("-command") {
+            let after = trimmed[idx + "-command".len()..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if !after.is_empty() {
+                let first_cmd = after.split(['|', ';', '\n']).next().unwrap_or(after).trim();
+                let compact: String = first_cmd.chars().take(52).collect();
+                return format!("shell: {compact}");
+            }
+        }
+        return "shell command".into();
+    }
+    trimmed.chars().take(64).collect()
+}
+
+fn clean_spoken_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim()
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        if !stripped.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&stripped);
+        }
+    }
+    out
+}
+
+fn looks_like_internal_planning_noise(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.chars().count() < 8 {
+        return true;
+    }
+    let low = trimmed.to_lowercase();
+    // Skip raw JSON/shell scratch fragments and verbose English planning chatter.
+    if trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("@'")
+        || trimmed.starts_with("'@")
+        || trimmed.starts_with("--")
+        || low.starts_with("let's ")
+        || low.starts_with("but we can ")
+        || low.starts_with("actually ")
+        || low.starts_with("one approach:")
+        || low.starts_with("maybe ")
+        || low.starts_with("also note ")
+        || low.starts_with("we can use ")
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract complete, human-readable progress milestone sentences from streamed commentary deltas
+/// while skipping fenced code blocks and raw CLI scratch lines.
+pub(crate) fn extract_commentary_milestones(
+    buffer: &mut String,
+    in_code_fence: &mut bool,
+) -> Vec<String> {
+    let mut milestones = Vec::new();
+    let mut consumed = 0usize;
+    for (idx, ch) in buffer.char_indices() {
+        let is_break = matches!(ch, '\n' | '。' | '！' | '？');
+        if !is_break {
+            continue;
+        }
+        let end = idx + ch.len_utf8();
+        let segment = buffer[consumed..end].trim();
+        consumed = end;
+        if segment.starts_with("```") {
+            *in_code_fence = !*in_code_fence;
+            continue;
+        }
+        if *in_code_fence || segment.is_empty() {
+            continue;
+        }
+        let cleaned = segment
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if !looks_like_internal_planning_noise(&cleaned) {
+            let bounded: String = cleaned.chars().take(160).collect();
+            milestones.push(bounded);
+        }
+    }
+    if consumed > 0 {
+        *buffer = buffer[consumed..].to_string();
+    }
+    if buffer.len() > 2048 {
+        let keep_from = buffer
+            .char_indices()
+            .rev()
+            .nth(256)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        *buffer = buffer[keep_from..].to_string();
+    }
+    milestones
+}
+
+/// Format an agent reply for immediate spoken delivery: strips fenced code blocks and markdown
+/// punctuation, prefers the concluding answer paragraphs when a multi-step response is long,
+/// and truncates cleanly at a UTF-8 sentence boundary.
+pub(crate) fn format_spoken_agent_reply(raw: &str, max_chars: usize) -> String {
+    let cleaned = clean_spoken_markdown(raw);
+    if cleaned.trim().is_empty() {
+        return if raw.trim().is_empty() {
+            String::new()
+        } else {
+            "结果已输出到对话窗口（包含代码或结构化数据），你可以直接查看。".into()
+        };
+    }
+    let paragraphs: Vec<&str> = cleaned
+        .split('\n')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut chosen = Vec::new();
+    let mut total_chars = 0usize;
+    for p in paragraphs.iter().rev() {
+        let p_len = p.chars().count();
+        if !chosen.is_empty() && total_chars + p_len + 1 > max_chars {
+            break;
+        }
+        chosen.push(*p);
+        total_chars += p_len + 1;
+        if total_chars >= max_chars {
+            break;
+        }
+    }
+    chosen.reverse();
+    let joined = chosen.join(" ");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let truncated: String = joined.chars().take(max_chars).collect();
+    if let Some(pos) = truncated.rfind(['。', '！', '？', '.', '!', '?', '；', ';']) {
+        let end = pos + truncated[pos..].chars().next().map_or(1, char::len_utf8);
+        if end >= truncated.len() / 2 {
+            return truncated[..end].trim().to_owned();
+        }
+    }
+    format!("{}…", truncated.trim())
+}
+
+async fn emit_and_speak_milestone(
+    call: &Arc<ActiveCall>,
+    run_id: &str,
+    started_at_ms: i64,
+    tool_count: u32,
+    milestone: &str,
+    last_milestone: &mut String,
+    last_progress_push_ms: &mut i64,
+    last_spoken_progress_ms: &mut i64,
+    allow_speech: bool,
+) {
+    let clean = milestone.trim();
+    if clean.is_empty() || clean == last_milestone.as_str() {
+        return;
+    }
+    *last_milestone = clean.to_owned();
+    let now_ms = Utc::now().timestamp_millis();
+    let elapsed_sec = ((now_ms - started_at_ms) / 1000).max(1);
+    {
+        let mut active = call.active_run.lock().await;
+        if let Some(ref mut info) = *active {
+            if info.run_id == run_id {
+                info.latest_update = Some(clean.to_owned());
+            }
+        }
+    }
+    call.emit(
+        "live.run.milestone",
+        json!({
+            "runId": run_id,
+            "text": clean,
+            "elapsedSec": elapsed_sec,
+            "toolCount": tool_count,
+        }),
+    )
+    .await;
+    if now_ms - *last_progress_push_ms >= 2_000 {
+        *last_progress_push_ms = now_ms;
+        call.upstream
+            .append_text(format!(
+                "[CueMesh Live Progress] Agent update ({elapsed_sec}s, {tool_count} tools): {clean}"
+            ))
+            .await;
+    }
+    if allow_speech && elapsed_sec >= 12 && now_ms - *last_spoken_progress_ms >= 18_000 {
+        *last_spoken_progress_ms = now_ms;
+        call.upstream
+            .append_speech(format!(
+                "[CueMesh Live Progress — briefly tell the user this concrete progress update right now in one short sentence]: {clean}"
+            ))
+            .await;
+    }
+}
+
+async fn finalize_live_run_success(
+    state: &AppState,
+    call: &Arc<ActiveCall>,
+    run_id: &str,
+    started_at_ms: i64,
+    accumulated: &str,
+) {
+    let store_output = if let Ok(Some(task)) = state.store.get_task(run_id).await {
+        run_output(state, &task).await.ok().flatten()
+    } else {
+        None
+    };
+    let final_text = store_output
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| accumulated.to_owned());
+    let elapsed_sec = ((Utc::now().timestamp_millis() - started_at_ms) / 1000).max(1);
+    let spoken = format_spoken_agent_reply(&final_text, 650);
+    let should_speak = {
+        let mut active = call.active_run.lock().await;
+        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
+            *active = None;
+        }
+        call.queued_runs.lock().await.retain(|r| r.run_id != run_id);
+        let newly_finalized = call.finalized_runs.lock().await.insert(run_id.to_owned());
+        if newly_finalized && !final_text.trim().is_empty() {
+            call.emit(
+                "live.reply.done",
+                json!({
+                    "role": "assistant",
+                    "runId": run_id,
+                    "text": final_text,
+                    "spokenText": spoken,
+                }),
+            )
+            .await;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_speak {
+        return;
+    }
+    call.upstream
+        .append_text(format!(
+            "[CueMesh Agent Result — completed in {elapsed_sec}s]: {spoken}"
+        ))
+        .await;
+    call.upstream
+        .append_speech(format!(
+            "[CueMesh Agent Result — report this answer concisely to the user now]: {spoken}"
+        ))
+        .await;
+}
+
+async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg: &str) {
+    let msg = raw_msg.trim();
+    let msg = if msg.is_empty() {
+        "run did not complete"
+    } else {
+        msg
+    };
+    let short_err: String = redact_secrets(msg).chars().take(240).collect();
+    let should_announce = {
+        let mut active = call.active_run.lock().await;
+        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
+            *active = None;
+        }
+        call.queued_runs.lock().await.retain(|r| r.run_id != run_id);
+        let newly_finalized = call.finalized_runs.lock().await.insert(run_id.to_owned());
+        if newly_finalized {
+            call.emit(
+                "live.reply.done",
+                json!({
+                    "role": "assistant",
+                    "runId": run_id,
+                    "text": msg,
+                    "failed": true,
+                }),
+            )
+            .await;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_announce {
+        return;
+    }
+    call.upstream
+        .append_text(format!("[CueMesh Agent Failed]: {short_err}"))
+        .await;
+    call.upstream
+        .append_speech(format!(
+            "[CueMesh Agent Failed — briefly tell the user the task could not finish and why]: {short_err}"
+        ))
+        .await;
+}
+
+async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
+    let should_announce = {
+        let mut active = call.active_run.lock().await;
+        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
+            *active = None;
+        }
+        call.queued_runs.lock().await.retain(|r| r.run_id != run_id);
+        let already_announced = call.announced_cancelled.lock().await.contains(run_id);
+        let newly_finalized = call.finalized_runs.lock().await.insert(run_id.to_owned());
+        if newly_finalized && !already_announced {
+            call.emit(
+                "live.reply.done",
+                json!({
+                    "role": "assistant",
+                    "runId": run_id,
+                    "text": "Task cancelled.",
+                    "cancelled": true,
+                }),
+            )
+            .await;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_announce {
+        return;
+    }
+    call.upstream
+        .append_text("[CueMesh Agent Result] The task was cancelled.".into())
+        .await;
 }
 
 async fn build_voice_turn_context(state: &AppState, call: &ActiveCall) -> Value {
@@ -2250,7 +3013,12 @@ async fn build_voice_turn_context(state: &AppState, call: &ActiveCall) -> Value 
     })
 }
 
-fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) {
+fn spawn_reply_follower(
+    state: AppState,
+    call: Arc<ActiveCall>,
+    run_id: String,
+    prompt_preview: String,
+) {
     tokio::spawn(async move {
         let mut stream = conversations::subscribe(
             state.clone(),
@@ -2258,154 +3026,320 @@ fn spawn_reply_follower(state: AppState, call: Arc<ActiveCall>, run_id: String) 
             Some(run_id.clone()),
             -1,
         );
+        let mut started_at_ms = Utc::now().timestamp_millis();
         let mut accumulated = String::new();
+        let mut milestone_buf = String::new();
+        let mut in_code_fence = false;
+        let mut last_milestone = String::new();
+        let mut tool_count: u32 = 0;
         let mut last_progress_push_ms: i64 = 0;
-        while let Some(item) = stream.next().await {
+        let mut last_spoken_progress_ms: i64 = 0;
+        let mut finalized = false;
+        let mut stream_closed = false;
+        let mut health_tick = tokio::time::interval(Duration::from_secs(4));
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so we start polling 4s after launch.
+        health_tick.tick().await;
+
+        loop {
             if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            let Ok(ev) = item else {
-                break;
-            };
-            match ev.event_type.as_str() {
-                "prompt.started" => {
-                    call.emit(
-                        "live.run.progress",
-                        json!({
-                            "runId": run_id,
-                            "stage": "started",
-                        }),
-                    )
-                    .await;
-                }
-                "prompt.tool.started" => {
-                    let tool_label = ev
-                        .data
-                        .get("title")
-                        .or_else(|| ev.data.get("tool_name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .chars()
-                        .take(80)
-                        .collect::<String>();
-                    {
-                        let mut active = call.active_run.lock().await;
-                        if let Some(ref mut info) = *active {
-                            if info.run_id == run_id {
-                                info.tool_count = info.tool_count.saturating_add(1);
-                                info.last_tool = Some(tool_label.clone());
+            tokio::select! {
+                next_item = stream.next(), if !stream_closed => {
+                    let Some(Ok(ev)) = next_item else {
+                        // Keep the 4s terminal-status watchdog active if the event stream ends
+                        // transiently so a recovered store still delivers the final answer.
+                        stream_closed = true;
+                        continue;
+                    };
+                    match ev.event_type.as_str() {
+                        "prompt.started" => {
+                            let still_running = match state.store.get_task(&run_id).await {
+                                Ok(Some(t)) => !terminal(&t.status),
+                                Ok(None) => false,
+                                Err(_) => true,
+                            };
+                            if still_running {
+                                started_at_ms = Utc::now().timestamp_millis();
+                                let mut active = call.active_run.lock().await;
+                                call.queued_runs.lock().await.retain(|r| r.run_id != run_id);
+                                let already_done = call.finalized_runs.lock().await.contains(&run_id);
+                                let can_promote = !already_done
+                                    && active.as_ref().is_none_or(|cur| cur.run_id == run_id);
+                                if can_promote {
+                                    *active = Some(ActiveLiveRun {
+                                        run_id: run_id.clone(),
+                                        prompt_preview: prompt_preview.clone(),
+                                        started_at_ms,
+                                        last_tool: None,
+                                        latest_update: None,
+                                        tool_count: 0,
+                                    });
+                                }
+                            }
+                            call.emit(
+                                "live.run.progress",
+                                json!({
+                                    "runId": run_id,
+                                    "stage": "started",
+                                }),
+                            )
+                            .await;
+                        }
+                        "prompt.tool.started" => {
+                            let raw_label = ev
+                                .data
+                                .get("title")
+                                .or_else(|| ev.data.get("tool_name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let tool_label = summarize_tool_label(raw_label);
+                            tool_count = tool_count.saturating_add(1);
+                            let now_ms = Utc::now().timestamp_millis();
+                            let elapsed_sec = ((now_ms - started_at_ms) / 1000).max(1);
+                            {
+                                let mut active = call.active_run.lock().await;
+                                if let Some(ref mut info) = *active {
+                                    if info.run_id == run_id {
+                                        info.tool_count = tool_count;
+                                        info.last_tool = Some(tool_label.clone());
+                                    }
+                                }
+                            }
+                            call.emit(
+                                "live.run.progress",
+                                json!({
+                                    "runId": run_id,
+                                    "stage": "tool.started",
+                                    "tool": tool_label,
+                                    "toolCount": tool_count,
+                                    "elapsedSec": elapsed_sec,
+                                }),
+                            )
+                            .await;
+                            if now_ms - last_progress_push_ms >= 6_000 {
+                                last_progress_push_ms = now_ms;
+                                call.upstream
+                                    .append_text(format!(
+                                        "[CueMesh Live Progress] Step {tool_count} ({elapsed_sec}s): running {tool_label}"
+                                    ))
+                                    .await;
                             }
                         }
-                    }
-                    call.emit(
-                        "live.run.progress",
-                        json!({
-                            "runId": run_id,
-                            "stage": "tool.started",
-                            "tool": tool_label,
-                        }),
-                    )
-                    .await;
-                    let now_ms = Utc::now().timestamp_millis();
-                    if now_ms - last_progress_push_ms >= 4_500 {
-                        last_progress_push_ms = now_ms;
-                        call.upstream
-                            .append_text(format!(
-                                "[CueMesh Live Progress] Backend agent is running tool: {tool_label}"
-                            ))
+                        "prompt.tool.completed" => {
+                            let status = ev
+                                .data
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("done");
+                            call.emit(
+                                "live.run.progress",
+                                json!({
+                                    "runId": run_id,
+                                    "stage": "tool.completed",
+                                    "status": status,
+                                }),
+                            )
                             .await;
+                            if status == "failed" {
+                                call.upstream
+                                    .append_text(
+                                        "[CueMesh Live Progress] A tool call failed; the backend agent is trying an alternative approach."
+                                            .into(),
+                                    )
+                                    .await;
+                            }
+                        }
+                        "prompt.reply.promote_to_thought" => {
+                            let promoted = ev
+                                .data
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            // Intermediate commentary was promoted ahead of a tool call;
+                            // reset the final-answer buffer so final speech stays crisp.
+                            accumulated.clear();
+                            milestone_buf.clear();
+                            in_code_fence = false;
+                            if !promoted.is_empty() {
+                                let mut temp = format!("{promoted}\n");
+                                let mut fence = false;
+                                let extracted = extract_commentary_milestones(&mut temp, &mut fence);
+                                if let Some(best) = extracted.last() {
+                                    emit_and_speak_milestone(
+                                        &call,
+                                        &run_id,
+                                        started_at_ms,
+                                        tool_count,
+                                        best,
+                                        &mut last_milestone,
+                                        &mut last_progress_push_ms,
+                                        &mut last_spoken_progress_ms,
+                                        true,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        "prompt.delta" => {
+                            if let Some(delta) = ev.data.get("delta").and_then(Value::as_str) {
+                                accumulated.push_str(delta);
+                                milestone_buf.push_str(delta);
+                                call.emit(
+                                    "live.reply.delta",
+                                    json!({
+                                        "role": "assistant",
+                                        "runId": run_id,
+                                        "delta": delta,
+                                    }),
+                                )
+                                .await;
+                                for milestone in
+                                    extract_commentary_milestones(&mut milestone_buf, &mut in_code_fence)
+                                {
+                                    emit_and_speak_milestone(
+                                        &call,
+                                        &run_id,
+                                        started_at_ms,
+                                        tool_count,
+                                        &milestone,
+                                        &mut last_milestone,
+                                        &mut last_progress_push_ms,
+                                        &mut last_spoken_progress_ms,
+                                        false,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        "prompt.approval.requested" => {
+                            let title = ev
+                                .data
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("runtime action");
+                            let detail = ev
+                                .data
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            call.emit("live.approval.requested", ev.data.clone()).await;
+                            let summary = if detail.trim().is_empty() {
+                                title.chars().take(120).collect::<String>()
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    title.chars().take(80).collect::<String>(),
+                                    detail.chars().take(80).collect::<String>()
+                                )
+                            };
+                            let cfg = load_live_config(&state).await.unwrap_or_default();
+                            let risk = classify_approval_risk(title, detail, &cfg.approval.always_ui);
+                            let has_allow_option = ev
+                                .data
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .is_some_and(|opts| {
+                                    opts.iter().any(|opt| {
+                                        let kind = opt.get("kind").and_then(Value::as_str).unwrap_or("");
+                                        let id = opt.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                                        kind.contains("allow")
+                                            || kind.contains("approve")
+                                            || id.contains("allow")
+                                            || id.contains("approve")
+                                            || id.contains("accept")
+                                    })
+                                });
+                            let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
+                            call.upstream
+                                .append_text(format!(
+                                    "[CueMesh Approval Needed] Backend agent paused waiting for user approval: {summary}"
+                                ))
+                                .await;
+                            let spoken_prompt = if voice_allowed {
+                                format!(
+                                    "[CueMesh Approval Needed — tell the user right now that permission is needed and they can say approve/allow or click Allow in the chat card]: {summary}"
+                                )
+                            } else {
+                                format!(
+                                    "[CueMesh Approval Needed — tell the user right now that permission is required and they need to click Allow or Decline in the approval card inside the app UI]: {summary}"
+                                )
+                            };
+                            call.upstream.append_speech(spoken_prompt).await;
+                        }
+                        "prompt.completed" => {
+                            finalize_live_run_success(
+                                &state,
+                                &call,
+                                &run_id,
+                                started_at_ms,
+                                &accumulated,
+                            )
+                            .await;
+                            finalized = true;
+                            break;
+                        }
+                        "prompt.cancelled" => {
+                            finalize_live_run_cancelled(&call, &run_id).await;
+                            finalized = true;
+                            break;
+                        }
+                        "prompt.failed" | "prompt.provider_failed" => {
+                            let msg = ev
+                                .data
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("run did not complete");
+                            finalize_live_run_failure(&call, &run_id, msg).await;
+                            finalized = true;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
-                "prompt.tool.completed" => {
-                    let status = ev
-                        .data
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("done");
-                    call.emit(
-                        "live.run.progress",
-                        json!({
-                            "runId": run_id,
-                            "stage": "tool.completed",
-                            "status": status,
-                        }),
-                    )
-                    .await;
-                }
-                "prompt.delta" => {
-                    if let Some(delta) = ev.data.get("delta").and_then(Value::as_str) {
-                        accumulated.push_str(delta);
-                        call.emit(
-                            "live.reply.delta",
-                            json!({
-                                "role": "assistant",
-                                "runId": run_id,
-                                "delta": delta,
-                            }),
-                        )
-                        .await;
-                    }
-                }
-                "prompt.approval.requested" => {
-                    call.emit("live.approval.requested", ev.data.clone()).await;
-                }
-                "prompt.completed" => {
-                    {
-                        let mut active = call.active_run.lock().await;
-                        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
-                            *active = None;
+                _ = health_tick.tick() => {
+                    if let Ok(Some(task)) = state.store.get_task(&run_id).await {
+                        if terminal(&task.status) {
+                            if task.status == "completed" {
+                                finalize_live_run_success(
+                                    &state,
+                                    &call,
+                                    &run_id,
+                                    started_at_ms,
+                                    &accumulated,
+                                )
+                                .await;
+                            } else if task.status == "cancelled" {
+                                finalize_live_run_cancelled(&call, &run_id).await;
+                            } else {
+                                let err = task
+                                    .last_error
+                                    .as_deref()
+                                    .unwrap_or("run did not complete");
+                                finalize_live_run_failure(&call, &run_id, err).await;
+                            }
+                            finalized = true;
+                            break;
                         }
                     }
-                    let final_text = if !accumulated.trim().is_empty() {
-                        accumulated.clone()
-                    } else if let Ok(Some(task)) = state.store.get_task(&run_id).await {
-                        run_output(&state, &task)
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    if !final_text.trim().is_empty() {
-                        call.emit(
-                            "live.reply.done",
-                            json!({
-                                "role": "assistant",
-                                "runId": run_id,
-                                "text": final_text,
-                            }),
-                        )
+                }
+            }
+        }
+
+        // Final safety net if the loop exited before emitting a terminal event.
+        if !finalized && !call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(Some(task)) = state.store.get_task(&run_id).await {
+                if task.status == "completed" {
+                    finalize_live_run_success(&state, &call, &run_id, started_at_ms, &accumulated)
                         .await;
-                        call.upstream.append_speech(final_text).await;
-                    }
-                    break;
+                } else if task.status == "cancelled" {
+                    finalize_live_run_cancelled(&call, &run_id).await;
+                } else if terminal(&task.status) {
+                    let err = task.last_error.as_deref().unwrap_or("run did not complete");
+                    finalize_live_run_failure(&call, &run_id, err).await;
                 }
-                "prompt.failed" | "prompt.cancelled" => {
-                    {
-                        let mut active = call.active_run.lock().await;
-                        if active.as_ref().is_some_and(|r| r.run_id == run_id) {
-                            *active = None;
-                        }
-                    }
-                    let msg = ev
-                        .data
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("run did not complete");
-                    call.emit(
-                        "live.reply.done",
-                        json!({
-                            "role": "assistant",
-                            "runId": run_id,
-                            "text": msg,
-                            "failed": true,
-                        }),
-                    )
-                    .await;
-                    break;
-                }
-                _ => {}
             }
         }
     });
@@ -2913,6 +3847,7 @@ agents:
                 voice_max_risk: "write".into(),
                 always_ui: vec!["delete".into(), "publish".into()],
             },
+            ..Default::default()
         };
         let patch_cfg = app
             .clone()
@@ -3193,5 +4128,286 @@ agents:
         assert_eq!(opts2["model"], "gpt-5.4");
         assert_eq!(opts2["effort"], "high");
         assert_eq!(opts2["permission_mode"], "workspace-write");
+    }
+
+    #[test]
+    fn live_voice_helpers_condense_tools_extract_milestones_and_format_spoken_replies() {
+        assert_eq!(
+            summarize_tool_label(
+                r#"Running "C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-Volume | Format-Table""#
+            ),
+            "shell: Get-Volume"
+        );
+        assert_eq!(summarize_tool_label("mcp_tool_call"), "mcp_tool_call");
+        // Non-ASCII uppercase characters whose lowercase UTF-8 length expands must never panic.
+        assert_eq!(
+            summarize_tool_label(r#"C:\İİ\pwsh.exe -Command 磁"#),
+            "shell: 磁"
+        );
+
+        let mut buf = String::from(
+            "Let's run:\n```json\n{\"id\":1}\n```\n截图已成功取得，正在把结果落盘查看画面。\n",
+        );
+        let mut fence = false;
+        let milestones = extract_commentary_milestones(&mut buf, &mut fence);
+        assert_eq!(
+            milestones,
+            vec!["截图已成功取得，正在把结果落盘查看画面。".to_string()]
+        );
+        assert!(!fence);
+
+        let raw_reply = "前期探索步骤一。\n\n```bash\necho debug\n```\n\n**最终结论**：磁盘 C 剩余 120 GB，磁盘 D 剩余 480 GB。";
+        let spoken = format_spoken_agent_reply(raw_reply, 60);
+        assert!(spoken.contains("最终结论"));
+        assert!(spoken.contains("120 GB"));
+        assert!(!spoken.contains("```"));
+
+        assert!(is_live_progress_query("现在到哪一步了？"));
+        assert!(is_live_progress_query("截到了吗"));
+        assert!(is_live_progress_query("How far along are you?"));
+        assert!(!is_live_progress_query(
+            "Find out how far Earth is from Mars"
+        ));
+        assert!(!is_live_progress_query("git status"));
+        assert_eq!(
+            parse_voice_approval_intent("我授权给你"),
+            VoiceApprovalIntent::Approve
+        );
+        assert_eq!(
+            parse_voice_approval_intent("不同意执行"),
+            VoiceApprovalIntent::Deny
+        );
+        assert_eq!(
+            parse_voice_approval_intent("暂不批准执行"),
+            VoiceApprovalIntent::Deny
+        );
+        assert_eq!(
+            classify_approval_risk(
+                "Approve elevated permissions",
+                r#"Need access · permissions: {"fileSystem":{"write":true}}"#,
+                &[],
+            ),
+            ApprovalRisk::AlwaysUi
+        );
+        assert_eq!(
+            classify_approval_risk(
+                "Confirm external URL (mcp)",
+                "Sign in · Open URL: https://example.com/auth",
+                &[],
+            ),
+            ApprovalRisk::AlwaysUi
+        );
+    }
+
+    #[tokio::test]
+    async fn live_config_separates_voice_model_from_execution_model_and_applies_defaults() {
+        let (backend, _, _) = StubBackend::ok("v=0\r\n");
+        let state = test_state(backend).await;
+        let app = router(state.clone());
+
+        let updated = LiveConfig {
+            approval: LiveApprovalConfig {
+                mode: "voice".into(),
+                voice_max_risk: "write".into(),
+                always_ui: vec!["delete".into()],
+            },
+            voice_model: Some("gpt-realtime-mini".into()),
+            voice: Some("coral".into()),
+            execution_model: Some("provider-a/reasoning-1".into()),
+            execution_effort: Some("ultra".into()),
+        };
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&updated).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+
+        // Starting a live call without explicit overrides inherits separated voice & execution config.
+        let created_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+                            "agentId": "voxy"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["voice"], "coral");
+        assert_eq!(created["voiceModel"], "gpt-realtime-mini");
+        assert_eq!(created["model"], "provider-a/reasoning-1");
+        assert_eq!(created["effort"], "ultra");
+
+        // Clearing saved overrides via explicit null removes them from persisted settings.
+        let clear_resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "voice_model": null,
+                            "execution_model": null,
+                            "execution_effort": null
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let cleared: LiveConfig = serde_json::from_slice(
+            &axum::body::to_bytes(clear_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleared.voice_model, None);
+        assert_eq!(cleared.execution_model, None);
+        assert_eq!(cleared.execution_effort, None);
+        assert_eq!(cleared.voice.as_deref(), Some("coral"));
+    }
+
+    #[tokio::test]
+    async fn live_follower_speaks_approval_requests_and_provider_failures() {
+        let (backend, spoken, _) = StubBackend::ok("v=0\r\n");
+        let state = test_state(backend).await;
+        let session = open_session_for_agent(&state, "voxy").await.unwrap();
+        let app = router(state.clone());
+
+        let created_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+                            "sessionId": session.id,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let call_id = created["callId"].as_str().unwrap().to_owned();
+
+        let utt_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/utterances"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "Check disk space",
+                            "utteranceId": "utt_err_1",
+                            "final": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let utt: Value = serde_json::from_slice(
+            &axum::body::to_bytes(utt_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let run_id = utt["runId"].as_str().unwrap().to_owned();
+
+        let claim = state
+            .store
+            .claim_next_task(&now(), &timestamp_after_seconds(60), "test-worker")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.id, run_id);
+
+        let appr_ev = event(
+            &session.id,
+            "prompt.approval.requested",
+            json!({
+                "run_id": run_id,
+                "approval_id": "appr_test_1",
+                "title": "Run command: Get-Volume",
+                "detail": "Inspect local disks",
+                "options": [{ "id": "accept", "label": "Allow once", "kind": "allow_once" }]
+            }),
+        );
+        state
+            .store
+            .append_prompt_delta(&claim, &appr_ev)
+            .await
+            .unwrap();
+
+        let fail_ev = event(
+            &session.id,
+            "prompt.provider_failed",
+            json!({
+                "run_id": run_id,
+                "error": "upstream gateway returned 503"
+            }),
+        );
+        state
+            .store
+            .append_prompt_delta(&claim, &fail_ev)
+            .await
+            .unwrap();
+
+        for _ in 0..40 {
+            if spoken.lock().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let messages = spoken.lock().await.clone();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("CueMesh Approval Needed") && m.contains("Get-Volume")),
+            "expected approval voice alert, got: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("CueMesh Agent Failed") && m.contains("503")),
+            "expected failure voice callback, got: {messages:?}"
+        );
     }
 }

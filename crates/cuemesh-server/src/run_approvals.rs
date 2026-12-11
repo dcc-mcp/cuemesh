@@ -31,15 +31,18 @@ pub(crate) struct PendingApprovalSummary {
     pub(crate) approval_id: String,
     pub(crate) session_id: String,
     pub(crate) run_id: String,
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) options: Vec<ApprovalOptionView>,
     pub(crate) expires_at: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct ApprovalOptionView {
-    id: String,
-    label: String,
+pub(crate) struct ApprovalOptionView {
+    pub(crate) id: String,
+    pub(crate) label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +103,7 @@ impl PendingRunApprovals {
                             .is_some_and(|k| k.contains("allow") || k.contains("approve"))
                             || o.id.to_lowercase().contains("allow")
                             || o.id.to_lowercase().contains("approve")
+                            || o.id.to_lowercase().contains("accept")
                     })
                     .or_else(|| entry.options.first())
                     .map(|o| o.id.clone());
@@ -112,6 +116,7 @@ impl PendingRunApprovals {
                             .is_some_and(|k| k.contains("reject") || k.contains("deny"))
                             || o.id.to_lowercase().contains("reject")
                             || o.id.to_lowercase().contains("deny")
+                            || o.id.to_lowercase().contains("decline")
                             || o.id.to_lowercase().contains("cancel")
                     })
                     .or_else(|| {
@@ -163,6 +168,9 @@ impl PendingRunApprovals {
                 approval_id: approval_id.clone(),
                 session_id: entry.session_id.clone(),
                 run_id: run_id.clone(),
+                title: entry.title.clone(),
+                detail: entry.detail.clone(),
+                options: entry.options.clone(),
                 expires_at: entry.expires_at.clone(),
             })
             .collect()
@@ -349,4 +357,68 @@ pub(super) async fn decide(
         "option_id": input.option_id,
         "status": "resolved",
     })))
+}
+
+/// `GET /api/v1/sessions/{id}/approvals` — list active pending approvals for a session.
+pub(super) async fn list_for_session(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let session = state
+        .store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("session '{session_id}' not found")))?;
+    let approvals = state.pending_run_approvals.for_session(&session.id).await;
+    Ok(Json(json!({
+        "session_id": session.id,
+        "approvals": approvals,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_approvals_expose_full_card_metadata_and_codex_option_ids() {
+        let approvals = PendingRunApprovals::default();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let options = vec![
+            ApprovalOptionView {
+                id: "accept".into(),
+                label: "Allow once".into(),
+                kind: Some("allow_once".into()),
+            },
+            ApprovalOptionView {
+                id: "decline".into(),
+                label: "Decline".into(),
+                kind: Some("reject_once".into()),
+            },
+        ];
+        approvals.0.lock().await.insert(
+            ("run_1".into(), "appr_1".into()),
+            PendingApprovalEntry {
+                session_id: "ses_1".into(),
+                title: "Run command: ls".into(),
+                detail: "Inspect workspace".into(),
+                expires_at: timestamp_after_seconds(120),
+                expires_at_unix: Utc::now().timestamp() + 120,
+                allowed_option_ids: vec!["accept".into(), "decline".into()],
+                options,
+                sender: tx,
+            },
+        );
+
+        let list = approvals.for_session("ses_1").await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Run command: ls");
+        assert_eq!(list[0].detail, "Inspect workspace");
+        assert_eq!(list[0].options.len(), 2);
+        assert_eq!(list[0].options[0].id, "accept");
+
+        let peek = approvals.peek_for_session("ses_1").await.expect("pending");
+        assert_eq!(peek.allow_option_id.as_deref(), Some("accept"));
+        assert_eq!(peek.deny_option_id.as_deref(), Some("decline"));
+    }
 }
