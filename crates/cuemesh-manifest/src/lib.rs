@@ -598,29 +598,69 @@ struct LoadedDocument {
 }
 
 fn discover_paths(dir: &Path) -> Result<Vec<PathBuf>, ComposeError> {
+    // Access errors must propagate as Read instead of being collapsed into
+    // NoManifests. Otherwise an unreadable directory is indistinguishable from
+    // an empty one, and callers that start with an empty workspace would
+    // silently fall back to built-in defaults.
     let index_names = ["cuemesh.yaml", "cuemesh.json"];
     for name in index_names {
         let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Ok(vec![candidate]);
+        match fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => return Ok(vec![candidate]),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ComposeError::Read {
+                    path: candidate.display().to_string(),
+                    source: error,
+                })
+            }
         }
     }
 
-    let mut paths = fs::read_dir(dir)
-        .map_err(|source| ComposeError::Read {
+    read_manifest_entries(|| fs::read_dir(dir), dir)
+}
+
+/// Collect manifest files from a directory, propagating any access error.
+/// The `read_dir` closure is injected so error paths are testable on every
+/// platform without relying on OS-specific permission semantics.
+fn read_manifest_entries<F>(read_dir: F, dir: &Path) -> Result<Vec<PathBuf>, ComposeError>
+where
+    F: FnOnce() -> std::io::Result<fs::ReadDir>,
+{
+    let mut paths = Vec::new();
+    for entry in read_dir().map_err(|source| ComposeError::Read {
+        path: dir.display().to_string(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| ComposeError::Read {
             path: dir.display().to_string(),
             source,
-        })?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.ends_with(".cuemesh.yaml") || name.ends_with(".cuemesh.json"))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
+        })?;
+        let path = entry.path();
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            // A file removed between read_dir and stat is simply not there.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(ComposeError::Read {
+                    path: path.display().to_string(),
+                    source: error,
+                })
+            }
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let is_manifest = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.ends_with(".cuemesh.yaml") || name.ends_with(".cuemesh.json"))
+            .unwrap_or(false);
+        if is_manifest {
+            paths.push(path);
+        }
+    }
     paths.sort_by_key(|path| path.to_string_lossy().replace('\\', "/"));
     Ok(paths)
 }
@@ -1406,6 +1446,32 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn empty_directory_yields_no_manifests() {
+        let dir = tempdir().unwrap();
+        match ManifestSet::load(dir.path()) {
+            Err(ComposeError::NoManifests(_)) => {}
+            other => panic!("expected NoManifests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_directory_yields_read_error_not_no_manifests() {
+        // Permission handling differs across platforms (especially Windows), so
+        // inject a PermissionDenied at the read_dir boundary to verify the
+        // error is propagated instead of being collapsed into NoManifests.
+        let error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        );
+        let result: Result<Vec<PathBuf>, ComposeError> =
+            read_manifest_entries(|| Err(error), Path::new("dir"));
+        match result {
+            Err(ComposeError::Read { .. }) => {}
+            other => panic!("expected Read, got {other:?}"),
+        }
+    }
 
     #[test]
     fn composes_includes_in_declared_order_and_unions_agent_bindings() {
