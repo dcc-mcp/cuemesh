@@ -191,7 +191,7 @@ pub async fn relay_status_snapshot(state: &AppState) -> RelayStatusSnapshot {
 }
 
 /// Starts the background outbound Cloud Relay supervisor task.
-pub fn start_relay_connector(state: &AppState) {
+pub fn start_relay_connector(state: &AppState) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {
         let notify = state.relay_runtime.notify.clone();
@@ -249,7 +249,7 @@ pub fn start_relay_connector(state: &AppState) {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
-    });
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

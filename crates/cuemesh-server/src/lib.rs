@@ -875,29 +875,48 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    sync::start(&state)
+    let state_for_shutdown = state.clone();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let sync_handle = sync::start(&state)
         .await
         .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
-    scheduler::start(&state);
-    start_wecom_connectors(&state);
-    relay::connector::start_relay_connector(&state);
-    let (stop, stopping) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
+    let scheduler_handle = scheduler::start(&state, stopping.clone());
+    let wecom_handles = start_wecom_connectors(&state);
+    let relay_handle = relay::connector::start_relay_connector(&state);
+    let stop_for_signal = stop.clone();
+    let signal_handle = tokio::spawn(async move {
         shutdown.await;
-        let _ = stop.send(true);
+        let _ = stop_for_signal.send(true);
     });
     let mut drain = stopping.clone();
     let mut graceful = stopping;
     let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
         let _ = graceful.wait_for(|stopping| *stopping).await;
     });
-    tokio::select! {
+    let serve_result = tokio::select! {
         result = async { server.await } => result,
         _ = async move {
             let _ = drain.wait_for(|stopping| *stopping).await;
             tokio::time::sleep(SHUTDOWN_DRAIN).await;
         } => Ok(()),
+    };
+
+    // Deterministic teardown: stop scheduler/connectors first so no new agent turns can be
+    // claimed, then terminate every live voice call and warm `codex app-server` tree.
+    let _ = stop.send(true);
+    signal_handle.abort();
+    if let Some(handle) = sync_handle {
+        handle.abort();
     }
+    relay_handle.abort();
+    for handle in wecom_handles {
+        handle.abort();
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), scheduler_handle).await;
+    state_for_shutdown.live_calls.stop_all().await;
+    state_for_shutdown.codex_warm.close_all().await;
+
+    serve_result
 }
 
 async fn authenticate(
@@ -4763,16 +4782,18 @@ async fn send_channel_message(
     ))
 }
 
-fn start_wecom_connectors(state: &AppState) {
+fn start_wecom_connectors(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
     for channel in &state.directory.team().channels {
         if channel_uses_wecom_websocket(channel) {
             let state = state.clone();
             let channel_id = channel.id.clone();
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 run_wecom_connector(state, channel_id).await;
-            });
+            }));
         }
     }
+    handles
 }
 
 fn channel_uses_wecom_websocket(channel: &cuemesh_manifest::Channel) -> bool {

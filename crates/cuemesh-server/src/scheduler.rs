@@ -56,12 +56,20 @@ pub(super) async fn get(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-pub(super) fn start(state: &AppState) {
+pub(super) fn start(
+    state: &AppState,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     let lanes = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LANES));
     tokio::spawn(async move {
         let mut recovered = false;
+        let mut active_lanes: Vec<tokio::task::AbortHandle> = Vec::new();
         loop {
+            active_lanes.retain(|handle| !handle.is_finished());
+            if *stopping.borrow() {
+                break;
+            }
             let tick = now();
             if !recovered {
                 recovered = state.store.recover_running_tasks(&tick).await.is_ok();
@@ -83,6 +91,9 @@ pub(super) fn start(state: &AppState) {
                 // noisy account cannot starve the others.
                 let mut scoped_states = vec![state.clone()];
                 for account_id in state.accounts.active_account_ids() {
+                    if *stopping.borrow() {
+                        break;
+                    }
                     match state.for_account_id(&account_id).await {
                         Ok(acct_state) => {
                             let _ = acct_state.store.recover_running_tasks(&tick).await;
@@ -101,8 +112,14 @@ pub(super) fn start(state: &AppState) {
                     }
                 }
                 for scoped in scoped_states {
+                    if *stopping.borrow() {
+                        break;
+                    }
                     let account_lanes = scoped.lanes.clone();
-                    while lanes.available_permits() > 0 && account_lanes.available_permits() > 0 {
+                    while !*stopping.borrow()
+                        && lanes.available_permits() > 0
+                        && account_lanes.available_permits() > 0
+                    {
                         // Each claim carries its own deadline: a claim that waited on
                         // a database lock must not shorten the next run's lease.
                         let lease_until = timestamp_after_seconds(LEASE_SECONDS);
@@ -130,12 +147,13 @@ pub(super) fn start(state: &AppState) {
                             break;
                         };
                         let lane_state = scoped.clone();
-                        tokio::spawn(async move {
+                        let lane = tokio::spawn(async move {
                             let _permit = permit;
                             let _account_permit = account_permit;
                             execute_task(&lane_state, task).await;
                             lane_state.scheduler_notify.notify_one();
                         });
+                        active_lanes.push(lane.abort_handle());
                     }
                 }
             } else {
@@ -147,12 +165,25 @@ pub(super) fn start(state: &AppState) {
                     None => eprintln!("CueMesh scheduler recovered"),
                 }
             }
+            if *stopping.borrow() {
+                break;
+            }
             tokio::select! {
+                _ = stopping.changed() => {
+                    if *stopping.borrow() {
+                        break;
+                    }
+                }
                 _ = state.scheduler_notify.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
         }
-    });
+        // Abort all in-flight lane tasks so every running `AcpProcess` / `ContainedChild`
+        // drops immediately and tears down its OS process tree on server shutdown.
+        for handle in active_lanes {
+            handle.abort();
+        }
+    })
 }
 
 #[cfg(test)]

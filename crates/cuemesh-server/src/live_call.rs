@@ -559,19 +559,19 @@ impl DefaultLiveCallBackend {
         cmd.args(["app-server"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::null());
 
-        let mut child = cmd.spawn().map_err(|e| {
+        // Spawn inside a contained process tree (Win32 kill-on-close Job Object / Unix process
+        // group) so dropping the handle or exiting the host immediately reaps `cmd -> node -> codex`
+        // grandchildren without leaving orphaned voice processes behind.
+        let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut cmd).map_err(|e| {
             LiveCallError::Upstream(format!("failed to spawn codex app-server: {e}"))
         })?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| LiveCallError::Upstream("codex stdin unavailable".into()))?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| LiveCallError::Upstream("codex stdout unavailable".into()))?;
 
         let mut proc = CodexLiveRpc {
@@ -860,7 +860,7 @@ impl LiveCallBackend for DefaultLiveCallBackend {
 }
 
 struct CodexLiveRpc {
-    child: tokio::process::Child,
+    child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
     next_id: u64,
@@ -1011,7 +1011,7 @@ impl CodexLiveRpc {
 }
 
 struct CodexLiveWriter {
-    child: tokio::process::Child,
+    child: cuemesh_lifecycle::ContainedChild,
     stdin: tokio::process::ChildStdin,
     next_id: u64,
 }
@@ -1216,6 +1216,20 @@ impl LiveCallRegistry {
 
     pub(crate) async fn active_session_ids(&self) -> std::collections::HashSet<String> {
         self.by_session.lock().await.keys().cloned().collect()
+    }
+
+    /// Gracefully stop every active live call and terminate its upstream voice process tree.
+    pub(crate) async fn stop_all(&self) {
+        let active_calls: Vec<Arc<ActiveCall>> = {
+            let mut calls = self.calls.lock().await;
+            let mut by_session = self.by_session.lock().await;
+            by_session.clear();
+            calls.drain().map(|(_, call)| call).collect()
+        };
+        for call in active_calls {
+            call.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            call.upstream.stop().await;
+        }
     }
 }
 
@@ -4408,6 +4422,42 @@ agents:
                 .iter()
                 .any(|m| m.contains("CueMesh Agent Failed") && m.contains("503")),
             "expected failure voice callback, got: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_stop_all_closes_active_calls_and_stops_upstream_processes() {
+        let (backend, _, stopped) = StubBackend::ok("v=0\r\n");
+        let state = test_state(backend).await;
+        let app = router(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+                            "agentId": "voxy"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.live_calls.active_session_ids().await.len(), 1);
+        assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+
+        state.live_calls.stop_all().await;
+
+        assert!(state.live_calls.active_session_ids().await.is_empty());
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "stop_all must terminate upstream live voice processes on server shutdown"
         );
     }
 }

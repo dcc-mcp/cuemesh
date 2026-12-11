@@ -187,8 +187,10 @@ pub struct ProactiveConfig {
 impl Default for ProactiveConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            auto_on_delta: true,
+            // Opt-in only: unattended background heartbeats must never burn tokens unless
+            // explicitly enabled by the user.
+            enabled: false,
+            auto_on_delta: false,
             silent_when_ok: true,
             interval_minutes: 30,
             quiet_start_hour: Some(23),
@@ -199,6 +201,18 @@ impl Default for ProactiveConfig {
             pulse_count: 0,
             silent_ok_count: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod proactive_default_tests {
+    use super::ProactiveConfig;
+
+    #[test]
+    fn proactive_heartbeats_are_opt_in_by_default() {
+        let cfg = ProactiveConfig::default();
+        assert!(!cfg.enabled);
+        assert!(!cfg.auto_on_delta);
     }
 }
 

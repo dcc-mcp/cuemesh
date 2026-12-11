@@ -79,9 +79,8 @@ fn is_in_quiet_hours(hour: u32, start: Option<u8>, end: Option<u8>) -> bool {
 
 /// Per-account throttle so every account's personal scheduler ticks
 /// independently instead of sharing one process-global timestamp.
-static LAST_PERSONAL_TICK_MS: OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, u128>>,
-> = OnceLock::new();
+static LAST_PERSONAL_TICK_MS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u128>>> =
+    OnceLock::new();
 
 fn summarize_live_dcc_topology(instances: &[Value]) -> (String, usize) {
     if instances.is_empty() {
@@ -126,10 +125,11 @@ pub async fn tick_scheduler_for(state: &AppState) {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     {
-        let mtx = LAST_PERSONAL_TICK_MS.get_or_init(|| {
-            std::sync::Mutex::new(std::collections::HashMap::new())
-        });
-        let mut guard = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mtx = LAST_PERSONAL_TICK_MS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = guard.entry(state.account_id.clone()).or_insert(0);
         if now_ms.saturating_sub(*last) < 10_000 {
             return;
@@ -480,7 +480,7 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
     };
     let is_manual = trigger_reason.contains("manual");
     let silent_instruction = if !is_manual && proactive_cfg.silent_when_ok {
-        "重要静默规则：如果当前没有任何新变化、异常或值得打扰用户的价值事项，请**仅回复 `[HEARTBEAT_OK]`**（系统会自动静默折叠，绝不刷屏打扰用户）；只有在确实发现环境新变化、异常或有价值建议时，才输出不超过 120 字的精简状态简报。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。"
+        "重要静默规则：这是一次例行后台心跳巡检，**禁止执行多步 shell 扫描或反复调用工具**；仅根据上方 World Sensor Snapshot 与挂起待办判断。如果当前没有任何新变化、异常或值得打扰用户的价值事项，请**直接回复 `[HEARTBEAT_OK]`**（系统会自动静默折叠）；只有在确实发现环境新变化、异常或有价值建议时，才输出不超过 120 字的精简状态简报。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。"
     } else {
         "请向用户发送一条精简、温暖且言之有物的主动状态简报（不超过 120 字，附 1-2 个关键真实指标或下一步建议）。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。"
     };
@@ -493,25 +493,38 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
 {heartbeat}",
         sensor.live_dcc_signature, sensor.live_dcc_count, sensor.memory_lines
     );
-    let task = enqueue_turn(
-        state,
-        &session,
-        TurnRequest {
-            content: &prompt,
-            context: Some(json!({
-                "kind": "runtime",
-                "app": "proactive",
-                "attrs": { "reason": trigger_reason }
-            })),
-            source: "proactive",
-            key: None,
-            options: Default::default(),
-            thread_id: Some(format!("{}:lane:bg_proactive", session.id)),
-            max_attempts: 1,
-            run_after: None,
-        },
-    )
-    .await?;
+    // Keep routine heartbeats strictly low-cost and read-only so an unattended check-in
+    // never inherits `xhigh` reasoning effort or triggers unbounded shell tool loops.
+    let heartbeat_options = if is_manual {
+        Default::default()
+    } else {
+        crate::run_options::RunOptions {
+            effort: Some("low".to_string()),
+            permission_mode: Some("read-only".to_string()),
+            ..Default::default()
+        }
+    };
+    let make_req = |options: crate::run_options::RunOptions| TurnRequest {
+        content: &prompt,
+        context: Some(json!({
+            "kind": "runtime",
+            "app": "proactive",
+            "attrs": { "reason": trigger_reason }
+        })),
+        source: "proactive",
+        key: None,
+        options,
+        thread_id: Some(format!("{}:lane:bg_proactive", session.id)),
+        max_attempts: 1,
+        run_after: None,
+    };
+    let task = match enqueue_turn(state, &session, make_req(heartbeat_options)).await {
+        Ok(task) => task,
+        Err(ServerError::InvalidRequest(_)) if !is_manual => {
+            enqueue_turn(state, &session, make_req(Default::default())).await?
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut proactive = load_proactive_config(&root);
     proactive.last_pulse_at = Some(now());

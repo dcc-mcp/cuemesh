@@ -52,19 +52,23 @@ pub(super) async fn no_store(mut response: Response) -> Response {
 
 /// Persist the configured role and start the role's background work. Called
 /// once before the listener serves; never sits on a request path.
-pub(crate) async fn start(state: &AppState) -> Result<(), PersistError> {
+pub(crate) async fn start(
+    state: &AppState,
+) -> Result<Option<tokio::task::JoinHandle<()>>, PersistError> {
     let (role, origin) = state.sync.store_role();
     state.store.set_sync_role(role, origin).await?;
-    match &state.sync.role {
-        config::Role::Node { hub, token } => node::spawn(state.clone(), hub.clone(), token.clone()),
-        config::Role::Hub { .. } => spawn_hub_backfill(state.clone()),
-        config::Role::Off => {}
-    }
-    Ok(())
+    let handle = match &state.sync.role {
+        config::Role::Node { hub, token } => {
+            Some(node::spawn(state.clone(), hub.clone(), token.clone()))
+        }
+        config::Role::Hub { .. } => Some(spawn_hub_backfill(state.clone())),
+        config::Role::Off => None,
+    };
+    Ok(handle)
 }
 
 /// Pre-existing hub feed, memories and subscriptions enter the change feed.
-fn spawn_hub_backfill(state: AppState) {
+fn spawn_hub_backfill(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match state.store.backfill_step(HUB_BACKFILL_STEP).await {
@@ -73,7 +77,7 @@ fn spawn_hub_backfill(state: AppState) {
                 Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
             }
         }
-    });
+    })
 }
 
 /// Wake the node loop after a successful local mutation (cheap; a no-op
