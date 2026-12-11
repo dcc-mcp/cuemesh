@@ -122,9 +122,9 @@ export function Workspace({ accessAction }: { accessAction?: ReactNode }) {
     ));
     return { agent: item, chats, groupMatches };
   }).filter((group) => !query || group.groupMatches || group.chats.length > 0);
-  // Availability comes from the runtime probe, not the declared capability.
-  // While a probe is in flight, keep acting on the last known answer.
-  const canPrompt = agent?.available === true;
+  // Chat eligibility follows prompt admission (ACP entrypoint or model API),
+  // not runtime availability. Availability only drives display and probe state.
+  const canPrompt = agent?.can_chat === true;
   const hydrating = Boolean(session && (thread.loading || (!thread.loaded && !thread.error)));
   const blocked = !canPrompt || hydrating || creating || Boolean(thread.pending)
     || (workspace.running && !thread.pending) || Boolean(session && !thread.loaded);

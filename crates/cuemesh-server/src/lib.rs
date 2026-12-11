@@ -1338,9 +1338,24 @@ fn entrypoint_availability(
     if let Some(command) = command {
         discovery
             .and_then(|value| value.availability(&agent.id))
-            .unwrap_or_else(|| runtime_discovery::RuntimeAvailability {
-                available: runtime_discovery::find_command(&command[0]).is_some(),
-                pending: false,
+            .unwrap_or_else(|| {
+                // Spawn resolves a relative command against the entrypoint cwd.
+                // Mirror that here so `./agent` is not reported missing just
+                // because the service process runs elsewhere. A bare program
+                // name still resolves through PATH.
+                let program = std::path::Path::new(&command[0]);
+                let candidate = if program.components().count() > 1 && !program.is_absolute() {
+                    entrypoint_cwd(entrypoint)
+                        .map(|cwd| std::path::Path::new(&cwd).join(program))
+                        .unwrap_or_else(|| program.to_path_buf())
+                } else {
+                    program.to_path_buf()
+                };
+                runtime_discovery::RuntimeAvailability {
+                    available: runtime_discovery::find_command(&candidate.to_string_lossy())
+                        .is_some(),
+                    pending: false,
+                }
             })
     } else {
         runtime_discovery::RuntimeAvailability {
@@ -5899,9 +5914,13 @@ agents:
         assert_eq!(missing["available"], json!(false));
         assert_eq!(missing["available_pending"], json!(false));
         assert_eq!(missing["capabilities"]["acp"], json!("supported"));
-        // A reachable endpoint is available.
+        // An ACP agent stays chat-eligible even when its command is missing.
+        assert_eq!(missing["can_chat"], json!(true));
+        // A reachable endpoint is available, but an MCP-only agent cannot serve
+        // chat turns: eligibility follows prompt admission, not availability.
         assert_eq!(endpoint["available"], json!(true));
         assert_eq!(endpoint["available_pending"], json!(false));
+        assert_eq!(endpoint["can_chat"], json!(false));
 
         // Both endpoints agree on availability for the same agent.
         let runtimes = get_json(&app, "/api/v1/runtimes").await;
@@ -5919,6 +5938,65 @@ agents:
             .unwrap();
         assert_eq!(runtime_missing["entrypoints"]["acp"]["available"], missing["available"]);
         assert_eq!(runtime_endpoint["entrypoints"]["mcp"]["available"], endpoint["available"]);
+    }
+
+    /// A relative command is spawned with `entrypoint.cwd`, so availability
+    /// must resolve it from that directory instead of the service cwd.
+    #[tokio::test]
+    async fn relative_command_availability_uses_entrypoint_cwd() {
+        let dir = tempdir().unwrap();
+        let program = dir.path().join("agent");
+        fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = json!({
+            "apiVersion": "cuemesh.dev/v1",
+            "kind": "Team",
+            "metadata": { "name": "local" },
+            "agents": [{
+                "id": "cwd-agent",
+                "type": "generic",
+                "entrypoints": {
+                    "acp": { "command": ["./agent"], "cwd": dir.path() }
+                },
+                "capabilities": { "sessions": "supported", "acp": "supported" }
+            }]
+        });
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let app = router(
+            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agents")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let agents: Value = serde_json::from_slice(&bytes).unwrap();
+        let agent = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "cwd-agent")
+            .unwrap();
+        assert_eq!(agent["available"], json!(true));
+        assert_eq!(agent["can_chat"], json!(true));
     }
 
     #[test]

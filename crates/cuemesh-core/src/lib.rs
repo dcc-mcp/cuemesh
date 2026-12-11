@@ -30,6 +30,11 @@ pub struct AgentView {
     /// the last known answer during that window so callers can act in parallel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_pending: Option<bool>,
+    /// Whether the agent can serve chat turns. This follows the same rule as
+    /// prompt admission (model-api transport or an ACP entrypoint) and stays
+    /// independent of runtime availability: an MCP-only agent may be available
+    /// yet still not be promptable.
+    pub can_chat: bool,
     pub capabilities: Capabilities,
     pub manifests: Vec<ManifestView>,
 }
@@ -186,6 +191,8 @@ impl Directory {
             transport,
             available: None,
             available_pending: None,
+            can_chat: agent.agent_type == AgentType::ModelApi
+                || agent.entrypoints.contains_key("acp"),
             capabilities: agent.capabilities.clone(),
             manifests: self
                 .set

@@ -79,6 +79,9 @@ try {
   assert.ok(agents.agents.every((agent) => agent.available === false));
   assert.ok(agents.agents.every((agent) => agent.available_pending === false));
   assert.ok(agents.agents.every((agent) => agent.capabilities.acp === "supported"));
+  // Chat eligibility is independent of availability: built-in ACP agents stay
+  // promptable even when their runtime is missing on this host.
+  assert.ok(agents.agents.every((agent) => agent.can_chat === true));
   const { data: runtimes } = await service.request("/runtimes");
   assert.deepEqual(
     agents.agents.map((agent) => agent.available),

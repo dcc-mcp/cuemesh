@@ -9,6 +9,7 @@ export interface Agent {
   instructions?: string;
   available?: boolean;
   available_pending?: boolean;
+  can_chat: boolean;
   capabilities: Record<string, string>;
 }
 
