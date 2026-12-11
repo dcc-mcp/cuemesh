@@ -7,6 +7,22 @@ async fn profile(state: &AppState, id: &str) -> Result<(i64, AgentView), ServerE
     profile_in_directory(state, &directory, id).await
 }
 
+/// Apply a stored profile to an agent view. Kept separate so the list path can
+/// batch all profile reads in one query and apply them here without extra I/O.
+fn apply_profile(agent: &mut AgentView, settings: &Value) {
+    for (key, target) in [
+        ("name", &mut agent.name),
+        ("avatar", &mut agent.avatar),
+        ("model", &mut agent.model),
+        ("description", &mut agent.description),
+        ("instructions", &mut agent.instructions),
+    ] {
+        if let Some(text) = settings[key].as_str() {
+            *target = (!text.is_empty()).then(|| text.to_owned());
+        }
+    }
+}
+
 pub(super) async fn profile_in_directory(
     state: &AppState,
     directory: &Directory,
@@ -24,17 +40,7 @@ pub(super) async fn profile_in_directory(
         }
     }
     let (revision, settings) = state.store.settings(&format!("agent:{id}")).await?;
-    for (key, target) in [
-        ("name", &mut agent.name),
-        ("avatar", &mut agent.avatar),
-        ("model", &mut agent.model),
-        ("description", &mut agent.description),
-        ("instructions", &mut agent.instructions),
-    ] {
-        if let Some(text) = settings[key].as_str() {
-            *target = (!text.is_empty()).then(|| text.to_owned());
-        }
-    }
+    apply_profile(&mut agent, &settings);
     Ok((revision, agent))
 }
 
@@ -47,10 +53,32 @@ pub(super) async fn get_agent(
 }
 
 pub(super) async fn agent_views(state: &AppState) -> Result<Vec<AgentView>, ServerError> {
-    let mut agents = Vec::new();
     let directory = custom_agents::directory(state).await?;
-    for agent in &directory.team().agents {
-        agents.push(profile_in_directory(state, &directory, &agent.id).await?.1);
+    // One query for every agent profile instead of one per agent. The earlier
+    // loop took the store lock once per agent, which made concurrent list
+    // requests queue behind each other even when each read was cheap.
+    let keys: Vec<String> = directory
+        .team()
+        .agents
+        .iter()
+        .map(|agent| format!("agent:{}", agent.id))
+        .collect();
+    let profiles = state.store.settings_many(&keys).await?;
+    let mut agents = Vec::with_capacity(directory.team().agents.len());
+    for (manifest, settings) in directory.team().agents.iter().zip(profiles) {
+        let mut agent = directory.agent_view(&manifest.id)?;
+        if let Ok(manifest) = directory.agent(&manifest.id) {
+            if model_api::is_model_api_agent(manifest) {
+                agent.transport = Some("model-api".to_string());
+                agent.available = Some(model_api::is_available(
+                    directory.team(),
+                    manifest,
+                    &state.scope,
+                ));
+            }
+        }
+        apply_profile(&mut agent, &settings);
+        agents.push(agent);
     }
     Ok(agents)
 }

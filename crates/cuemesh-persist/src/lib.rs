@@ -162,6 +162,10 @@ pub trait Store: work::WorkStore + Send + Sync {
     async fn edit_inbox(&self, id: &str, edit: InboxEdit) -> Result<Value, PersistError>;
     async fn inbox_changes(&self, after: i64) -> Result<Vec<(i64, String)>, PersistError>;
     async fn settings(&self, key: &str) -> Result<(i64, Value), PersistError>;
+    /// Read several settings keys in one query. Missing keys are returned as
+    /// `(0, {})`, matching `settings`. Used to avoid one lock/query per key
+    /// when assembling a list (e.g. the agent directory).
+    async fn settings_many(&self, keys: &[String]) -> Result<Vec<Value>, PersistError>;
     async fn merge_settings(
         &self,
         key: &str,
@@ -381,9 +385,69 @@ pub trait Store: work::WorkStore + Send + Sync {
     async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError>;
 }
 
+/// Number of independent read connections kept alongside the single writer.
+/// A read connection lets SELECTs run in parallel under SQLite WAL mode instead
+/// of queueing behind the one write connection's mutex.
+const READ_CONNECTIONS: usize = 8;
+
+/// A pool of read-only SQLite connections. Each connection has its own mutex so
+/// a single rusqlite `Connection` is never shared across threads (it is `!Sync`).
+#[derive(Clone)]
+struct ReadPool {
+    connections: Arc<Vec<Mutex<Connection>>>,
+    next: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ReadPool {
+    fn open(path: &Path) -> Result<Self, PersistError> {
+        let mut connections = Vec::with_capacity(READ_CONNECTIONS);
+        for _ in 0..READ_CONNECTIONS {
+            // These connections are read-only by convention (only read methods
+            // borrow them). Open them read-write so WAL/-shm files work normally.
+            let connection = rusqlite::Connection::open(path)?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            connections.push(Mutex::new(Connection::Sqlite(connection)));
+        }
+        Ok(Self {
+            connections: Arc::new(connections),
+            next: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    fn open_memory(connection: &rusqlite::Connection) -> Result<Self, PersistError> {
+        // An in-memory database is private to its connection, so a clone of the
+        // primary connection cannot see its tables. Cache-table statements are
+        // exercised by the file-backed tests; keep the in-memory store on the
+        // writer for reads to avoid a permanently empty reader.
+        let _ = connection;
+        Ok(Self {
+            connections: Arc::new(Vec::new()),
+            next: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    fn connection(&self) -> Option<Result<std::sync::MutexGuard<'_, Connection>, PersistError>> {
+        let connections = &self.connections;
+        if connections.is_empty() {
+            return None;
+        }
+        let index = self
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % connections.len();
+        Some(
+            connections[index]
+                .lock()
+                .map_err(|_| PersistError::LockPoisoned),
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct RelationalStore {
     connection: Arc<Mutex<Connection>>,
+    /// `None` for PostgreSQL stores and in-memory SQLite stores.
+    reads: Option<ReadPool>,
 }
 
 pub type SqliteStore = RelationalStore;
@@ -399,16 +463,19 @@ impl RelationalStore {
         // A committed dispatch receipt must survive loss of power, not just a process
         // crash. NORMAL can lose a WAL commit after the runtime has already acted.
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        let reads = ReadPool::open(path)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            reads: Some(reads),
         })
     }
 
     pub fn open_memory() -> Result<Self, PersistError> {
+        let connection = rusqlite::Connection::open_in_memory()?;
+        let reads = ReadPool::open_memory(&connection)?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(
-                rusqlite::Connection::open_in_memory()?,
-            ))),
+            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            reads: Some(reads),
         })
     }
 
@@ -416,6 +483,15 @@ impl RelationalStore {
         self.connection
             .lock()
             .map_err(|_| PersistError::LockPoisoned)
+    }
+
+    /// Acquire a read connection when one is available, falling back to the
+    /// primary connection (e.g. PostgreSQL or an in-memory store).
+    fn read_connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PersistError> {
+        if let Some(Some(guard)) = self.reads.as_ref().map(ReadPool::connection) {
+            return guard;
+        }
+        self.connection()
     }
 }
 
@@ -431,6 +507,51 @@ fn read_settings(connection: &Connection, key: &str) -> Result<(i64, Value), Per
         Some((revision, value)) => Ok((revision, serde_json::from_str(&value)?)),
         None => Ok((0, serde_json::json!({}))),
     }
+}
+
+/// Read several settings keys in one query, preserving the input order. Each
+/// entry is `(revision, value)`; a missing key yields `(0, {})`, matching
+/// `read_settings`. This lets list endpoints collapse many per-key lookups into
+/// one round trip on one connection.
+fn read_settings_many(
+    connection: &Connection,
+    keys: &[&str],
+) -> Result<Vec<(i64, Value)>, PersistError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (1..=keys.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT key, revision, value FROM workspace_settings WHERE key IN ({placeholders})"
+    );
+    let params: Vec<&dyn rusqlite::ToSql> = keys
+        .iter()
+        .map(|key| key as &dyn rusqlite::ToSql)
+        .collect();
+    let mut found: std::collections::HashMap<String, (i64, Value)> =
+        std::collections::HashMap::new();
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(params.as_slice(), |row| {
+        let key: String = row.get(0)?;
+        let revision: i64 = row.get(1)?;
+        let raw: String = row.get(2)?;
+        Ok((key, revision, raw))
+    })?;
+    for row in rows {
+        let (key, revision, raw) = row?;
+        found.insert(key, (revision, serde_json::from_str(&raw)?));
+    }
+    Ok(keys
+        .iter()
+        .map(|key| {
+            found
+                .remove(*key)
+                .unwrap_or((0, serde_json::json!({})))
+        })
+        .collect())
 }
 
 fn merge_json_patch(target: Value, patch: Value) -> Value {
@@ -464,10 +585,10 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 #[async_trait]
 impl Store for RelationalStore {
     async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError> {
-        subscriptions::list(&*self.connection()?)
+        subscriptions::list(&*self.read_connection()?)
     }
     async fn subscription(&self, id: &str) -> Result<Subscription, PersistError> {
-        subscriptions::get(&*self.connection()?, id)
+        subscriptions::get(&*self.read_connection()?, id)
     }
     async fn put_subscription(
         &self,
@@ -487,7 +608,7 @@ impl Store for RelationalStore {
         before: Option<i64>,
         limit: usize,
     ) -> Result<SubscriptionPage, PersistError> {
-        subscriptions::history(&*self.connection()?, id, revision, before, limit)
+        subscriptions::history(&*self.read_connection()?, id, revision, before, limit)
     }
     async fn subscription_events(
         &self,
@@ -497,7 +618,7 @@ impl Store for RelationalStore {
         after: Option<i64>,
         limit: usize,
     ) -> Result<SubscriptionPage, PersistError> {
-        subscriptions::events(&*self.connection()?, id, revision, consumer, after, limit)
+        subscriptions::events(&*self.read_connection()?, id, revision, consumer, after, limit)
     }
     async fn subscription_checkpoint(
         &self,
@@ -505,7 +626,7 @@ impl Store for RelationalStore {
         revision: i64,
         consumer: &str,
     ) -> Result<SubscriptionCheckpoint, PersistError> {
-        subscriptions::checkpoint(&*self.connection()?, id, revision, consumer)
+        subscriptions::checkpoint(&*self.read_connection()?, id, revision, consumer)
     }
     async fn ack_subscription(
         &self,
@@ -535,7 +656,7 @@ impl Store for RelationalStore {
         before: Option<i64>,
         limit: usize,
     ) -> Result<FeedPage, PersistError> {
-        feed::list(&*self.connection()?, agent_id, before, limit)
+        feed::list(&*self.read_connection()?, agent_id, before, limit)
     }
 
     async fn add_memory(
@@ -547,11 +668,11 @@ impl Store for RelationalStore {
     }
 
     async fn hot_memories(&self, agent_id: &str, limit: usize) -> Result<MemoryPage, PersistError> {
-        feed::hot(&*self.connection()?, agent_id, limit)
+        feed::hot(&*self.read_connection()?, agent_id, limit)
     }
 
     async fn memory_revision(&self, agent_id: &str) -> Result<i64, PersistError> {
-        feed::revision(&*self.connection()?, agent_id)
+        feed::revision(&*self.read_connection()?, agent_id)
     }
 
     async fn remove_memory(&self, agent_id: &str, id: i64) -> Result<bool, PersistError> {
@@ -559,11 +680,11 @@ impl Store for RelationalStore {
     }
 
     async fn bots(&self) -> Result<Vec<Bot>, PersistError> {
-        bots::list(&*self.connection()?)
+        bots::list(&*self.read_connection()?)
     }
 
     async fn bot(&self, id: &str) -> Result<Bot, PersistError> {
-        bots::get(&*self.connection()?, id)
+        bots::get(&*self.read_connection()?, id)
     }
 
     async fn save_bot(&self, bot: &Bot) -> Result<Bot, PersistError> {
@@ -571,7 +692,7 @@ impl Store for RelationalStore {
     }
 
     async fn bot_schedules(&self, bot_id: &str) -> Result<Vec<BotSchedule>, PersistError> {
-        bots::schedules(&*self.connection()?, bot_id)
+        bots::schedules(&*self.read_connection()?, bot_id)
     }
 
     async fn save_bot_schedule(&self, schedule: &BotSchedule) -> Result<BotSchedule, PersistError> {
@@ -579,7 +700,7 @@ impl Store for RelationalStore {
     }
 
     async fn due_bot_schedules(&self, at: i64) -> Result<Vec<(Bot, BotSchedule)>, PersistError> {
-        bots::due(&*self.connection()?, at)
+        bots::due(&*self.read_connection()?, at)
     }
 
     async fn dispatch_bot_schedule(
@@ -597,7 +718,7 @@ impl Store for RelationalStore {
     }
 
     async fn inbox_item(&self, id: &str) -> Result<Value, PersistError> {
-        inbox::item(&*self.connection()?, id)
+        inbox::item(&*self.read_connection()?, id)
     }
 
     async fn edit_inbox(&self, id: &str, edit: InboxEdit) -> Result<Value, PersistError> {
@@ -605,11 +726,19 @@ impl Store for RelationalStore {
     }
 
     async fn inbox_changes(&self, after: i64) -> Result<Vec<(i64, String)>, PersistError> {
-        inbox::changes(&*self.connection()?, after)
+        inbox::changes(&*self.read_connection()?, after)
     }
 
     async fn settings(&self, key: &str) -> Result<(i64, Value), PersistError> {
-        read_settings(&*self.connection()?, key)
+        read_settings(&*self.read_connection()?, key)
+    }
+
+    async fn settings_many(&self, keys: &[String]) -> Result<Vec<Value>, PersistError> {
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        Ok(read_settings_many(&*self.read_connection()?, &refs)?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect())
     }
 
     async fn merge_settings(
@@ -855,7 +984,7 @@ impl Store for RelationalStore {
         &self,
         agent_id: &str,
     ) -> Result<BTreeMap<String, bool>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut query = connection
             .prepare("SELECT plugin_id, enabled FROM agent_plugin_overrides WHERE agent_id = ?1")?;
         let overrides = query
@@ -891,7 +1020,7 @@ impl Store for RelationalStore {
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut statement = connection.prepare("SELECT id, agent_id, status, created_at, updated_at, closed_at FROM sessions ORDER BY updated_at DESC, id DESC")?;
         let rows = statement
             .query_map(params![], session_from_row)?
@@ -900,7 +1029,7 @@ impl Store for RelationalStore {
     }
 
     async fn session_titles(&self) -> Result<BTreeMap<String, String>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut query = connection.prepare(
             "SELECT s.id, (SELECT substr(m.content, 1, 120) FROM messages m
                           WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq LIMIT 1)
@@ -918,7 +1047,7 @@ impl Store for RelationalStore {
     }
 
     async fn session_resume(&self, id: &str) -> Result<Value, PersistError> {
-        resume::snapshot(&*self.connection()?, id)
+        resume::snapshot(&*self.read_connection()?, id)
     }
 
     async fn reconciliation_receipt(
@@ -926,7 +1055,7 @@ impl Store for RelationalStore {
         session: &str,
         run: &str,
     ) -> Result<Value, PersistError> {
-        reconciliation::get(&*self.connection()?, session, run)
+        reconciliation::get(&*self.read_connection()?, session, run)
     }
 
     async fn acknowledge_uncertain(
@@ -939,7 +1068,7 @@ impl Store for RelationalStore {
     }
 
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         Ok(connection.query_row(
             "SELECT id, agent_id, status, created_at, updated_at, closed_at FROM sessions WHERE id = ?1",
             [id],
@@ -1054,11 +1183,11 @@ impl Store for RelationalStore {
     }
 
     async fn run_parent(&self, run: &str) -> Result<Option<RunLink>, PersistError> {
-        lineage::parent(&*self.connection()?, run)
+        lineage::parent(&*self.read_connection()?, run)
     }
 
     async fn run_children(&self, run: &str) -> Result<Vec<RunLink>, PersistError> {
-        lineage::children(&*self.connection()?, run)
+        lineage::children(&*self.read_connection()?, run)
     }
 
     async fn set_goal(
@@ -1072,7 +1201,7 @@ impl Store for RelationalStore {
     }
 
     async fn goal_for_run(&self, run: &str) -> Result<Option<(Goal, GoalUsage)>, PersistError> {
-        let db = self.connection()?;
+        let db = self.read_connection()?;
         let root = goals::root_of(&db, run)?;
         let Some(goal) = goals::goal(&db, &root)? else {
             return Ok(None);
@@ -1122,7 +1251,7 @@ impl Store for RelationalStore {
     }
 
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut statement = connection.prepare(&format!(
             "SELECT {TASK_COLUMNS} FROM tasks ORDER BY created_at DESC"
         ))?;
@@ -1133,7 +1262,7 @@ impl Store for RelationalStore {
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
-        Ok(turns::task_by_id(&*self.connection()?, id)?)
+        Ok(turns::task_by_id(&*self.read_connection()?, id)?)
     }
 
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
@@ -1144,7 +1273,7 @@ impl Store for RelationalStore {
         Ok(())
     }
     async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, agent_id, provider, model, source, input_tokens, output_tokens, input_bytes, output_bytes, cost_micros, created_at FROM usage_records ORDER BY created_at DESC")?;
         let rows = statement
             .query_map(params![], |row| {
@@ -1343,7 +1472,7 @@ impl Store for RelationalStore {
         Ok(message)
     }
     async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, role, content, seq, created_at, context_json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
         let rows = statement
             .query_map([session_id], |row| {
@@ -1367,7 +1496,7 @@ impl Store for RelationalStore {
         id: &str,
     ) -> Result<Option<String>, PersistError> {
         Ok(self
-            .connection()?
+            .read_connection()?
             .query_row(
                 "SELECT content FROM messages WHERE id = ?1 AND session_id = ?2",
                 params![id, session_id],
@@ -1383,7 +1512,7 @@ impl Store for RelationalStore {
     }
 
     async fn list_runs(&self) -> Result<Vec<RunRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, agent_id, kind, status, skill_id, server_id, tool, created_at, updated_at, finished_at FROM runs ORDER BY created_at DESC")?;
         let rows = statement
             .query_map(params![], |row| {
@@ -1406,7 +1535,7 @@ impl Store for RelationalStore {
     }
 
     async fn get_run(&self, id: &str) -> Result<Option<RunRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         Ok(connection.query_row("SELECT id, session_id, agent_id, kind, status, skill_id, server_id, tool, created_at, updated_at, finished_at FROM runs WHERE id = ?1", [id], |row| {
             Ok(RunRecord {
                 id: row.get(0)?, session_id: row.get(1)?, agent_id: row.get(2)?, kind: row.get(3)?, status: row.get(4)?, skill_id: row.get(5)?, server_id: row.get(6)?, tool: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?, finished_at: row.get(10)?,
@@ -1424,12 +1553,12 @@ impl Store for RelationalStore {
         run_id: Option<&str>,
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         read_events(&connection, session_id, run_id, after, 128)
     }
 
     async fn event_cursor(&self, session_id: &str) -> Result<i64, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         Ok(connection.query_row(
             "SELECT COALESCE(MAX(seq), -1) FROM events WHERE session_id = ?1",
             [session_id],
@@ -1442,7 +1571,7 @@ impl Store for RelationalStore {
         session_id: &str,
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         read_events(&connection, session_id, None, after, i64::MAX)
     }
 
@@ -1453,7 +1582,7 @@ impl Store for RelationalStore {
     }
 
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         let mut statement = connection.prepare("SELECT id, session_id, run_id, status, summary, created_at, decided_at, decided_by FROM approvals ORDER BY created_at DESC")?;
         let rows = statement
             .query_map(params![], |row| {
@@ -1473,7 +1602,7 @@ impl Store for RelationalStore {
     }
 
     async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         Ok(connection.query_row("SELECT id, session_id, run_id, status, summary, created_at, decided_at, decided_by FROM approvals WHERE id = ?1", [id], |row| {
             Ok(ApprovalRecord { id: row.get(0)?, session_id: row.get(1)?, run_id: row.get(2)?, status: row.get(3)?, summary: row.get(4)?, created_at: row.get(5)?, decided_at: row.get(6)?, decided_by: row.get(7)? })
         }).optional()?)
@@ -1490,7 +1619,7 @@ impl Store for RelationalStore {
     }
 
     async fn sync_identity(&self) -> Result<SyncIdentity, PersistError> {
-        sync::identity(&*self.connection()?)
+        sync::identity(&*self.read_connection()?)
     }
     async fn set_sync_role(
         &self,
@@ -1507,7 +1636,7 @@ impl Store for RelationalStore {
         after: i64,
         limit: usize,
     ) -> Result<Vec<SyncRecord>, PersistError> {
-        sync::outbox_batch(&*self.connection()?, after, limit)
+        sync::outbox_batch(&*self.read_connection()?, after, limit)
     }
     async fn ack_outbox(
         &self,
@@ -1532,7 +1661,7 @@ impl Store for RelationalStore {
         limit: usize,
         exclude_node: &str,
     ) -> Result<SyncChangePage, PersistError> {
-        sync::hub_changes(&*self.connection()?, after, limit, exclude_node)
+        sync::hub_changes(&*self.read_connection()?, after, limit, exclude_node)
     }
     async fn node_apply_changes(
         &self,
@@ -1542,10 +1671,10 @@ impl Store for RelationalStore {
         sync::node_apply_changes(&*self.connection()?, changes, next_after)
     }
     async fn sync_status(&self) -> Result<SyncStatus, PersistError> {
-        sync::status(&*self.connection()?)
+        sync::status(&*self.read_connection()?)
     }
     async fn list_conflicts(&self, open_only: bool) -> Result<Vec<SyncConflict>, PersistError> {
-        sync::list_conflicts(&*self.connection()?, open_only)
+        sync::list_conflicts(&*self.read_connection()?, open_only)
     }
     async fn resolve_conflict(
         &self,
@@ -1561,7 +1690,7 @@ impl Store for RelationalStore {
         sync::set_success(&*self.connection()?, at)
     }
     async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError> {
-        sync::session_home(&*self.connection()?, session_id)
+        sync::session_home(&*self.read_connection()?, session_id)
     }
 
     async fn search_messages_fts(
@@ -1570,7 +1699,7 @@ impl Store for RelationalStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<cuemesh_core::mesh::MemorySearchHit>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         memory_fts::search_messages_fts(&connection, session_id, query, limit)
     }
 
@@ -1581,12 +1710,12 @@ impl Store for RelationalStore {
         to_seq: i64,
         limit: usize,
     ) -> Result<Vec<MessageRecord>, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         memory_fts::read_message_window(&connection, session_id, from_seq, to_seq, limit)
     }
 
     async fn query_memory_readonly(&self, sql: &str, limit: usize) -> Result<Value, PersistError> {
-        let connection = self.connection()?;
+        let connection = self.read_connection()?;
         memory_fts::query_memory_readonly(&connection, sql, limit)
     }
 }
@@ -1678,6 +1807,7 @@ fn read_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::tempdir;
 
     #[test]
@@ -1700,6 +1830,67 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[tokio::test]
+    async fn settings_many_preserves_order_and_matches_single_reads() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("settings.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .merge_settings("agent:alpha", 0, json!({"name": "Alpha"}))
+            .await
+            .unwrap();
+        store
+            .merge_settings("agent:beta", 0, json!({"model": "beta-model"}))
+            .await
+            .unwrap();
+
+        let keys = vec![
+            "agent:beta".to_owned(),
+            "missing".to_owned(),
+            "agent:alpha".to_owned(),
+        ];
+        let values = store.settings_many(&keys).await.unwrap();
+        assert_eq!(values[0]["model"], json!("beta-model"));
+        assert_eq!(values[1], json!({}));
+        assert_eq!(values[2]["name"], json!("Alpha"));
+
+        // Each batched value must equal the value from a single read.
+        for (key, expected) in [
+            ("agent:beta", &values[0]),
+            ("missing", &values[1]),
+            ("agent:alpha", &values[2]),
+        ] {
+            assert_eq!(&store.settings(key).await.unwrap().1, expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_reads_use_independent_connections() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("concurrent.db");
+        let store = SqliteStore::open(&path).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .merge_settings("shared", 0, json!({"value": 1}))
+            .await
+            .unwrap();
+
+        // More simultaneous readers than writer connections; if reads shared
+        // the single writer mutex this would still pass, so assert the pool is
+        // wired up and each reader sees committed data.
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                store.settings("shared").await.unwrap().1
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap()["value"], json!(1));
+        }
+        assert_eq!(store.reads.as_ref().unwrap().connections.len(), READ_CONNECTIONS);
     }
 
     #[tokio::test]
