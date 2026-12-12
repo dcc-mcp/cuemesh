@@ -103,6 +103,17 @@ fn write_raw_atomic(path: &FsPath, content: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Publish a complete first identity exactly once, including when other clients
+/// or processes discover this workspace concurrently. A losing writer reads
+/// the winner instead of replacing its node ID and pairing credentials.
+fn publish_initial(root: &FsPath, candidate: &FederationConfig) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(&mut file, candidate)?;
+    file.persist_noclobber(root.join("federation.json"))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 pub fn load_or_init_config(root: &FsPath) -> FederationConfig {
     let _ = personal::ensure_workspace_dirs(root);
     let cfg_path = root.join("federation.json");
@@ -162,7 +173,14 @@ pub fn load_or_init_config(root: &FsPath) -> FederationConfig {
         forget_tombstones: Vec::new(),
         watermarks: cuemesh_core::mesh::EventLogWatermark::default(),
     };
-    let _ = save_config(root, &cfg);
+    if publish_initial(root, &cfg).is_err() {
+        if let Some(published) = fs::read(&cfg_path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+        {
+            return published;
+        }
+    }
     cfg
 }
 
@@ -1103,11 +1121,11 @@ async fn post_sync_now(
 /// Trigger watermark L2 Event Log + L0 CRDT sync with a connected mesh peer directly
 /// over the Cloud Relay reverse WebSocket tunnel (no public federation port required).
 async fn post_sync_peer_over_relay(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((agent_id, target_node)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ServerError> {
-    let tenant_id = crate::relay::mesh::extract_tenant_id(&headers, &state);
+    let tenant_id = crate::relay::mesh::extract_tenant_id(&headers, &state)?;
     let root = personal::workspace_root(&state, &agent_id);
     personal::ensure_workspace_dirs(&root)?;
     let mut cfg = load_or_init_config(&root);
@@ -1145,9 +1163,10 @@ async fn post_sync_peer_over_relay(
     let path = format!("/api/v1/personal/{agent_id}/sync/replica/exchange");
     let (status, body) = state
         .relay_hub
+        .resolve_target(&tenant_id, &target_node)
+        .await
+        .ok_or_else(|| ServerError::InvalidRequest("select a unique connected replica".into()))?
         .invoke_json(
-            &tenant_id,
-            &target_node,
             crate::relay::types::RelayRequestKind::Proxy,
             "POST",
             &path,
@@ -1349,6 +1368,32 @@ async fn post_replica_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_first_discovery_keeps_one_node_and_pairing_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = std::sync::Barrier::new(12);
+        let observations = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        load_or_init_config(root.path())
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let active = load_or_init_config(root.path());
+        for seen in observations {
+            assert_eq!(seen.node_id, active.node_id);
+            assert_eq!(seen.agent_uid, active.agent_uid);
+            assert!(seen.shared_secret == active.shared_secret);
+        }
+    }
 
     #[test]
     fn pairing_token_roundtrip_and_hmac_verification() {

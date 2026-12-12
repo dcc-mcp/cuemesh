@@ -29,8 +29,7 @@ use uuid::Uuid;
 #[derive(Default)]
 struct RelayRuntimeInner {
     connected: bool,
-    active_relay_http: Option<String>,
-    active_node_id: Option<String>,
+    active_public_base: Option<String>,
     last_connected_at: Option<String>,
     last_latency_ms: Option<i64>,
     last_error: Option<String>,
@@ -49,12 +48,7 @@ impl RelayRuntimeState {
 
     pub async fn active_public_base(&self) -> Option<String> {
         let guard = self.inner.lock().await;
-        if guard.connected {
-            if let (Some(base), Some(node_id)) = (&guard.active_relay_http, &guard.active_node_id) {
-                return Some(format!("{}/r/{node_id}", base.trim_end_matches('/')));
-            }
-        }
-        None
+        guard.active_public_base.clone().filter(|_| guard.connected)
     }
 }
 
@@ -126,29 +120,41 @@ pub fn save_relay_config(state: &AppState, cfg: &RelayConfig) -> Result<(), Stri
     write_atomic(&path, &body)
 }
 
-pub fn resolve_node_identity(
+/// Apply configured presentation overrides to a single federation snapshot.
+/// Never write relay overrides back into the underlying federation identity.
+pub(super) fn node_config(
     state: &AppState,
     cfg: &RelayConfig,
-) -> (String, String, String, String, String) {
-    let personal_root = crate::personal::workspace_root(state, "voxy-lead");
-    let fed = crate::federation::load_or_init_config(&personal_root);
-    let node_id = cfg
+) -> crate::federation::FederationConfig {
+    let root = crate::personal::workspace_root(state, "voxy-lead");
+    let mut fed = crate::federation::load_or_init_config(&root);
+    if let Some(id) = cfg
         .node_id_override
         .as_deref()
         .map(str::trim)
         .filter(|id| valid_relay_node_id(id))
-        .unwrap_or(&fed.node_id)
-        .to_string();
-    let node_label = cfg
+    {
+        fed.node_id = id.to_owned();
+    }
+    if let Some(label) = cfg
         .node_label_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&fed.node_label)
-        .to_string();
+    {
+        fed.node_label = label.to_owned();
+    }
+    fed
+}
+
+pub fn resolve_node_identity(
+    state: &AppState,
+    cfg: &RelayConfig,
+) -> (String, String, String, String, String) {
+    let fed = node_config(state, cfg);
     (
-        node_id,
-        node_label,
+        fed.node_id,
+        fed.node_label,
         fed.agent_uid,
         fed.shared_secret,
         fed.hostname,
@@ -162,7 +168,7 @@ pub async fn relay_status_snapshot(state: &AppState) -> RelayStatusSnapshot {
     let public_base_url = normalized_http
         .as_ref()
         .filter(|_| cfg.enabled)
-        .map(|base| format!("{}/r/{node_id}", base.trim_end_matches('/')));
+        .and_then(|base| public_node_url(base, &cfg.tenant_id, &node_id));
     let public_mobile_url = public_base_url
         .as_ref()
         .map(|base| format!("{base}/?mobile=1"));
@@ -204,8 +210,7 @@ pub fn start_relay_connector(state: &AppState) -> tokio::task::JoinHandle<()> {
                 {
                     let mut guard = state.relay_runtime.inner.lock().await;
                     guard.connected = false;
-                    guard.active_relay_http = None;
-                    guard.active_node_id = None;
+                    guard.active_public_base = None;
                 }
                 tokio::select! {
                     _ = notify.notified() => {}
@@ -282,7 +287,11 @@ async fn run_single_tunnel_session(
     let sig_hex = hex::encode(mac.finalize().into_bytes());
 
     let headers = req.headers_mut();
+    if !valid_relay_node_id(tenant_id) {
+        return Err("invalid relay tenant".into());
+    }
     insert_header(headers, "x-cuemesh-tenant-id", tenant_id);
+    insert_header(headers, "x-cuemesh-instance-id", &state.instance_id);
     if let Some(alias) = cfg
         .alias
         .as_deref()
@@ -335,8 +344,7 @@ async fn run_single_tunnel_session(
     {
         let mut guard = state.relay_runtime.inner.lock().await;
         guard.connected = true;
-        guard.active_relay_http = Some(relay_http.to_string());
-        guard.active_node_id = Some(node_id.to_string());
+        guard.active_public_base = public_node_url(relay_http, tenant_id, node_id);
         guard.last_connected_at = Some(Utc::now().to_rfc3339());
         guard.last_error = None;
     }
@@ -483,7 +491,13 @@ async fn execute_mesh_request(state: &AppState, body: &[u8]) -> (u16, Vec<u8>) {
         Ok(mesh_req) => {
             let res =
                 super::mesh::execute_local_mesh_request(state, &mesh_req, node_id, cfg.alias).await;
-            let code = if res.ok { 200 } else { 500 };
+            let code = if res.ok {
+                200
+            } else if res.status == "instance_changed" {
+                409
+            } else {
+                500
+            };
             (
                 code,
                 serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),

@@ -735,6 +735,57 @@ async fn multitenant_relay_hub_and_parallel_mesh_batch_dispatch_pc8_pc3_local() 
         .any(|n| n["alias"] == "PC3" && n["node_id"] == "node_pc3_a"));
     assert!(!nodes_arr.iter().any(|n| n["node_id"] == "node_pc8_b"));
 
+    let bad_scope = client
+        .get(format!("http://{relay_addr}/api/v1/mesh/nodes"))
+        .bearer_auth("hub_master_token")
+        .header("x-cuemesh-tenant-id", "not/a/tenant")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_scope.status(), axum::http::StatusCode::BAD_REQUEST);
+    let pc8 = nodes_arr.iter().find(|n| n["alias"] == "PC8").unwrap();
+    assert_eq!(pc8["instance_id"], pc8_state.instance_id);
+    assert_eq!(nodes_arr[0]["instance_id"], relay_state.instance_id);
+    let published = super::connector::relay_status_snapshot(&pc8_state).await;
+    let expected_base = format!("http://{relay_addr}/r/t/studio-a/node_pc8_a");
+    assert_eq!(
+        published.public_base_url.as_deref(),
+        Some(expected_base.as_str())
+    );
+    assert_eq!(
+        pc8_state.relay_runtime.active_public_base().await,
+        Some(expected_base)
+    );
+
+    // Two live nodes have the gpu tag. No request may reach either worker by
+    // guesswork, or after the caller's selected incarnation disappears.
+    for (selector, pin, status) in [
+        ("gpu", None, "ambiguous_target"),
+        (
+            "PC8",
+            Some(pc3_state.instance_id.as_str()),
+            "instance_changed",
+        ),
+        (
+            "self",
+            Some(pc8_state.instance_id.as_str()),
+            "instance_changed",
+        ),
+    ] {
+        let response = client
+            .post(format!("http://{relay_addr}/api/v1/mesh/dispatch"))
+            .bearer_auth("hub_master_token")
+            .header("x-cuemesh-tenant-id", "studio-a")
+            .json(&json!({"target_node":selector,"expected_instance_id":pin,"goal":"do not route"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let rejected: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(rejected["status"], status);
+        assert!(rejected["task_id"].is_null());
+    }
+
     // 4. Parallel fan-out batch dispatch: "去 PC8 做 A，去 PC3 做 B，在本机做 C"!
     let batch_resp = client
         .post(format!("http://{relay_addr}/api/v1/mesh/dispatch/batch"))
@@ -742,9 +793,11 @@ async fn multitenant_relay_hub_and_parallel_mesh_batch_dispatch_pc8_pc3_local() 
         .header("x-cuemesh-tenant-id", "studio-a")
         .json(&json!({
             "tasks": [
-                { "target_node": "PC8", "goal": "Render hero shot in Blender on PC8", "mode": "agent" },
+                { "target_node": "PC8", "expected_instance_id": pc8_state.instance_id, "goal": "Render hero shot in Blender on PC8", "mode": "agent" },
                 { "target_node": "PC3", "goal": "Simulate cloth cache in Houdini on PC3", "mode": "agent" },
-                { "target_node": "local", "goal": "Summarize pipeline notes locally", "mode": "agent" }
+                { "target_node": "local", "expected_instance_id": relay_state.instance_id, "goal": "Summarize pipeline notes locally", "mode": "agent" },
+                { "target_node": "PC3", "expected_instance_id": pc8_state.instance_id, "goal": "wrong worker" },
+                { "target_node": "GPU", "goal": "ambiguous" }
             ]
         }))
         .send()
@@ -754,9 +807,19 @@ async fn multitenant_relay_hub_and_parallel_mesh_batch_dispatch_pc8_pc3_local() 
         .await
         .expect("batch json");
 
-    assert_eq!(batch_resp["total"], 3);
+    assert_eq!(batch_resp["total"], 5);
     assert_eq!(batch_resp["succeeded"], 3);
-    assert_eq!(batch_resp["failed"], 0);
+    assert_eq!(batch_resp["failed"], 2);
+    assert_eq!(
+        batch_resp["results"][0]["resolved_instance_id"],
+        pc8_state.instance_id
+    );
+    assert_eq!(
+        batch_resp["results"][2]["resolved_instance_id"],
+        relay_state.instance_id
+    );
+    assert_eq!(batch_resp["results"][3]["status"], "instance_changed");
+    assert_eq!(batch_resp["results"][4]["status"], "ambiguous_target");
 
     // 5. Confirm tasks actually landed on each isolated SQLite store, and studio-b was untouched!
     let pc8_tasks = pc8_state.store.list_tasks().await.unwrap();

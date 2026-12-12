@@ -117,6 +117,7 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
     let publication = endpoint::publish(
         &home.endpoint(),
+        &state.instance_id,
         address,
         args.mode.name(),
         args.token().is_some(),

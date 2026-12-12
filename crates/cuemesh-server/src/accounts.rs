@@ -1160,6 +1160,51 @@ agents:
     }
 
     #[tokio::test]
+    async fn mesh_http_and_mcp_share_account_scope_and_relay_admin_is_owner_only() {
+        let (_dir, state, app) = build_multi_account_app().await;
+        let (status, created) = req_json(
+            &app,
+            "POST",
+            "/api/v1/accounts",
+            None,
+            Some(json!({"id":"alice","label":"Studio A"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let token = Some(created["token"].as_str().unwrap());
+        let (status, roster) = req_json(&app, "GET", "/api/v1/mesh/nodes", token, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(roster["tenant_id"], "alice");
+        assert_eq!(roster["nodes"][0]["instance_id"], state.instance_id);
+        let (status, rpc) = req_json(
+            &app,
+            "POST",
+            "/mcp",
+            token,
+            Some(json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"mesh_list_nodes","arguments":{"tenant_id":"bob"}}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let view = &rpc["result"]["structuredContent"];
+        assert_eq!(view["tenant_id"], "alice", "{rpc}");
+        assert_eq!(view["nodes"][0]["node_id"], roster["nodes"][0]["node_id"]);
+        for (method, path) in [("GET", "status"), ("PUT", "config"), ("POST", "reconnect")] {
+            let (status, _) = req_json(
+                &app,
+                method,
+                &format!("/api/v1/relay/{path}"),
+                token,
+                Some(json!({"tenant_id":"bob"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
     async fn accounts_are_strictly_isolated_across_sessions_sql_artifacts_secrets_and_admin() {
         std::env::remove_var("CUEMESH_TEST_ISOLATION_MODEL_KEY");
         let (_dir, state, app) = build_multi_account_app().await;
@@ -1340,7 +1385,7 @@ agents:
         let mut spoof_headers = HeaderMap::new();
         spoof_headers.insert("x-cuemesh-tenant-id", "bob".parse().unwrap());
         assert_eq!(
-            relay::mesh::extract_tenant_id(&spoof_headers, &alice_scoped),
+            relay::mesh::extract_tenant_id(&spoof_headers, &alice_scoped).unwrap(),
             "alice"
         );
 

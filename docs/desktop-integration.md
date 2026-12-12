@@ -1,6 +1,6 @@
-# DCC-MCP Desktop integration
+# DCC Buddy integration
 
-This contract describes how DCC-MCP Desktop, or another host application,
+This contract describes how DCC Buddy, or another host application,
 starts, finds, supervises and stops CueMesh. It covers the `cuemesh` executable
 and the discovery files it writes. The HTTP API is described in the
 [frontend contract](frontend-contract.md).
@@ -19,7 +19,8 @@ changes `api_version`.
 | Existing local service | none | The host discovers a service through the endpoint record. |
 | Remote service | `cuemesh serve --mode remote --bind 0.0.0.0:7474` | A container or another machine. Connect over HTTPS with a token. |
 
-Each mode uses the same HTTP API.
+Each mode uses the same HTTP API. See [local and remote services](mesh-instances.md)
+for shared homes, tenant boundaries and dispatch to a specific service instance.
 
 ## Start an owned service
 
@@ -40,7 +41,7 @@ If the child exits with code 75, another service already owns the home. Read
 the endpoint record and connect to that service instead.
 
 ```powershell
-$env:CUEMESH_HOME = Join-Path $env:LOCALAPPDATA 'DccMcpDesktop\CueMesh'
+$env:CUEMESH_HOME = Join-Path $env:LOCALAPPDATA 'DccBuddy\CueMesh'
 $env:CUEMESH_TOKEN = $token
 $service = Start-Process .\cuemesh.exe -WindowStyle Hidden -PassThru -ArgumentList @(
   'serve', '--mode', 'local', '--bind', '127.0.0.1:0', '--owner-pid', $PID)
@@ -57,6 +58,7 @@ owner and never contains a credential.
 | --- | --- |
 | `product` | Always `CueMesh`. |
 | `pid` | The service process. |
+| `instance_id` | ID for this service lifetime. Older publishers omit it. |
 | `mode` | `local` or `remote`. |
 | `bind` | The listening socket address, including the actual port. |
 | `token_required` | Whether requests need `CUEMESH_TOKEN`. |
@@ -68,12 +70,13 @@ owner and never contains a credential.
 
 A record can outlive a crashed service. Treat it as a candidate: require a
 loopback `bind` for automatic connection, then compare `pid` with
-`GET /api/v1/daemon/status`. Without a record, a local client may try
-`http://127.0.0.1:7474`.
+`GET /api/v1/daemon/status`. Match the record's `instance_id` against the
+status and any ID supplied by the runtime. The CLI and Python SDK try
+`http://127.0.0.1:7474` only without a record or an explicit home.
 
-`GET /api/v1/runtime` returns `product`, `version`, `api_version`, `mode` and
-`bind`. `GET /api/v1/daemon/status` adds `pid`, `started_at`, `owner_pid`,
-`supervisor_pid` and `instance_id`. Both require the token when one is set.
+`GET /api/v1/runtime` returns `product`, `version`, `api_version`, `mode`,
+`bind` and `instance_id`. `GET /api/v1/daemon/status` adds `pid`, `started_at`,
+`owner_pid` and `supervisor_pid`. Both require the token when one is set.
 
 ## Lifecycle guarantees
 

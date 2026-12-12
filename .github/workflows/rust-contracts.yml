@@ -13,6 +13,7 @@ on:
       - 'tests/e2e/hybrid-sync.py'
       - 'tests/e2e/a2a.py'
       - 'tests/e2e/fanout-lineage.py'
+      - 'tests/e2e/mesh-instances.py'
       - 'python/**'
       - 'examples/subscriptions/**'
       - 'examples/triggers/**'
@@ -31,6 +32,7 @@ on:
       - 'tests/e2e/hybrid-sync.py'
       - 'tests/e2e/a2a.py'
       - 'tests/e2e/fanout-lineage.py'
+      - 'tests/e2e/mesh-instances.py'
       - 'python/**'
       - 'examples/subscriptions/**'
       - 'examples/triggers/**'
@@ -64,6 +66,7 @@ jobs:
         run: |
           vx cargo build --locked --bin cuemesh
           vx python tests/e2e/leader-restart.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python tests/e2e/mesh-instances.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/a2a.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/fanout-lineage.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify reviewed recall and skill suggestions with a local fixture

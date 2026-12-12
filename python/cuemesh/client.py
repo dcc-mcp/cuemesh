@@ -31,7 +31,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _discovery_records(home: Path) -> Iterator[tuple[str, int | None]]:
+def _discovery_records(home: Path, *, allow_default: bool) -> Iterator[tuple[str, int | None, str | None]]:
     try:
         with (home / "run" / "cuemesh.endpoint.json").open("rb") as stream:
             record = json.loads(stream.read(8192))
@@ -41,10 +41,14 @@ def _discovery_records(home: Path) -> Iterator[tuple[str, int | None]]:
         pid = record["pid"]
         if record["product"] == "CueMesh" and type(pid) is int and pid > 0 and ip.is_loopback and 0 < int(port) <= 65535:
             authority = f"[{ip}]:{int(port)}" if ip.version == 6 else f"{ip}:{int(port)}"
-            yield f"http://{authority}", pid
+            instance = record.get("instance_id")
+            if instance is None or (isinstance(instance, str) and instance):
+                yield f"http://{authority}", pid, instance
+    except FileNotFoundError:
+        if allow_default:
+            yield "http://127.0.0.1:7474", None, None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    yield "http://127.0.0.1:7474", None
+        return
 
 
 def _is_loopback(hostname: str) -> bool:
@@ -103,7 +107,7 @@ class CueMeshClient:
 
     @classmethod
     def discover(cls, *, home: Path | None = None, token: str | None = None, timeout: float = 30.0) -> CueMeshClient:
-        """Verify the local listener recorded by CueMesh, then probe the default port."""
+        """Verify the selected home. Only an unconfigured client with no record probes port 7474."""
         root = home or Path(os.environ.get("CUEMESH_HOME") or (Path.home() / ".cuemesh"))
         opener = build_opener(ProxyHandler({}), _NoRedirect())
         headers = {"Accept": "application/json"}
@@ -117,13 +121,18 @@ class CueMeshClient:
                 return result if isinstance(result, dict) else {}
 
         auth_error = False
-        for base, pid in _discovery_records(root):
+        allow_default = home is None and not os.environ.get("CUEMESH_HOME")
+        for base, pid, instance in _discovery_records(root, allow_default=allow_default):
             try:
                 runtime = probe(base, "runtime")
                 if runtime.get("product") != "CueMesh" or runtime.get("api_version") != "v1":
                     continue
-                if pid is not None and probe(base, "daemon/status").get("pid") != pid:
-                    continue
+                if pid is not None:
+                    status = probe(base, "daemon/status")
+                    if status.get("pid") != pid:
+                        continue
+                    if instance and (status.get("instance_id") != instance or runtime.get("instance_id", instance) != instance):
+                        continue
                 return cls(base, token=token, timeout=timeout)
             except HTTPError as error:
                 auth_error = auth_error or error.code == 401
@@ -227,6 +236,18 @@ class CueMeshClient:
 
     def runtime(self) -> Any:
         return self.request("GET", "/api/v1/runtime")
+
+    def mesh_nodes(self) -> Any:
+        """List the local service and peers visible to this account."""
+        return self.request("GET", "/api/v1/mesh/nodes")
+
+    def mesh_dispatch(self, task: Mapping[str, Any]) -> Any:
+        """Use expected_instance_id from mesh_nodes to reject a replaced service."""
+        return self.request("POST", "/api/v1/mesh/dispatch", body=task)
+
+    def mesh_batch(self, tasks: Iterable[Mapping[str, Any]]) -> Any:
+        """Dispatch independent tasks and return their results in input order."""
+        return self.request("POST", "/api/v1/mesh/dispatch/batch", body={"tasks": list(tasks)})
 
     def gateway(self) -> Any:
         return self.request("GET", "/api/v1/gateway")
@@ -702,6 +723,15 @@ class AsyncCueMeshClient:
 
     async def runtime(self) -> Any:
         return await asyncio.to_thread(self._sync.runtime)
+
+    async def mesh_nodes(self) -> Any:
+        return await asyncio.to_thread(self._sync.mesh_nodes)
+
+    async def mesh_dispatch(self, task: Mapping[str, Any]) -> Any:
+        return await asyncio.to_thread(self._sync.mesh_dispatch, task)
+
+    async def mesh_batch(self, tasks: Iterable[Mapping[str, Any]]) -> Any:
+        return await asyncio.to_thread(self._sync.mesh_batch, tasks)
 
     async def gateway(self) -> Any:
         return await asyncio.to_thread(self._sync.gateway)

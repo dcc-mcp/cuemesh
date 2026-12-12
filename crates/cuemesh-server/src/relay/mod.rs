@@ -24,11 +24,15 @@ use serde_json::json;
 use types::*;
 
 /// Protected owner management routes (mounted BEFORE `authenticate` middleware).
-pub(crate) fn protected_routes() -> Router<AppState> {
+pub(crate) fn owner_routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/relay/status", get(get_relay_status))
         .route("/api/v1/relay/config", put(put_relay_config))
         .route("/api/v1/relay/reconnect", post(post_relay_reconnect))
+}
+
+pub(crate) fn protected_routes() -> Router<AppState> {
+    Router::new()
         .route("/api/v1/mesh/nodes", get(mesh::http_list_mesh_nodes))
         .route("/api/v1/mesh/dispatch", post(mesh::http_dispatch_mesh_task))
         .route(
@@ -85,6 +89,17 @@ async fn put_relay_config(
             cfg.relay_token = Some(trimmed.to_string());
         }
     }
+    if let Some(id) = patch.node_id_override {
+        let id = id.trim();
+        if !id.is_empty() && !valid_relay_node_id(id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid node_id_override"})),
+            )
+                .into_response();
+        }
+        cfg.node_id_override = (!id.is_empty()).then(|| id.to_owned());
+    }
     if let Some(label) = patch.node_label_override {
         let trimmed = label.trim();
         cfg.node_label_override = if trimmed.is_empty() {
@@ -95,9 +110,14 @@ async fn put_relay_config(
     }
     if let Some(tenant) = patch.tenant_id {
         let trimmed = tenant.trim();
-        if valid_relay_node_id(trimmed) {
-            cfg.tenant_id = trimmed.to_string();
+        if !valid_relay_node_id(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid tenant_id"})),
+            )
+                .into_response();
         }
+        cfg.tenant_id = trimmed.to_string();
     }
     if let Some(alias) = patch.alias {
         let trimmed = alias.trim();

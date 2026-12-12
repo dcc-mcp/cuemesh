@@ -21,36 +21,51 @@ use serde_json::json;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-pub(crate) fn extract_tenant_id(headers: &HeaderMap, state: &AppState) -> String {
-    // Non-default isolated accounts are strictly bound to their authenticated
-    // account_id and cannot spoof another tenant via x-cuemesh-tenant-id.
-    if state.account_id != crate::accounts::DEFAULT_ACCOUNT_ID {
-        return state.account_id.clone();
-    }
-    if let Some(hdr) = headers
+pub(crate) fn extract_tenant_id(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<String, crate::ServerError> {
+    let requested = headers
         .get("x-cuemesh-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return hdr.to_string();
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| crate::ServerError::InvalidRequest("invalid tenant header".into()))
+        })
+        .transpose()?;
+    tenant_for(state, requested)
+}
+
+/// HTTP and MCP requests use the same authenticated tenant. Only the instance
+/// owner may explicitly select another namespace on a shared hub.
+pub(crate) fn tenant_for(
+    state: &AppState,
+    requested: Option<&str>,
+) -> Result<String, crate::ServerError> {
+    if state.account_id != crate::accounts::DEFAULT_ACCOUNT_ID {
+        return Ok(state.account_id.clone());
     }
-    let cfg = load_relay_config(state);
-    if !cfg.tenant_id.trim().is_empty() {
-        return cfg.tenant_id;
+    let id = requested.map(|id| id.trim().to_owned()).unwrap_or_else(|| {
+        let configured = load_relay_config(state).tenant_id;
+        if configured.trim().is_empty() {
+            DEFAULT_TENANT_ID.into()
+        } else {
+            configured.trim().to_owned()
+        }
+    });
+    if !super::types::valid_relay_node_id(&id) {
+        return Err(crate::ServerError::InvalidRequest(
+            "invalid mesh tenant".into(),
+        ));
     }
-    DEFAULT_TENANT_ID.to_string()
+    Ok(id)
 }
 
 /// Build the complete tenant-scoped node roster: local workstation + live Relay tunnels +
 /// offline federation peers.
 pub async fn list_mesh_nodes(state: &AppState, tenant_id: &str) -> Vec<MeshNodeDescriptor> {
     let cfg = load_relay_config(state);
-    let (local_node_id, local_label, _agent_uid, _secret, hostname) =
-        resolve_node_identity(state, &cfg);
-    let personal_root = crate::personal::workspace_root(state, "voxy-lead");
-    let fed = crate::federation::load_or_init_config(&personal_root);
-
+    let fed = super::connector::node_config(state, &cfg);
     let runtimes: Vec<String> = state
         .directory
         .agent_views()
@@ -62,13 +77,14 @@ pub async fn list_mesh_nodes(state: &AppState, tenant_id: &str) -> Vec<MeshNodeD
     let mut seen = HashSet::new();
 
     // 1. Always include the local node (`is_local = true`).
-    seen.insert(local_node_id.clone());
+    seen.insert(fed.node_id.clone());
     nodes.push(MeshNodeDescriptor {
         tenant_id: tenant_id.to_string(),
-        node_id: local_node_id,
+        node_id: fed.node_id,
+        instance_id: Some(state.instance_id.clone()),
         alias: cfg.alias.clone(),
-        node_label: local_label,
-        hostname,
+        node_label: fed.node_label,
+        hostname: fed.hostname,
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         tags: cfg.tags.clone(),
@@ -89,6 +105,7 @@ pub async fn list_mesh_nodes(state: &AppState, tenant_id: &str) -> Vec<MeshNodeD
         }
         nodes.push(MeshNodeDescriptor {
             tenant_id: peer.tenant_id,
+            instance_id: peer.instance_id,
             node_id: peer.node_id,
             alias: peer.alias,
             node_label: peer.node_label,
@@ -115,6 +132,7 @@ pub async fn list_mesh_nodes(state: &AppState, tenant_id: &str) -> Vec<MeshNodeD
         nodes.push(MeshNodeDescriptor {
             tenant_id: tenant_id.to_string(),
             node_id: peer.node_id,
+            instance_id: None,
             alias: None,
             node_label: peer.node_label,
             hostname: peer.hostname,
@@ -156,6 +174,18 @@ pub async fn execute_local_mesh_request(
     resolved_node_id: String,
     resolved_alias: Option<String>,
 ) -> MeshDispatchResult {
+    if req
+        .expected_instance_id
+        .as_ref()
+        .is_some_and(|id| id != &state.instance_id)
+    {
+        return rejected(
+            &resolved_node_id,
+            true,
+            "instance_changed",
+            "Refresh the mesh roster",
+        );
+    }
     let agent_id = req
         .agent_id
         .as_deref()
@@ -197,6 +227,7 @@ pub async fn execute_local_mesh_request(
                         ok: false,
                         resolved_node_id,
                         resolved_alias,
+                        resolved_instance_id: Some(state.instance_id.clone()),
                         transport: NodeTransportKind::Local,
                         task_id: None,
                         session_id: Some(session_id),
@@ -249,6 +280,7 @@ pub async fn execute_local_mesh_request(
                     ok: true,
                     resolved_node_id,
                     resolved_alias,
+                    resolved_instance_id: Some(state.instance_id.clone()),
                     transport: NodeTransportKind::Local,
                     task_id: Some(saved.id),
                     session_id: Some(session_id),
@@ -265,6 +297,7 @@ pub async fn execute_local_mesh_request(
                     ok: false,
                     resolved_node_id,
                     resolved_alias,
+                    resolved_instance_id: Some(state.instance_id.clone()),
                     transport: NodeTransportKind::Local,
                     task_id: None,
                     session_id: Some(session_id),
@@ -288,6 +321,7 @@ pub async fn execute_local_mesh_request(
                     ok: true,
                     resolved_node_id,
                     resolved_alias,
+                    resolved_instance_id: Some(state.instance_id.clone()),
                     transport: NodeTransportKind::Local,
                     task_id: None,
                     session_id: None,
@@ -299,6 +333,7 @@ pub async fn execute_local_mesh_request(
                     ok: false,
                     resolved_node_id,
                     resolved_alias,
+                    resolved_instance_id: Some(state.instance_id.clone()),
                     transport: NodeTransportKind::Local,
                     task_id: None,
                     session_id: None,
@@ -311,30 +346,91 @@ pub async fn execute_local_mesh_request(
     }
 }
 
-/// Resolve target node (by alias, node_id, hostname, tag, or `"local"`), evaluate policy,
-/// and dispatch either locally or over the tenant-isolated Cloud Relay tunnel.
+fn rejected(node: &str, local: bool, status: &str, reason: &str) -> MeshDispatchResult {
+    MeshDispatchResult {
+        ok: false,
+        resolved_node_id: node.to_owned(),
+        resolved_instance_id: None,
+        resolved_alias: None,
+        transport: if local {
+            NodeTransportKind::Local
+        } else {
+            NodeTransportKind::CloudRelay
+        },
+        task_id: None,
+        session_id: None,
+        status: status.into(),
+        output: None,
+        error: Some(reason.into()),
+    }
+}
+
+/// Reserved local selectors and exact node IDs take precedence. Aliases,
+/// hostnames and tags must identify one node, even if a peer is offline.
+fn resolve<'a>(
+    nodes: &'a [MeshNodeDescriptor],
+    target: &str,
+) -> Result<&'a MeshNodeDescriptor, &'static str> {
+    let key = target.trim();
+    let local = key.eq_ignore_ascii_case("local") || key.eq_ignore_ascii_case("self");
+    let exact = key.strip_prefix("node:");
+    if local || exact.is_some() {
+        return nodes
+            .iter()
+            .find(|node| {
+                if local {
+                    node.is_local
+                } else {
+                    Some(node.node_id.as_str()) == exact
+                }
+            })
+            .ok_or("node_not_found");
+    }
+    if let Some(node) = nodes.iter().find(|node| node.node_id == key) {
+        return Ok(node);
+    }
+    let mut matches = nodes.iter().filter(|node| node.matches_target(key));
+    let node = matches.next().ok_or("node_not_found")?;
+    if matches.next().is_some() {
+        return Err("ambiguous_target");
+    }
+    Ok(node)
+}
+
 pub async fn dispatch_mesh_task(
     state: &AppState,
     tenant_id: &str,
     req: MeshDispatchRequest,
 ) -> MeshDispatchResult {
     let nodes = list_mesh_nodes(state, tenant_id).await;
-    let Some(target) = nodes.iter().find(|n| n.matches_target(&req.target_node)) else {
-        return MeshDispatchResult {
-            ok: false,
-            resolved_node_id: req.target_node.clone(),
-            resolved_alias: None,
-            transport: NodeTransportKind::CloudRelay,
-            task_id: None,
-            session_id: None,
-            status: "node_not_found".to_string(),
-            output: None,
-            error: Some(format!(
-                "No mesh node matching '{}' found in tenant '{}'",
-                req.target_node, tenant_id
-            )),
-        };
+    dispatch_from_roster(state, tenant_id, &nodes, req).await
+}
+
+async fn dispatch_from_roster(
+    state: &AppState,
+    tenant_id: &str,
+    nodes: &[MeshNodeDescriptor],
+    req: MeshDispatchRequest,
+) -> MeshDispatchResult {
+    let target = match resolve(nodes, &req.target_node) {
+        Ok(node) => node,
+        Err(status) => {
+            return rejected(
+                &req.target_node,
+                false,
+                status,
+                "Select a unique node from the current tenant with node:<node_id>",
+            )
+        }
     };
+    let reject =
+        |code: &str, reason: &str| rejected(&target.node_id, target.is_local, code, reason);
+    if req.expected_instance_id.is_some() && req.expected_instance_id != target.instance_id {
+        return reject(
+            "instance_changed",
+            "Refresh the mesh roster before dispatch",
+        );
+    }
 
     // Enforce PolicyEngine boundary before executing cross-machine dispatch.
     let policy_engine = PolicyEngine::default();
@@ -349,24 +445,13 @@ pub async fn dispatch_mesh_task(
         chrono::Utc::now(),
     );
     if policy_outcome.decision == PolicyDecision::Deny {
-        return MeshDispatchResult {
-            ok: false,
-            resolved_node_id: target.node_id.clone(),
-            resolved_alias: target.alias.clone(),
-            transport: if target.is_local {
-                NodeTransportKind::Local
-            } else {
-                NodeTransportKind::CloudRelay
-            },
-            task_id: None,
-            session_id: None,
-            status: "denied".to_string(),
-            output: None,
-            error: Some(format!(
+        return reject(
+            "denied",
+            &format!(
                 "policy denied mesh dispatch (rule={:?})",
                 policy_outcome.matched_rule_id
-            )),
-        };
+            ),
+        );
     }
 
     if target.is_local {
@@ -380,25 +465,22 @@ pub async fn dispatch_mesh_task(
     }
 
     if target.status != NodeStatus::Online {
-        return MeshDispatchResult {
-            ok: false,
-            resolved_node_id: target.node_id.clone(),
-            resolved_alias: target.alias.clone(),
-            transport: NodeTransportKind::CloudRelay,
-            task_id: None,
-            session_id: None,
-            status: "offline".to_string(),
-            output: None,
-            error: Some(format!("Node '{}' is currently offline", target.node_id)),
-        };
+        return reject("offline", "Selected node is offline");
     }
 
-    // Remote execution over the tenant-isolated Cloud Relay reverse WebSocket tunnel.
-    match state
-        .relay_hub
+    // Send on the exact tunnel we checked. A new alias match must never
+    // replace a node that disconnected after resolution.
+    let Some(tunnel) = state.relay_hub.get(tenant_id, &target.node_id).await else {
+        return reject("offline", "Selected node disconnected");
+    };
+    if tunnel.meta.instance_id != target.instance_id {
+        return reject(
+            "instance_changed",
+            "Selected node reconnected with a different instance",
+        );
+    }
+    match tunnel
         .invoke_json(
-            tenant_id,
-            &target.node_id,
             RelayRequestKind::MeshExecute,
             "POST",
             MESH_LOCAL_EXECUTE_PATH,
@@ -406,10 +488,15 @@ pub async fn dispatch_mesh_task(
         )
         .await
     {
+        Ok((409, body)) if body["status"] == "instance_changed" => reject(
+            "instance_changed",
+            "The receiving service rejected the stale instance",
+        ),
         Ok((status, body)) if status < 400 => {
             if let Ok(mut remote_res) = serde_json::from_value::<MeshDispatchResult>(body.clone()) {
                 remote_res.transport = NodeTransportKind::CloudRelay;
                 remote_res.resolved_node_id = target.node_id.clone();
+                remote_res.resolved_instance_id = target.instance_id.clone();
                 if remote_res.resolved_alias.is_none() {
                     remote_res.resolved_alias = target.alias.clone();
                 }
@@ -418,6 +505,7 @@ pub async fn dispatch_mesh_task(
                 MeshDispatchResult {
                     ok: true,
                     resolved_node_id: target.node_id.clone(),
+                    resolved_instance_id: target.instance_id.clone(),
                     resolved_alias: target.alias.clone(),
                     transport: NodeTransportKind::CloudRelay,
                     task_id: None,
@@ -431,6 +519,7 @@ pub async fn dispatch_mesh_task(
         Ok((status, body)) => MeshDispatchResult {
             ok: false,
             resolved_node_id: target.node_id.clone(),
+            resolved_instance_id: target.instance_id.clone(),
             resolved_alias: target.alias.clone(),
             transport: NodeTransportKind::CloudRelay,
             task_id: None,
@@ -442,6 +531,7 @@ pub async fn dispatch_mesh_task(
         Err(err) => MeshDispatchResult {
             ok: false,
             resolved_node_id: target.node_id.clone(),
+            resolved_instance_id: target.instance_id.clone(),
             resolved_alias: target.alias.clone(),
             transport: NodeTransportKind::CloudRelay,
             task_id: None,
@@ -459,10 +549,13 @@ pub async fn dispatch_mesh_batch(
     tenant_id: &str,
     batch: MeshBatchDispatchRequest,
 ) -> MeshBatchDispatchResult {
+    // Resolve one batch against one roster. Individual sends still verify the
+    // live tunnel after resolution.
+    let nodes = list_mesh_nodes(state, tenant_id).await;
     let futures = batch
         .tasks
         .into_iter()
-        .map(|req| dispatch_mesh_task(state, tenant_id, req));
+        .map(|req| dispatch_from_roster(state, tenant_id, &nodes, req));
     let results = join_all(futures).await;
     let total = results.len();
     let succeeded = results.iter().filter(|r| r.ok).count();
@@ -478,15 +571,15 @@ pub async fn dispatch_mesh_batch(
 pub async fn http_list_mesh_nodes(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    let tenant_id = extract_tenant_id(&headers, &state);
+) -> Result<impl IntoResponse, crate::ServerError> {
+    let tenant_id = extract_tenant_id(&headers, &state)?;
     let nodes = list_mesh_nodes(&state, &tenant_id).await;
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "tenant_id": tenant_id,
         "total": nodes.len(),
         "nodes": nodes,
-    }))
+    })))
 }
 
 /// `POST /api/v1/mesh/dispatch`
@@ -494,19 +587,21 @@ pub async fn http_dispatch_mesh_task(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Json(req): Json<MeshDispatchRequest>,
-) -> impl IntoResponse {
-    let tenant_id = extract_tenant_id(&headers, &state);
+) -> Result<impl IntoResponse, crate::ServerError> {
+    let tenant_id = extract_tenant_id(&headers, &state)?;
     let res = dispatch_mesh_task(&state, &tenant_id, req).await;
     let code = if res.ok {
         StatusCode::OK
     } else if res.status == "node_not_found" {
         StatusCode::NOT_FOUND
+    } else if matches!(res.status.as_str(), "ambiguous_target" | "instance_changed") {
+        StatusCode::CONFLICT
     } else if res.status == "denied" {
         StatusCode::FORBIDDEN
     } else {
         StatusCode::BAD_GATEWAY
     };
-    (code, Json(res))
+    Ok((code, Json(res)))
 }
 
 /// `POST /api/v1/mesh/dispatch/batch`
@@ -514,10 +609,10 @@ pub async fn http_dispatch_mesh_batch(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     headers: HeaderMap,
     Json(batch): Json<MeshBatchDispatchRequest>,
-) -> impl IntoResponse {
-    let tenant_id = extract_tenant_id(&headers, &state);
+) -> Result<impl IntoResponse, crate::ServerError> {
+    let tenant_id = extract_tenant_id(&headers, &state)?;
     let res = dispatch_mesh_batch(&state, &tenant_id, batch).await;
-    (StatusCode::OK, Json(res))
+    Ok((StatusCode::OK, Json(res)))
 }
 
 /// `POST /api/v1/mesh/local-execute` — invoked on a worker workstation over its reverse tunnel.
@@ -530,8 +625,48 @@ pub async fn http_local_execute(
     let res = execute_local_mesh_request(&state, &req, node_id, cfg.alias).await;
     let code = if res.ok {
         StatusCode::OK
+    } else if res.status == "instance_changed" {
+        StatusCode::CONFLICT
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
     (code, Json(res))
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    fn node(id: &str, local: bool) -> MeshNodeDescriptor {
+        serde_json::from_value(json!({
+            "tenant_id": "tenant", "node_id": id, "is_local": local, "status": "online",
+            "node_label": "Lab", "hostname": "shared-host", "os": "test",
+            "alias": if local { "render" } else { "self" }, "tags": ["gpu"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn routing_is_independent_of_order_and_reserves_local_names() {
+        let mut nodes = [
+            node("desk", true),
+            node("render", false),
+            node("self", false),
+        ];
+        nodes[2].status = NodeStatus::Offline;
+        for _ in 0..2 {
+            assert!(resolve(&nodes, "self").unwrap().is_local);
+            assert!(resolve(&nodes, "LOCAL").unwrap().is_local);
+            assert_eq!(resolve(&nodes, "render").unwrap().node_id, "render");
+            assert_eq!(
+                resolve(&nodes, "node:self").unwrap().status,
+                NodeStatus::Offline
+            );
+            for selector in ["shared-host", "GPU", "Lab"] {
+                assert_eq!(resolve(&nodes, selector), Err("ambiguous_target"));
+            }
+            assert_eq!(resolve(&nodes, "node:gpu"), Err("node_not_found"));
+            nodes.reverse();
+        }
+    }
 }
