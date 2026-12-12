@@ -52,6 +52,8 @@ def exercise_skills(client, journal):
     assert client.suggest_skill("artist", "find seams")["skillId"] is None
     client.promote_evolution("artist", data, digest=preview["digest"], revision=0, scope="skills")
     assert client.suggest_skill("artist", "find seams")["skillId"] == "uv-check"
+    assert client.suggest_skill("artist", "inspect seams on asset_04")["skillId"] == "uv-check"
+    assert client.suggest_skill("artist", "list_seams_on_asset")["skillId"] is None
     assert client.suggest_skill("artist", "buy supplies")["skillId"] is None
     assert journal.read_text() == "1110"
 

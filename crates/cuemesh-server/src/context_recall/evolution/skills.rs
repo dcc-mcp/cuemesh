@@ -80,6 +80,33 @@ impl Selections {
     }
 }
 
+/// Keep the natural language around tool names, paths and IDs. A separator
+/// prevents the words on either side from forming a new phrase. Use the same
+/// projection for proposing a trigger, scoring it and suggesting a Skill.
+pub(super) fn matching_text(prompt: &str) -> String {
+    let mut text = String::with_capacity(prompt.len());
+    let is_part = |c: char| c.is_alphanumeric() || "_./\\@:-".contains(c);
+    let mut rest = prompt;
+    while let Some(start) = rest.find(is_part) {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let len = rest.find(|c| !is_part(c)).unwrap_or(rest.len());
+        let token = &rest[..len];
+        let word = token.trim_end_matches(['.', ':']);
+        if word.chars().any(char::is_numeric) || word.contains(['_', '/', '\\', '@', ':', '.']) {
+            text.push('?');
+        } else {
+            text.push_str(word);
+        }
+        if word.len() < token.len() {
+            text.push('.');
+        }
+        rest = &rest[len..];
+    }
+    text.push_str(rest);
+    text
+}
+
 impl Evaluator for Selections {
     type Error = ServerError;
     async fn evaluate(&self, id: usize, alternative: Option<&str>) -> Result<Rank, Self::Error> {
@@ -122,7 +149,7 @@ pub(crate) async fn suggestion(
     }
     let (revision, history) = load(state, &key(client, Domain::Skills)).await?;
     let book = history.current();
-    let skill = match book.alternative(q) {
+    let skill = match book.alternative(&matching_text(q)) {
         Some(id) if allowed(state, client).await?.contains(id) => Some(id),
         _ => None,
     };

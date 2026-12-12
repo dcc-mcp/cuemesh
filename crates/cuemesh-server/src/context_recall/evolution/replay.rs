@@ -5,7 +5,7 @@ use crate::local_recall::Mode;
 use cuemesh_evolution::{refine, Budget, Edit, Evaluator, Rank, Report, Sample, SearchError};
 use std::collections::BTreeSet;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Example {
     pub(super) q: String,
@@ -14,7 +14,7 @@ pub(super) struct Example {
     pub(super) target: Reference,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Experiment {
     pub(super) training: Vec<Example>,
@@ -217,9 +217,15 @@ pub(super) async fn evaluate(
         match access.domain {
             Domain::Skills => {
                 let evaluator = skills::Selections::load(access, experiment).await?;
-                let edits = experiment.proposals(base, Some(&evaluator.labels))?;
+                // Verify and hash the original prompts. Compare only the visible
+                // words so changing an ID cannot create an independent holdout.
+                let mut projected = experiment.clone();
+                for row in projected.training.iter_mut().chain(&mut projected.holdout) {
+                    row.q = skills::matching_text(&row.q);
+                }
+                let edits = projected.proposals(base, Some(&evaluator.labels))?;
                 evaluator.validate(&edits)?;
-                let report = run(base, experiment, &edits, &evaluator).await?;
+                let report = run(base, &projected, &edits, &evaluator).await?;
                 let latest = skills::Selections::load(access, experiment).await?;
                 if evaluator != latest {
                     return Err(conflict("skill selections changed during replay"));

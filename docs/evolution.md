@@ -124,7 +124,12 @@ For Skill experiments set `target.kind=run` and supply the original short prompt
 as `q`. Omit `correction` and the outer `contextId`. CueMesh verifies the
 completed task, session, agent and recorded `options.skill_ids`. Repeated
 selections can generate a proposal. An explicit edit uses the enabled Skill ID
-as its alternative. Include prompts with no selected Skill as negative controls.
+as its alternative. The Skill matcher ignores identifiers such as
+`list_scene_objects`, paths and numbered asset names. It can learn “盘点场景”
+from requests that also name a tool. Two prompts differing only in these
+identifiers cannot serve as independent examples. The original prompt is
+still checked against the completed run and included in the review digest.
+Include prompts with no selected Skill as negative controls.
 The grade measures agreement with the recorded choice. Task completion alone
 does not establish that the Skill caused a good outcome.
 
