@@ -78,7 +78,7 @@ async fn rpc(
     if method.starts_with("notifications/") {
         return StatusCode::ACCEPTED.into_response();
     }
-    let has_scene = matches!(scope.app.as_str(), "maya" | "blender");
+    let has_scene = studio::supports_scene_inventory(&scope.app);
     let result = match method {
         "initialize" => {
             let version = request
@@ -116,35 +116,40 @@ async fn rpc(
         "tools/call" => {
             let args = &request["params"]["arguments"];
             let name = request["params"]["name"].as_str().unwrap_or_default();
-            let result = if !(args.is_null()
-                || args.as_object().is_some_and(serde_json::Map::is_empty))
-            {
-                Err(ServerError::InvalidRequest(
-                    "This tool uses the current instance and accepts no arguments".into(),
-                ))
-            } else {
-                match name {
-                    "inspect_instance" => scope
-                        .state
-                        .dcc_mcp_adapter
-                        .inspect_instance(&scope.app, &scope.instance)
-                        .await
-                        .map_err(ServerError::from),
-                    "list_skills" => scope
-                        .state
-                        .dcc_mcp_adapter
-                        .instance_skills(&scope.instance)
-                        .await
-                        .map(|skills| json!(skills))
-                        .map_err(ServerError::from),
-                    "list_scene_objects" if has_scene => {
-                        studio::scene_for_agent(&scope.state, &scope.agent, &scope.instance).await
+            let result =
+                if !(args.is_null() || args.as_object().is_some_and(serde_json::Map::is_empty)) {
+                    Err(ServerError::InvalidRequest(
+                        "This tool uses the current instance and accepts no arguments".into(),
+                    ))
+                } else {
+                    match name {
+                        "inspect_instance" => scope
+                            .state
+                            .dcc_mcp_adapter
+                            .inspect_instance(&scope.app, &scope.instance)
+                            .await
+                            .map_err(ServerError::from),
+                        "list_skills" => scope
+                            .state
+                            .dcc_mcp_adapter
+                            .instance_skills(&scope.instance)
+                            .await
+                            .map(|skills| json!(skills))
+                            .map_err(ServerError::from),
+                        "list_scene_objects" if has_scene => {
+                            studio::scene_for_agent(
+                                &scope.state,
+                                &scope.agent,
+                                &scope.instance,
+                                Some(&scope.app),
+                            )
+                            .await
+                        }
+                        _ => Err(ServerError::InvalidRequest(
+                            "Tool is unavailable in the current DCC scope".into(),
+                        )),
                     }
-                    _ => Err(ServerError::InvalidRequest(
-                        "Tool is unavailable in the current DCC scope".into(),
-                    )),
-                }
-            };
+                };
             if let Some(session) = &scope.task.session_id {
                 let trace = event(
                     session,

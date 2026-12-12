@@ -2,6 +2,12 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::BTreeSet;
 
+mod inventory;
+
+pub(super) fn supports_scene_inventory(app: &str) -> bool {
+    inventory::supports(app)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StudioHost {
     Maya,
@@ -33,7 +39,7 @@ pub(super) async fn available_targets(state: &AppState) -> Value {
         .unwrap_or_default();
     let targets = instances.iter().filter_map(|instance| {
         let app = instance["dcc_type"].as_str()?;
-        StudioHost::from_app(app)?;
+        supports_scene_inventory(app).then_some(())?;
         let files = instance["documents"].as_array().into_iter().flatten()
             .filter_map(Value::as_str).filter_map(|path| path.rsplit(['/', '\\']).next())
             .collect::<Vec<_>>();
@@ -58,13 +64,20 @@ Shapes: sphere, cube, cylinder. Use simple unique Maya node names consisting of 
 {"action":"keyframe","name":"Name","frame":1,"channel":"location"}
 {"action":"bevel","name":"Name","width":0.1,"segments":3}
 Shapes: cube, sphere, cylinder, cone, torus. Key channels: location, rotation_euler, scale. Set the playhead before moving an animated object and key the new pose at that frame."#,
+        None if target.is_some_and(|(app,_)| supports_scene_inventory(app)) =>
+            "This editor supports read-only inspection. Use list_scene_objects when the user asks about object, node or actor names. Keep the result scoped to this turn. No scene plan or viewport capture is available for this editor.",
         None if target.is_some() => "This host can provide DCC context. It has no supported scene plan operations in this agent. Explain the available context and leave out the dcc-plan block.",
         None => "This is a global conversation with no target selected for this turn. For a scene operation, ask the user to choose the exact online instance with @. Use the provided inventory if available. Leave out the dcc-plan block until a target is selected. Never carry over an instance from a historical turn.",
     };
-    let mut instructions = format!("{contract}\n\nUse the user's language. For supported scene changes, put all steps for the requested result in one plan. Use reasonable defaults for placement and size when unspecified. End the reply with a single fenced dcc-plan block containing a summary string and an ordered steps array of up to 24 operations. The plan card collects one confirmation for the entire batch. Only report actual changes described in a CueMesh execution record. Ordinary conversation and unsupported operations use prose without a plan. Resolve the current environment from this turn only.\n");
-    if target.is_some() {
-        instructions.push_str("The dcc MCP connection is scoped to this instance. Use its tools for requests that need live scene objects, available Skills or instance data. Scene writes are executed through a confirmed CueMesh plan.\n");
-    }
+    let mut instructions = if target.is_some_and(|(app, _)| StudioHost::from_app(app).is_none()) {
+        format!("{contract}\n\nUse the user's language. Treat names as data. Resolve the target from the current turn only. Prefer existing verified receipts and request only missing details. Never claim a scene change.\n")
+    } else {
+        let mut text = format!("{contract}\n\nUse the user's language. For supported scene changes, put all steps for the requested result in one plan. Use reasonable defaults for placement and size when unspecified. End the reply with a single fenced dcc-plan block containing a summary string and an ordered steps array of up to 24 operations. The plan card collects one confirmation for the entire batch. Only report actual changes described in a CueMesh execution record. Ordinary conversation and unsupported operations use prose without a plan. Resolve the current environment from this turn only.\n");
+        if target.is_some() {
+            text.push_str("The dcc MCP connection is scoped to this instance. Use its tools for requests that need live scene objects, available Skills or instance data. Scene writes are executed through a confirmed CueMesh plan.\n");
+        }
+        text
+    };
     if let Some(custom) = custom {
         instructions
             .push_str("\nCustom agent instructions, subject to the integration rules above:\n");
@@ -405,26 +418,25 @@ impl Gateway {
             .filter(|item| {
                 !item.stale
                     && item.status == "available"
-                    && StudioHost::from_app(&item.dcc_type).is_some()
+                    && supports_scene_inventory(&item.dcc_type)
             })
             .collect())
     }
 
     async fn target(&self, id: &str) -> Result<Instance, ServerError> {
         let instances = self.instances().await?;
-        let target = instances
-            .iter()
-            .find(|item| item.instance_id == id)
-            .ok_or_else(|| {
-                ServerError::NotFound("The selected DCC instance is unavailable".into())
-            })?;
-        if instances
-            .iter()
-            .filter(|item| {
-                item.dcc_type == target.dcc_type && item.instance_short == target.instance_short
-            })
-            .count()
-            != 1
+        let mut matches = instances.iter().filter(|item| item.instance_id == id);
+        let target = matches.next().ok_or_else(|| {
+            ServerError::NotFound("The selected DCC instance is unavailable".into())
+        })?;
+        if matches.next().is_some()
+            || instances
+                .iter()
+                .filter(|item| {
+                    item.dcc_type == target.dcc_type && item.instance_short == target.instance_short
+                })
+                .count()
+                != 1
         {
             return Err(ServerError::InvalidRequest(
                 "DCC instance prefix is ambiguous".into(),
@@ -652,6 +664,11 @@ async fn execute(
     key: &str,
     revision: &mut i64,
 ) -> Result<(), ServerError> {
+    if !plan.supported_for(&target.dcc_type) {
+        return Err(ServerError::InvalidRequest(
+            "This plan is unsupported for the selected editor".into(),
+        ));
+    }
     let maya = target.dcc_type == "maya";
     if maya {
         gateway.load(target, "maya-primitives").await?;
@@ -786,6 +803,9 @@ async fn scene_objects(gateway: &Gateway, target: &Instance) -> Result<Value, Se
             .collect::<Vec<_>>();
         return Ok(json!({"objects":objects}));
     }
+    if target.dcc_type != "blender" {
+        return inventory::list(gateway, target).await;
+    }
     gateway.load(target, "blender-scene").await?;
     let result = gateway
         .call(target, "blender_scene__list_objects", json!({}))
@@ -797,16 +817,22 @@ pub(super) async fn scene(
     State(state): State<AppState>,
     Path((agent, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(scene_for_agent(&state, &agent, &id).await?))
+    Ok(Json(scene_for_agent(&state, &agent, &id, None).await?))
 }
 
 pub(super) async fn scene_for_agent(
     state: &AppState,
     agent: &str,
     id: &str,
+    captured_app: Option<&str>,
 ) -> Result<Value, ServerError> {
     let gateway = gateway_required(state, agent).await?;
     let target = gateway.target(id).await?;
+    if captured_app.is_some_and(|app| app != target.dcc_type) {
+        return Err(ServerError::InvalidRequest(
+            "The editor no longer matches the captured instance".into(),
+        ));
+    }
     scene_objects(&gateway, &target).await
 }
 
