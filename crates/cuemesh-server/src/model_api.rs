@@ -313,6 +313,8 @@ fn validate_gemini_model_path(model: &str) -> Result<&str, ModelApiError> {
     let trimmed = model.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('%')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.contains("..")
@@ -541,9 +543,25 @@ fn extract_messages_usage(val: &Value, provider: Option<&str>) -> Option<ModelUs
     let usage = val
         .get("usage")
         .or_else(|| val.pointer("/message/usage"))?;
-    let input_tokens = usage.get("input_tokens").and_then(Value::as_i64);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0);
+    let cache_created = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0);
+    let input_tokens = usage
+        .get("input_tokens")
+        .and_then(Value::as_i64)
+        .filter(|count| *count >= 0)
+        .map(|count| {
+            count
+                .saturating_add(cache_read.unwrap_or_default())
+                .saturating_add(cache_created.unwrap_or_default())
+        });
     let output_tokens = usage.get("output_tokens").and_then(Value::as_i64);
-    let cached_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_i64);
+    let cached_tokens = cache_read;
     let model = val
         .get("model")
         .or_else(|| val.pointer("/message/model"))
@@ -564,7 +582,14 @@ fn extract_messages_usage(val: &Value, provider: Option<&str>) -> Option<ModelUs
 fn extract_gemini_usage(val: &Value, provider: Option<&str>) -> Option<ModelUsage> {
     let usage = val.get("usageMetadata")?;
     let input_tokens = usage.get("promptTokenCount").and_then(Value::as_i64);
-    let output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_i64);
+    let candidates = usage.get("candidatesTokenCount").and_then(Value::as_i64);
+    let thoughts = usage.get("thoughtsTokenCount").and_then(Value::as_i64);
+    let output_tokens = match (candidates, thoughts) {
+        (Some(c), Some(t)) => Some(c.saturating_add(t)),
+        (Some(c), None) => Some(c),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
     let cached_tokens = usage.get("cachedContentTokenCount").and_then(Value::as_i64);
     let model = val
         .get("modelVersion")
@@ -1085,7 +1110,7 @@ pub(crate) async fn execute_prompt(
 
     if resolved.stream && content_type.contains("text/event-stream") {
         let mut total_bytes: usize = 0;
-        let mut line_buf = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
@@ -1102,11 +1127,11 @@ pub(crate) async fn execute_prompt(
                 ))
                 .into_server_error());
             }
-            let chunk_str = String::from_utf8_lossy(&chunk);
-            line_buf.push_str(&chunk_str);
-            while let Some(newline_idx) = line_buf.find('\n') {
-                let raw_line = line_buf[..newline_idx].trim_end_matches('\r').to_string();
-                line_buf.drain(..=newline_idx);
+            byte_buf.extend_from_slice(&chunk);
+            while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = byte_buf.drain(..=newline_idx).collect();
+                let decoded = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+                let raw_line = decoded.trim_end_matches('\r');
                 if let Some(data) = raw_line.strip_prefix("data:") {
                     let events = parse_sse_data_line(
                         resolved.protocol,
@@ -1133,23 +1158,26 @@ pub(crate) async fn execute_prompt(
             }
         }
         // Flush any trailing line without newline
-        if let Some(data) = line_buf.trim().strip_prefix("data:") {
-            let events =
-                parse_sse_data_line(resolved.protocol, data, resolved.provider.as_deref())
-                    .map_err(ModelApiError::into_server_error)?;
-            for ev in events {
-                match ev {
-                    ModelStreamEvent::TextDelta(delta) => {
-                        full_text.push_str(&delta);
-                        emit_prompt_delta(Some(sink), &delta).await?;
+        if !byte_buf.is_empty() {
+            let decoded = String::from_utf8_lossy(&byte_buf);
+            if let Some(data) = decoded.trim().strip_prefix("data:") {
+                let events =
+                    parse_sse_data_line(resolved.protocol, data, resolved.provider.as_deref())
+                        .map_err(ModelApiError::into_server_error)?;
+                for ev in events {
+                    match ev {
+                        ModelStreamEvent::TextDelta(delta) => {
+                            full_text.push_str(&delta);
+                            emit_prompt_delta(Some(sink), &delta).await?;
+                        }
+                        ModelStreamEvent::ThoughtDelta(delta) => {
+                            emit_thought_delta(Some(sink), &delta, "reasoning").await?;
+                        }
+                        ModelStreamEvent::Usage(u) => {
+                            merge_usage(&mut final_usage, u);
+                        }
+                        ModelStreamEvent::Completed => {}
                     }
-                    ModelStreamEvent::ThoughtDelta(delta) => {
-                        emit_thought_delta(Some(sink), &delta, "reasoning").await?;
-                    }
-                    ModelStreamEvent::Usage(u) => {
-                        merge_usage(&mut final_usage, u);
-                    }
-                    ModelStreamEvent::Completed => {}
                 }
             }
         }
@@ -1687,16 +1715,17 @@ agents:
 
         let usage = state.store.list_usage().await.unwrap();
         let rec = usage.iter().find(|u| u.agent_id == "claude-http").unwrap();
-        assert_eq!(rec.input_tokens, 21);
+        assert_eq!(rec.input_tokens, 26);
         assert_eq!(rec.output_tokens, 9);
         assert_eq!(rec.model, "claude-sonnet-4-5");
         assert_eq!(rec.provider, "anthropic");
 
         let start_usage = extract_messages_usage(
-            &json!({"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":21,"cache_read_input_tokens":5}}}),
+            &json!({"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":21,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}}),
             Some("anthropic"),
         )
         .unwrap();
+        assert_eq!(start_usage.input_tokens, Some(28));
         assert_eq!(start_usage.cached_tokens, Some(5));
 
         std::env::remove_var(token_var);
@@ -1808,12 +1837,27 @@ agents:
         .unwrap();
         assert_eq!(sse_events.len(), 3);
 
-        // Verify path-traversal model rejection & turn sanitization
+        // Verify path-traversal model rejection (both '/' and '\' and '%2e%2e') & turn sanitization
         let base = reqwest::Url::parse("https://generativelanguage.googleapis.com/v1beta").unwrap();
         assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, "../secret", false).is_err());
+        assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, r"..\secret", false).is_err());
+        assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, r"%2e%2e\other", false).is_err());
         assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, "gemini-2.5-pro", true)
             .unwrap()
             .ends_with("/models/gemini-2.5-pro:streamGenerateContent?alt=sse"));
+
+        let thought_usage = extract_gemini_usage(
+            &json!({"modelVersion":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"thoughtsTokenCount":100}}),
+            Some("google"),
+        )
+        .unwrap();
+        assert_eq!(thought_usage.output_tokens, Some(106));
+        let plain_usage = extract_gemini_usage(
+            &json!({"modelVersion":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6}}),
+            Some("google"),
+        )
+        .unwrap();
+        assert_eq!(plain_usage.output_tokens, Some(6));
 
         let sanitized = sanitize_alternating_messages(&[
             ModelTurnMessage { role: "assistant".into(), content: "stale".into() },
@@ -1826,6 +1870,63 @@ agents:
         assert_eq!(sanitized[0].content, "one\n\ntwo");
         assert_eq!(sanitized[1].role, "assistant");
 
+        std::env::remove_var(token_var);
+    }
+
+    #[tokio::test]
+    async fn sse_preserves_multibyte_utf8_characters_split_across_chunks() {
+        let mock = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                let payload = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"café\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+                let bytes = payload.as_bytes();
+                let split_at = payload.find("é").unwrap() + 1;
+                let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![
+                    Ok(bytes[..split_at].to_vec()),
+                    Ok(bytes[split_at..].to_vec()),
+                ];
+                let body = Body::from_stream(futures_util::stream::iter(chunks));
+                ([(HTTP_CONTENT_TYPE, "text/event-stream")], body)
+            }),
+        );
+        let base_url = spawn_mock_provider(mock).await;
+        let token_var = "CUEMESH_TEST_MODEL_API_UTF8_KEY";
+        std::env::set_var(token_var, "sk-ant-utf8");
+
+        let manifest = format!(
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: utf8-http
+    type: model-api
+    model: claude-sonnet-4-5
+    entrypoints:
+      model:
+        base_url: {base_url}
+        token_env: {token_var}
+        protocol: messages
+        stream: true
+        allow_private_base_url: true
+"#
+        );
+        let (_dir, state, _app) = build_model_api_app(&manifest).await;
+        let session = open_session_for_agent(&state, "utf8-http").await.unwrap();
+        let task = enqueue_prompt(&state, &session, "coffee", "api", None)
+            .await
+            .unwrap();
+        let claimed = state
+            .store
+            .claim_next_task(&now(), &timestamp_after_seconds(60), &state.instance_id)
+            .await
+            .unwrap()
+            .unwrap();
+        conversations::execute_task(&state, claimed).await;
+
+        let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, "completed", "error: {:?}", finished.last_error);
+        let msgs = state.store.list_messages(&session.id).await.unwrap();
+        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "café"));
         std::env::remove_var(token_var);
     }
 }
