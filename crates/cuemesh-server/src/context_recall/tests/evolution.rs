@@ -35,9 +35,9 @@ agents:
     state.directory = Arc::new(Directory::new(ManifestSet::load(dir.path()).unwrap()));
     let mut rows = Vec::new();
     for (i, prompt) in [
-        "check seams on a chair",
-        "fix seams in the ship",
-        "review seams by hand",
+        "check seams on a chair with list_scene_objects",
+        "fix seams in the ship using list_scene_objects",
+        "review seams by hand on mesh_01",
     ]
     .iter()
     .enumerate()
@@ -61,7 +61,9 @@ agents:
     let body = json!({"training":rows,"holdout":[final_case]});
     let app = router(state.clone());
     let mut forged = body.clone();
-    forged["training"][0]["q"] = json!("forged query");
+    // Keep the same natural language but change the tool name. Evidence
+    // verification must compare the entire original prompt.
+    forged["training"][0]["q"] = json!("check seams on a chair with different_tool");
     post_json(
         &app,
         TOKEN,
@@ -105,12 +107,23 @@ agents:
         StatusCode::OK,
     )
     .await;
-    let query = json!({"q":"inspect seams on the crate"});
+    let query = json!({"q":"inspect seams on crate_01"});
     let direct = super::super::evolution::suggestion(&state, "maya", "inspect seams on the crate")
         .await
         .unwrap();
     assert_eq!(direct.skill_id.as_deref(), Some("uv-check"));
     assert_eq!(direct.revision, 1);
+    for prompt in [
+        "get_seams_info",
+        "/work/seams/scene.blend",
+        "seams123",
+        "seams@studio.io",
+    ] {
+        let result = super::super::evolution::suggestion(&state, "maya", prompt)
+            .await
+            .unwrap();
+        assert!(result.skill_id.is_none(), "{prompt}");
+    }
     let abstain = post_json(
         &app,
         TOKEN,
