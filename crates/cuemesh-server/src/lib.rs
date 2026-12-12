@@ -10,6 +10,7 @@ mod codex_app_server;
 mod collaboration;
 pub use backups::restore_backup;
 mod context_budget;
+mod context_recall;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
@@ -21,6 +22,7 @@ mod inbox;
 mod integrations;
 mod leader_recall;
 pub mod live_call;
+mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
 mod model_api;
@@ -583,6 +585,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
+        .route("/api/v1/contexts/search", get(context_recall::search_handler))
+        .route(
+            "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
+            get(context_recall::read_handler),
+        )
         .route(
             "/api/v1/sessions/search",
             get(thread_recall::search_sessions_handler),

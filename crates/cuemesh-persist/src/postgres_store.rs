@@ -830,6 +830,16 @@ impl Store for PostgresStore {
         dispatch!(self, Store::list_messages, &session_id)
     }
 
+    async fn get_message(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<MessageRecord>, PersistError> {
+        let session_id = session_id.to_owned();
+        let id = id.to_owned();
+        dispatch!(self, Store::get_message, &session_id, &id)
+    }
+
     async fn message_content(
         &self,
         session_id: &str,
@@ -894,6 +904,51 @@ impl Store for PostgresStore {
             Store::remember_channel_event,
             &channel_id,
             &platform_event_id
+        )
+    }
+
+    async fn visible_context_client(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, PersistError> {
+        let session_id = session_id.to_owned();
+        dispatch!(self, Store::visible_context_client, &session_id)
+    }
+
+    async fn search_context_history(
+        &self,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<memory_fts::ContextHit>, PersistError> {
+        let agent_id = agent_id.map(str::to_owned);
+        let session_id = session_id.map(str::to_owned);
+        let query = query.to_owned();
+        dispatch!(
+            self,
+            Store::search_context_history,
+            agent_id.as_deref(),
+            session_id.as_deref(),
+            &query,
+            limit
+        )
+    }
+
+    async fn context_tool_receipts(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        limit: usize,
+    ) -> Result<Vec<memory_fts::ToolReceipt>, PersistError> {
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        dispatch!(
+            self,
+            Store::context_tool_receipts,
+            &session_id,
+            &run_id,
+            limit
         )
     }
 

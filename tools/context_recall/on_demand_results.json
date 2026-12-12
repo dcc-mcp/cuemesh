@@ -1,0 +1,1654 @@
+{
+  "conditions": {
+    "python": "3.12.13 (main, Jun  2 2026, 22:47:20) [MSC v.1944 64 bit (AMD64)]",
+    "os": "win32",
+    "os_release": [
+      10,
+      0,
+      26100
+    ],
+    "cpu": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
+    "sqlite": "3.53.1",
+    "numpy": "2.2.6",
+    "tokenizers": "0.21.4",
+    "onnxruntime": "1.22.1",
+    "provider": "CPUExecutionProvider",
+    "intra_threads": 2,
+    "inter_threads": 1,
+    "batch": 1,
+    "max_tokens": 512,
+    "model": "Xenova/multilingual-e5-small",
+    "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
+    "assets": {
+      "tokenizer.json": {
+        "bytes": 17082730,
+        "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+      },
+      "onnx/model_quantized.onnx": {
+        "bytes": 118308185,
+        "sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+      }
+    },
+    "seed": 45023,
+    "fixture_sha256": "d51be9a7f741f4db081d01fa3344b74734c0328f08e60a7db8a14df584ae72c6",
+    "rows": 1200,
+    "kinds": {
+      "chat": 290,
+      "receipt": 200,
+      "handoff": 115,
+      "marker": 205,
+      "plan": 195,
+      "task": 195
+    },
+    "authorized": 1008,
+    "scope": {
+      "owner": "studio-a",
+      "client": "client-27",
+      "context": "ctx-river",
+      "instances": [
+        "Maya-1",
+        "Houdini-1",
+        "Blender-1",
+        "Nuke-1"
+      ]
+    },
+    "increment": 100,
+    "queries": 48,
+    "repeats": 5,
+    "depth": 50,
+    "rrf_k": 60,
+    "model_bytes": 135390915,
+    "sqlite_cache_kib": 8192,
+    "journal": "DELETE",
+    "synchronous": "FULL",
+    "baseline_rankings_sha256": "e5d3150d56f354d1f3573b4f23efdad21f37af6776cd61936a1cb43f1132ad22",
+    "access": "read-only immutable snapshots; one lazy stdio worker; no query cache"
+  },
+  "startup": [
+    {
+      "gold": "r001",
+      "route": "id",
+      "elapsed_ms": 2.2163,
+      "worker_started": false,
+      "top5": [
+        "r001",
+        "n0862",
+        "n0046",
+        "n0058",
+        "n0082"
+      ]
+    },
+    {
+      "gold": "r009",
+      "route": "text",
+      "elapsed_ms": 0.3988,
+      "worker_started": false,
+      "top5": [
+        "r009"
+      ]
+    },
+    {
+      "gold": "r010",
+      "route": "semantic",
+      "elapsed_ms": 3244.1541,
+      "worker_started": true,
+      "top5": [
+        "r010",
+        "r046",
+        "r009",
+        "n0702",
+        "n0509"
+      ]
+    }
+  ],
+  "overall": {
+    "fts5": {
+      "n": 48,
+      "hits_at_1": 24,
+      "hits_at_5": 24,
+      "recall_at_1": 0.5,
+      "recall_at_5": 0.5,
+      "mrr": 0.503472,
+      "semantic_calls": 0,
+      "call_ratio": 0.0,
+      "end_to_end": {
+        "n": 240,
+        "p50_ms": 0.6284,
+        "p95_ms": 1.2425
+      },
+      "encoding_round_trip": null,
+      "routes": {
+        "text": 48
+      }
+    },
+    "cosine": {
+      "n": 48,
+      "hits_at_1": 28,
+      "hits_at_5": 31,
+      "recall_at_1": 0.583333,
+      "recall_at_5": 0.645833,
+      "mrr": 0.629606,
+      "semantic_calls": 240,
+      "call_ratio": 1.0,
+      "end_to_end": {
+        "n": 240,
+        "p50_ms": 13.2393,
+        "p95_ms": 16.1695
+      },
+      "encoding_round_trip": {
+        "n": 240,
+        "p50_ms": 8.092,
+        "p95_ms": 9.8069
+      },
+      "routes": {
+        "semantic": 48
+      }
+    },
+    "rrf_id": {
+      "n": 48,
+      "hits_at_1": 26,
+      "hits_at_5": 30,
+      "recall_at_1": 0.541667,
+      "recall_at_5": 0.625,
+      "mrr": 0.583579,
+      "semantic_calls": 240,
+      "call_ratio": 1.0,
+      "end_to_end": {
+        "n": 240,
+        "p50_ms": 14.3295,
+        "p95_ms": 17.6292
+      },
+      "encoding_round_trip": {
+        "n": 240,
+        "p50_ms": 8.124,
+        "p95_ms": 10.0541
+      },
+      "routes": {
+        "semantic": 48
+      }
+    },
+    "on_demand": {
+      "n": 48,
+      "hits_at_1": 31,
+      "hits_at_5": 34,
+      "recall_at_1": 0.645833,
+      "recall_at_5": 0.708333,
+      "mrr": 0.687046,
+      "semantic_calls": 165,
+      "call_ratio": 0.6875,
+      "end_to_end": {
+        "n": 240,
+        "p50_ms": 13.4726,
+        "p95_ms": 17.5757
+      },
+      "encoding_round_trip": {
+        "n": 165,
+        "p50_ms": 8.1342,
+        "p95_ms": 9.9887
+      },
+      "routes": {
+        "semantic": 33,
+        "id": 9,
+        "text": 6
+      }
+    },
+    "on_demand_rrf": {
+      "n": 48,
+      "hits_at_1": 26,
+      "hits_at_5": 30,
+      "recall_at_1": 0.541667,
+      "recall_at_5": 0.625,
+      "mrr": 0.583579,
+      "semantic_calls": 165,
+      "call_ratio": 0.6875,
+      "end_to_end": {
+        "n": 240,
+        "p50_ms": 13.4889,
+        "p95_ms": 17.189
+      },
+      "encoding_round_trip": {
+        "n": 165,
+        "p50_ms": 8.0573,
+        "p95_ms": 9.9103
+      },
+      "routes": {
+        "semantic": 33,
+        "id": 9,
+        "text": 6
+      }
+    }
+  },
+  "by_route": {
+    "id": {
+      "queries": 9,
+      "hits_at_5": {
+        "fts5": 9,
+        "cosine": 7,
+        "rrf_id": 9,
+        "on_demand": 9,
+        "on_demand_rrf": 9
+      },
+      "end_to_end": {
+        "n": 45,
+        "p50_ms": 1.0132,
+        "p95_ms": 1.582
+      }
+    },
+    "semantic": {
+      "queries": 33,
+      "hits_at_5": {
+        "fts5": 9,
+        "cosine": 19,
+        "rrf_id": 15,
+        "on_demand": 19,
+        "on_demand_rrf": 15
+      },
+      "end_to_end": {
+        "n": 165,
+        "p50_ms": 14.5407,
+        "p95_ms": 17.9989
+      }
+    },
+    "text": {
+      "queries": 6,
+      "hits_at_5": {
+        "fts5": 6,
+        "cosine": 5,
+        "rrf_id": 6,
+        "on_demand": 6,
+        "on_demand_rrf": 6
+      },
+      "end_to_end": {
+        "n": 30,
+        "p50_ms": 0.4951,
+        "p95_ms": 1.2683
+      }
+    }
+  },
+  "slices": {
+    "id_only": {
+      "n": 1,
+      "need_encoding": 0,
+      "hits_at_5": {
+        "fts5": 1,
+        "cosine": 0,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      }
+    },
+    "topic/id": {
+      "n": 8,
+      "need_encoding": 0,
+      "hits_at_5": {
+        "fts5": 8,
+        "cosine": 6,
+        "rrf_id": 8,
+        "on_demand": 8,
+        "on_demand_rrf": 8
+      }
+    },
+    "mixed": {
+      "n": 19,
+      "need_encoding": 11,
+      "hits_at_5": {
+        "fts5": 15,
+        "cosine": 16,
+        "rrf_id": 16,
+        "on_demand": 17,
+        "on_demand_rrf": 16
+      }
+    },
+    "zh": {
+      "n": 24,
+      "need_encoding": 18,
+      "hits_at_5": {
+        "fts5": 8,
+        "cosine": 13,
+        "rrf_id": 12,
+        "on_demand": 14,
+        "on_demand_rrf": 12
+      }
+    },
+    "topic/short": {
+      "n": 8,
+      "need_encoding": 4,
+      "hits_at_5": {
+        "fts5": 4,
+        "cosine": 5,
+        "rrf_id": 6,
+        "on_demand": 6,
+        "on_demand_rrf": 6
+      }
+    },
+    "zh_to_en": {
+      "n": 7,
+      "need_encoding": 7,
+      "hits_at_5": {
+        "fts5": 0,
+        "cosine": 0,
+        "rrf_id": 0,
+        "on_demand": 0,
+        "on_demand_rrf": 0
+      }
+    },
+    "topic/cross_language": {
+      "n": 8,
+      "need_encoding": 8,
+      "hits_at_5": {
+        "fts5": 0,
+        "cosine": 1,
+        "rrf_id": 0,
+        "on_demand": 1,
+        "on_demand_rrf": 0
+      }
+    },
+    "en": {
+      "n": 4,
+      "need_encoding": 4,
+      "hits_at_5": {
+        "fts5": 0,
+        "cosine": 2,
+        "rrf_id": 1,
+        "on_demand": 2,
+        "on_demand_rrf": 1
+      }
+    },
+    "en_to_zh": {
+      "n": 3,
+      "need_encoding": 3,
+      "hits_at_5": {
+        "fts5": 0,
+        "cosine": 1,
+        "rrf_id": 0,
+        "on_demand": 1,
+        "on_demand_rrf": 0
+      }
+    },
+    "topic/ambiguity": {
+      "n": 8,
+      "need_encoding": 8,
+      "hits_at_5": {
+        "fts5": 4,
+        "cosine": 6,
+        "rrf_id": 5,
+        "on_demand": 6,
+        "on_demand_rrf": 5
+      }
+    },
+    "topic/scene": {
+      "n": 8,
+      "need_encoding": 5,
+      "hits_at_5": {
+        "fts5": 7,
+        "cosine": 7,
+        "rrf_id": 7,
+        "on_demand": 7,
+        "on_demand_rrf": 7
+      }
+    },
+    "topic/paraphrase": {
+      "n": 8,
+      "need_encoding": 8,
+      "hits_at_5": {
+        "fts5": 1,
+        "cosine": 6,
+        "rrf_id": 4,
+        "on_demand": 6,
+        "on_demand_rrf": 4
+      }
+    }
+  },
+  "cases": [
+    {
+      "gold": "r001",
+      "query": "RCPT-48271",
+      "slices": [
+        "id_only",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 7,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [
+        "cosine"
+      ],
+      "on_demand_top5": [
+        "r001",
+        "n0862",
+        "n0046",
+        "n0058",
+        "n0082"
+      ]
+    },
+    {
+      "gold": "r002",
+      "query": "谁接走了 FX-2074 的夜班？",
+      "slices": [
+        "mixed",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r002",
+        "n0060",
+        "n0492",
+        "n0588",
+        "n0780"
+      ]
+    },
+    {
+      "gold": "r003",
+      "query": "找 rig_0619 眼皮修复",
+      "slices": [
+        "mixed",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r003",
+        "r009",
+        "r021"
+      ]
+    },
+    {
+      "gold": "r004",
+      "query": "comp v103 和 v104 的取舍",
+      "slices": [
+        "mixed",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r004",
+        "n0682",
+        "n0046",
+        "n0298",
+        "n0742"
+      ]
+    },
+    {
+      "gold": "r005",
+      "query": "publish ticket PUB-9901 的状态",
+      "slices": [
+        "mixed",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r005"
+      ]
+    },
+    {
+      "gold": "r006",
+      "query": "回看标记 MK-7008",
+      "slices": [
+        "mixed",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r006",
+        "n0584",
+        "n0680",
+        "n0776",
+        "n0920"
+      ]
+    },
+    {
+      "gold": "r007",
+      "query": "SIM-307 的下一步计划",
+      "slices": [
+        "mixed",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": null,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [
+        "cosine"
+      ],
+      "on_demand_top5": [
+        "r007",
+        "r016",
+        "r048",
+        "n0244",
+        "n0568"
+      ]
+    },
+    {
+      "gold": "r008",
+      "query": "客户说的包版本 2.14.7",
+      "slices": [
+        "zh",
+        "topic/id"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r008",
+        "r029",
+        "n0060",
+        "n0492",
+        "n0588"
+      ]
+    },
+    {
+      "gold": "r009",
+      "query": "穿模",
+      "slices": [
+        "zh",
+        "topic/short"
+      ],
+      "route": "text",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r009"
+      ]
+    },
+    {
+      "gold": "r010",
+      "query": "滑步",
+      "slices": [
+        "zh",
+        "topic/short"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [
+        "fts5"
+      ],
+      "on_demand_top5": [
+        "r010",
+        "r046",
+        "r009",
+        "n0702",
+        "n0509"
+      ]
+    },
+    {
+      "gold": "r011",
+      "query": "黑帧",
+      "slices": [
+        "zh",
+        "topic/short",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0945",
+        "n0501",
+        "n0908",
+        "n0765",
+        "n0321"
+      ]
+    },
+    {
+      "gold": "r012",
+      "query": "爆点",
+      "slices": [
+        "zh",
+        "topic/short"
+      ],
+      "route": "text",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r012"
+      ]
+    },
+    {
+      "gold": "r013",
+      "query": "漏光",
+      "slices": [
+        "zh",
+        "topic/short",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "r037",
+        "r014",
+        "n0083",
+        "n0380",
+        "n0182"
+      ]
+    },
+    {
+      "gold": "r014",
+      "query": "拖尾",
+      "slices": [
+        "zh",
+        "topic/short"
+      ],
+      "route": "text",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r014"
+      ]
+    },
+    {
+      "gold": "r015",
+      "query": "断骨",
+      "slices": [
+        "zh",
+        "topic/short"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [
+        "fts5"
+      ],
+      "on_demand_top5": [
+        "r015",
+        "n0827",
+        "n0155",
+        "n0443",
+        "n0103"
+      ]
+    },
+    {
+      "gold": "r016",
+      "query": "白沫",
+      "slices": [
+        "zh",
+        "topic/short"
+      ],
+      "route": "text",
+      "rank": {
+        "fts5": 1,
+        "cosine": 10,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [
+        "cosine"
+      ],
+      "on_demand_top5": [
+        "r016"
+      ]
+    },
+    {
+      "gold": "r017",
+      "query": "如何找回丢失的贴图路径",
+      "slices": [
+        "zh",
+        "topic/cross_language",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0875",
+        "n0011",
+        "n0250",
+        "n0923",
+        "n0730"
+      ]
+    },
+    {
+      "gold": "r018",
+      "query": "谁负责清掉绿幕反色",
+      "slices": [
+        "zh",
+        "topic/cross_language",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0430",
+        "n0718",
+        "n0811",
+        "n0613",
+        "n0573"
+      ]
+    },
+    {
+      "gold": "r019",
+      "query": "让布料稳定下来再开拍",
+      "slices": [
+        "zh",
+        "topic/cross_language",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0834",
+        "r046",
+        "n0642",
+        "n0263",
+        "n0736"
+      ]
+    },
+    {
+      "gold": "r020",
+      "query": "why does the glass look opaque",
+      "slices": [
+        "en",
+        "topic/cross_language",
+        "en_to_zh"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "r022",
+        "n0698",
+        "r019",
+        "n0566",
+        "n0722"
+      ]
+    },
+    {
+      "gold": "r021",
+      "query": "recover the broken facial controls",
+      "slices": [
+        "en",
+        "topic/cross_language",
+        "en_to_zh"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 1,
+        "rrf_id": 6,
+        "on_demand": 1,
+        "on_demand_rrf": 6
+      },
+      "missed_at_5": [
+        "fts5",
+        "rrf_id",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "r021",
+        "r017",
+        "r022",
+        "n0725",
+        "n0245"
+      ]
+    },
+    {
+      "gold": "r022",
+      "query": "镜头边缘变形的校正回执",
+      "slices": [
+        "zh",
+        "topic/cross_language",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0287",
+        "n0239",
+        "n0863",
+        "n0767",
+        "n0431"
+      ]
+    },
+    {
+      "gold": "r023",
+      "query": "where did the smoke vanish",
+      "slices": [
+        "en",
+        "topic/cross_language",
+        "en_to_zh"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 19,
+        "rrf_id": 41,
+        "on_demand": 19,
+        "on_demand_rrf": 41
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0862",
+        "n0622",
+        "n0814",
+        "n0350",
+        "n0538"
+      ]
+    },
+    {
+      "gold": "r024",
+      "query": "打包外部资源的结果",
+      "slices": [
+        "zh",
+        "topic/cross_language",
+        "zh_to_en"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": null,
+        "rrf_id": null,
+        "on_demand": null,
+        "on_demand_rrf": null
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0940",
+        "n0604",
+        "n0460",
+        "n0707",
+        "n0275"
+      ]
+    },
+    {
+      "gold": "r025",
+      "query": "Maya 里的 freeze 怎么做才不弄坏蒙皮",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r025",
+        "n0007",
+        "n0920",
+        "n0680",
+        "n0776"
+      ]
+    },
+    {
+      "gold": "r026",
+      "query": "Blender 里应用缩放前的提醒",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 32,
+        "rrf_id": 44,
+        "on_demand": 32,
+        "on_demand_rrf": 44
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0653",
+        "n0317",
+        "n0701",
+        "n0557",
+        "n0029"
+      ]
+    },
+    {
+      "gold": "r027",
+      "query": "Houdini 的节点缓存如何清空",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r027",
+        "n0022",
+        "n0550",
+        "n0743",
+        "n0310"
+      ]
+    },
+    {
+      "gold": "r028",
+      "query": "Nuke 怎么释放缓存占用",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 2,
+        "rrf_id": 34,
+        "on_demand": 2,
+        "on_demand_rrf": 34
+      },
+      "missed_at_5": [
+        "fts5",
+        "rrf_id",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0959",
+        "r028",
+        "n0864",
+        "n0191",
+        "n0912"
+      ]
+    },
+    {
+      "gold": "r029",
+      "query": "Maya reference 换版本交给谁",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r029",
+        "n0055",
+        "n0535",
+        "n0059",
+        "n0588"
+      ]
+    },
+    {
+      "gold": "r030",
+      "query": "Blender 的相机跟踪约束",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r030",
+        "n0847",
+        "n0751",
+        "n0947",
+        "n0317"
+      ]
+    },
+    {
+      "gold": "r031",
+      "query": "Nuke camera tracking solve 结果",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 1,
+        "rrf_id": 4,
+        "on_demand": 1,
+        "on_demand_rrf": 4
+      },
+      "missed_at_5": [
+        "fts5"
+      ],
+      "on_demand_top5": [
+        "r031",
+        "n0378",
+        "n0906",
+        "n0671",
+        "n0571"
+      ]
+    },
+    {
+      "gold": "r032",
+      "query": "Houdini 的 UV 展开计划",
+      "slices": [
+        "mixed",
+        "topic/ambiguity"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 8,
+        "rrf_id": 27,
+        "on_demand": 8,
+        "on_demand_rrf": 27
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0352",
+        "n0640",
+        "n0880",
+        "n0693",
+        "n0597"
+      ]
+    },
+    {
+      "gold": "r033",
+      "query": "灯塔转场的第一帧标记",
+      "slices": [
+        "zh",
+        "topic/scene"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r033",
+        "n0536",
+        "n0333",
+        "n0644",
+        "n0872"
+      ]
+    },
+    {
+      "gold": "r034",
+      "query": "SQ08_SH025 桨叶入水位置",
+      "slices": [
+        "mixed",
+        "topic/scene"
+      ],
+      "route": "id",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r034"
+      ]
+    },
+    {
+      "gold": "r035",
+      "query": "旧车库门的 pivot 锚点",
+      "slices": [
+        "mixed",
+        "topic/scene"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r035",
+        "n0051",
+        "n0102",
+        "n0680",
+        "n0435"
+      ]
+    },
+    {
+      "gold": "r036",
+      "query": "forest.blend 哪棵树留作前景",
+      "slices": [
+        "mixed",
+        "topic/scene"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r036",
+        "r030",
+        "n0369",
+        "n0657",
+        "n0177"
+      ]
+    },
+    {
+      "gold": "r037",
+      "query": "frame 184 那个红色批注",
+      "slices": [
+        "mixed",
+        "topic/scene"
+      ],
+      "route": "text",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r037",
+        "r011",
+        "r019",
+        "n0584",
+        "n0680"
+      ]
+    },
+    {
+      "gold": "r038",
+      "query": "哪段需要重算落石",
+      "slices": [
+        "zh",
+        "topic/scene"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 6,
+        "rrf_id": 8,
+        "on_demand": 6,
+        "on_demand_rrf": 8
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0354",
+        "n0018",
+        "n0786",
+        "n0212",
+        "n0788"
+      ]
+    },
+    {
+      "gold": "r039",
+      "query": "屋顶追逐预演的机位",
+      "slices": [
+        "zh",
+        "topic/scene"
+      ],
+      "route": "text",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r039"
+      ]
+    },
+    {
+      "gold": "r040",
+      "query": "夜市 neon 招牌放哪层",
+      "slices": [
+        "mixed",
+        "topic/scene"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r040",
+        "r046",
+        "r002",
+        "n0333",
+        "n0513"
+      ]
+    },
+    {
+      "gold": "r041",
+      "query": "渲染队列卡住以后怎么恢复的",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 32,
+        "rrf_id": 37,
+        "on_demand": 32,
+        "on_demand_rrf": 37
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "n0755",
+        "n0315",
+        "n0035",
+        "n0418",
+        "n0607"
+      ]
+    },
+    {
+      "gold": "r042",
+      "query": "把两眼看到的画面对调",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 2,
+        "rrf_id": 3,
+        "on_demand": 2,
+        "on_demand_rrf": 3
+      },
+      "missed_at_5": [
+        "fts5"
+      ],
+      "on_demand_top5": [
+        "r003",
+        "r042",
+        "n0410",
+        "n0026",
+        "n0712"
+      ]
+    },
+    {
+      "gold": "r043",
+      "query": "谁来接手角色的头发",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 1,
+        "cosine": 1,
+        "rrf_id": 1,
+        "on_demand": 1,
+        "on_demand_rrf": 1
+      },
+      "missed_at_5": [],
+      "on_demand_top5": [
+        "r043",
+        "n0390",
+        "n0438",
+        "n0150",
+        "n0481"
+      ]
+    },
+    {
+      "gold": "r044",
+      "query": "keep debris from passing through the floor",
+      "slices": [
+        "en",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": 6,
+        "cosine": 1,
+        "rrf_id": 3,
+        "on_demand": 1,
+        "on_demand_rrf": 3
+      },
+      "missed_at_5": [
+        "fts5"
+      ],
+      "on_demand_top5": [
+        "r044",
+        "r019",
+        "r007",
+        "r013",
+        "r022"
+      ]
+    },
+    {
+      "gold": "r045",
+      "query": "背景太抢眼怎么弱化",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 2,
+        "rrf_id": 2,
+        "on_demand": 2,
+        "on_demand_rrf": 2
+      },
+      "missed_at_5": [
+        "fts5"
+      ],
+      "on_demand_top5": [
+        "r046",
+        "r045",
+        "r020",
+        "n0909",
+        "r039"
+      ]
+    },
+    {
+      "gold": "r046",
+      "query": "镜头抖得厉害的补救方案",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 14,
+        "rrf_id": 41,
+        "on_demand": 14,
+        "on_demand_rrf": 41
+      },
+      "missed_at_5": [
+        "fts5",
+        "cosine",
+        "rrf_id",
+        "on_demand",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "r039",
+        "r014",
+        "r023",
+        "r042",
+        "r021"
+      ]
+    },
+    {
+      "gold": "r047",
+      "query": "重名物体自动改名了吗",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 1,
+        "rrf_id": 10,
+        "on_demand": 1,
+        "on_demand_rrf": 10
+      },
+      "missed_at_5": [
+        "fts5",
+        "rrf_id",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "r047",
+        "n0294",
+        "n0438",
+        "n0390",
+        "n0054"
+      ]
+    },
+    {
+      "gold": "r048",
+      "query": "水流改慢这件事传给谁了",
+      "slices": [
+        "zh",
+        "topic/paraphrase"
+      ],
+      "route": "semantic",
+      "rank": {
+        "fts5": null,
+        "cosine": 1,
+        "rrf_id": 26,
+        "on_demand": 1,
+        "on_demand_rrf": 26
+      },
+      "missed_at_5": [
+        "fts5",
+        "rrf_id",
+        "on_demand_rrf"
+      ],
+      "on_demand_top5": [
+        "r048",
+        "n0309",
+        "n0733",
+        "n0541",
+        "n0109"
+      ]
+    }
+  ]
+}

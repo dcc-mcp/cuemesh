@@ -1,0 +1,178 @@
+//! Retrieval policy shared by the authenticated HTTP and Personal Agent tools.
+//! Exact references always go straight to the source, outside this policy.
+use super::*;
+use crate::local_recall::{neighbors, Mode};
+use cuemesh_persist::history_embeddings::{Passage, Selection};
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Corpus {
+    #[default]
+    History,
+    Memory,
+}
+
+fn item(row: Passage) -> Option<Value> {
+    if !valid_id(&row.agent) || !valid_id(&row.session) || !valid_id(&row.id) {
+        return None;
+    }
+    let (kind, source) = match row.seq {
+        Some(seq) if seq >= 0 && public_message(&row.id, &row.role) => (Kind::Message, "messages"),
+        None if row.role == "memory" && row.session == "memory" => (Kind::Memory, "agent_memories"),
+        _ => return None,
+    };
+    let reference = Reference {
+        client_id: row.agent,
+        context_id: row.session,
+        record_id: row.id,
+        kind,
+    };
+    let mut result = json!({
+        "reference":reference,"source":source,"createdAt":bounded(&row.created_at,64).0,
+        "summary":bounded(&row.text,SUMMARY_CHARS).0
+    });
+    if let Some(seq) = row.seq {
+        result["seq"] = json!(seq);
+        result["role"] = json!(row.role);
+    }
+    Some(result)
+}
+
+impl Recall<'_> {
+    async fn lexical(
+        &self,
+        query: &SearchQuery,
+        scope: &Selection,
+        q: &str,
+        limit: usize,
+    ) -> Result<(Value, bool), ServerError> {
+        let mut literal = match scope {
+            Selection::Messages { .. } => self.search_text(query, q, limit).await?,
+            Selection::Memories { agent } => self.memory_text(agent, q, limit).await?,
+        };
+        // Preserve canonical task/run references and exact message windows.
+        // Identifiers and literal phrases always outrank loose term overlap.
+        if literal["count"].as_u64().unwrap_or(0) > 0 {
+            return Ok((literal, true));
+        }
+        let Some(index) = self.0.store.history_embeddings() else {
+            return Ok((literal, false));
+        };
+        let page = index.ranked_terms(scope, q, limit).await?;
+        if page.pending {
+            crate::local_recall::continue_terms(self.0, scope);
+        }
+        let items = page.hits.into_iter().filter_map(item).collect::<Vec<_>>();
+        literal["count"] = json!(items.len());
+        literal["items"] = json!(items);
+        literal["retrieval"] = json!({
+            "used":if page.exact_id {"identifier"} else {"text"},
+            "strong":page.strong,"lexicalPending":page.pending
+        });
+        Ok((literal, page.strong))
+    }
+
+    async fn memory_text(&self, agent: &str, q: &str, limit: usize) -> Result<Value, ServerError> {
+        let index = self.0.store.history_embeddings().ok_or_else(|| {
+            ServerError::InvalidRequest("memory recall requires a local store".into())
+        })?;
+        let items = index
+            .search_memories(agent, q, limit)
+            .await?
+            .into_iter()
+            .filter_map(item)
+            .collect::<Vec<_>>();
+        Ok(json!({"count":items.len(),"items":items}))
+    }
+
+    pub(super) async fn read_memory(
+        &self,
+        reference: Reference,
+        seq: Option<i64>,
+    ) -> Result<Value, ServerError> {
+        if seq.is_some() || reference.context_id != "memory" {
+            return Err(ServerError::InvalidRequest(
+                "invalid memory reference".into(),
+            ));
+        }
+        let row = self
+            .0
+            .store
+            .history_embeddings()
+            .ok_or_else(missing)?
+            .read_memory(&reference.client_id, &reference.record_id)
+            .await?
+            .ok_or_else(missing)?;
+        let (content, truncated) = bounded(&row.text, CONTENT_CHARS);
+        Ok(
+            json!({"reference":reference, "source":"agent_memories", "createdAt":bounded(&row.created_at,64).0,
+            "content":content,"truncated":truncated}),
+        )
+    }
+
+    pub(super) async fn retrieve(
+        &self,
+        query: &SearchQuery,
+        q: &str,
+        limit: usize,
+    ) -> Result<Value, ServerError> {
+        let selection = match query.scope {
+            Corpus::History => Selection::Messages {
+                agent: query.client_id.clone(),
+                session: query.context_id.clone(),
+            },
+            Corpus::Memory => {
+                let agent = query.client_id.clone().ok_or_else(|| {
+                    ServerError::InvalidRequest("memory recall requires clientId".into())
+                })?;
+                if query.context_id.as_deref().is_some_and(|s| s != "memory") {
+                    return Err(ServerError::InvalidRequest("invalid memory context".into()));
+                }
+                Selection::Memories { agent }
+            }
+        };
+        let key = valid_id(q)
+            && (q.starts_with("task_") || q.starts_with("run_") || q.starts_with("msg_"));
+        if key {
+            return match &selection {
+                Selection::Messages { .. } => self.search_text(query, q, limit).await,
+                Selection::Memories { agent } => self.memory_text(agent, q, limit).await,
+            };
+        }
+        if query.retrieval != Mode::Semantic {
+            let (mut result, strong) = self.lexical(query, &selection, q, limit).await?;
+            if query.retrieval == Mode::Text || strong {
+                if query.retrieval != Mode::Text && result["retrieval"].is_null() {
+                    result["retrieval"] = json!({"used":"text"});
+                }
+                return Ok(result);
+            }
+        }
+        // A long inference can outlive a session or memory. The database joins
+        // the live source for both ranking and projection; never reuse a page
+        // assembled before a fallback that may have crossed a revocation.
+        if let Some(result) = neighbors(self.0, selection.clone(), q, limit).await {
+            let items = result
+                .hits
+                .into_iter()
+                .filter_map(|(v, score)| {
+                    let mut value = item(v)?;
+                    value["similarity"] = json!(score);
+                    Some(value)
+                })
+                .collect::<Vec<_>>();
+            if !items.is_empty() {
+                return Ok(json!({"count":items.len(),"items":items,"retrieval":{
+                    "used":"semantic","vectorsScored":result.scored,"pending":result.pending,
+                    "semanticWindowTruncated":result.truncated
+                }}));
+            }
+        }
+        let (mut results, _) = self.lexical(query, &selection, q, limit).await?;
+        if results["retrieval"].is_null() {
+            results["retrieval"] = json!({"used":"text"});
+        }
+        results["retrieval"]["semanticFallback"] = json!(true);
+        Ok(results)
+    }
+}

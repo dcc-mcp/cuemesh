@@ -1,5 +1,9 @@
 pub mod backup;
 mod bots;
+pub mod context_index;
+pub mod history_embeddings;
+mod local_model;
+pub use local_model::local_agent_model;
 mod db;
 mod feed;
 mod subscription_migration;
@@ -76,6 +80,11 @@ pub enum PersistError {
 
 #[async_trait]
 pub trait Store: work::WorkStore + Send + Sync {
+    /// Optional local derived index. Remote stores keep their native text path.
+    fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
+        None
+    }
+
     fn database_backend(&self) -> &'static str {
         "sqlite"
     }
@@ -303,6 +312,12 @@ pub trait Store: work::WorkStore + Send + Sync {
     ) -> Result<Vec<EventRecord>, PersistError>;
     async fn event_cursor(&self, session_id: &str) -> Result<i64, PersistError>;
     async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageRecord>, PersistError>;
+    /// Exact lookup within the caller's authorized session, including role, seq and context.
+    async fn get_message(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<MessageRecord>, PersistError>;
     async fn message_content(
         &self,
         session_id: &str,
@@ -368,6 +383,27 @@ pub trait Store: work::WorkStore + Send + Sync {
     async fn set_sync_error(&self, code: &str) -> Result<(), PersistError>;
     async fn set_sync_success(&self, at: &str) -> Result<(), PersistError>;
     async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError>;
+
+    /// Resolve a visible thread to its stored agent in this account.
+    async fn visible_context_client(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, PersistError>;
+    /// Scope by session ownership and visibility before applying the result limit.
+    async fn search_context_history(
+        &self,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<memory_fts::ContextHit>, PersistError>;
+    /// Project terminal tool metadata for one authorized run without streaming its log.
+    async fn context_tool_receipts(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        limit: usize,
+    ) -> Result<Vec<memory_fts::ToolReceipt>, PersistError>;
 
     async fn search_messages_fts(
         &self,
@@ -584,6 +620,10 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 
 #[async_trait]
 impl Store for RelationalStore {
+    fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
+        Some(history_embeddings::HistoryEmbeddings(self.clone()))
+    }
+
     async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError> {
         subscriptions::list(&*self.read_connection()?)
     }
@@ -1492,6 +1532,22 @@ impl Store for RelationalStore {
         Ok(rows)
     }
 
+    async fn get_message(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<MessageRecord>, PersistError> {
+        Ok(self
+            .read_connection()?
+            .query_row(
+                "SELECT id, session_id, role, content, seq, created_at, context_json
+                 FROM messages WHERE id = ?1 AND session_id = ?2",
+                params![id, session_id],
+                memory_fts::message_from_row,
+            )
+            .optional()?)
+    }
+
     async fn message_content(
         &self,
         session_id: &str,
@@ -1693,6 +1749,38 @@ impl Store for RelationalStore {
     }
     async fn session_home(&self, session_id: &str) -> Result<Option<String>, PersistError> {
         sync::session_home(&*self.read_connection()?, session_id)
+    }
+
+    async fn visible_context_client(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, PersistError> {
+        memory_fts::visible_context_client(&*self.read_connection()?, session_id)
+    }
+
+    async fn search_context_history(
+        &self,
+        agent_id: Option<&str>,
+        session_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<memory_fts::ContextHit>, PersistError> {
+        memory_fts::search_context_history(
+            &*self.read_connection()?,
+            agent_id,
+            session_id,
+            query,
+            limit,
+        )
+    }
+
+    async fn context_tool_receipts(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        limit: usize,
+    ) -> Result<Vec<memory_fts::ToolReceipt>, PersistError> {
+        memory_fts::context_tool_receipts(&*self.read_connection()?, session_id, run_id, limit)
     }
 
     async fn search_messages_fts(
