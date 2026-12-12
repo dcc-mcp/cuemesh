@@ -686,7 +686,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
                 discard_upstream(state, &task.agent_id, runtime_key).await;
             }
-            let error_text = redact_secrets(&error.to_string());
+            let error_text = stream_privacy::Stream::new(state).complete(&error.to_string());
             // Retry policy branches on the structured error, never on message text.
             match &error {
                 ServerError::ReconciliationRequired(_) => {
@@ -779,7 +779,10 @@ async fn work_attempt(
             "run stopped before dispatch".into(),
         ));
     }
-    let mut execution = Box::pin(prompt_acp_session(state, task, session_id, &user));
+    let mut media = images::publication::Turn::default();
+    let mut execution = Box::pin(prompt_acp_session(
+        state, task, session_id, &user, &mut media,
+    ));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
@@ -802,6 +805,8 @@ async fn work_attempt(
     };
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
+    drop(execution);
+    let output = output.or_else(|| media.has_output().then(String::new));
     let usage_raw = usage.clone();
     let usage = prompt_usage(
         session_id,
@@ -847,11 +852,15 @@ async fn work_attempt(
     )
     .await;
     let message = output.map(|text| {
+        let text = stream_privacy::Stream::new(state).complete(&text);
         let mut message = message_record(session_id, "assistant", &text);
         message.id = assistant_id(task);
         message.context = task.context.clone();
         message
     });
+    if let Some(row) = &message {
+        media.stage(state, task, row).await;
+    }
     Ok((message, usage))
 }
 

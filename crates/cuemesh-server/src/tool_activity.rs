@@ -224,6 +224,8 @@ mod tests {
             store: &store,
             task: &claim,
             approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
         };
         sink.mark_dispatch(&user).await.unwrap();
         let item = mcp(

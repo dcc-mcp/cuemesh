@@ -38,6 +38,7 @@ mod scheduler;
 mod session_provenance;
 mod session_runtime;
 mod settings;
+mod stream_privacy;
 mod studio;
 mod studio_mcp;
 mod subagents;
@@ -2418,17 +2419,15 @@ async fn delete_session(
 async fn list_messages(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
-) -> Result<Json<Value>, ServerError> {
+) -> Result<impl IntoResponse, ServerError> {
     ensure_session(&state, &id).await?;
     // A write between the cursor read and the history read can be replayed
     // safely. Reading in the opposite order can skip that write entirely.
     let event_cursor = state.store.event_cursor(&id).await?;
     let messages = state.store.list_messages(&id).await?;
-    Ok(Json(json!({
-        "session_id": id,
-        "messages": messages,
-        "event_cursor": event_cursor,
-    })))
+    let mut page = json!({"session_id": id, "event_cursor": event_cursor});
+    page["messages"] = images::publication::history(&state, &id, &messages).await;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
 }
 
 #[derive(Deserialize)]
@@ -2568,6 +2567,8 @@ struct DeltaSink<'a> {
     store: &'a dyn Store,
     task: &'a TaskRecord,
     approvals: &'a run_approvals::PendingRunApprovals,
+    media: Option<&'a images::publication::Turn>,
+    privacy: &'a stream_privacy::Stream<'a>,
 }
 
 impl DeltaSink<'_> {
@@ -2604,6 +2605,7 @@ async fn prompt_acp_session(
     task: &TaskRecord,
     session_id: &str,
     user: &MessageRecord,
+    media: &mut images::publication::Turn,
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
     let user_message_id = user.id.as_str();
     let receipt = if let Some(context) =
@@ -2752,7 +2754,7 @@ async fn prompt_acp_session(
     }
     if let Some(blocks) = prompt.as_array_mut() {
         if let Some(reference) =
-            images::for_prompt(state, task, session_id, user_message_id).await?
+            images::for_prompt(state, task, session_id, user_message_id, media).await?
         {
             blocks.insert(blocks.len().saturating_sub(1), reference);
         }
@@ -2761,6 +2763,8 @@ async fn prompt_acp_session(
         store: state.store.as_ref(),
         task,
         approvals: &state.pending_run_approvals,
+        media: Some(media),
+        privacy: &stream_privacy::Stream::new(state),
     };
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
@@ -2809,8 +2813,13 @@ async fn prompt_acp_session(
         Some(session_id),
     )
     .await?;
+    // Claude's wrapper synthesizes end_turn. Only its native result can
+    // confirm a Claude image.
+    if !is_claude_cli(entrypoint) {
+        media.finish_acp(&response);
+    }
     if let Some(error) = response.get("error") {
-        let msg = redact_secrets(
+        let msg = sink.privacy.complete(
             error
                 .get("message")
                 .and_then(Value::as_str)
@@ -3661,7 +3670,6 @@ async fn claude_cli_send_prompt(
     })?;
 
     timeout(Duration::from_millis(timeout_ms), async {
-        let mut assistant_text = String::new();
         let mut subturn_text = String::new();
         let mut model = None;
         let mut streamed = false;
@@ -3686,6 +3694,11 @@ async fn claude_cli_send_prompt(
                     ServerError::InvalidRequest(format!("Claude CLI response is not JSON: {error}"))
                 })?;
 
+            // Child messages never own the parent response or its media.
+            if !response["parent_tool_use_id"].is_null() {
+                continue;
+            }
+
             // 1. Real-time native extended thinking deltas (`thinking_delta`)
             if let Some(thinking_delta) = claude_thinking_delta(&response) {
                 streamed_thinking = true;
@@ -3695,10 +3708,12 @@ async fn claude_cli_send_prompt(
             // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
             //    so the main reply bubble stays clean until the final post-tool answer!
             if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
-                if !subturn_text.trim().is_empty() {
-                    emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
-                    subturn_text.clear();
+                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                    media.discard();
                 }
+                emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                subturn_text.clear();
+                streamed = false;
                 if !active_tool_ids.iter().any(|id| id == tool_id) {
                     active_tool_ids.push(tool_id.to_owned());
                 }
@@ -3717,13 +3732,24 @@ async fn claude_cli_send_prompt(
             // 3. Real-time assistant text deltas
             if let Some(delta) = claude_text_delta(&response) {
                 streamed = true;
-                assistant_text.push_str(delta);
                 subturn_text.push_str(delta);
                 emit_prompt_delta(delta_sink, delta).await?;
             }
 
             let kind = response.get("type").and_then(Value::as_str);
             if kind == Some("assistant") {
+                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                    media.claude(&response);
+                }
+                if !response["error"].is_null() || !response["message"]["error"].is_null()
+                    || response["is_error"] == true
+                    || response["message"].get("role").is_some_and(|role| role != "assistant")
+                {
+                    emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                    subturn_text.clear();
+                    streamed = false;
+                    continue;
+                }
                 if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str) {
                     model = Some(actual.to_owned());
                 }
@@ -3735,9 +3761,18 @@ async fn claude_cli_send_prompt(
                     let has_tool_use = items
                         .iter()
                         .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
-                    if has_tool_use && !subturn_text.trim().is_empty() {
+                    if has_tool_use {
                         emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
                         subturn_text.clear();
+                        streamed = false;
+                    } else if !streamed {
+                        let start = subturn_text.len();
+                        for item in items.iter().filter(|item| item["type"] == "text") {
+                            if let Some(text) = item["text"].as_str() {
+                                subturn_text.push_str(text);
+                            }
+                        }
+                        emit_prompt_delta(delta_sink, &subturn_text[start..]).await?;
                     }
                     for it in items {
                         match it.get("type").and_then(Value::as_str) {
@@ -3771,15 +3806,6 @@ async fn claude_cli_send_prompt(
                             }
                             _ => {}
                         }
-                    }
-                }
-                if !streamed {
-                    let previous_len = assistant_text.len();
-                    collect_claude_assistant_text(&response, &mut assistant_text);
-                    if assistant_text.len() > previous_len {
-                        let chunk = &assistant_text[previous_len..];
-                        subturn_text.push_str(chunk);
-                        emit_prompt_delta(delta_sink, chunk).await?;
                     }
                 }
             }
@@ -3846,6 +3872,9 @@ async fn claude_cli_send_prompt(
             if kind != Some("result") {
                 continue;
             }
+            if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                media.finish_claude(&response);
+            }
             if response
                 .get("is_error")
                 .and_then(Value::as_bool)
@@ -3862,13 +3891,7 @@ async fn claude_cli_send_prompt(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| {
-                    if !subturn_text.trim().is_empty() {
-                        subturn_text
-                    } else {
-                        assistant_text
-                    }
-                });
+                .unwrap_or(subturn_text);
             let usage = response.get("usage");
             let tokens = |name| {
                 usage
@@ -4016,13 +4039,17 @@ pub(crate) async fn emit_thought_delta(
             .session_id
             .as_deref()
             .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let delta = sink.privacy.thought(delta);
+        if delta.is_empty() {
+            return Ok(());
+        }
         let ev = event(
             session,
             "prompt.thought.delta",
             json!({
                 "run_id": sink.task.id,
                 "attempt": sink.task.attempts,
-                "delta": redact_secrets(delta),
+                "delta": delta,
                 "kind": kind,
                 "status": "running",
             }),
@@ -4038,7 +4065,11 @@ pub(crate) async fn emit_reply_promote_to_thought(
     sink: Option<DeltaSink<'_>>,
     promoted_text: &str,
 ) -> Result<(), ServerError> {
-    if let Some(sink) = sink.filter(|_| !promoted_text.trim().is_empty()) {
+    if let Some(sink) = sink {
+        sink.privacy.withdraw();
+        if promoted_text.is_empty() {
+            return Ok(());
+        }
         let session = sink
             .task
             .session_id
@@ -4050,7 +4081,6 @@ pub(crate) async fn emit_reply_promote_to_thought(
             json!({
                 "run_id": sink.task.id,
                 "attempt": sink.task.attempts,
-                "delta": redact_secrets(promoted_text.trim()),
                 "status": "running",
             }),
         );
@@ -4080,8 +4110,8 @@ pub(crate) async fn emit_tool_event(
             "run_id": sink.task.id,
             "attempt": sink.task.attempts,
             "tool_id": tool_id,
-            "tool_name": tool_name,
-            "title": redact_secrets(title),
+            "tool_name": sink.privacy.complete(tool_name),
+            "title": sink.privacy.complete(title),
             "status": status,
         });
         if let Some(kind) = kind {
@@ -4103,12 +4133,16 @@ async fn emit_prompt_delta(sink: Option<DeltaSink<'_>>, delta: &str) -> Result<(
             .session_id
             .as_deref()
             .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+        let delta = sink.privacy.reply(delta);
+        if delta.is_empty() {
+            return Ok(());
+        }
         let delta = event(
             session,
             "prompt.delta",
             json!({
                 "run_id": sink.task.id, "attempt": sink.task.attempts,
-                "delta": redact_secrets(delta), "status": "running"
+                "delta": delta, "status": "running"
             }),
         );
         if !sink.store.append_prompt_delta(sink.task, &delta).await? {
@@ -4116,35 +4150,6 @@ async fn emit_prompt_delta(sink: Option<DeltaSink<'_>>, delta: &str) -> Result<(
         }
     }
     Ok(())
-}
-
-fn collect_claude_assistant_text(response: &Value, output: &mut String) {
-    let Some(content) = response
-        .get("message")
-        .and_then(|message| message.get("content"))
-    else {
-        return;
-    };
-    collect_claude_text(content, output);
-}
-
-fn collect_claude_text(value: &Value, output: &mut String) {
-    match value {
-        Value::Object(object) => {
-            if let Some(text) = object.get("text").and_then(Value::as_str) {
-                output.push_str(text);
-            }
-            if let Some(content) = object.get("content") {
-                collect_claude_text(content, output);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_claude_text(item, output);
-            }
-        }
-        _ => {}
-    }
 }
 
 type AcpSessionKey = (String, Option<String>, String);
@@ -4344,7 +4349,14 @@ async fn acp_send_request(
                             }
                         }
                     }
-                    if request["method"] == "session/prompt" {
+                    if request["method"] == "session/prompt" && response.get("id").is_none() {
+                        if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                            media.acp(update);
+                        }
+                        if update["sessionUpdate"] == "agent_message" {
+                            emit_reply_promote_to_thought(delta_sink, &process.output).await?;
+                            process.output.clear();
+                        }
                         let delta = extract_acp_text(&response);
                         process.output.push_str(&delta);
                         emit_prompt_delta(delta_sink, &delta).await?;
@@ -4405,6 +4417,9 @@ fn extract_acp_text(response: &Value) -> String {
 fn collect_acp_text(value: &Value, output: &mut String) {
     match value {
         Value::Object(object) => {
+            if object.get("type").is_some_and(|kind| kind != "text") {
+                return;
+            }
             if let Some(text) = object.get("text").and_then(Value::as_str) {
                 output.push_str(text);
             }
@@ -6006,7 +6021,7 @@ fn redact_secrets(value: &str) -> String {
     for part in value.split_inclusive(char::is_whitespace) {
         let word = part.trim_end_matches(char::is_whitespace);
         if let Some((key, _)) = word.split_once('=').filter(|(key, _)| {
-            ["token", "password", "secret", "api_key", "authorization"]
+            stream_privacy::KEYS
                 .iter()
                 .any(|name| key.eq_ignore_ascii_case(name))
         }) {
