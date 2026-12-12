@@ -586,6 +586,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route("/api/v1/contexts/search", get(context_recall::search_handler))
+        .merge(context_recall::evolution::routes())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
             get(context_recall::read_handler),
@@ -990,22 +991,25 @@ async fn authenticate(
     }
 }
 
-fn extract_presented_account_token(
-    headers: &HeaderMap,
-    request: &Request<axum::body::Body>,
-) -> Option<String> {
+fn extract_account_credential(headers: &HeaderMap) -> Option<&str> {
     if let Some(tok) = headers
         .get("x-cuemesh-token")
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.starts_with(accounts::ACCOUNT_TOKEN_PREFIX))
     {
-        return Some(tok.to_string());
+        return Some(tok);
     }
-    if let Some(tok) = headers
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
         .filter(|v| v.starts_with(accounts::ACCOUNT_TOKEN_PREFIX))
-    {
+}
+
+fn extract_presented_account_token(
+    headers: &HeaderMap,
+    request: &Request<axum::body::Body>,
+) -> Option<String> {
+    if let Some(tok) = extract_account_credential(headers) {
         return Some(tok.to_string());
     }
     if request.method() == http::Method::GET && request.uri().path().ends_with("/events") {

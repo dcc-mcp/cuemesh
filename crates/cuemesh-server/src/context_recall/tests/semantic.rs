@@ -1,7 +1,7 @@
 use super::*;
 use cuemesh_persist::NewMemory;
 
-async fn retain(state: &AppState, agent: &str, key: &str, text: &str) -> i64 {
+pub(super) async fn retain(state: &AppState, agent: &str, key: &str, text: &str) -> i64 {
     state
         .store
         .add_memory(
@@ -98,6 +98,12 @@ async fn unavailable_semantics_preserves_text_results_with_explicit_fallback() {
 #[tokio::test]
 #[ignore = "requires CUEMESH_RECALL_HOME with the verified offline CPU runtime"]
 async fn actual_e5_http_search_preserves_authority_and_reuses_memory_index() {
+    crate::local_recall::LIVE_MODEL
+        .scope((), live_semantic_recall())
+        .await;
+}
+
+async fn live_semantic_recall() {
     use std::time::Instant;
     let state = state().await;
     session(&state, "s1", "maya").await;

@@ -3,6 +3,7 @@ use axum::body::{to_bytes, Body};
 use cuemesh_manifest::ManifestSet;
 use cuemesh_persist::SqliteStore;
 use tower::ServiceExt;
+mod evolution;
 mod semantic;
 
 const TOKEN: &str = "owner-fixture";

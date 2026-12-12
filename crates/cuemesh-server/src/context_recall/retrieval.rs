@@ -1,8 +1,15 @@
 //! Retrieval policy shared by the authenticated HTTP and Personal Agent tools.
 //! Exact references always go straight to the source, outside this policy.
 use super::*;
-use crate::local_recall::{neighbors, Mode};
+use crate::local_recall::{neighbors, Mode, Semantic};
 use cuemesh_persist::history_embeddings::{Passage, Selection};
+
+#[derive(Clone, Copy)]
+pub(super) enum Policy<'a> {
+    Active,
+    /// The evaluator supplies one literal term selected by a candidate.
+    Replay(Option<&'a str>),
+}
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -115,6 +122,7 @@ impl Recall<'_> {
         query: &SearchQuery,
         q: &str,
         limit: usize,
+        policy: Policy<'_>,
     ) -> Result<Value, ServerError> {
         let selection = match query.scope {
             Corpus::History => Selection::Messages {
@@ -147,11 +155,46 @@ impl Recall<'_> {
                 }
                 return Ok(result);
             }
+            if result["retrieval"]["lexicalPending"] == true {
+                if matches!(policy, Policy::Replay(_)) {
+                    return Err(evolution::incomplete());
+                }
+            } else if let Some(client) = query.client_id.as_deref() {
+                let active;
+                let (revision, alternative) = match policy {
+                    Policy::Active => {
+                        active = evolution::active(self.0, client, query.scope).await?;
+                        (active.0, active.1.alternative(q))
+                    }
+                    Policy::Replay(term) => (0, term),
+                };
+                if let Some(term) = alternative {
+                    // Never forward learned text to an encoder, prompt or tool.
+                    // Reuse the same scoped literal lookup, including revocation.
+                    let mut secondary = match &selection {
+                        Selection::Messages { .. } => self.search_text(query, term, limit).await?,
+                        Selection::Memories { agent } => {
+                            self.memory_text(agent, term, limit).await?
+                        }
+                    };
+                    if secondary["count"].as_u64().unwrap_or(0) > 0 {
+                        secondary["retrieval"] = json!({"used":"playbook","revision":revision});
+                        return Ok(secondary);
+                    }
+                }
+            }
         }
         // A long inference can outlive a session or memory. The database joins
         // the live source for both ranking and projection; never reuse a page
         // assembled before a fallback that may have crossed a revocation.
-        if let Some(result) = neighbors(self.0, selection.clone(), q, limit).await {
+        let semantic = neighbors(self.0, selection.clone(), q, limit).await;
+        if matches!(semantic, Semantic::Unavailable) && matches!(policy, Policy::Replay(_)) {
+            return Err(evolution::incomplete());
+        }
+        if let Semantic::Page(result) = semantic {
+            if matches!(policy, Policy::Replay(_)) && (result.pending != 0 || result.truncated) {
+                return Err(evolution::incomplete());
+            }
             let items = result
                 .hits
                 .into_iter()

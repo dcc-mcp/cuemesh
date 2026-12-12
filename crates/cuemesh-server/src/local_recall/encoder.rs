@@ -50,7 +50,16 @@ struct Output {
     vectors: Vec<Vec<f32>>,
 }
 
+// Unit fixtures should never launch the host's Python interpreter by accident.
+// Opt-in model tests scope this switch to their own Tokio task.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static LIVE_MODEL: ();
+}
+
 pub(super) fn configured() -> Option<&'static Encoder> {
+    #[cfg(test)]
+    LIVE_MODEL.try_with(|_| ()).ok()?;
     static INSTANCE: OnceLock<Option<Encoder>> = OnceLock::new();
     INSTANCE
         .get_or_init(|| {

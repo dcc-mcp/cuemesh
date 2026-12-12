@@ -4,6 +4,7 @@ use super::*;
 use axum::Extension;
 use cuemesh_core::platform::{AuthMethod, Principal};
 use cuemesh_persist::memory_fts::ContextSource;
+pub(crate) mod evolution;
 mod retrieval;
 
 const MAX_HITS: usize = 50;
@@ -34,7 +35,7 @@ enum Kind {
     Receipt,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Reference {
     client_id: String,
@@ -218,6 +219,13 @@ impl<'a> Recall<'a> {
     }
 
     pub(super) async fn search(&self, query: SearchQuery) -> Result<Value, ServerError> {
+        Self::validate(&query)?;
+        let limit = query.limit.unwrap_or(15).clamp(1, MAX_HITS);
+        self.retrieve(&query, query.q.trim(), limit, retrieval::Policy::Active)
+            .await
+    }
+
+    fn validate(query: &SearchQuery) -> Result<(), ServerError> {
         let q = query.q.trim();
         if q.len() > 256
             || q.chars().any(char::is_control)
@@ -232,8 +240,7 @@ impl<'a> Recall<'a> {
                 "invalid context search or identifier".into(),
             ));
         }
-        let limit = query.limit.unwrap_or(15).clamp(1, MAX_HITS);
-        self.retrieve(&query, q, limit).await
+        Ok(())
     }
 
     async fn search_text(

@@ -72,21 +72,50 @@ async fn index_once(
     index.store_batch(scope, MODEL, batch).await.ok()
 }
 
+/// An intentionally text-only scope has a complete lexical baseline. A worker
+/// failure can fall back for live searches, but cannot establish that baseline
+/// for an experiment.
+pub(crate) enum Semantic {
+    TextOnly,
+    Page(Neighbors),
+    Unavailable,
+}
+
 pub(crate) async fn neighbors(
     state: &AppState,
     scope: Selection,
     q: &str,
     limit: usize,
-) -> Option<Neighbors> {
-    let encoder = configured()?;
-    let query = eligible_text(q)?;
-    let index = state.store.history_embeddings()?;
+) -> Semantic {
+    let (Some(encoder), Some(query), Some(index)) = (
+        configured(),
+        eligible_text(q),
+        state.store.history_embeddings(),
+    ) else {
+        return Semantic::TextOnly;
+    };
+    lookup(state, scope, query, limit, encoder, index)
+        .await
+        .unwrap_or(Semantic::Unavailable)
+}
+
+async fn lookup(
+    state: &AppState,
+    scope: Selection,
+    query: &str,
+    limit: usize,
+    encoder: &'static Encoder,
+    index: HistoryEmbeddings,
+) -> Option<Semantic> {
     index.prepare().await.ok()?;
     // An empty scope or one containing only suppressed records never starts
     // an encoder. This also lets a caller benefit from the current DB snapshot
     // while a previous backfill is still running.
     index_once(&index, &scope, encoder).await?;
     if !index.has_vectors(&scope, MODEL).await.ok()? {
+        if index.pending(&scope, MODEL, 1).await.ok()?.is_empty() {
+            return Some(Semantic::TextOnly);
+        }
         return None;
     }
     let vector = encoder.query(query).await?;
@@ -116,5 +145,5 @@ pub(crate) async fn neighbors(
             });
         }
     }
-    Some(page)
+    Some(Semantic::Page(page))
 }

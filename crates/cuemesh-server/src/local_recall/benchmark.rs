@@ -9,7 +9,7 @@ use axum::{
     Router,
 };
 use cuemesh_core::MessageRecord;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::Instant;
 use tower::ServiceExt;
 
@@ -37,6 +37,10 @@ async fn query(app: &Router, q: &str, mode: &str) -> Value {
 #[tokio::test]
 #[ignore = "requires synthetic CUEMESH_RECALL_FIXTURE and offline CUEMESH_RECALL_HOME"]
 async fn service_benchmark() {
+    super::LIVE_MODEL.scope((), run_benchmark()).await;
+}
+
+async fn run_benchmark() {
     let data: Value = serde_json::from_slice(
         &std::fs::read(
             std::env::var_os("CUEMESH_RECALL_FIXTURE").expect("supply the synthetic fixture"),
@@ -118,7 +122,14 @@ async fn service_benchmark() {
     .await
     .unwrap();
     println!("full background index completed {:?}", cold.elapsed());
-    for mode in ["text", "semantic", "auto"] {
+    let mut baseline = std::collections::BTreeMap::new();
+    for label in ["text", "semantic", "auto", "reviewed"] {
+        let mode = if label == "reviewed" {
+            verify_evolution(&app, &primary, cases).await;
+            "auto"
+        } else {
+            label
+        };
         let mut times = vec![];
         let mut hits = 0;
         let mut top = 0;
@@ -139,10 +150,17 @@ async fn service_benchmark() {
                 assert!(!hit["reference"]["recordId"].as_str().unwrap().contains('-'));
             }
             let gold = &case["target"]["ref"];
-            if let Some(pos) = found
+            let rank = found
                 .iter()
-                .position(|row| &row["reference"]["recordId"] == gold)
-            {
+                .position(|row| &row["reference"]["recordId"] == gold);
+            if label == "auto" {
+                baseline.insert(gold.as_str().unwrap(), rank);
+            } else if label == "reviewed" {
+                let old = baseline[gold.as_str().unwrap()];
+                assert!(old.is_none() || rank.is_some(), "lost {gold}");
+                assert!(old != Some(0) || rank == Some(0), "lost first place {gold}");
+            }
+            if let Some(pos) = rank {
                 hits += 1;
                 top += usize::from(pos == 0);
                 *groups
@@ -151,6 +169,110 @@ async fn service_benchmark() {
             }
         }
         times.sort();
-        println!("{mode} hit@1={top}/48 hit@5={hits}/48 semantic={model_calls} warm p50={:?} p95={:?} groups={groups:?}",times[23],times[45]);
+        println!("{label} hit@1={top}/48 hit@5={hits}/48 semantic={model_calls} warm p50={:?} p95={:?} groups={groups:?}",times[23],times[45]);
+        if label == "reviewed" {
+            assert!(hits > baseline.values().flatten().count());
+            assert_eq!(groups["id"], 8);
+        }
     }
+}
+
+async fn experiment(app: &Router, action: &str, body: Value) -> Value {
+    let req = Request::post(format!("/api/v1/contexts/client-27/evolution/{action}"))
+        .header("Authorization", "Bearer owner-fixture")
+        .header("If-Match", "\"0\"")
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 131072).await.unwrap();
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(status.is_success(), "{status}: {result}");
+    result
+}
+
+/// The training records have different IDs, phrasing and session. The existing
+/// 48 queries only enter the final comparison. This is a public, known fixture.
+async fn verify_evolution(app: &Router, state: &crate::AppState, cases: &[Value]) {
+    session(state, "corrections", "client-27").await;
+    let mut training = Vec::new();
+    for (i, (term, alt, text)) in [
+        (
+            "黑帧",
+            "black frame",
+            "Investigate a black frame near the end of the preview.",
+        ),
+        (
+            "漏光",
+            "light leaking",
+            "No more light leaking through the kitchen wall.",
+        ),
+        (
+            "贴图路径",
+            "missing texture",
+            "The barn has a missing texture on its roof.",
+        ),
+        (
+            "绿幕反色",
+            "green spill",
+            "Reduce green spill on the vehicle windows.",
+        ),
+        (
+            "打包外部资源",
+            "pack external resources",
+            "Always pack external resources before sending the scene.",
+        ),
+        (
+            "应用缩放",
+            "apply scale",
+            "Apply Scale before adding the bevel modifier.",
+        ),
+        (
+            "镜头边缘变形",
+            "lens undistortion",
+            "Match plate geometry using lens undistortion.",
+        ),
+        (
+            "布料稳定",
+            "cloth simulation",
+            "Run cloth simulation before the walk cycle.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("training{i}");
+        tests::message(state, "corrections", &id, "user", text).await;
+        for wording in [format!("查一下{term}"), format!("{term}的记录")] {
+            training.push(json!({"q":wording,"correction":alt,"contextId":"corrections",
+                "target":{"kind":"message","clientId":"client-27","contextId":"corrections","recordId":id}}));
+        }
+    }
+    let holdout: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            json!({"q":case["query"],"contextId":"ctx-river","target":{"kind":"message",
+            "clientId":"client-27","contextId":"ctx-river","recordId":case["target"]["ref"]}})
+        })
+        .collect();
+    let body = json!({"training":training,"holdout":holdout,"budget":{"rounds":8}});
+    let review = experiment(app, "evaluate", body.clone()).await;
+    let report = &review["report"];
+    println!(
+        "training={} holdout={} rounds={} evaluations={} rules={}",
+        report["training"],
+        report["holdout"],
+        report["rounds"].as_array().unwrap().len(),
+        report["evaluations"],
+        report["candidate"]
+    );
+    assert_eq!(report["decision"], "improved");
+    assert_eq!(report["holdout"]["regressions"], 0);
+    experiment(
+        app,
+        "promote",
+        json!({"digest":review["digest"],"experiment":body}),
+    )
+    .await;
 }

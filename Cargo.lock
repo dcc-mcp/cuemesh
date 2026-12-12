@@ -479,6 +479,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuemesh-evolution"
+version = "0.8.1" # x-release-please-version
+dependencies = [
+ "serde",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "cuemesh-lifecycle"
 version = "0.8.1" # x-release-please-version
 dependencies = [
@@ -532,6 +541,7 @@ dependencies = [
  "chrono",
  "cuemesh-adapters",
  "cuemesh-core",
+ "cuemesh-evolution",
  "cuemesh-lifecycle",
  "cuemesh-manifest",
  "cuemesh-persist",
