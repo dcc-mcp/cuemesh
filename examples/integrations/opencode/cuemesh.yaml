@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-opencode
+agents:
+  - id: opencode
+    type: opencode
+    name: OpenCode
+    provider: opencode
+    model: opencode
+    entrypoints:
+      acp:
+        command: [opencode, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-kiro-cli
+agents:
+  - id: kiro-cli
+    type: generic
+    name: Kiro CLI
+    provider: aws
+    model: kiro
+    entrypoints:
+      acp:
+        command: [kiro-cli, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

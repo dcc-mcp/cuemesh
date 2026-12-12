@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,6 +10,7 @@ assert.ok(process.argv[2], "Pass the CueMesh executable path");
 const executable = resolve(process.argv[2]);
 const fixture = fileURLToPath(new URL("./fixtures/runtime-options.mjs", import.meta.url));
 const codexFixture = fileURLToPath(new URL("./fixtures/codex-catalog.mjs", import.meta.url));
+const acpProbeFixture = fileURLToPath(new URL("./fixtures/acp-probe.mjs", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "cuemesh-runtime-test-"));
 const env = { ...process.env, CUEMESH_HOME: root };
 for (const key of ["CUEMESH_DATABASE_URL", "CUEMESH_TOKEN", "CUEMESH_DIR"]) delete env[key];
@@ -67,10 +68,16 @@ try {
   const { data: catalog } = await service.request("/runtimes");
   assert.equal(catalog.execution_host, "service");
   assert.equal(catalog.default_agent_id, null);
+  const expectedIds = [
+    "claude-code", "codex", "workbuddy", "grok-bot",
+    "cursor", "opencode", "gemini-cli", "github-copilot",
+    "qwen-code", "kimi-cli", "goose", "kiro-cli",
+    "hermes-agent", "openclaw", "cline", "qoder",
+    "auggie", "mistral-vibe", "pi-acp",
+  ];
   assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.availability),
-    ["missing", "missing", "missing", "missing"]);
-  assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.id),
-    ["claude-code", "codex", "workbuddy", "grok-bot"]);
+    Array(expectedIds.length).fill("missing"));
+  assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.id), expectedIds);
   const { data: agents } = await service.request("/agents");
   assert.equal(agents.default_agent_id, null);
   // Local availability is reported by the dedicated probe fields, not by the
@@ -94,11 +101,75 @@ try {
   const { etag } = await service.request("/settings/preferences");
   const path = "/settings/preferences";
   await service.request(path, "PATCH", { default_agent_id: "unknown" }, { status: 404, headers: { "If-Match": etag } });
-  const newPrefs = await service.request(path, "PATCH", { default_agent_id: "workbuddy" }, { headers: { "If-Match": etag } });
-  assert.equal((await service.request("/agents")).data.default_agent_id, "workbuddy");
-  await service.request(path, "PATCH", { default_agent_id: null }, { status: 412, headers: { "If-Match": etag } });
-  await service.request(path, "PATCH", { default_agent_id: null }, { headers: { "If-Match": newPrefs.etag } });
+  let currentEtag = etag;
+  for (const preferred of ["workbuddy", "cursor", "opencode"]) {
+    const newPrefs = await service.request(path, "PATCH", { default_agent_id: preferred }, { headers: { "If-Match": currentEtag } });
+    assert.equal((await service.request("/agents")).data.default_agent_id, preferred);
+    await service.request(path, "PATCH", { default_agent_id: null }, { status: 412, headers: { "If-Match": etag } });
+    currentEtag = newPrefs.etag;
+  }
+  await service.request(path, "PATCH", { default_agent_id: null }, { headers: { "If-Match": currentEtag } });
   assert.equal((await service.request("/agents")).data.default_agent_id, null);
+} finally {
+  await service.stop();
+}
+
+const shimDir = join(root, "shims");
+await mkdir(shimDir);
+const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+async function writeShim(name, mode) {
+  const shim = join(shimDir, process.platform === "win32" ? `${name}.cmd` : name);
+  await writeFile(
+    shim,
+    process.platform === "win32"
+      ? `@"${process.execPath}" "${acpProbeFixture}" ${mode} %*\r\n`
+      : `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(acpProbeFixture)} ${mode} "$@"\n`,
+  );
+  if (process.platform !== "win32") await chmod(shim, 0o700);
+}
+await writeShim("agent", "auth-required");
+await writeShim("gemini", "auth-required");
+await writeShim("opencode", "ready");
+const discoveredEnv = { ...env, PATH: shimDir };
+if (process.platform === "win32") discoveredEnv.Path = shimDir;
+service = await start([], discoveredEnv);
+try {
+  const catalog = await until(async () => {
+    const { data } = await service.request("/runtimes");
+    return !data.discovery_pending && data;
+  }, "Cursor, Gemini and OpenCode discovery");
+  const byId = Object.fromEntries(catalog.local_discovery.runtimes.map((runtime) => [runtime.id, runtime]));
+  assert.equal(byId.cursor.installed, true);
+  assert.equal(byId.cursor.availability, "needs_login");
+  assert.equal(byId["gemini-cli"].installed, true);
+  assert.equal(byId["gemini-cli"].availability, "needs_login");
+  assert.equal(byId.opencode.installed, true);
+  assert.equal(byId.opencode.availability, "available");
+  assert.equal(catalog.default_agent_id, "opencode");
+  assert.ok(catalog.installed_commands.some((item) => item.id === "cursor" && item.command === "cursor-agent"));
+  assert.ok(catalog.installed_commands.some((item) => item.id === "gemini-cli" && item.command === "gemini"));
+  assert.ok(catalog.installed_commands.some((item) => item.id === "opencode" && item.command === "opencode"));
+  const { data: refreshed } = await service.request("/runtimes?refresh=true");
+  assert.equal(refreshed.local_discovery.runtimes.length, 19);
+  const settled = await until(async () => {
+    const { data } = await service.request("/runtimes");
+    return !data.discovery_pending && data;
+  }, "explicit ?refresh=true discovery completion");
+  assert.equal(settled.default_agent_id, "opencode");
+  const { data: agents } = await service.request("/agents");
+  assert.equal(agents.default_agent_id, "opencode");
+  assert.equal(agents.agents.find((item) => item.id === "cursor").available, false);
+  assert.equal(agents.agents.find((item) => item.id === "opencode").available, true);
+  assert.equal(agents.agents.find((item) => item.id === "opencode").capabilities.acp, "supported");
+  const session = (await service.request("/sessions", "POST", { agent_id: "opencode" })).data.id;
+  const initialOptions = (await service.request(`/sessions/${session}/acp-options`)).data.configOptions;
+  assert.deepEqual(initialOptions.map((item) => item.currentValue), ["opencode/default-model", "build"]);
+  const updatedModel = (await service.request(`/sessions/${session}/acp-options`, "PUT",
+    { configId: "model", value: "opencode/test-model" })).data.configOptions;
+  assert.deepEqual(updatedModel.map((item) => item.currentValue), ["opencode/test-model", "build"]);
+  const updatedMode = (await service.request(`/sessions/${session}/acp-options`, "PUT",
+    { configId: "mode", value: "plan" })).data.configOptions;
+  assert.deepEqual(updatedMode.map((item) => item.currentValue), ["opencode/test-model", "plan"]);
 } finally {
   await service.stop();
 }
@@ -204,5 +275,6 @@ try {
   assert.ok(!JSON.stringify(events).includes("PRIVATE_OTHER_SESSION"));
 } finally {
   await service.stop();
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
-console.log("First-run no-runtime handling, explicit preference CAS, ACP options, restart and session isolation passed.");
+console.log("First-run no-runtime handling, 19-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");

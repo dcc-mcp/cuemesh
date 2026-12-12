@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-mistral-vibe
+agents:
+  - id: mistral-vibe
+    type: generic
+    name: Mistral Vibe
+    provider: mistral
+    model: mistral-vibe
+    entrypoints:
+      acp:
+        command: [vibe-acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

@@ -55,14 +55,19 @@ Run the executable from the extracted directory in PowerShell.
 
 Open `http://127.0.0.1:7474/` for the embedded Web Chat and `/console` for
 the lightweight Console. When the default local manifest directory is empty,
-CueMesh checks runtimes on the service host and recommends the first ready
-one in this order: Claude Code, Codex, WorkBuddy. Install and authenticate a
+CueMesh checks installed runtimes on the service host with bounded concurrency
+(up to 4 parallel probes, 300s cache TTL with fast `PATH` diffing, and
+`GET /api/v1/runtimes?refresh=true`) and recommends the first ready one in
+priority order: Claude Code, Codex, WorkBuddy / CodeBuddy, Grok Bot, Cursor,
+OpenCode, followed by Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Goose,
+Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, and
+Pi ACP. Install and authenticate a
 runtime first; settings show missing or pending runtimes without starting a
 login. Existing manifests, explicit choices and saved sessions are preserved.
 Default sessions use a workspace under `CUEMESH_HOME`.
 Use `./cuemesh` on Linux or macOS. The packaged
 [first-run walkthrough](skills/cuemesh-quickstart/references/first-run.md)
-covers Claude Code, Codex, WorkBuddy, and recovering a conversation after
+covers the built-in ACP CLI runtimes and recovering a conversation after
 restart. The archive includes [channel overlays](skills/cuemesh-quickstart/references/channels.md)
 for WeCom, personal WeChat, and Feishu, along with the Python client and bridge
 wheel. Native Linux uses the OS OpenSSL 3 runtime (`libssl3` on Ubuntu 22.04).
@@ -102,7 +107,7 @@ handshake and provider-specific checks.
 
 ### Supported runtimes and Magpie bridge
 
-CueMesh focuses on a small set of widely used runtimes—**Claude Code**, **Codex**, and **WorkBuddy** (plus **OpenAI Realtime** as a fallback for Live Call)—because their protocol behavior, session recovery, and tool contracts are well-tested and reliable.
+CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy / CodeBuddy** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, and discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**) under `examples/integrations/`.
 
 If you need to connect other models, custom endpoints, or third-party gateways, we recommend bridging them through **[Magpie](https://github.com/dcc-mcp/magpie)** as a local relay rather than adding ad-hoc provider overrides directly to CueMesh. Magpie handles model catalog mapping and protocol translation while keeping CueMesh's runtime contract clean.
 

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-hermes-agent
+agents:
+  - id: hermes-agent
+    type: generic
+    name: Hermes Agent
+    provider: hermes
+    model: hermes
+    entrypoints:
+      acp:
+        command: [hermes, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

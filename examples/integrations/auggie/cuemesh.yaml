@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-auggie
+agents:
+  - id: auggie
+    type: generic
+    name: Auggie
+    provider: augment
+    model: auggie
+    entrypoints:
+      acp:
+        command: [auggie, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

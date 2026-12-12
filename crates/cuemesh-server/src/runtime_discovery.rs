@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{timeout, Duration, Instant};
+
+const PROBE_TTL: Duration = Duration::from_secs(300);
+const MAX_CONCURRENT_PROBES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,17 +31,19 @@ struct RuntimeDefinition {
     id: &'static str,
     name: &'static str,
     program: &'static str,
+    aliases: &'static [&'static str],
     provider: &'static str,
     agent_type: AgentType,
     args: &'static [&'static str],
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 4] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 19] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
         program: "claude",
+        aliases: &[],
         provider: "anthropic",
         agent_type: AgentType::Claude,
         args: &[],
@@ -48,6 +53,7 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 4] = [
         id: "codex",
         name: "Codex",
         program: "codex",
+        aliases: &[],
         provider: "openai",
         agent_type: AgentType::Generic,
         args: &["app-server"],
@@ -57,6 +63,7 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 4] = [
         id: "workbuddy",
         name: "WorkBuddy / CodeBuddy",
         program: "codebuddy",
+        aliases: &[],
         provider: "codebuddy",
         agent_type: AgentType::WorkBuddy,
         args: &[
@@ -76,9 +83,160 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 4] = [
         id: "grok-bot",
         name: "Grok Bot",
         program: "grok-bot",
+        aliases: &[],
         provider: "xai",
         agent_type: AgentType::CloudBot,
         args: &["--acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "cursor",
+        name: "Cursor",
+        program: "cursor-agent",
+        aliases: &["agent"],
+        provider: "cursor",
+        agent_type: AgentType::Cursor,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "opencode",
+        name: "OpenCode",
+        program: "opencode",
+        aliases: &[],
+        provider: "opencode",
+        agent_type: AgentType::OpenCode,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "gemini-cli",
+        name: "Gemini CLI",
+        program: "gemini",
+        aliases: &[],
+        provider: "google",
+        agent_type: AgentType::Generic,
+        args: &["--acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "github-copilot",
+        name: "GitHub Copilot",
+        program: "copilot",
+        aliases: &[],
+        provider: "github",
+        agent_type: AgentType::Generic,
+        args: &["--acp", "--stdio"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "qwen-code",
+        name: "Qwen Code",
+        program: "qwen",
+        aliases: &[],
+        provider: "qwen",
+        agent_type: AgentType::Generic,
+        args: &["--acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "kimi-cli",
+        name: "Kimi CLI",
+        program: "kimi",
+        aliases: &[],
+        provider: "moonshot",
+        agent_type: AgentType::Generic,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "goose",
+        name: "Goose",
+        program: "goose",
+        aliases: &[],
+        provider: "block",
+        agent_type: AgentType::Generic,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "kiro-cli",
+        name: "Kiro CLI",
+        program: "kiro-cli",
+        aliases: &[],
+        provider: "aws",
+        agent_type: AgentType::Generic,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "hermes-agent",
+        name: "Hermes Agent",
+        program: "hermes",
+        aliases: &[],
+        provider: "hermes",
+        agent_type: AgentType::Generic,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "openclaw",
+        name: "OpenClaw",
+        program: "openclaw",
+        aliases: &[],
+        provider: "openclaw",
+        agent_type: AgentType::Generic,
+        args: &["acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "cline",
+        name: "Cline",
+        program: "cline",
+        aliases: &[],
+        provider: "cline",
+        agent_type: AgentType::Generic,
+        args: &["--acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "qoder",
+        name: "Qoder",
+        program: "qoder",
+        aliases: &["qodercli"],
+        provider: "qoder",
+        agent_type: AgentType::Generic,
+        args: &["--acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "auggie",
+        name: "Auggie",
+        program: "auggie",
+        aliases: &[],
+        provider: "augment",
+        agent_type: AgentType::Generic,
+        args: &["--acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "mistral-vibe",
+        name: "Mistral Vibe",
+        program: "vibe-acp",
+        aliases: &[],
+        provider: "mistral",
+        agent_type: AgentType::Generic,
+        args: &[],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "pi-acp",
+        name: "Pi",
+        program: "pi-acp",
+        aliases: &[],
+        provider: "pi",
+        agent_type: AgentType::Generic,
+        args: &[],
         protocol: None,
     },
 ];
@@ -123,11 +281,15 @@ pub(super) struct RuntimeAvailability {
 
 #[derive(Clone, Serialize)]
 pub(super) struct LocalDiscovery {
-    runtimes: [DetectedRuntime; 4],
+    runtimes: [DetectedRuntime; LOCAL_RUNTIMES.len()],
     #[serde(skip)]
     workspace: PathBuf,
     #[serde(skip)]
     started: Option<Instant>,
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    probe_limit: Arc<Semaphore>,
 }
 
 impl LocalDiscovery {
@@ -137,19 +299,25 @@ impl LocalDiscovery {
             runtimes: LOCAL_RUNTIMES
                 .map(|definition| DetectedRuntime::new(definition, Availability::Checking)),
             started: None,
+            generation: 0,
+            probe_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
         }));
         let background = discovery.clone();
         tokio::spawn(async move {
-            Self::snapshot(&background).await;
+            Self::snapshot(&background, false).await;
         });
         discovery
     }
 
-    pub(super) async fn snapshot(shared: &Arc<Mutex<Self>>) -> Self {
+    pub(super) async fn snapshot(shared: &Arc<Mutex<Self>>, force_refresh: bool) -> Self {
         let mut state = shared.lock().await;
-        if state.started.is_none_or(|started| {
-            !state.has_pending() && started.elapsed() >= Duration::from_secs(30)
-        }) {
+        let full_refresh = force_refresh
+            || state
+                .started
+                .is_none_or(|started| !state.has_pending() && started.elapsed() >= PROBE_TTL);
+        if full_refresh {
+            state.generation = state.generation.wrapping_add(1);
+            let generation = state.generation;
             let started = Instant::now();
             state.started = Some(started);
             for (index, definition) in LOCAL_RUNTIMES.into_iter().enumerate() {
@@ -167,19 +335,40 @@ impl LocalDiscovery {
                 }
                 state.runtimes[index] = runtime;
                 if availability == Availability::Checking {
-                    let shared = shared.clone();
-                    let workspace = state.workspace.clone();
-                    tokio::spawn(async move {
-                        let begin = elapsed_ms(started);
-                        let availability = probe(definition, &workspace).await;
-                        let end = elapsed_ms(started);
-                        let mut discovery = shared.lock().await;
-                        let result = &mut discovery.runtimes[index];
-                        result.availability = availability;
-                        result.probe_start_ms = Some(begin);
-                        result.probe_finish_ms = Some(end);
-                        result.probe_duration_ms = Some(end.saturating_sub(begin));
-                    });
+                    spawn_probe(
+                        shared,
+                        state.workspace.clone(),
+                        state.probe_limit.clone(),
+                        generation,
+                        index,
+                        definition,
+                        started,
+                    );
+                }
+            }
+        } else {
+            let generation = state.generation;
+            let started = state.started.unwrap_or_else(Instant::now);
+            for (index, definition) in LOCAL_RUNTIMES.into_iter().enumerate() {
+                let installed_now = installation(definition);
+                let current = state.runtimes[index].availability;
+                if !installed_now
+                    && !matches!(current, Availability::Missing | Availability::Checking)
+                {
+                    state.runtimes[index] = DetectedRuntime::new(definition, Availability::Missing);
+                } else if installed_now && current == Availability::Missing {
+                    let mut runtime = DetectedRuntime::new(definition, Availability::Checking);
+                    runtime.last_availability = Some(Availability::Missing);
+                    state.runtimes[index] = runtime;
+                    spawn_probe(
+                        shared,
+                        state.workspace.clone(),
+                        state.probe_limit.clone(),
+                        generation,
+                        index,
+                        definition,
+                        started,
+                    );
                 }
             }
         }
@@ -290,6 +479,35 @@ fn primary(runtimes: &[DetectedRuntime]) -> Recommendation {
     Recommendation::None
 }
 
+fn spawn_probe(
+    shared: &Arc<Mutex<LocalDiscovery>>,
+    workspace: PathBuf,
+    probe_limit: Arc<Semaphore>,
+    generation: u64,
+    index: usize,
+    definition: RuntimeDefinition,
+    started: Instant,
+) {
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let Ok(_permit) = probe_limit.acquire_owned().await else {
+            return;
+        };
+        let begin = elapsed_ms(started);
+        let availability = probe(definition, &workspace).await;
+        let end = elapsed_ms(started);
+        let mut discovery = shared.lock().await;
+        if discovery.generation != generation {
+            return;
+        }
+        let result = &mut discovery.runtimes[index];
+        result.availability = availability;
+        result.probe_start_ms = Some(begin);
+        result.probe_finish_ms = Some(end);
+        result.probe_duration_ms = Some(end.saturating_sub(begin));
+    });
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -311,13 +529,28 @@ async fn command_output(program: &str, arguments: &[&str]) -> Option<std::proces
 }
 
 fn installation(definition: RuntimeDefinition) -> bool {
-    if definition.id == "claude-code" {
-        find_claude_command(definition.program).is_some()
-    } else if definition.id == "grok-bot" {
-        find_grok_command().is_some()
-    } else {
-        find_command(definition.program).is_some()
+    resolve_command(definition.program).is_some()
+}
+
+pub(super) fn resolve_command(program: &str) -> Option<PathBuf> {
+    if program.eq_ignore_ascii_case("claude") {
+        return find_claude_command(program);
     }
+    if program.eq_ignore_ascii_case("grok-bot") {
+        return find_grok_command();
+    }
+    if let Some(found) = find_command(program) {
+        return Some(found);
+    }
+    LOCAL_RUNTIMES
+        .iter()
+        .find(|definition| definition.program.eq_ignore_ascii_case(program))
+        .and_then(|definition| {
+            definition
+                .aliases
+                .iter()
+                .find_map(|alias| find_command(alias))
+        })
 }
 
 pub(super) fn find_grok_command() -> Option<PathBuf> {
@@ -338,7 +571,7 @@ async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability 
     match definition.id {
         "claude-code" => probe_claude(definition.program).await,
         "codex" => probe_codex(definition.program).await,
-        _ => probe_workbuddy(definition.entrypoint(workspace), workspace).await,
+        _ => probe_acp(definition.entrypoint(workspace), workspace).await,
     }
 }
 
@@ -379,7 +612,14 @@ async fn probe_codex(program: &str) -> Availability {
     }
 }
 
-async fn probe_workbuddy(entry: Entrypoint, workspace: &Path) -> Availability {
+fn is_acp_auth_error(response: &Value) -> bool {
+    response.get("error").is_some_and(|error| {
+        error["code"].as_i64() == Some(-32000)
+            || error["data"]["category"].as_str() == Some("auth")
+    })
+}
+
+async fn probe_acp(entry: Entrypoint, workspace: &Path) -> Availability {
     let Ok(mut process) = spawn_agent_process(&entry, None, None, None).await else {
         return Availability::Unavailable;
     };
@@ -396,17 +636,34 @@ async fn probe_workbuddy(entry: Entrypoint, workspace: &Path) -> Availability {
     )
     .await
     else {
+        process.terminate().await;
         return Availability::NeedsVerification;
     };
+    if is_acp_auth_error(&initialized) {
+        process.terminate().await;
+        return Availability::NeedsLogin;
+    }
     if initialized["result"]["protocolVersion"] != 1 {
+        process.terminate().await;
         return Availability::NeedsConfiguration;
     }
-    let Ok(opened) = acp_send_request(&mut process, json!({
-        "jsonrpc":"2.0", "id":2, "method":"session/new", "params":{"cwd":workspace, "mcpServers":[]}
-    }), 8_000, None).await else { return Availability::NeedsVerification };
+    let Ok(opened) = acp_send_request(
+        &mut process,
+        json!({
+            "jsonrpc":"2.0", "id":2, "method":"session/new", "params":{"cwd":workspace, "mcpServers":[]}
+        }),
+        15_000,
+        None,
+    )
+    .await
+    else {
+        process.terminate().await;
+        return Availability::NeedsVerification;
+    };
+    process.terminate().await;
     if opened["result"]["sessionId"].is_string() {
         Availability::Available
-    } else if opened["error"]["data"]["category"] == "auth" {
+    } else if is_acp_auth_error(&opened) {
         Availability::NeedsLogin
     } else {
         Availability::NeedsVerification
@@ -414,11 +671,7 @@ async fn probe_workbuddy(entry: Entrypoint, workspace: &Path) -> Availability {
 }
 
 pub(super) fn runtime_command(program: &str) -> Command {
-    let executable = if program.eq_ignore_ascii_case("claude") {
-        find_claude_command(program)
-    } else {
-        find_command(program)
-    };
+    let executable = resolve_command(program);
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(windows)]
@@ -456,10 +709,37 @@ fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
             return Some(Command::new(native));
         }
     }
-    let entry = match program {
+    if program.eq_ignore_ascii_case("opencode") {
+        let v2_native = modules.join("@opencode/cli/bin/opencode.exe");
+        if executable(&v2_native) {
+            return Some(Command::new(v2_native));
+        }
+        let platform = match std::env::consts::ARCH {
+            "x86_64" => Some("x64"),
+            "aarch64" => Some("arm64"),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            let v1_native = modules.join(format!(
+                "opencode-ai/node_modules/opencode-windows-{platform}/bin/opencode.exe"
+            ));
+            if executable(&v1_native) {
+                return Some(Command::new(v1_native));
+            }
+        }
+    }
+    let entry = match program.to_ascii_lowercase().as_str() {
         "claude" => "@anthropic-ai/claude-code/cli.js",
         "codex" => "@openai/codex/bin/codex.js",
         "codebuddy" => "@tencent-ai/codebuddy-code/bin/codebuddy",
+        "gemini" => "@google/gemini-cli/bundle/gemini.js",
+        "copilot" => "@github/copilot/npm-loader.js",
+        "qwen" => [
+            "@qwen-code/qwen-code/cli-entry.js",
+            "@qwen-code/qwen-code/dist/cli.js",
+        ]
+        .into_iter()
+        .find(|candidate| modules.join(candidate).is_file())?,
         _ => return None,
     };
     let entry = modules.join(entry);
@@ -497,7 +777,7 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("dsh", "DSH", "dsh"),
         ("monica", "Monica", "monica"),
         ("multica", "Multica", "multica"),
-        ("cursor", "Cursor", "cursor"),
+        ("cursor", "Cursor", "cursor-agent"),
         ("kimi-cli", "Kimi CLI", "kimi"),
         ("qwen-code", "Qwen Code", "qwen"),
         ("goose", "Goose", "goose"),
@@ -505,12 +785,17 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("hermes-agent", "Hermes Agent", "hermes"),
         ("kiro-cli", "Kiro CLI", "kiro-cli"),
         ("openclaw", "OpenClaw", "openclaw"),
+        ("cline", "Cline", "cline"),
+        ("qoder", "Qoder", "qoder"),
+        ("auggie", "Auggie", "auggie"),
+        ("mistral-vibe", "Mistral Vibe", "vibe-acp"),
+        ("pi-acp", "Pi ACP", "pi-acp"),
         ("pi", "Pi", "pi"),
         ("magpie", "Magpie Gateway", "magpie"),
     ]
     .into_iter()
     .filter_map(|(id, name, command)| {
-        find_command(command).map(|_| InstalledCommand { id, name, command })
+        resolve_command(command).map(|_| InstalledCommand { id, name, command })
     })
     .collect()
 }
@@ -671,7 +956,7 @@ mod tests {
     fn availability_distinguishes_pending_from_missing() {
         use Availability::*;
         let discovery = LocalDiscovery {
-            runtimes: std::array::from_fn::<_, 4, _>(|index| {
+            runtimes: std::array::from_fn::<_, { LOCAL_RUNTIMES.len() }, _>(|index| {
                 let (availability, last) = match index {
                     0 => (Checking, Some(Available)),
                     1 => (Checking, None),
@@ -684,6 +969,8 @@ mod tests {
             }),
             workspace: PathBuf::new(),
             started: None,
+            generation: 0,
+            probe_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
         };
         assert_eq!(
             discovery.availability("claude-code"),
@@ -758,27 +1045,162 @@ mod tests {
     fn picks_only_ready_runtimes_in_product_order() {
         use Availability::*;
         use Recommendation::{Pending, Ready};
+        let fill = |prefix: &[Availability]| -> [Availability; LOCAL_RUNTIMES.len()] {
+            std::array::from_fn(|index| prefix.get(index).copied().unwrap_or(Missing))
+        };
         for (statuses, expected) in [
-            ([Available, Available, Available, Available], Ready("claude-code")),
-            ([NeedsLogin, Available, Available, Available], Ready("codex")),
             (
-                [Unavailable, NeedsVerification, Available, Available],
+                fill(&[Available, Available, Available, Available]),
+                Ready("claude-code"),
+            ),
+            (
+                fill(&[NeedsLogin, Available, Available, Available]),
+                Ready("codex"),
+            ),
+            (
+                fill(&[Unavailable, NeedsVerification, Available, Available]),
                 Ready("workbuddy"),
             ),
             (
-                [Unavailable, NeedsLogin, Missing, Available],
+                fill(&[Unavailable, NeedsLogin, Missing, Available]),
                 Ready("grok-bot"),
             ),
-            ([Missing, NeedsLogin, Unavailable, Missing], Recommendation::None),
-            ([Checking, Available, Available, Available], Pending),
-            ([Available, Checking, Checking, Checking], Ready("claude-code")),
-            ([Missing, Available, Checking, Checking], Ready("codex")),
+            (
+                fill(&[Unavailable, NeedsLogin, Missing, NeedsLogin, Available]),
+                Ready("cursor"),
+            ),
+            (
+                fill(&[
+                    Unavailable,
+                    NeedsLogin,
+                    Missing,
+                    Missing,
+                    NeedsLogin,
+                    Available,
+                ]),
+                Ready("opencode"),
+            ),
+            (
+                fill(&[
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Available,
+                ]),
+                Ready("pi-acp"),
+            ),
+            (
+                fill(&[Missing, NeedsLogin, Unavailable, Missing, NeedsVerification]),
+                Recommendation::None,
+            ),
+            (
+                fill(&[Checking, Available, Available, Available]),
+                Pending,
+            ),
+            (
+                fill(&[Available, Checking, Checking, Checking]),
+                Ready("claude-code"),
+            ),
+            (
+                fill(&[Missing, Available, Checking, Checking]),
+                Ready("codex"),
+            ),
         ] {
-            let runtimes = std::array::from_fn::<_, 4, _>(|index| {
+            let runtimes = std::array::from_fn::<_, { LOCAL_RUNTIMES.len() }, _>(|index| {
                 DetectedRuntime::new(LOCAL_RUNTIMES[index], statuses[index])
             });
             assert_eq!(primary(&runtimes), expected, "{statuses:?}");
         }
+    }
+
+    #[test]
+    fn classifies_acp_auth_errors() {
+        assert!(is_acp_auth_error(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": { "code": -32000, "message": "Authentication required" }
+        })));
+        assert!(is_acp_auth_error(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": { "code": -32001, "data": { "category": "auth" } }
+        })));
+        assert!(!is_acp_auth_error(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": { "code": -32603, "message": "Internal error" }
+        })));
+        assert!(!is_acp_auth_error(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "sessionId": "ses_1" }
+        })));
+    }
+
+    #[test]
+    fn local_agents_include_builtin_acp_runtimes() {
+        let workspace = Path::new("/tmp/cuemesh-workspace");
+        let agents = LocalDiscovery::agents(workspace);
+        let ids: Vec<_> = agents.iter().map(|agent| agent.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "claude-code",
+                "codex",
+                "workbuddy",
+                "grok-bot",
+                "cursor",
+                "opencode",
+                "gemini-cli",
+                "github-copilot",
+                "qwen-code",
+                "kimi-cli",
+                "goose",
+                "kiro-cli",
+                "hermes-agent",
+                "openclaw",
+                "cline",
+                "qoder",
+                "auggie",
+                "mistral-vibe",
+                "pi-acp",
+            ]
+        );
+        for agent in &agents {
+            let entry = agent.entrypoints.get("acp").expect("acp entrypoint");
+            assert!(is_automatic(entry));
+        }
+        assert_eq!(
+            agents
+                .iter()
+                .find(|a| a.id == "cursor")
+                .unwrap()
+                .agent_type,
+            AgentType::Cursor
+        );
+        assert_eq!(
+            agents
+                .iter()
+                .find(|a| a.id == "opencode")
+                .unwrap()
+                .agent_type,
+            AgentType::OpenCode
+        );
     }
 
     #[test]

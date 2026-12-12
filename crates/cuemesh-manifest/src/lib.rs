@@ -31,8 +31,11 @@ pub enum AgentType {
     Openbot,
     Monica,
     Claude,
-    #[serde(rename = "workbuddy")]
+    #[serde(rename = "workbuddy", alias = "codebuddy")]
     WorkBuddy,
+    Cursor,
+    #[serde(rename = "opencode")]
+    OpenCode,
     #[serde(rename = "model-api")]
     ModelApi,
     #[default]
@@ -1860,5 +1863,67 @@ agents:
         .unwrap();
         let err = ManifestSet::load(dir.path()).unwrap_err();
         assert!(err.to_string().contains("environment variable name"), "{err}");
+    }
+
+    #[test]
+    fn serializes_and_aliases_builtin_agent_types() {
+        assert_eq!(
+            serde_json::from_str::<AgentType>(r#""cursor""#).unwrap(),
+            AgentType::Cursor
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentType::Cursor).unwrap(),
+            r#""cursor""#
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentType>(r#""opencode""#).unwrap(),
+            AgentType::OpenCode
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentType::OpenCode).unwrap(),
+            r#""opencode""#
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentType>(r#""workbuddy""#).unwrap(),
+            AgentType::WorkBuddy
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentType>(r#""codebuddy""#).unwrap(),
+            AgentType::WorkBuddy
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentType::WorkBuddy).unwrap(),
+            r#""workbuddy""#
+        );
+    }
+
+    #[test]
+    fn composes_workbuddy_and_codebuddy_aliases_for_same_agent() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("a.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: studio }
+agents: [{ id: buddy, type: workbuddy }]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("b.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: studio }
+agents: [{ id: buddy, type: codebuddy, name: CodeBuddy }]
+"#,
+        )
+        .unwrap();
+
+        let set = ManifestSet::load(dir.path()).unwrap();
+        let agent = set.agent("buddy").unwrap();
+        assert_eq!(agent.agent_type, AgentType::WorkBuddy);
+        assert_eq!(agent.name.as_deref(), Some("CodeBuddy"));
     }
 }

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-pi-acp
+agents:
+  - id: pi-acp
+    type: generic
+    name: Pi
+    provider: pi
+    model: pi
+    entrypoints:
+      acp:
+        command: [pi-acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

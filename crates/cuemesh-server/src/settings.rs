@@ -166,11 +166,7 @@ fn launched_provider(agent: &AgentManifest) -> Result<&cuemesh_manifest::Entrypo
 
 fn command_installed(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<bool> {
     let command = entrypoint.command.as_ref()?.first()?;
-    Some(if is_claude_cli(entrypoint) {
-        runtime_discovery::find_claude_command(command).is_some()
-    } else {
-        runtime_discovery::find_command(command).is_some()
-    })
+    Some(runtime_discovery::resolve_command(command).is_some())
 }
 
 async fn operation(state: &AppState, task: &TaskRecord) -> Result<Value, ServerError> {

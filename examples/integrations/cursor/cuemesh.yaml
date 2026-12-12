@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-cursor
+agents:
+  - id: cursor
+    type: cursor
+    name: Cursor
+    provider: cursor
+    model: cursor-agent
+    entrypoints:
+      acp:
+        command: [cursor-agent, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported
