@@ -273,16 +273,42 @@ async fn apply_option(
     option: &SetAcpOption,
     confirmation: &dyn OptionConfirmation,
 ) -> Result<(), ServerError> {
-    let response = acp_send_request(
-        process,
-        json!({
-            "jsonrpc":"2.0", "id":Uuid::new_v4().to_string(), "method":"session/set_config_option",
-            "params":{"sessionId":upstream, "configId":option.config_id, "value":option.value}
-        }),
-        15_000,
-        None,
-    )
-    .await?;
+    let id = Uuid::new_v4().to_string();
+    let (used_legacy, request) = if option.config_id == "model" && process.legacy_model_option {
+        (
+            true,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/set_model",
+                "params": {"sessionId": upstream, "modelId": option.value}
+            }),
+        )
+    } else if option.config_id == "mode" && process.legacy_mode_option {
+        (
+            true,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/set_mode",
+                "params": {"sessionId": upstream, "modeId": option.value}
+            }),
+        )
+    } else {
+        (
+            false,
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                "params": {"sessionId": upstream, "configId": option.config_id, "value": option.value}
+            }),
+        )
+    };
+    let response = acp_send_request(process, request, 15_000, None).await?;
+    if used_legacy && response.get("error").is_none() && process.option_notification.is_none() {
+        if let Some(target) = process
+            .config_options
+            .iter_mut()
+            .find(|item| item["id"] == option.config_id)
+        {
+            target["currentValue"] = Value::String(option.value.clone());
+        }
+    }
     if !confirmation.confirmed(
         &process.config_options,
         option,

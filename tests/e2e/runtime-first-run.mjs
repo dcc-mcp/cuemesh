@@ -188,6 +188,8 @@ await writeFile(join(dir, "cuemesh.json"), JSON.stringify({
   metadata: { manifest: "runtime-fixture" },
   agents: [{ id: "fixture", type: "generic", capabilities: { sessions: "supported", acp: "supported" },
     entrypoints: { acp: { command: [process.execPath, fixture], cwd: root } } },
+    { id: "legacy-acp", type: "generic", capabilities: { sessions: "supported", acp: "supported" },
+      entrypoints: { acp: { command: [process.execPath, acpProbeFixture, "legacy-options"], cwd: root } } },
     codexAgent("native-one"), codexAgent("native-two")],
 }));
 const run = async (service, id, content) => {
@@ -208,7 +210,7 @@ service = await start(["--dir", dir]);
 let first;
 try {
   const { data: agents } = await service.request("/agents");
-  assert.deepEqual(agents.agents.map((agent) => agent.id), ["fixture", "native-one", "native-two"]);
+  assert.deepEqual(agents.agents.map((agent) => agent.id), ["fixture", "legacy-acp", "native-one", "native-two"]);
   assert.equal(agents.default_agent_id, undefined);
   // Declared agents backed by an existing command are available, and the agent
   // list agrees with the runtime list for every entrypoint.
@@ -232,6 +234,15 @@ try {
   assert.deepEqual(await selected(nativeSecond), ["native-one0", "low"]);
   assert.deepEqual(await selected(otherConfig), ["native-two0", "low"]);
   assert.equal(await readFile(trace, "utf8"), "native-one\nnative-two\n");
+
+  const legacySession = await open("legacy-acp");
+  assert.deepEqual(await selected(legacySession), ["opencode/default-model", "build"]);
+  await set(legacySession, "model", "opencode/test-model");
+  await set(legacySession, "mode", "plan");
+  assert.deepEqual(await selected(legacySession), ["opencode/test-model", "plan"]);
+  await run(service, legacySession, "legacy-message");
+  const { data: { messages: legacyMessages } } = await service.request(`/sessions/${legacySession}/messages`);
+  assert.equal(legacyMessages.at(-1).content, "legacy:opencode/test-model:plan:allow-always-id");
 
   first = (await service.request("/sessions", "POST", { agent_id: "fixture" })).data.id;
   const second = (await service.request("/sessions", "POST", { agent_id: "fixture" })).data.id;

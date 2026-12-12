@@ -23,11 +23,32 @@ const options = () => [
   },
 ];
 
-const send = (payload) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...payload }) + "\n");
+const send = (payload) => {
+  const prefix = mode === "legacy-options" ? "\n" : "";
+  process.stdout.write(prefix + JSON.stringify({ jsonrpc: "2.0", ...payload }) + "\n");
+};
+
+let pendingPrompt = null;
 
 for await (const line of createInterface({ input: process.stdin })) {
   if (!line.trim()) continue;
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result } = JSON.parse(line);
+  if (!method && id === "perm-1" && pendingPrompt) {
+    const chosen = result?.outcome?.optionId ?? "missing";
+    send({
+      method: "session/update",
+      params: {
+        sessionId: pendingPrompt.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `legacy:${model}:${sessionMode}:${chosen}` },
+        },
+      },
+    });
+    send({ id: pendingPrompt.id, result: { stopReason: "end_turn" } });
+    pendingPrompt = null;
+    continue;
+  }
   switch (method) {
     case "initialize":
       send({ id, result: { protocolVersion: 1 } });
@@ -35,9 +56,54 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "session/new":
       if (mode === "auth-required") {
         send({ id, error: { code: -32000, message: "Authentication required" } });
+      } else if (mode === "legacy-options") {
+        send({
+          id,
+          result: {
+            sessionId: "probe-session-1",
+            models: {
+              currentModelId: model,
+              availableModels: ["opencode/default-model", "opencode/test-model"]
+                .map((modelId) => ({ modelId, name: modelId })),
+            },
+            modes: {
+              currentModeId: sessionMode,
+              availableModes: ["build", "plan"].map((modeId) => ({ id: modeId, name: modeId })),
+            },
+          },
+        });
       } else {
         send({ id, result: { sessionId: "probe-session-1", configOptions: options() } });
       }
+      break;
+    case "session/set_model":
+      model = params?.modelId ?? model;
+      send({ id, result: {} });
+      break;
+    case "session/set_mode":
+      sessionMode = params?.modeId ?? sessionMode;
+      send({
+        method: "session/update",
+        params: {
+          sessionId: params?.sessionId ?? "probe-session-1",
+          update: { sessionUpdate: "current_mode_update", currentModeId: sessionMode },
+        },
+      });
+      send({ id, result: {} });
+      break;
+    case "session/prompt":
+      pendingPrompt = { id, sessionId: params?.sessionId ?? "probe-session-1" };
+      send({
+        id: "perm-1",
+        method: "session/request_permission",
+        params: {
+          sessionId: pendingPrompt.sessionId,
+          options: [
+            { optionId: "allow-once-id", kind: "allow_once" },
+            { optionId: "allow-always-id", kind: "allow_always" },
+          ],
+        },
+      });
       break;
     case "session/set_config_option":
       if (params?.configId === "model") model = params.value;

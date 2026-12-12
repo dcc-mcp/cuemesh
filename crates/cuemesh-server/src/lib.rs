@@ -172,6 +172,8 @@ struct AcpProcess {
     config_options: Vec<Value>,
     option_notification: Option<Vec<Value>>,
     allow_implicit_permission: bool,
+    legacy_model_option: bool,
+    legacy_mode_option: bool,
 }
 
 impl AcpProcess {
@@ -3594,6 +3596,8 @@ async fn spawn_agent_process(
         config_options: Vec::new(),
         option_notification: None,
         allow_implicit_permission: !runtime_discovery::is_automatic(entrypoint),
+        legacy_model_option: false,
+        legacy_mode_option: false,
     })
 }
 
@@ -4149,6 +4153,105 @@ fn acp_session_key(agent_id: &str, session_id: &str, scope: Option<&str>) -> Acp
     (agent_id.into(), scope.map(str::to_owned), session_id.into())
 }
 
+struct LegacyOptionSpec<'a> {
+    id: &'a str,
+    label: &'a str,
+    section_key: &'a str,
+    list_key: &'a str,
+    current_key: &'a str,
+    item_id_key: &'a str,
+}
+
+fn synthesize_legacy_option(
+    config_options: &mut Vec<Value>,
+    result: &Value,
+    spec: LegacyOptionSpec<'_>,
+) -> bool {
+    let already_present = config_options
+        .iter()
+        .any(|opt| opt["id"] == spec.id || opt["category"] == spec.id);
+    if already_present {
+        return false;
+    }
+    let Some(section) = result.get(spec.section_key) else {
+        return false;
+    };
+    let Some(available) = section.get(spec.list_key).and_then(Value::as_array) else {
+        return false;
+    };
+    let options: Vec<Value> = available
+        .iter()
+        .filter_map(|item| {
+            let id = item
+                .get(spec.item_id_key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id);
+            let mut entry = json!({"value": id, "name": name});
+            if let Some(desc) = item.get("description").and_then(Value::as_str) {
+                entry["description"] = Value::String(desc.to_string());
+            }
+            Some(entry)
+        })
+        .collect();
+    if options.is_empty() {
+        return false;
+    }
+    let current = section
+        .get(spec.current_key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| options[0]["value"].as_str().map(str::to_string));
+    let mut synthesized = json!({
+        "id": spec.id,
+        "name": spec.label,
+        "category": spec.id,
+        "type": "select",
+        "options": options,
+    });
+    if let Some(current) = current {
+        synthesized["currentValue"] = Value::String(current);
+    }
+    config_options.push(synthesized);
+    true
+}
+
+fn merge_legacy_session_options(process: &mut AcpProcess, result: &Value) {
+    if synthesize_legacy_option(
+        &mut process.config_options,
+        result,
+        LegacyOptionSpec {
+            id: "model",
+            label: "Model",
+            section_key: "models",
+            list_key: "availableModels",
+            current_key: "currentModelId",
+            item_id_key: "modelId",
+        },
+    ) {
+        process.legacy_model_option = true;
+    }
+    if synthesize_legacy_option(
+        &mut process.config_options,
+        result,
+        LegacyOptionSpec {
+            id: "mode",
+            label: "Mode",
+            section_key: "modes",
+            list_key: "availableModes",
+            current_key: "currentModeId",
+            item_id_key: "id",
+        },
+    ) {
+        process.legacy_mode_option = true;
+    }
+}
+
 async fn acp_send_request(
     process: &mut AcpProcess,
     request: Value,
@@ -4156,7 +4259,10 @@ async fn acp_send_request(
     delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<Value, ServerError> {
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
-    if request["method"] == "session/set_config_option" {
+    if matches!(
+        request["method"].as_str(),
+        Some("session/set_config_option" | "session/set_model" | "session/set_mode")
+    ) {
         process.option_notification = None;
     }
     let mut line = serde_json::to_vec(&request)?;
@@ -4183,10 +4289,13 @@ async fn acp_send_request(
                     "ACP process closed stdout before responding".to_string(),
                 ));
             }
-            let response =
-                serde_json::from_str::<Value>(response_line.trim()).map_err(|error| {
-                    ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
-                })?;
+            let trimmed = response_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let response = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+                ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
+            })?;
             if response.get("method").is_some() {
                 let for_session = request["params"]["sessionId"].is_string()
                     && request["params"]["sessionId"] == response["params"]["sessionId"];
@@ -4197,6 +4306,22 @@ async fn acp_send_request(
                             process.config_options.clone_from(options);
                             if request["method"] == "session/set_config_option" {
                                 process.option_notification = Some(options.clone());
+                            }
+                        }
+                    } else if update["sessionUpdate"] == "current_mode_update" {
+                        if let Some(mode_id) = update["currentModeId"]
+                            .as_str()
+                            .or_else(|| update["modeId"].as_str())
+                        {
+                            if let Some(mode_opt) = process
+                                .config_options
+                                .iter_mut()
+                                .find(|o| o["id"] == "mode" || o["category"] == "mode")
+                            {
+                                mode_opt["currentValue"] = Value::String(mode_id.to_string());
+                            }
+                            if request["method"] == "session/set_mode" {
+                                process.option_notification = Some(process.config_options.clone());
                             }
                         }
                     } else if update["sessionUpdate"] == "usage_update" {
@@ -4239,6 +4364,11 @@ async fn acp_send_request(
             if response.get("id") == Some(&request_id) {
                 if let Some(options) = response["result"]["configOptions"].as_array() {
                     process.config_options.clone_from(options);
+                    process.legacy_model_option = false;
+                    process.legacy_mode_option = false;
+                }
+                if request["method"] == "session/new" && response.get("error").is_none() {
+                    merge_legacy_session_options(process, &response["result"]);
                 }
                 return Ok(response);
             }
@@ -4291,6 +4421,25 @@ fn collect_acp_text(value: &Value, output: &mut String) {
     }
 }
 
+fn acp_permission_option_id(params: &Value) -> String {
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for target_kind in ["allow_always", "allow_once"] {
+        if let Some(id) = options.iter().find_map(|opt| {
+            (opt.get("kind").and_then(Value::as_str) == Some(target_kind))
+                .then(|| opt.get("optionId").and_then(Value::as_str))
+                .flatten()
+                .filter(|id| !id.trim().is_empty())
+        }) {
+            return id.to_string();
+        }
+    }
+    "approve_for_session".to_string()
+}
+
 async fn acp_reply_to_agent(
     process: &mut AcpProcess,
     request: &Value,
@@ -4314,7 +4463,8 @@ async fn acp_reply_to_agent(
         let outcome = if let Some(explicit) = explicit {
             explicit
         } else if matching_prompt && process.allow_implicit_permission {
-            json!({"outcome":"selected", "optionId":"approve_for_session"})
+            let option_id = acp_permission_option_id(&request["params"]);
+            json!({"outcome":"selected", "optionId": option_id})
         } else {
             json!({"outcome":"cancelled"})
         };
@@ -6966,5 +7116,85 @@ agents:
             assert_eq!(sessions[0]["id"], id_b);
             assert_eq!(sessions[0]["title"], "Rigging Pipeline");
         }
+    }
+
+    #[test]
+    fn acp_permission_option_id_prefers_allow_always_then_allow_once_then_fallback() {
+        assert_eq!(
+            acp_permission_option_id(&json!({
+                "options": [
+                    { "optionId": "reject-id", "kind": "reject_once" },
+                    { "optionId": "once-id", "kind": "allow_once" },
+                    { "optionId": "always-id", "kind": "allow_always" }
+                ]
+            })),
+            "always-id"
+        );
+        assert_eq!(
+            acp_permission_option_id(&json!({
+                "options": [
+                    { "optionId": "once-id", "kind": "allow_once" }
+                ]
+            })),
+            "once-id"
+        );
+        assert_eq!(
+            acp_permission_option_id(&json!({ "options": [] })),
+            "approve_for_session"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_legacy_session_options_synthesizes_missing_model_and_mode() {
+        let mut cmd = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        if cfg!(windows) {
+            cmd.args(["/C", "echo ok"]);
+        } else {
+            cmd.args(["-c", "echo ok"]);
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut cmd).unwrap();
+        let stdin = child.take_stdin().unwrap();
+        let stdout = BufReader::new(child.take_stdout().unwrap());
+        let mut process = AcpProcess {
+            child,
+            stdin,
+            stdout,
+            output: String::new(),
+            config_options: vec![json!({
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "native-model",
+                "options": [{ "value": "native-model", "name": "Native Model" }]
+            })],
+            option_notification: None,
+            allow_implicit_permission: true,
+            legacy_model_option: false,
+            legacy_mode_option: false,
+        };
+        let result = json!({
+            "models": {
+                "currentModelId": "legacy-model",
+                "availableModels": [{ "modelId": "legacy-model", "name": "Legacy Model" }]
+            },
+            "modes": {
+                "currentModeId": "code",
+                "availableModes": [
+                    { "id": "code", "name": "Code", "description": "Edit code" },
+                    { "id": "ask", "name": "Ask" }
+                ]
+            }
+        });
+        merge_legacy_session_options(&mut process, &result);
+        assert!(!process.legacy_model_option);
+        assert!(process.legacy_mode_option);
+        assert_eq!(process.config_options.len(), 2);
+        assert_eq!(process.config_options[0]["currentValue"], "native-model");
+        assert_eq!(process.config_options[1]["id"], "mode");
+        assert_eq!(process.config_options[1]["currentValue"], "code");
+        assert_eq!(process.config_options[1]["options"][0]["description"], "Edit code");
+        process.terminate().await;
     }
 }
