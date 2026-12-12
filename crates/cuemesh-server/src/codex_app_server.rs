@@ -578,10 +578,7 @@ pub(super) async fn prompt(
                     Some("item/started") if event["turnId"] == turn_id => {
                         let item = &event["item"];
                         let item_type = item["type"].as_str().unwrap_or("");
-                        if matches!(
-                            item_type,
-                            "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
-                        ) {
+                        if let Some(kind) = ToolKind::codex(item) {
                             open_tools.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             if !output.trim().is_empty() {
                                 emit_reply_promote_to_thought(Some(sink), &output).await?;
@@ -604,6 +601,7 @@ pub(super) async fn prompt(
                                 raw_name,
                                 &label,
                                 "running",
+                                Some(kind),
                             )
                             .await?;
                         }
@@ -623,10 +621,7 @@ pub(super) async fn prompt(
                             );
                             let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
                         }
-                        if matches!(
-                            item_type,
-                            "commandExecution" | "mcpToolCall" | "fileChange" | "webSearch"
-                        ) {
+                        if let Some(kind) = ToolKind::codex(item) {
                             let _ = open_tools.fetch_update(
                                 std::sync::atomic::Ordering::SeqCst,
                                 std::sync::atomic::Ordering::SeqCst,
@@ -642,6 +637,7 @@ pub(super) async fn prompt(
                                 item_type,
                                 "",
                                 if failed { "failed" } else { "done" },
+                                Some(kind),
                             )
                             .await?;
                         }

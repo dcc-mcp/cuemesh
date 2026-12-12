@@ -43,6 +43,7 @@ mod subscriptions;
 mod surface_bridge;
 mod sync;
 mod thread_recall;
+mod tool_activity;
 mod turn_admission;
 mod web_chat;
 mod work;
@@ -83,6 +84,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::{timeout, Duration};
 use tokio_stream::Stream;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tool_activity::ToolKind;
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
@@ -3657,6 +3659,7 @@ async fn claude_cli_send_prompt(
                     tool_name,
                     &format_tool_label(tool_name, None),
                     "running",
+                    ToolKind::claude(tool_name, None),
                 )
                 .await?;
             }
@@ -3701,7 +3704,13 @@ async fn claude_cli_send_prompt(
                                     "prompt.tool.started"
                                 };
                                 emit_tool_event(
-                                    delta_sink, event_kind, tid, tname, &label, "running",
+                                    delta_sink,
+                                    event_kind,
+                                    tid,
+                                    tname,
+                                    &label,
+                                    "running",
+                                    ToolKind::claude(tname, it.get("input")),
                                 )
                                 .await?;
                             }
@@ -3746,6 +3755,7 @@ async fn claude_cli_send_prompt(
                                 "",
                                 "",
                                 if is_err { "failed" } else { "done" },
+                                None,
                             )
                             .await?;
                         }
@@ -4008,6 +4018,7 @@ pub(crate) async fn emit_tool_event(
     tool_name: &str,
     title: &str,
     status: &str,
+    kind: Option<ToolKind>,
 ) -> Result<(), ServerError> {
     if let Some(sink) = sink {
         let session = sink
@@ -4015,18 +4026,19 @@ pub(crate) async fn emit_tool_event(
             .session_id
             .as_deref()
             .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
-        let ev = event(
-            session,
-            event_type,
-            json!({
-                "run_id": sink.task.id,
-                "attempt": sink.task.attempts,
-                "tool_id": tool_id,
-                "tool_name": tool_name,
-                "title": redact_secrets(title),
-                "status": status,
-            }),
-        );
+        let mut data = json!({
+            "run_id": sink.task.id,
+            "attempt": sink.task.attempts,
+            "tool_id": tool_id,
+            "tool_name": tool_name,
+            "title": redact_secrets(title),
+            "status": status,
+        });
+        if let Some(kind) = kind {
+            data["tool_transport"] = json!(kind.transport());
+            data["kind"] = json!(kind);
+        }
+        let ev = event(session, event_type, data);
         if !sink.store.append_prompt_delta(sink.task, &ev).await? {
             return Err(ServerError::InvalidRequest("run stopped".into()));
         }
