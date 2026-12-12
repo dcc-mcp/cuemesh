@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-goose
+agents:
+  - id: goose
+    type: generic
+    name: Goose
+    provider: block
+    model: goose
+    entrypoints:
+      acp:
+        command: [goose, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

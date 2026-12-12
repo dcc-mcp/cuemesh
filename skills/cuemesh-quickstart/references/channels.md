@@ -9,7 +9,7 @@ includes:
   - wecom.cuemesh.yaml
 ```
 
-Set the overlay's `route.default_agent` to the chosen agent ID (`claude-code`, `codex`, or `workbuddy`). Validate with `.\cuemesh.exe check --dir .\my-team` and start the native service with `--dir .\my-team`. With Docker, copy the examples from the image if you are working without a native archive.
+Set the overlay's `route.default_agent` to the chosen agent ID (such as `claude-code`, `codex`, `workbuddy`, `codebuddy`, `cursor`, `opencode`, `gemini-cli`, etc.). Validate with `.\cuemesh.exe check --dir .\my-team` and start the native service with `--dir .\my-team`. With Docker, copy the examples from the image if you are working without a native archive.
 
 ```sh
 docker create --name cuemesh-example-files "$base_image"

@@ -14,7 +14,7 @@ An internal registry selects an adapter from the manifest entrypoint.
 | Adapter | Model and option contract |
 | --- | --- |
 | Native Codex app-server | Reuse the process-scoped validated model catalog; validate and persist a session selection. Confirm the actual selection when the next turn starts. |
-| Managed stdio ACP, including WorkBuddy and the optional Codex ACP adapter | Read advertised session options, wait for `session/set_config_option` acknowledgement, and persist the confirmed values for replay. |
+| Managed stdio ACP across mainstream CLIs: WorkBuddy / CodeBuddy (`codebuddy --acp`), Grok Bot (`grok-bot --acp`), Cursor (`cursor-agent acp` / `agent acp`), OpenCode (`opencode acp`), Gemini CLI (`gemini --acp`), GitHub Copilot (`copilot --acp --stdio`), Qwen Code (`qwen --acp`), Kimi CLI (`kimi acp`), Goose (`goose acp`), Kiro CLI (`kiro-cli acp`), Hermes Agent (`hermes acp`), OpenClaw (`openclaw acp`), Cline (`cline --acp`), Qoder (`qoder --acp`), Auggie (`auggie --acp`), Mistral Vibe (`vibe-acp`), Pi ACP (`pi-acp`), and the optional Codex / Claude ACP adapters | Read advertised session options, wait for `session/set_config_option` acknowledgement, and persist the confirmed values for replay. |
 | Claude Code CLI | Keep the existing agent run-options API. It does not advertise managed ACP session options. |
 
 The registry and its async trait are internal Rust contracts. A new session
@@ -46,8 +46,13 @@ Discovery/readiness, Claude CLI configuration, and prompt execution still have
 their existing protocol dispatch. This change does not make every runtime
 capability pluggable. Extract these independently with fixtures proving host
 ownership, readiness distinct from a cached catalog, per-model options and
-execution. Preserve first-run priority (Claude Code, Codex, WorkBuddy), explicit
-choices and existing sessions. A remote runner must advertise its own host;
+execution. Preserve first-run priority (Claude Code, Codex, WorkBuddy, Grok Bot, Cursor,
+OpenCode, followed by Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Goose,
+Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, and
+Pi ACP), explicit choices and existing sessions. Local discovery bounds
+concurrent probes to 4, caches snapshots for 300s with fast `PATH` diffing
+for newly installed or removed binaries, and supports `GET /api/v1/runtimes?refresh=true`.
+A remote runner must advertise its own host;
 the Desktop PATH is not evidence that a remote CueMesh process can launch it.
 
 Durable tasks, event cursors and lease fencing stay provider-independent.

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-kimi-cli
+agents:
+  - id: kimi-cli
+    type: generic
+    name: Kimi CLI
+    provider: moonshot
+    model: kimi
+    entrypoints:
+      acp:
+        command: [kimi, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

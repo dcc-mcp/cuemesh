@@ -1319,8 +1319,22 @@ async fn get_gateway(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn local_runtime_discovery(state: &AppState) -> Option<runtime_discovery::LocalDiscovery> {
-    Some(runtime_discovery::LocalDiscovery::snapshot(state.local_discovery.as_ref()?).await)
+#[derive(Deserialize, Default)]
+struct RuntimeQuery {
+    refresh: Option<String>,
+}
+
+async fn local_runtime_discovery(
+    state: &AppState,
+    force_refresh: bool,
+) -> Option<runtime_discovery::LocalDiscovery> {
+    Some(
+        runtime_discovery::LocalDiscovery::snapshot(
+            state.local_discovery.as_ref()?,
+            force_refresh,
+        )
+        .await,
+    )
 }
 
 /// Availability of a single agent entrypoint. This is the single source of
@@ -1360,9 +1374,13 @@ fn entrypoint_availability(
                 } else {
                     program.to_path_buf()
                 };
+                let available = if program.components().count() == 1 && !program.is_absolute() {
+                    runtime_discovery::resolve_command(&command[0]).is_some()
+                } else {
+                    runtime_discovery::find_command(&candidate.to_string_lossy()).is_some()
+                };
                 runtime_discovery::RuntimeAvailability {
-                    available: runtime_discovery::find_command(&candidate.to_string_lossy())
-                        .is_some(),
+                    available,
                     pending: false,
                 }
             })
@@ -1401,8 +1419,13 @@ fn agent_availability(
 
 async fn list_runtimes(
     accounts::ScopedState(state): accounts::ScopedState,
+    Query(query): Query<RuntimeQuery>,
 ) -> Result<Json<Value>, ServerError> {
-    let discovery = local_runtime_discovery(&state).await;
+    let force_refresh = query
+        .refresh
+        .as_deref()
+        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
+    let discovery = local_runtime_discovery(&state, force_refresh).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
     let runtimes = directory
@@ -1458,10 +1481,22 @@ async fn list_runtimes(
                             controls,
                         )
                     };
+                    let runtime_protocol = if is_model_api {
+                        "model-api"
+                    } else if protocol != "acp" {
+                        protocol.as_str()
+                    } else if codex_app_server::matches(entrypoint) {
+                        "codex-app-server"
+                    } else if is_claude_cli(entrypoint) {
+                        "claude-cli"
+                    } else {
+                        "acp"
+                    };
                     (
                         protocol.clone(),
                         json!({
                             "transport": transport,
+                            "protocol": runtime_protocol,
                             "configured": configured,
                             "available": availability.available,
                             "controls": controls,
@@ -1625,7 +1660,7 @@ async fn get_manifest(
 async fn list_agents(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
-    let discovery = local_runtime_discovery(&state).await;
+    let discovery = local_runtime_discovery(&state, false).await;
     let mut agents = settings::agent_views(&state).await?;
     let directory = custom_agents::directory(&state).await?;
     for agent in &mut agents {
@@ -5609,7 +5644,7 @@ async fn open_session_for_agent(
     custom_agents::for_agent(state, agent_id)
         .await?
         .agent(agent_id)?;
-    if local_runtime_discovery(state)
+    if local_runtime_discovery(state, false)
         .await
         .and_then(|item| item.available(agent_id))
         == Some(false)

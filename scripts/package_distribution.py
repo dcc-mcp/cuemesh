@@ -214,7 +214,10 @@ def main():
         cli("check", "--dir", "examples")
         if json.loads(cli("update", "check", "--manifest", "release.json"))["verified"] is not True:
             raise SystemExit("The shipped binary failed its release manifest check")
-        for runtime in ("claude-code", "codex", "workbuddy"):
+        runtimes = sorted(p.parent.name for p in (unpacked / "examples/integrations").glob("*/cuemesh.yaml"))
+        if not runtimes:
+            raise SystemExit("No integration presets found under examples/integrations")
+        for runtime in runtimes:
             cli("check", "--dir", f"examples/integrations/{runtime}")
         overlay_test = unpacked / "overlay-fixture"
         shutil.copytree(unpacked / "examples/integrations/claude-code", overlay_test)

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-cline
+agents:
+  - id: cline
+    type: generic
+    name: Cline
+    provider: cline
+    model: cline
+    entrypoints:
+      acp:
+        command: [cline, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

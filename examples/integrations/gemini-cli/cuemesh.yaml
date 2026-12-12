@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-gemini-cli
+agents:
+  - id: gemini-cli
+    type: generic
+    name: Gemini CLI
+    provider: google
+    model: gemini
+    entrypoints:
+      acp:
+        command: [gemini, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

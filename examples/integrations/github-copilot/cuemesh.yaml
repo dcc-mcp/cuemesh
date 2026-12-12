@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-github-copilot
+agents:
+  - id: github-copilot
+    type: generic
+    name: GitHub Copilot
+    provider: github
+    model: copilot
+    entrypoints:
+      acp:
+        command: [copilot, --acp, --stdio]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

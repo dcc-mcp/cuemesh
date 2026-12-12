@@ -1,16 +1,19 @@
 # First CueMesh session
 
-The Windows x86-64 archive contains `cuemesh.exe`, the three runtime presets under `examples/integrations/`, channel overlays under `examples/channels/`, and this Skill. Web Chat, its fonts and the MCP Apps sandbox are embedded. On Linux and macOS the executable is `./cuemesh`. For a Linux host, the image has the same paths under `/app` and `cuemesh` as its entry point.
+The Windows x86-64 archive contains `cuemesh.exe`, the runtime presets under `examples/integrations/`, channel overlays under `examples/channels/`, and this Skill. Web Chat, its fonts and the MCP Apps sandbox are embedded. On Linux and macOS the executable is `./cuemesh`. For a Linux host, the image has the same paths under `/app` and `cuemesh` as its entry point.
 
 ## Start on Windows with automatic selection
 
 From the extracted archive, run `.\cuemesh.exe serve` and open
 `http://127.0.0.1:7474/`. With the default local manifest directory empty,
-CueMesh checks the service host for Claude Code, Codex, and WorkBuddy in that
-order. It chooses the first ready runtime as soon as all higher-priority
-runtimes have returned a result. Checks continue in the background using CLI
-login status or a WorkBuddy ACP session handshake. Provider quotas and network access are checked
-when the provider receives a real message.
+CueMesh checks the service host for Claude Code, Codex, WorkBuddy / CodeBuddy,
+Grok Bot, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI,
+Goose, Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe,
+and Pi ACP in that order (with up to 4 concurrent probes, a 300-second cache,
+fast `PATH` diffing, and `?refresh=true` support). It chooses the first ready
+runtime as soon as all higher-priority runtimes have returned a result. Checks
+continue in the background using CLI login status or an ACP session handshake.
+Provider quotas and network access are checked when the provider receives a real message.
 
 Open **运行时设置** in Web Chat to see installation and readiness, or see
 `GET /api/v1/runtimes`. Install and sign in using your runtime's CLI first.
@@ -31,13 +34,29 @@ independently of the model directory.
 
 ## Choose a runtime
 
-All three providers require their own authentication and network access for live replies. Install the chosen executable where CueMesh will run. For local setup, verify it from the same shell that launches CueMesh.
+All providers require their own authentication and network access for live replies. Install the chosen executable where CueMesh will run. For local setup, verify it from the same shell that launches CueMesh.
 
 | Preset and agent ID | Prerequisites |
 | --- | --- |
 | `claude-code` | Install Claude Code, run `claude --version`, and authenticate it as the service user. For an unattended Anthropic API deployment, inject `ANTHROPIC_API_KEY`. CueMesh uses Claude Code's non-interactive stream-JSON mode. This preset disables Claude's tools. [Claude Code setup and authentication](https://code.claude.com/docs/en/setup) |
+| `claude-acp` | Optional ACP adapter for Claude Code (`npm install -g @agentclientprotocol/claude-agent-acp`); launches `claude-agent-acp` over stdio. |
 | `codex` | With Node.js installed, run `npm install -g @agentclientprotocol/codex-acp@2.12.1` explicitly and verify `codex-acp --version`. The npm package provides `codex-acp.cmd` on Windows. Put its npm global prefix on `PATH` as reported by `npm prefix -g`. Authenticate the adapter using an existing Codex login or the API-key setup below. CueMesh starts the installed command using generic stdio ACP. [Codex ACP 2.12.1](https://github.com/agentclientprotocol/codex-acp/tree/v2.12.1) |
-| `workbuddy` | Install the WorkBuddy/CodeBuddy CLI for your account, run `codebuddy --version`, and complete the CLI's authentication. CueMesh launches `codebuddy --acp` over stdio. In a headless deployment use the supported `CODEBUDDY_API_KEY` setup with the environment appropriate for your tenant. [CodeBuddy ACP setup](https://www.codebuddy.ai/docs/cli/acp) |
+| `workbuddy` / `codebuddy` | Install the WorkBuddy/CodeBuddy CLI for your account, run `codebuddy --version`, and complete the CLI's authentication. CueMesh launches `codebuddy --acp` over stdio (accepting both `type: workbuddy` and `type: codebuddy`). In a headless deployment use the supported `CODEBUDDY_API_KEY` setup with the environment appropriate for your tenant. [CodeBuddy ACP setup](https://www.codebuddy.ai/docs/cli/acp) |
+| `cursor` | Install the Cursor CLI (`cursor-agent` or `agent` on `PATH`), sign in via `cursor-agent login` (or set `CURSOR_API_KEY`), and verify `cursor-agent --version` (or `agent --version`). CueMesh launches `cursor-agent acp` (falling back to `agent` during discovery). |
+| `opencode` | Install the OpenCode CLI (`npm install -g @opencode/cli` or native binary), sign in via `opencode auth login` or configure `opencode.json`, and verify `opencode --version`. CueMesh launches `opencode acp` over stdio. |
+| `gemini-cli` | Install Gemini CLI (`npm install -g @google/gemini-cli`), sign in or set `GEMINI_API_KEY`, and verify `gemini --version`. Launches `gemini --acp`. |
+| `github-copilot` | Install GitHub Copilot CLI (`npm install -g @github/copilot`), sign in via Copilot CLI auth, and verify `copilot --version`. Launches `copilot --acp --stdio`. |
+| `qwen-code` | Install Qwen Code (`npm install -g @qwen-code/qwen-code`), complete authentication, and verify `qwen --version`. Launches `qwen --acp`. |
+| `kimi-cli` | Install Kimi CLI (`kimi`), authenticate, and verify `kimi --version`. Launches `kimi acp`. |
+| `goose` | Install Goose (`goose`), configure a provider, and verify `goose --version`. Launches `goose acp`. |
+| `kiro-cli` | Install Kiro CLI (`kiro-cli`), sign in, and verify `kiro-cli --version`. Launches `kiro-cli acp`. |
+| `hermes-agent` | Install Hermes Agent (`hermes`), configure credentials, and verify `hermes --version`. Launches `hermes acp`. |
+| `openclaw` | Install OpenClaw (`openclaw`), connect your gateway, and verify `openclaw --version`. Launches `openclaw acp`. |
+| `cline` | Install Cline (`cline`), authenticate, and verify `cline --version`. Launches `cline --acp`. |
+| `qoder` | Install Qoder (`qoder` or `qodercli`), authenticate, and verify `qoder --version`. Launches `qoder --acp`. |
+| `auggie` | Install Auggie (`auggie`), authenticate, and verify `auggie --version`. Launches `auggie --acp`. |
+| `mistral-vibe` | Install Mistral Vibe (`vibe-acp`), configure credentials, and verify `vibe-acp`. |
+| `pi-acp` | Install Pi ACP (`pi-acp`), configure credentials, and verify `pi-acp`. |
 
 The Codex preset requires an absolute, existing `CUEMESH_WORKSPACE`. For unattended Codex API-key authentication, inject `CODEX_API_KEY` or `OPENAI_API_KEY`, set `NO_BROWSER=1`, and set `DEFAULT_AUTH_REQUEST` to the JSON value `{"methodId":"api-key"}`. Provider credentials stay in the runtime environment or that runtime's own credential store. If your Windows npm shim is unavailable, use the installed JavaScript entry point explicitly in a copy of the preset.
 
@@ -52,7 +71,7 @@ Verify the extracted executable and choose one preset. These commands use the pa
 ```powershell
 .\cuemesh.exe --version
 .\cuemesh.exe update check --manifest release.json
-$runtime = 'claude-code' # or 'codex' or 'workbuddy'
+$runtime = 'claude-code' # or any preset folder under .\examples\integrations\ (e.g. 'codex', 'workbuddy', 'cursor', 'opencode', 'gemini-cli')
 $env:CUEMESH_WORKSPACE = (Get-Location).Path
 $env:CUEMESH_HOME = Join-Path $env:USERPROFILE '.cuemesh'
 .\cuemesh.exe check --dir ".\examples\integrations\$runtime"

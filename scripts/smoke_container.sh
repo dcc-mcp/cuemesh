@@ -14,9 +14,13 @@ for _ in {1..30}; do
     curl -fsS --max-time 5 -H "Authorization: Bearer $token" "$endpoint" |
       "$python" -c 'import json, sys; data = json.load(sys.stdin); assert data["agents"]'
     "$python" scripts/verify_distribution_web.py "http://$address"
-    for runtime in claude-code codex workbuddy; do
-      "$engine" exec "$container" cuemesh check --dir "/app/examples/integrations/$runtime"
+    checked=0
+    for manifest in /app/examples/integrations/*/cuemesh.yaml; do
+      [ -e "$manifest" ] || continue
+      "$engine" exec "$container" cuemesh check --dir "$(dirname "$manifest")"
+      checked=$((checked + 1))
     done
+    test "$checked" -gt 0
     # Expand the paths in the container, where the archive is installed.
     # shellcheck disable=SC2016
     "$engine" exec "$container" sh -ec '

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-qoder
+agents:
+  - id: qoder
+    type: generic
+    name: Qoder
+    provider: qoder
+    model: qoder
+    entrypoints:
+      acp:
+        command: [qoder, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported
