@@ -1,0 +1,18 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-anthropic-api
+agents:
+  - id: anthropic-api
+    type: model-api
+    name: Anthropic Messages API
+    provider: anthropic
+    model: claude-sonnet-4-5
+    entrypoints:
+      model:
+        base_url: https://api.anthropic.com/v1
+        token_env: ANTHROPIC_API_KEY
+        protocol: messages
+        stream: true
+    capabilities:
+      sessions: supported

@@ -3026,6 +3026,12 @@ async fn acp_request_inner(
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;
     let agent = directory.agent(id)?;
+    if agent.agent_type == cuemesh_manifest::AgentType::ModelApi {
+        return Err(ServerError::InvalidRequest(
+            "model-api agents do not support raw ACP requests; use sessions and messages APIs instead"
+                .to_string(),
+        ));
+    }
     let entrypoint = agent
         .entrypoints
         .get("acp")

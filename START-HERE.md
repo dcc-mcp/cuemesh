@@ -10,7 +10,7 @@ the same conversation after restart.
 - Run `.\cuemesh.exe serve` to use the local first-run defaults, then
   open `http://127.0.0.1:7474/`. Web Chat runs from the
   executable or image. The lightweight Console is at `/console`.
-- Find the runtime presets in `examples/integrations/`.
+- Find the ACP runtime and `type: model-api` presets (`magpie`, `openai-responses`, `openai-api`, `anthropic-api`, `gemini-api`) in `examples/integrations/`.
 - Add WeCom, personal WeChat, or Feishu from `examples/channels/` using the
   [channel instructions](skills/cuemesh-quickstart/references/channels.md).
 - Install [the quickstart Skill](skills/cuemesh-quickstart/SKILL.md) in Codex
