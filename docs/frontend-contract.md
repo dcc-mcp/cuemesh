@@ -211,6 +211,18 @@ history may already include a message reported by a replayed event, so
 replace the displayed history by snapshot or reconcile by message ID.
 Keep the run stream for the sending client's token deltas.
 
+### Live tool activity
+
+A `prompt.tool.started`, `prompt.tool.updated` or `prompt.tool.completed` event can carry two additional fields in `data`. Session JSON pages and run/session SSE use the same fields. Existing `run_id`, `attempt`, `tool_id`, `tool_name`, `title` and `status` keep their meanings.
+
+| `tool_transport` | `kind` | Source |
+| --- | --- | --- |
+| `native` | `commandExecution`, `webSearch`, `fileChange` | Codex app-server item discriminator |
+| `mcp` | `mcp` | Codex `mcpToolCall` or a qualified Claude MCP tool use |
+| `mcp` | `cua` | A DCC-CUA task call or an unambiguous DCC-MCP gateway UI-control dispatch over MCP |
+
+These fields are optional presentation metadata. They grant no authority. A shell invocation remains native even if its command mentions MCP or CUA. The projection does not copy tool arguments. Claude tool results can carry only a tool ID, and older events may omit both fields. Match active calls by session, run, attempt and tool ID. Retire them on completion or when the run stops. Never infer execution from titles, message text, approval requests or history.
+
 A running cancellation enters `cancel_requested` until the worker stops
 publishing that run and releases its lease. Local processes are stopped when
 possible. A remote provider may already have performed side effects.
