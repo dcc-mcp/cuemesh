@@ -18,7 +18,7 @@ use tokio::{
 
 pub(super) const MODEL: &str =
     "multilingual-e5-small:761b726dd34fb83930e26aab4e9ac3899aa1fa78:int8:mean:512:384:v1";
-const SCRIPT: &str = include_str!("../../../../tools/context_recall/embed.py");
+const SCRIPT: &str = include_str!("embed.py");
 const DIMENSION: usize = 384;
 pub(super) const BATCH: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(12);
