@@ -107,7 +107,7 @@ handshake and provider-specific checks.
 
 ### Supported runtimes and Magpie bridge
 
-CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy / CodeBuddy** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, and discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**) under `examples/integrations/`.
+CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy / CodeBuddy** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**), and includes direct `type: model-api` presets (**Magpie**, **OpenAI Responses**, **OpenAI Chat**, **Anthropic Messages**, **Google Gemini**) under `examples/integrations/`.
 
 If you need to connect other models, custom endpoints, or third-party gateways, we recommend bridging them through **[Magpie](https://github.com/dcc-mcp/magpie)** as a local relay rather than adding ad-hoc provider overrides directly to CueMesh. Magpie handles model catalog mapping and protocol translation while keeping CueMesh's runtime contract clean.
 

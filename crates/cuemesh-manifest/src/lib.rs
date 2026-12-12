@@ -49,6 +49,7 @@ pub enum ModelApiProtocol {
     Responses,
     Chat,
     Messages,
+    Gemini,
 }
 
 impl ModelApiProtocol {
@@ -57,6 +58,7 @@ impl ModelApiProtocol {
             Self::Responses => "responses",
             Self::Chat => "chat",
             Self::Messages => "messages",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -942,16 +944,6 @@ fn resolve_model_api_from_gateways(
 
     if let Some(proxy) = model_ep.proxy.as_deref() {
         validate_proxy_url(proxy).map_err(str::to_string)?;
-    }
-
-    // The v1 execution path implements `responses` and `chat` only. Rejecting an
-    // unsupported protocol here keeps a manifest that would always fail at
-    // runtime from passing `cuemesh check`.
-    if model_ep.protocol == ModelApiProtocol::Messages {
-        return Err(
-            "entrypoints.model.protocol 'messages' is not yet supported; use 'responses' or 'chat'"
-                .into(),
-        );
     }
 
     // `max_tool_steps` is accepted by the contract but no tool loop is executed
@@ -1925,5 +1917,44 @@ agents: [{ id: buddy, type: codebuddy, name: CodeBuddy }]
         let agent = set.agent("buddy").unwrap();
         assert_eq!(agent.agent_type, AgentType::WorkBuddy);
         assert_eq!(agent.name.as_deref(), Some("CodeBuddy"));
+    }
+
+    #[test]
+    fn model_api_resolves_messages_and_gemini_protocols() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+agents:
+  - id: claude-http
+    type: model-api
+    model: claude-sonnet-4-5
+    entrypoints:
+      model:
+        base_url: https://api.anthropic.com/v1
+        token_env: ANTHROPIC_API_KEY
+        protocol: messages
+  - id: gemini-http
+    type: model-api
+    model: gemini-2.5-pro
+    entrypoints:
+      model:
+        base_url: https://generativelanguage.googleapis.com/v1beta
+        token_env: GEMINI_API_KEY
+        protocol: gemini
+"#,
+        )
+        .unwrap();
+
+        let set = ManifestSet::load(dir.path()).unwrap();
+        let anthropic = set.resolve_model_api(set.agent("claude-http").unwrap()).unwrap();
+        assert_eq!(anthropic.protocol, ModelApiProtocol::Messages);
+        assert_eq!(anthropic.protocol.as_str(), "messages");
+
+        let gemini = set.resolve_model_api(set.agent("gemini-http").unwrap()).unwrap();
+        assert_eq!(gemini.protocol, ModelApiProtocol::Gemini);
+        assert_eq!(gemini.protocol.as_str(), "gemini");
     }
 }

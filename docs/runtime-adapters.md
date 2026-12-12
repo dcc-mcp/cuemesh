@@ -72,11 +72,17 @@ session-options registry.
 Agents with `type: model-api` execute directly against an HTTP model provider
 through `entrypoints.model` without requiring a local agent CLI binary.
 
-- **Protocols**: `responses` (`POST {base_url}/responses`, default) and `chat`
-  (`POST {base_url}/chat/completions`), with streaming SSE deltas into the
-  standard `prompt.delta` / `prompt.thought.delta` run event ledger and full
-  usage accounting (`input_tokens`, `output_tokens`, `cached_tokens`, `provider`,
-  `model`).
+- **Protocols**:
+  - `responses` (`POST {base_url}/responses`, default, `Authorization: Bearer`)
+  - `chat` (`POST {base_url}/chat/completions`, `Authorization: Bearer`)
+  - `messages` (`POST {base_url}/messages`, `x-api-key` + `anthropic-version: 2023-06-01`)
+  - `gemini` (`POST {base_url}/models/{model}:generateContent` / `:streamGenerateContent?alt=sse`, `x-goog-api-key`)
+
+  All four protocols stream SSE deltas into the standard `prompt.delta` /
+  `prompt.thought.delta` run event ledger with full usage accounting
+  (`input_tokens`, `output_tokens`, `cached_tokens`, `provider`, `model`).
+  Ready-to-use `type: model-api` presets live under `examples/integrations/`
+  (`magpie`, `openai-responses`, `openai-api`, `anthropic-api`, `gemini-api`).
 - **Validation (`cuemesh check`)**: `entrypoints.model` uses strict schema
   validation (`deny_unknown_fields`), requires a valid `gateway` reference or
   inline `base_url`, enforces `https://` for non-loopback URLs, rejects embedded

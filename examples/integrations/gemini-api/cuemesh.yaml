@@ -1,0 +1,18 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-gemini-api
+agents:
+  - id: gemini-api
+    type: model-api
+    name: Google Gemini API
+    provider: google
+    model: gemini-2.5-pro
+    entrypoints:
+      model:
+        base_url: https://generativelanguage.googleapis.com/v1beta
+        token_env: GEMINI_API_KEY
+        protocol: gemini
+        stream: true
+    capabilities:
+      sessions: supported

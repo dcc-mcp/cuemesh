@@ -1,0 +1,19 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-magpie
+agents:
+  - id: magpie
+    type: model-api
+    name: Magpie Gateway
+    provider: magpie
+    model: gpt-4.1
+    description: "Connect CueMesh to a Magpie or OpenAI-compatible gateway; override base_url (for example http://127.0.0.1:4000/v1 with allow_private_base_url: true) for local relays."
+    entrypoints:
+      model:
+        base_url: https://api.openai.com/v1
+        token_env: MAGPIE_API_KEY
+        protocol: chat
+        stream: true
+    capabilities:
+      sessions: supported

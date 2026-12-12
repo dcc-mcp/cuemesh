@@ -1,0 +1,18 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-openai-api
+agents:
+  - id: openai-api
+    type: model-api
+    name: OpenAI Chat Completions API
+    provider: openai
+    model: gpt-4.1
+    entrypoints:
+      model:
+        base_url: https://api.openai.com/v1
+        token_env: OPENAI_API_KEY
+        protocol: chat
+        stream: true
+    capabilities:
+      sessions: supported
