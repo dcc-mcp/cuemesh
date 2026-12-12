@@ -5,36 +5,84 @@ use std::sync::Mutex;
 
 pub(super) const KEYS: [&str; 5] = ["token", "password", "secret", "api_key", "authorization"];
 
+/// Longest suffix of `input` that is a strict prefix of a marker. Held back so
+/// a marker split across deltas is still recognized, but a complete marker at
+/// the end is emitted immediately. Bounded by the marker length.
+fn trailing_marker_prefix(input: &str, markers: [&str; 2]) -> usize {
+    let mut hold = 0;
+    for marker in markers.iter().filter(|key| !key.is_empty()) {
+        let bytes = marker.as_bytes();
+        let upper = bytes.len().saturating_sub(1).min(input.len());
+        for len in (1..=upper).rev() {
+            let start = input.len() - len;
+            if input.is_char_boundary(start) && input.as_bytes()[start..] == bytes[..len] {
+                hold = hold.max(len);
+                break;
+            }
+        }
+    }
+    hold
+}
+
 #[derive(Default)]
 struct Channel {
-    suffix: String,
+    // Stage 1: credential masking state. Mirrors the whitespace-delimited
+    // key=value grammar of redact_secrets, tracked incrementally across deltas.
     key: String,
     other: bool,
     masking: bool,
+    // Raw input held back as a possible marker prefix. Held before masking so
+    // both stages see a consistent stream.
+    suffix: String,
 }
 
 impl Channel {
-    // Track only a possible key, never a credential value. This implements
-    // the same whitespace-delimited key=value grammar as redact_secrets.
-    fn push(&mut self, c: char, out: &mut String) {
-        if c.is_whitespace() {
-            self.key.clear();
-            self.other = false;
-            self.masking = false;
-            out.push(c);
-        } else if !self.masking {
-            out.push(c);
-            if self.other {
-                return;
-            }
-            if c == '=' && KEYS.contains(&self.key.as_str()) {
-                out.push_str("[REDACTED]");
-                self.masking = true;
-            } else {
-                self.key.push(c.to_ascii_lowercase());
-                self.other = !KEYS.iter().any(|k| k.starts_with(&self.key));
+    // Stage 1: mask credentials on the raw delta. Only a possible key is
+    // retained across deltas, never a credential value.
+    fn mask(&mut self, delta: &str, masked: &mut String) {
+        for c in delta.chars() {
+            if c.is_whitespace() {
+                self.key.clear();
+                self.other = false;
+                self.masking = false;
+                masked.push(c);
+            } else if !self.masking {
+                masked.push(c);
+                if self.other {
+                    continue;
+                }
+                if c == '=' && KEYS.contains(&self.key.as_str()) {
+                    masked.push_str("[REDACTED]");
+                    self.masking = true;
+                } else {
+                    self.key.push(c.to_ascii_lowercase());
+                    self.other = !KEYS.iter().any(|k| k.starts_with(&self.key));
+                }
             }
         }
+    }
+
+    // Stage 2: replace markers on the already-masked output. The replacement
+    // bypasses key detection, matching `complete` where marker replacement
+    // runs after credential masking.
+    fn replace(masked: &str, markers: [&str; 2]) -> String {
+        let mut rest = masked;
+        let mut out = String::with_capacity(rest.len());
+        while !rest.is_empty() {
+            if let Some(key) = markers
+                .iter()
+                .filter(|key| !key.is_empty() && rest.starts_with(**key))
+                .max_by_key(|key| key.len())
+            {
+                out.push_str("[redacted]");
+                rest = &rest[key.len()..];
+            } else {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        out
     }
 
     fn feed(&mut self, delta: &str, markers: [&str; 2]) -> String {
@@ -45,32 +93,12 @@ impl Channel {
         }
         let mut input = std::mem::take(&mut self.suffix);
         input.push_str(delta);
-        let mut rest = input.as_str();
-        let mut out = String::with_capacity(rest.len());
-        while !rest.is_empty() {
-            if markers
-                .iter()
-                .any(|key| key.len() > rest.len() && key.starts_with(rest))
-            {
-                self.suffix.push_str(rest);
-                break;
-            }
-            if let Some(key) = markers
-                .iter()
-                .filter(|key| !key.is_empty() && rest.starts_with(**key))
-                .max_by_key(|key| key.len())
-            {
-                for c in "[redacted]".chars() {
-                    self.push(c, &mut out)
-                }
-                rest = &rest[key.len()..];
-            } else {
-                let c = rest.chars().next().unwrap();
-                self.push(c, &mut out);
-                rest = &rest[c.len_utf8()..];
-            }
-        }
-        out
+        let hold = trailing_marker_prefix(&input, markers);
+        let settle = input.len() - hold;
+        self.suffix.push_str(&input[settle..]);
+        let mut masked = String::with_capacity(settle);
+        self.mask(&input[..settle], &mut masked);
+        Self::replace(&masked, markers)
     }
 }
 
@@ -204,5 +232,49 @@ mod tests {
         assert_eq!(second.reply(" plain!"), " plain!");
         let held = second.reply.lock().unwrap();
         assert!(held.suffix.len() < GATEWAY.len() && held.key.len() <= 14);
+    }
+
+    // Regression: a marker that is itself a credential key name must not leak
+    // the value. Marker replacement must run on masked output, never feed
+    // `[redacted]` into key detection (which sets `other` and hides `=`).
+    // Covers a whole delta and every cross-delta split, including splits
+    // inside the marker and the key name, for both reply and thought streams.
+    #[test]
+    fn marker_matching_a_credential_key_never_leaks_the_value() {
+        let text = "before token=do_not_show after!";
+        let stream = Stream {
+            markers: ["token", GATEWAY],
+            ..Stream::default()
+        };
+        let whole = stream.reply(text);
+        assert_eq!(whole, stream.complete(text));
+        assert!(!whole.contains("do_not_show"));
+
+        for split in text.char_indices().map(|(index, _)| index) {
+            let stream = Stream {
+                markers: ["token", GATEWAY],
+                ..Stream::default()
+            };
+            let safe = stream.reply(&text[..split]) + &stream.reply(&text[split..]);
+            assert_eq!(safe, stream.complete(text), "split at {split}");
+            assert!(!safe.contains("do_not_show"));
+        }
+
+        for thought in [false, true] {
+            let stream = Stream {
+                markers: ["token", GATEWAY],
+                ..Stream::default()
+            };
+            let mut out = String::new();
+            for c in text.chars() {
+                if thought {
+                    out.push_str(&stream.thought(&c.to_string()));
+                } else {
+                    out.push_str(&stream.reply(&c.to_string()));
+                }
+            }
+            assert_eq!(out, stream.complete(text));
+            assert!(!out.contains("do_not_show"));
+        }
     }
 }
