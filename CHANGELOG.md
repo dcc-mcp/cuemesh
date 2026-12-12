@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.9.0](https://github.com/dcc-mcp/cuemesh/compare/v0.8.1...v0.9.0) (2026-12-12)
+
+
+### Features
+
+* add scoped memory search and on-demand local semantic recall ([0326be9](https://github.com/dcc-mcp/cuemesh/commit/0326be9430263a1caf5228bfa2c0e577fbdf2090))
+* add typed transport metadata to tool events ([d0ce207](https://github.com/dcc-mcp/cuemesh/commit/d0ce2076fc46bf24cd093f8da5c67568e9fdea7d))
+* add typed transport metadata to tool events ([e0e6ae0](https://github.com/dcc-mcp/cuemesh/commit/e0e6ae017cc8521653628ed3e25ab59c66952916))
+* index scoped context references and expose personal history recall ([4235c21](https://github.com/dcc-mcp/cuemesh/commit/4235c21d9d854d02c08d55e230321bcb896c63c4))
+
+
+### Bug Fixes
+
+* include the offline encoder in server builds ([10456d8](https://github.com/dcc-mcp/cuemesh/commit/10456d8b3dd4c88ede284171cc4d71660827a8b8))
+
 ## [0.8.1](https://github.com/dcc-mcp/cuemesh/compare/v0.8.0...v0.8.1) (2026-12-11)
 
 
