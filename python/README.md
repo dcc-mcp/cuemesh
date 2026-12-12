@@ -16,6 +16,11 @@ reuses the environment without depending on the system Python shim.
 
 ## Basic usage
 
+Use `CueMeshClient.discover(home=..., token=...)` to verify the running service
+for a particular home. Create a separate client with an explicit HTTPS URL
+and credential for each remote connection. See [mesh routing](../docs/mesh-instances.md)
+for node selection, instance checks and batch results.
+
 ```python
 from cuemesh import CueMeshClient
 

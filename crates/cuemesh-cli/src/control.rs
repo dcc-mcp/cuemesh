@@ -249,13 +249,25 @@ struct Service {
 
 impl Service {
     async fn connect(explicit: Option<String>) -> Result<Self> {
-        let endpoint = explicit
-            .is_none()
-            .then(|| crate::endpoint::read(&crate::home::Home::current().endpoint()))
-            .flatten()
-            .filter(|entry| {
-                entry.product == "CueMesh" && entry.pid != 0 && entry.bind.ip().is_loopback()
-            });
+        let path = crate::home::Home::current().endpoint();
+        let endpoint = if explicit.is_some() {
+            None
+        } else if path.try_exists()? {
+            Some(
+                crate::endpoint::read(&path)
+                    .filter(|entry| {
+                        entry.product == "CueMesh"
+                            && entry.pid != 0
+                            && entry.bind.ip().is_loopback()
+                            && entry.bind.port() != 0
+                    })
+                    .ok_or("invalid local CueMesh endpoint, check the service or use --url")?,
+            )
+        } else if std::env::var_os("CUEMESH_HOME").is_some_and(|v| !v.is_empty()) {
+            return Err("no service in CUEMESH_HOME, start it or use --url".into());
+        } else {
+            None
+        };
         let address = explicit
             .or_else(|| {
                 endpoint
@@ -313,6 +325,14 @@ impl Service {
                 return Err(
                     "CueMesh endpoint PID changed; check daemon status or use --url".into(),
                 );
+            }
+            if let Some(id) = endpoint.instance_id {
+                if id.is_empty()
+                    || status["instance_id"] != id
+                    || runtime.get("instance_id").is_some_and(|value| value != &id)
+                {
+                    return Err("CueMesh instance changed, rediscover the service".into());
+                }
             }
         }
         Ok(service)

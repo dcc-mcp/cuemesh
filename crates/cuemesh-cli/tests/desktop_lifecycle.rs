@@ -292,6 +292,9 @@ fn the_handshake_reports_version_and_owner_bindings() {
     let (_, body) = authorized(&bind, "/api/v1/daemon/status", &[]);
     let status: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status["pid"].as_u64(), Some(u64::from(service.0.id())));
+    assert!(entry["instance_id"].is_string());
+    assert_eq!(runtime["instance_id"], entry["instance_id"]);
+    assert_eq!(status["instance_id"], entry["instance_id"]);
     assert!(status["owner_pid"].is_null());
 }
 

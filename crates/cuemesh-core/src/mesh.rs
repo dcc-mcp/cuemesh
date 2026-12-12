@@ -57,6 +57,9 @@ pub struct MeshNodeDescriptor {
     #[serde(default = "default_tenant")]
     pub tenant_id: String,
     pub node_id: String,
+    /// One service lifetime. Offline nodes and older peers have no live ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     /// Human-friendly short alias (e.g. `PC8`, `PC3`, `MacBook`, `local`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
@@ -134,6 +137,9 @@ pub enum MeshDispatchMode {
 pub struct MeshDispatchRequest {
     /// Node ID, friendly alias (`PC8`), hostname, or `"local"`.
     pub target_node: String,
+    /// Reject a restarted, replaced or unidentifiable service before enqueue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance_id: Option<String>,
     /// Personal Agent ID on the target node (defaults to `"default"` / caller's personal agent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -164,6 +170,9 @@ fn default_true() -> bool {
 pub struct MeshDispatchResult {
     pub ok: bool,
     pub resolved_node_id: String,
+    /// The service that handled admission. A queued task can run later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_alias: Option<String>,
     pub transport: NodeTransportKind,
@@ -555,6 +564,7 @@ mod tests {
     #[test]
     fn mesh_node_matches_alias_hostname_and_local() {
         let pc8 = MeshNodeDescriptor {
+            instance_id: None,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             node_id: "node_pc8_abc".to_string(),
             alias: Some("PC8".to_string()),

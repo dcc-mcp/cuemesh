@@ -113,12 +113,16 @@ impl RelayHub {
         list
     }
 
-    async fn register(&self, tunnel: ActiveTunnel) {
+    /// First live owner wins. Two processes configured with the same node ID
+    /// cannot take turns silently replacing each other's connection.
+    async fn register(&self, tunnel: ActiveTunnel) -> bool {
+        let key = (tunnel.meta.tenant_id.clone(), tunnel.meta.node_id.clone());
         let mut guard = self.tunnels.lock().await;
-        guard.insert(
-            (tunnel.meta.tenant_id.clone(), tunnel.meta.node_id.clone()),
-            tunnel,
-        );
+        let std::collections::hash_map::Entry::Vacant(entry) = guard.entry(key) else {
+            return false;
+        };
+        entry.insert(tunnel);
+        true
     }
 
     async fn update_meta(
@@ -170,40 +174,35 @@ impl RelayHub {
         if let Some(exact) = guard.get(&(tenant_id.to_string(), q.to_string())) {
             return Some(exact.clone());
         }
-        guard
-            .values()
-            .find(|t| {
-                t.meta.tenant_id == tenant_id
-                    && (t.meta.node_id.eq_ignore_ascii_case(q)
-                        || t.meta
-                            .alias
-                            .as_deref()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(q))
-                        || t.meta.hostname.eq_ignore_ascii_case(q)
-                        || t.meta.node_label.eq_ignore_ascii_case(q)
-                        || t.meta.tags.iter().any(|tag| tag.eq_ignore_ascii_case(q)))
-            })
-            .cloned()
+        let mut matches = guard.values().filter(|t| {
+            t.meta.tenant_id == tenant_id
+                && (t.meta.node_id.eq_ignore_ascii_case(q)
+                    || t.meta
+                        .alias
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(q))
+                    || t.meta.hostname.eq_ignore_ascii_case(q)
+                    || t.meta.node_label.eq_ignore_ascii_case(q)
+                    || t.meta.tags.iter().any(|tag| tag.eq_ignore_ascii_case(q)))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then(|| first.clone())
     }
+}
 
+impl ActiveTunnel {
     /// Invoke a JSON HTTP endpoint on a connected workstation over its reverse WebSocket tunnel.
     ///
     /// Only the hub's own mesh dispatch passes [`RelayRequestKind::MeshExecute`].
     pub(crate) async fn invoke_json(
         &self,
-        tenant_id: &str,
-        target: &str,
         kind: RelayRequestKind,
         method: &str,
         path_and_query: &str,
         payload: serde_json::Value,
     ) -> Result<(u16, serde_json::Value), String> {
-        let tunnel = self
-            .resolve_target(tenant_id, target)
-            .await
-            .ok_or_else(|| {
-                format!("target node '{target}' is not connected in tenant '{tenant_id}'")
-            })?;
+        let tunnel = self;
+        let tenant_id = &self.meta.tenant_id;
         let request_id = format!("mesh_{}", Uuid::new_v4().simple());
         let (reply_tx, reply_rx) = oneshot::channel();
         tunnel
@@ -283,10 +282,16 @@ fn verify_tunnel_handshake(
 
     let requested_tenant = headers
         .get("x-cuemesh-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| valid_relay_node_id(s))
-        .map(str::to_string);
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| valid_relay_node_id(s))
+                .map(str::to_string)
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
 
     if crate::has_api_token(state, headers) {
         // The relay operator token authorizes any tenant.
@@ -384,6 +389,21 @@ pub async fn accept_tunnel_upgrade(
             .into_response();
     };
 
+    let instance_id = request
+        .headers()
+        .get("x-cuemesh-instance-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| valid_relay_node_id(s))
+        .map(str::to_owned);
+    let cfg = super::connector::load_relay_config(&state);
+    let (local_id, ..) = super::connector::resolve_node_identity(&state, &cfg);
+    if node_id == local_id || state.relay_hub.get(&tenant_id, &node_id).await.is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"node_id already in use"})),
+        )
+            .into_response();
+    }
     let alias = request
         .headers()
         .get("x-cuemesh-node-alias")
@@ -431,6 +451,7 @@ pub async fn accept_tunnel_upgrade(
 
         let active = ActiveTunnel {
             meta: HostedTunnelPeer {
+                instance_id,
                 tenant_id: tenant_id.clone(),
                 node_id: node_id.clone(),
                 alias,
@@ -447,7 +468,10 @@ pub async fn accept_tunnel_upgrade(
             tx: tx.clone(),
             pending: pending.clone(),
         };
-        hub.register(active).await;
+        // Check again after the asynchronous upgrade to close the race between two dials.
+        if !hub.register(active).await {
+            return;
+        }
 
         let writer = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {

@@ -5,8 +5,8 @@
 
 use super::store::{ArtifactStore, ArtifactStoreError};
 use super::types::*;
+use crate::accounts::ScopedState;
 use crate::AppState;
-use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -27,7 +27,7 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
 }
 
 pub async fn handle_mcp_post(
-    State(state): State<AppState>,
+    ScopedState(state): ScopedState,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
@@ -106,6 +106,14 @@ pub(crate) async fn invoke_builtin_tool(
     Box::pin(dispatch_tool(state, &store, &base_url, name, args)).await
 }
 
+fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
+    let requested = args
+        .get("tenant_id")
+        .map(|id| id.as_str().ok_or("invalid tenant_id"))
+        .transpose()?;
+    crate::relay::mesh::tenant_for(state, requested).map_err(|error| error.to_string())
+}
+
 async fn dispatch_tool(
     state: &AppState,
     store: &ArtifactStore,
@@ -115,13 +123,8 @@ async fn dispatch_tool(
 ) -> Result<Value, String> {
     match name {
         "mesh_list_nodes" => {
-            let tenant_id = args
-                .get("tenant_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID);
-            let nodes = crate::relay::mesh::list_mesh_nodes(state, tenant_id).await;
+            let tenant_id = mesh_tenant(state, &args)?;
+            let nodes = crate::relay::mesh::list_mesh_nodes(state, &tenant_id).await;
             Ok(json!({
                 "tenant_id": tenant_id,
                 "total": nodes.len(),
@@ -129,26 +132,14 @@ async fn dispatch_tool(
             }))
         }
         "mesh_delegate" => {
-            let tenant_id = args
-                .get("tenant_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID)
-                .to_string();
+            let tenant_id = mesh_tenant(state, &args)?;
             let req: cuemesh_core::mesh::MeshDispatchRequest = serde_json::from_value(args)
                 .map_err(|e| format!("invalid mesh_delegate args: {e}"))?;
             let res = crate::relay::mesh::dispatch_mesh_task(state, &tenant_id, req).await;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "mesh_batch_delegate" => {
-            let tenant_id = args
-                .get("tenant_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cuemesh_core::platform::DEFAULT_TENANT_ID)
-                .to_string();
+            let tenant_id = mesh_tenant(state, &args)?;
             let req: cuemesh_core::mesh::MeshBatchDispatchRequest = serde_json::from_value(args)
                 .map_err(|e| format!("invalid mesh_batch_delegate args: {e}"))?;
             let res = crate::relay::mesh::dispatch_mesh_batch(state, &tenant_id, req).await;
@@ -723,7 +714,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tenant_id": { "type": "string", "description": "Optional tenant namespace (defaults to 'default')" }
+                    "tenant_id": { "type": "string", "description": "Owner override. Account tokens always use their assigned tenant." }
                 }
             }
         }),
@@ -735,7 +726,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 "required": ["target_node", "goal"],
                 "properties": {
                     "tenant_id": { "type": "string" },
-                    "target_node": { "type": "string", "description": "Node alias (e.g. PC8, PC3, local), node_id, hostname, or tag" },
+                    "target_node": { "type": "string", "description": "local, node:<node_id>, node_id, or a unique alias, hostname or tag" },
+                    "expected_instance_id": { "type": "string", "description": "Optional live instance_id from mesh_list_nodes. Reject if the service restarts." },
                     "agent_id": { "type": "string" },
                     "goal": { "type": "string" },
                     "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
@@ -760,6 +752,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                             "required": ["target_node", "goal"],
                             "properties": {
                                 "target_node": { "type": "string" },
+                                "expected_instance_id": { "type": "string" },
                                 "goal": { "type": "string" },
                                 "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
                                 "tool": { "type": "string" },

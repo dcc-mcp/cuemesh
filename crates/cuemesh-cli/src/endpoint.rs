@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 pub struct Endpoint {
     pub product: String,
     pub pid: u32,
+    /// Identifies one server lifetime, even when the OS recycles a PID or port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub mode: String,
     pub bind: SocketAddr,
     pub token_required: bool,
@@ -46,6 +49,7 @@ impl Drop for Publication {
 
 pub fn publish(
     path: &Path,
+    instance_id: &str,
     bind: SocketAddr,
     mode: &str,
     token_required: bool,
@@ -54,6 +58,7 @@ pub fn publish(
     let entry = Endpoint {
         product: "CueMesh".into(),
         pid: std::process::id(),
+        instance_id: Some(instance_id.to_owned()),
         mode: mode.into(),
         bind,
         token_required,

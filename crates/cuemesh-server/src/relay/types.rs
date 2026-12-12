@@ -158,6 +158,8 @@ pub struct UpdateRelayConfigRequest {
     pub relay_url: Option<String>,
     pub relay_token: Option<String>,
     pub clear_relay_token: Option<bool>,
+    /// Stable per-tenant routing ID. An empty string restores the generated ID.
+    pub node_id_override: Option<String>,
     pub node_label_override: Option<String>,
     pub tenant_id: Option<String>,
     pub alias: Option<String>,
@@ -170,6 +172,8 @@ pub struct HostedTunnelPeer {
     #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     #[serde(default)]
     pub alias: Option<String>,
     pub node_label: String,
@@ -212,6 +216,19 @@ pub fn valid_relay_node_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Keep legacy links only for the default namespace.
+pub(super) fn public_node_url(base: &str, tenant: &str, node: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    if !valid_relay_node_id(node) {
+        return None;
+    }
+    match tenant.trim() {
+        "" | DEFAULT_TENANT_ID => Some(format!("{base}/r/{node}")),
+        id if valid_relay_node_id(id) => Some(format!("{base}/r/t/{id}/{node}")),
+        _ => None,
+    }
 }
 
 pub fn normalize_relay_http_url(raw: &str) -> Option<String> {

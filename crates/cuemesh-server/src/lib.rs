@@ -471,6 +471,7 @@ pub fn router(state: AppState) -> Router {
                 .merge(integrations::routes())
                 .merge(multica_feed::routes())
                 .merge(sync::owner_routes())
+                .merge(relay::owner_routes())
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     collaboration::require_instance_owner,
@@ -1164,6 +1165,7 @@ impl IntoResponse for ServerError {
 #[derive(Serialize)]
 struct RuntimeResponse {
     product: &'static str,
+    instance_id: String,
     version: &'static str,
     mode: String,
     bind: String,
@@ -1248,6 +1250,7 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     let database = state.store.database_backend();
     Json(RuntimeResponse {
         product: "CueMesh",
+        instance_id: state.instance_id,
         version: env!("CARGO_PKG_VERSION"),
         mode: state.mode,
         bind: state.bind,
