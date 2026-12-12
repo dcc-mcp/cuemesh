@@ -113,6 +113,24 @@ class ClientTests(unittest.TestCase):
             self.client.forget_memory("my leader", 3)
             send.assert_called_with("DELETE", "/api/v1/agents/my%20leader/memory/3")
 
+    def test_evolution_requires_explicit_review_and_revision(self):
+        from unittest.mock import patch
+        path = "/api/v1/contexts/my%20agent/evolution"
+        experiment = {"training": [], "holdout": []}
+        with patch.object(self.client, "request", return_value={}) as send:
+            self.client.evolution("my agent")
+            send.assert_called_with("GET", path, query={"scope": "history"})
+            self.client.evaluate_evolution("my agent", experiment, scope="memory")
+            send.assert_called_with("POST", path + "/evaluate", query={"scope": "memory"}, body=experiment)
+            self.client.promote_evolution("my agent", experiment, digest="abc", revision=2)
+            send.assert_called_with("POST", path + "/promote", query={"scope": "history"},
+                                    body={"experiment": experiment, "digest": "abc"}, if_match=2)
+            self.client.rollback_evolution("my agent", revision=3, to=0)
+            send.assert_called_with("POST", path + "/rollback", query={"scope": "history"},
+                                    body={"revision": 0}, if_match=3)
+            self.client.suggest_skill("my agent", "check seams")
+            send.assert_called_with("POST", path + "/suggest", query={"scope": "skills"}, body={"q": "check seams"})
+
     def test_sync_status_and_conflict_contracts(self):
         from unittest.mock import patch
         with patch.object(self.client, "request", return_value={}) as send:

@@ -25,4 +25,7 @@ fn eligible_text(text: &str) -> Option<&str> {
     (!truncated && redacted == text).then_some(text)
 }
 
-pub(crate) use history::{continue_terms, neighbors};
+pub(crate) use history::{continue_terms, neighbors, Semantic};
+
+#[cfg(test)]
+pub(crate) use encoder::LIVE_MODEL;

@@ -40,6 +40,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Review, test and activate scoped recall or skill recommendations.
+    Evolution {
+        #[command(subcommand)]
+        command: control::Evolution,
+    },
     Agents {
         #[command(subcommand)]
         command: control::Agents,
@@ -105,6 +110,9 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), Failure> {
     match cli.command {
+        Command::Evolution { command } => {
+            control::execute(command.operation()?, cli.url, cli.output).await?;
+        }
         Command::Agents { command } => {
             control::execute(command.operation()?, cli.url, cli.output).await?;
         }

@@ -193,8 +193,11 @@ legacy memory APIs keep their existing contracts.
   `lexicalPending` indicates a partial index. A call advances up to 128 records
   and can schedule up to 32 further batches in the background.
 * `retrieval=auto` first checks text and strong identifier or term matches.
-  Weak or missing results can use semantic neighbors. The direct record route
-  always bypasses the encoder. Use that route for a known reference.
+  With an explicit `clientId`, a weak result can use one literal alternative
+  from an [approved playbook](evolution.md) for that client and scope. A hit
+  reports `retrieval.used=playbook` and `retrieval.revision`. If this path has
+  no result, the original query can use semantic neighbors. The direct record
+  route always bypasses the encoder. Use that route for a known reference.
 * `retrieval=semantic` requests related messages or retained memories. An
   unavailable encoder, excluded query or empty semantic index falls back to
   text with `semanticFallback`. Run and task IDs stay on the text path.

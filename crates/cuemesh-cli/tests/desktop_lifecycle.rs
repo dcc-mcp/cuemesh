@@ -71,6 +71,7 @@ impl Home {
             .env_remove("CUEMESH_CORS_ORIGINS")
             .env_remove("CUEMESH_ALLOWED_HOSTS")
             .env_remove("CUEMESH_API_URL")
+            .env_remove("CUEMESH_RECALL_HOME")
             .stdin(Stdio::null());
         command
     }
@@ -182,6 +183,86 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn reviewed_recall_survives_restart_and_rolls_back_with_an_etag() {
+    use serde_json::{json, Value};
+    let home = Home::new();
+    let cli = |args: &[&str]| -> Value {
+        let out = home.output(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let service = Running(home.serve(&[]));
+    let bind = bind_of(&home.endpoint_of(service.0.id()));
+    let mut examples = Vec::new();
+    for (q, text) in [
+        ("blackout", "A black frame in the plate"),
+        (
+            "investigate blackout",
+            "There was a black frame near the end",
+        ),
+    ] {
+        let session = cli(&["sessions", "create", "probe"]);
+        let id = session["id"].as_str().unwrap();
+        let message = cli(&["sessions", "send", id, "--content", text]);
+        examples.push(json!({"q":q,"target":{"clientId":"probe","contextId":id,
+            "recordId":message["id"],"kind":"message"}}));
+    }
+    let experiment = json!({"training":[examples[0]],"holdout":[examples[1]],
+        "edits":[{"op":"add","id":"frames","trigger":"blackout","alternative":"black frame"}]});
+    let path = home.path().join("experiment.json");
+    std::fs::write(&path, experiment.to_string()).unwrap();
+    let file = path.to_str().unwrap();
+    let preview = cli(&["evolution", "evaluate", "probe", "--file", file]);
+    assert_eq!(preview["report"]["decision"], "improved", "{preview}");
+    assert_eq!(cli(&["evolution", "show", "probe"])["revision"], 0);
+    let approval = [
+        "evolution",
+        "promote",
+        "probe",
+        "--file",
+        file,
+        "--revision",
+        "0",
+        "--digest",
+        preview["digest"].as_str().unwrap(),
+    ];
+    assert_eq!(cli(&approval)["revision"], 1);
+    let query = "/api/v1/contexts/search?q=blackout&clientId=probe&retrieval=auto";
+    let search = |addr: &str| -> Value {
+        let (status, body) = authorized(addr, query, &[]);
+        assert_eq!(status, 200);
+        serde_json::from_str(&body).unwrap()
+    };
+    assert_eq!(search(&bind)["count"], 2);
+    drop(service);
+    let service = Running(home.serve(&[]));
+    let bind = bind_of(&home.endpoint_of(service.0.id()));
+    assert_eq!(search(&bind)["retrieval"]["revision"], 1);
+    let stale = home.output(&approval);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("412"));
+    let reset = cli(&[
+        "evolution",
+        "rollback",
+        "probe",
+        "--revision",
+        "1",
+        "--to",
+        "0",
+    ]);
+    assert_eq!(reset["revision"], 2);
+    assert_eq!(search(&bind)["count"], 0);
+    assert_eq!(
+        cli(&["evolution", "show", "probe", "--scope", "memory"])["revision"],
+        0
+    );
 }
 
 #[test]

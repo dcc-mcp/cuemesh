@@ -41,6 +41,10 @@ channels, usage, MCP tool calls, ACP, A2A, and AG-UI streams. `AsyncCueMeshClien
 provides async wrappers for common calls without adding a third-party HTTP
 dependency.
 
+Both clients offer `evolution`, `evaluate_evolution`, `promote_evolution`,
+`rollback_evolution` and `suggest_skill`. See [reviewed playbooks](../docs/evolution.md)
+for the experiment format, verification rules and a local exercise.
+
 Use the same base URL for local and remote CueMesh. Remote calls send the
 provided token as both `Authorization: Bearer` and `x-cuemesh-token` so the
 client matches the backend contract.

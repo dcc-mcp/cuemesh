@@ -108,6 +108,10 @@ If you need to connect other models, custom endpoints, or third-party gateways, 
 
 ### Integration gateway and personal agent state
 
+Use [reviewed playbooks](docs/evolution.md) to improve an agent's history and memory
+search or suggest an enabled Skill from past selections. Start with
+`cuemesh evolution show <agent-id>`. Experiments run locally and activation is explicit.
+
 Web and Desktop clients can use the [integration catalog](docs/integration-api.md) to discover configured operations rather than guessing what a provider supports. The [activity, recall and session recovery APIs](docs/activity-and-recall.md) let clients reopen saved state and render the same durable feed without contacting an upstream agent. Use [subscriptions and terminal caches](docs/subscriptions.md) to share a saved view across devices or let a scoped consumer follow it. For workstations that must keep working offline against a central server, see [hybrid local/hub sync](docs/hybrid-sync.md). These are single-owner APIs; workspace grants are not an authorization model for a shared personal feed.
 
 ### External task services

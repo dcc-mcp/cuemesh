@@ -2,6 +2,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use reqwest::{redirect::Policy, Client, Method, Response, Url};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, time::Duration};
+mod evolution;
+pub use evolution::Evolution;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -115,6 +117,8 @@ pub struct Operation {
     body: Option<Value>,
     key: Option<String>,
     events: Option<(i64, u64)>,
+    scope: Option<String>,
+    revision: Option<u64>,
 }
 
 impl Operation {
@@ -125,6 +129,8 @@ impl Operation {
             body: None,
             key: None,
             events: None,
+            scope: None,
+            revision: None,
         }
     }
 
@@ -326,6 +332,9 @@ impl Service {
             .pop_if_empty()
             .extend(["api", "v1"])
             .extend(operation.path);
+        if let Some(scope) = operation.scope {
+            url.query_pairs_mut().append_pair("scope", &scope);
+        }
         if let Some((after, _)) = operation.events {
             url.query_pairs_mut()
                 .append_pair("after", &after.to_string());
@@ -346,6 +355,9 @@ impl Service {
         }
         if let Some(key) = operation.key {
             request = request.header("Idempotency-Key", key);
+        }
+        if let Some(revision) = operation.revision {
+            request = request.header("If-Match", format!("\"{revision}\""));
         }
         if let Some(body) = operation.body {
             request = request.json(&body);

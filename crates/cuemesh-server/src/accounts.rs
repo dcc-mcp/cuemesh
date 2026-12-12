@@ -118,6 +118,8 @@ pub struct AccountScope {
     pub capability_key: Uuid,
     /// Per-account lane quota so a noisy account cannot starve the others.
     pub lanes: Arc<tokio::sync::Semaphore>,
+    /// A replay competes only with other experiments in this account.
+    pub(crate) recall_experiment: Mutex<()>,
 }
 
 impl AccountScope {
@@ -144,6 +146,7 @@ impl AccountScope {
             inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             capability_key: derive_capability_key(master_key, account_id),
             lanes: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ACCOUNT_LANES)),
+            recall_experiment: Mutex::new(()),
         })
     }
 
@@ -564,6 +567,7 @@ impl AccountRegistry {
             inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(inherit)),
             capability_key: derive_capability_key(self.master_key, account_id),
             lanes: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ACCOUNT_LANES)),
+            recall_experiment: Mutex::new(()),
         });
 
         let env = Arc::new(AccountEnv { scope });

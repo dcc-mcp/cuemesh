@@ -1,11 +1,12 @@
 # Requires PowerShell 7, cargo and PostgreSQL 16+ binaries (no running service needed).
-# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...']
+# pwsh -File tests/e2e/feed-postgres.ps1 [-SubscriptionsOnly | -SyncOnly | -EvolutionOnly | -Benchmark] [-PgBin '...'] [-Toolchain '...']
 # Run as a normal user on platforms where initdb refuses to run as root.
 [CmdletBinding(DefaultParameterSetName='Full')]
 param(
     [Parameter(ParameterSetName='Full')][switch]$Benchmark,
     [Parameter(ParameterSetName='Subscriptions')][switch]$SubscriptionsOnly,
     [Parameter(ParameterSetName='Sync')][switch]$SyncOnly,
+    [Parameter(ParameterSetName='Evolution')][switch]$EvolutionOnly,
     [string]$PgBin,
     [string]$Toolchain,
     [string]$ScratchParent = [System.IO.Path]::GetTempPath()
@@ -24,14 +25,16 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) (\d+)' -or [int]$Ma
 }
 $cargo = (Get-Command cargo -CommandType Application).Source
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-$root = Join-Path $ScratchParent ('cuemesh-feed-pg-' + [Guid]::NewGuid().ToString('N'))
+$scratch = (Resolve-Path -LiteralPath $ScratchParent).ProviderPath
+$leaf = 'cuemesh-feed-pg-' + [Guid]::NewGuid().ToString('N')
+$root = Join-Path $scratch $leaf
 $data = Join-Path $root 'data'
 $log = Join-Path $root 'postgres.log'
 $role = 'feed_check'
 $secret = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 $started = $false
 
-function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest) {
+function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest, [string]$Package = 'cuemesh-persist') {
     # Pass the disposable DSN to the child only. Do not fall back to an
     # externally configured DSN or change the caller's environment.
     $info = [System.Diagnostics.ProcessStartInfo]::new($cargo)
@@ -40,7 +43,7 @@ function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest) {
     $info.RedirectStandardOutput = [bool]$RequiredTest
     $info.Environment['CUEMESH_TEST_POSTGRES_DSN'] = $dsn
     if ($Toolchain) { $info.ArgumentList.Add("+$Toolchain") }
-    foreach ($arg in (@('test', '--locked', '-p', 'cuemesh-persist') + $TestArgs)) {
+    foreach ($arg in (@('test', '--locked', '-p', $Package) + $TestArgs)) {
         $info.ArgumentList.Add($arg)
     }
     $child = [System.Diagnostics.Process]::Start($info)
@@ -85,6 +88,11 @@ port = $port
     $started = $true
     $dsn = "postgresql://${role}:${secret}@127.0.0.1:${port}/postgres?sslmode=disable"
     Write-Host "Testing on $version, loopback only."
+    if ($EvolutionOnly) {
+        $test = 'context_recall::tests::evolution::independent_postgres_writers_cannot_commit_the_same_approval'
+        Invoke-RustTest @('--lib', $test, '--', '--ignored', '--exact', '--format=pretty') $test 'cuemesh-server'
+        return
+    }
     if ($SubscriptionsOnly) {
         Invoke-RustTest @('--test', 'subscriptions', 'postgres_subscription_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_subscription_contract'
         return  # finally still shuts down and removes this cluster.
@@ -111,6 +119,10 @@ port = $port
         if ($LASTEXITCODE -ne 0) { throw "Could not stop owned cluster; retained for cleanup: $root" }
     }
     if (Test-Path -LiteralPath $root) {
+        $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
+        if ((Split-Path -Parent $resolved) -ne $scratch -or (Split-Path -Leaf $resolved) -ne $leaf) {
+            throw 'Unexpected scratch directory. Skipping cleanup.'
+        }
         Remove-Item -LiteralPath $root -Force -Recurse
         Write-Host 'Removed disposable PostgreSQL cluster.'
     }

@@ -498,6 +498,31 @@ class CueMeshClient:
     def forget_memory(self, agent_id: str, memory_id: int) -> None:
         self.request("DELETE", f"/api/v1/agents/{quote(agent_id, safe='')}/memory/{int(memory_id)}")
 
+    def evolution(self, client_id: str, *, scope: str = "history") -> Any:
+        """Read the active playbook and its retained versions."""
+        return self.request("GET", f"/api/v1/contexts/{quote(client_id, safe='')}/evolution", query={"scope": scope})
+
+    def evaluate_evolution(self, client_id: str, experiment: Mapping[str, Any], *, scope: str = "history") -> Any:
+        """Evaluate a labelled experiment without changing the active policy."""
+        return self.request("POST", f"/api/v1/contexts/{quote(client_id, safe='')}/evolution/evaluate",
+                            query={"scope": scope}, body=experiment)
+
+    def promote_evolution(
+        self, client_id: str, experiment: Mapping[str, Any], *, revision: int, digest: str, scope: str = "history",
+    ) -> Any:
+        """Recheck the reviewed proposal and atomically install the matching result."""
+        return self.request("POST", f"/api/v1/contexts/{quote(client_id, safe='')}/evolution/promote",
+                            query={"scope": scope}, body={"experiment": experiment, "digest": digest}, if_match=revision)
+
+    def rollback_evolution(self, client_id: str, *, revision: int, to: int, scope: str = "history") -> Any:
+        return self.request("POST", f"/api/v1/contexts/{quote(client_id, safe='')}/evolution/rollback",
+                            query={"scope": scope}, body={"revision": to}, if_match=revision)
+
+    def suggest_skill(self, client_id: str, prompt: str) -> Any:
+        """Return a reviewed guidance skill ID or null. Does not execute a run."""
+        return self.request("POST", f"/api/v1/contexts/{quote(client_id, safe='')}/evolution/suggest",
+                            query={"scope": "skills"}, body={"q": prompt})
+
     def inbox(
         self, *, view: str | None = None, kind: str | None = None,
         agent_id: str | None = None, limit: int | None = None, cursor: str | None = None,
@@ -683,6 +708,21 @@ class AsyncCueMeshClient:
 
     async def agents(self) -> Any:
         return await asyncio.to_thread(self._sync.agents)
+
+    async def evolution(self, client_id: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self._sync.evolution, client_id, **kwargs)
+
+    async def evaluate_evolution(self, client_id: str, experiment: Mapping[str, Any], **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self._sync.evaluate_evolution, client_id, experiment, **kwargs)
+
+    async def promote_evolution(self, client_id: str, experiment: Mapping[str, Any], **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self._sync.promote_evolution, client_id, experiment, **kwargs)
+
+    async def rollback_evolution(self, client_id: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self._sync.rollback_evolution, client_id, **kwargs)
+
+    async def suggest_skill(self, client_id: str, prompt: str) -> Any:
+        return await asyncio.to_thread(self._sync.suggest_skill, client_id, prompt)
 
     async def create_session(self, agent_id: str) -> Any:
         return await asyncio.to_thread(self._sync.create_session, agent_id)

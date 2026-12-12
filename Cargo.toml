@@ -2,6 +2,7 @@
 members = [
     "crates/cuemesh-manifest",
     "crates/cuemesh-core",
+    "crates/cuemesh-evolution",
     "crates/cuemesh-persist",
     "crates/cuemesh-adapters",
     "crates/cuemesh-lifecycle",

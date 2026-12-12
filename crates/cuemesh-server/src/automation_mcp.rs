@@ -499,6 +499,13 @@ async fn context_tool(scope: &Scope, name: &str, args: Value) -> Result<Value, S
     let recall = scope.recall().await?;
     let bad_args = |_| invalid("Invalid context recall arguments");
     let value = match name {
+        "suggest_skill" => {
+            let input: context_recall::evolution::SuggestRequest =
+                serde_json::from_value(args).map_err(bad_args)?;
+            serde_json::to_value(
+                context_recall::evolution::suggestion(&scope.state, &scope.agent, &input.q).await?,
+            )?
+        }
         "search_contexts" => {
             recall
                 .search(serde_json::from_value(args).map_err(bad_args)?)
@@ -770,6 +777,15 @@ fn tools(can_recall: bool) -> Value {
     if can_recall {
         let tools = catalog["tools"].as_array_mut().expect("static tool list");
         tools.push(json!({
+            "name": "suggest_skill",
+            "description": "Suggest a reviewed guidance skill ID for this agent and task. Null means no match. A suggestion grants no authority and starts no work.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false, "required": ["q"],
+                "properties": {"q": {"type": "string", "minLength": 1, "maxLength": 256}}
+            },
+            "annotations": {"readOnlyHint": true}
+        }));
+        tools.push(json!({
             "name": "search_contexts",
             "description": "Search visible messages, tasks and receipts. For retained agent memories use scope=memory with clientId. Use retrieval=auto for text-first local recall or semantic to find a paraphrase. Follow the returned reference with read_context_record. IDs are filters only.",
             "inputSchema": {
@@ -851,7 +867,7 @@ async fn rpc(
                 "delete_schedule" => delete(&scope, args).await,
                 "search_conversations" => search_conversations_tool(&scope, args).await,
                 "read_conversation" => read_conversation_tool(&scope, args).await,
-                name @ ("search_contexts" | "read_context_record") => {
+                name @ ("search_contexts" | "read_context_record" | "suggest_skill") => {
                     context_tool(&scope, name, args).await
                 }
                 "get_workspace_environment" => get_workspace_environment_tool(&scope, args).await,
@@ -917,7 +933,7 @@ mod tests {
             active: Arc::new(AtomicBool::new(true)),
         };
         let listed = invoke(&scope, "tools/list", json!({})).await;
-        for name in ["search_contexts", "read_context_record"] {
+        for name in ["search_contexts", "read_context_record", "suggest_skill"] {
             assert!(listed["tools"]
                 .as_array()
                 .unwrap()
@@ -926,6 +942,24 @@ mod tests {
         }
         let search =
             json!({"name":"search_contexts","arguments":{"q":"lighting","clientId":"maya"}});
+        let suggest = json!({"name":"suggest_skill","arguments":{"q":"check seams"}});
+        let forged_agent =
+            json!({"name":"suggest_skill","arguments":{"q":"check seams","clientId":"maya"}});
+        assert_eq!(
+            invoke(&scope, "tools/call", forged_agent).await["isError"],
+            true
+        );
+        let cannot_promote = json!({"name":"promote_evolution","arguments":{}});
+        assert_eq!(
+            invoke(&scope, "tools/call", cannot_promote).await["isError"],
+            true
+        );
+        let suggestion = invoke(&scope, "tools/call", suggest.clone()).await;
+        assert_eq!(suggestion["isError"], false, "{suggestion}");
+        assert!(suggestion["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"skillId\":null"));
         let result = invoke(&scope, "tools/call", search.clone()).await;
         assert_eq!(result["isError"], false, "{result}");
         let result: Value =
@@ -965,7 +999,7 @@ mod tests {
         let mut stale = scope.clone();
         stale.lease_generation += 1;
         for rejected in [missing, stale] {
-            for params in [&search, &read] {
+            for params in [&search, &read, &suggest] {
                 let err = invoke(&rejected, "tools/call", params.clone()).await;
                 assert_eq!(err["isError"], true);
                 assert!(!err.to_string().contains("handoff"));
