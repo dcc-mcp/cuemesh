@@ -22,6 +22,7 @@ mod inbox;
 mod integrations;
 mod leader_recall;
 pub mod live_call;
+mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
 mod model_api;

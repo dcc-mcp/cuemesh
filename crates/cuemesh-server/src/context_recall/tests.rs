@@ -3,6 +3,7 @@ use axum::body::{to_bytes, Body};
 use cuemesh_manifest::ManifestSet;
 use cuemesh_persist::SqliteStore;
 use tower::ServiceExt;
+mod semantic;
 
 const TOKEN: &str = "owner-fixture";
 const SEARCH: &str = "/api/v1/contexts/search?q=lighting";
@@ -83,6 +84,243 @@ async fn ok(app: &Router, path: &str) -> Value {
     get(app, path, Some(TOKEN), StatusCode::OK).await
 }
 
+pub(crate) async fn standalone_history(
+    state: &AppState,
+    sid: &str,
+    agent: &str,
+    suffix: &str,
+    label: &str,
+) {
+    let mut t = task(&format!("job{suffix}"), sid, agent);
+    t.prompt = format!("{label}task token=private_prompt");
+    state.store.upsert_task(&t).await.unwrap();
+    state
+        .store
+        .upsert_run(&RunRecord {
+            id: format!("tool{suffix}"),
+            session_id: Some(sid.into()),
+            agent_id: agent.into(),
+            kind: "mcp-tool".into(),
+            status: "succeeded".into(),
+            tool: Some(format!("{label}tool")),
+            server_id: Some("private_server".into()),
+            skill_id: None,
+            created_at: now(),
+            updated_at: now(),
+            finished_at: Some(now()),
+        })
+        .await
+        .unwrap();
+    state
+        .store
+        .append_event(&event(
+            sid,
+            "prompt.tool.completed",
+            json!({
+                "run_id": t.id, "tool_name": format!("{label}receipt"), "status":"done",
+                "args":"private_args", "title":"private_title", "result":"private_result"
+            }),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn client_and_visibility_are_applied_before_ranking_all_sources() {
+    let state = state().await;
+    session(&state, "target", "maya").await;
+    message(
+        &state,
+        "target",
+        "targetmsg",
+        "user",
+        "a long historical target scopingmessage",
+    )
+    .await;
+    standalone_history(&state, "target", "maya", "target", "scoping").await;
+
+    // More newer hits than the old Store's 200 row ceiling. Even a page
+    // of one must find the older visible hit without needing its contextId.
+    for i in 0..210 {
+        let id = format!("different{i}");
+        session(&state, &id, "other").await;
+        message(&state, &id, &id, "user", "scopingmessage").await;
+        standalone_history(&state, &id, "other", &id, "scoping").await;
+    }
+    session(&state, "hidden", "maya").await;
+    message(&state, "hidden", "h", "user", "scopingmessage").await;
+    standalone_history(&state, "hidden", "maya", "hidden", "scoping").await;
+    state
+        .store
+        .merge_settings(
+            SESSION_THREADS_SETTINGS_KEY,
+            0,
+            json!({"hidden":{"archived":true}}),
+        )
+        .await
+        .unwrap();
+    let app = router(state);
+    for (term, source, kind, record) in [
+        ("message", "messages", "message", "targetmsg"),
+        ("task", "tasks", "run", "jobtarget"),
+        ("receipt", "events", "receipt", "jobtarget"),
+        ("tool", "runs", "receipt", "tooltarget"),
+    ] {
+        let uri = format!("/api/v1/contexts/search?q=scoping{term}&clientId=maya&limit=1");
+        let found = ok(&app, &uri).await;
+        assert_eq!(found["count"], 1, "{term}: {found}");
+        let hit = &found["items"][0];
+        assert_eq!(hit["source"], source);
+        assert_eq!(
+            hit["reference"],
+            json!({
+                "clientId":"maya","contextId":"target","recordId":record,"kind":kind
+            })
+        );
+        assert!(!hit.to_string().contains("private_"));
+        assert!(hit.get("content").is_none());
+        let path = format!("/api/v1/contexts/maya/target/records/{record}?kind={kind}");
+        let detail = ok(&app, &path).await;
+        assert_eq!(detail["reference"], hit["reference"]);
+        assert!(!detail.to_string().contains("private_"));
+    }
+}
+
+#[tokio::test]
+async fn real_account_tokens_scope_colliding_history_and_fail_after_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut root = state().await;
+    root.accounts = Arc::new(accounts::AccountRegistry::new(
+        Some(dir.path().to_owned()),
+        Uuid::new_v4(),
+    ));
+    let (_, token) = root
+        .accounts
+        .create_account("studio", None, Default::default(), false)
+        .unwrap();
+    let isolated = root.for_account_id("studio").await.unwrap();
+    for (scope, label) in [(&root, "owner"), (&isolated, "studio")] {
+        session(scope, "s1", "maya").await;
+        message(scope, "s1", "m1", "user", &format!("{label}message")).await;
+        standalone_history(scope, "s1", "maya", "1", label).await;
+    }
+    let app = router(root.clone());
+    for (auth, other, label) in [
+        (TOKEN, token.as_str(), "owner"),
+        (token.as_str(), TOKEN, "studio"),
+    ] {
+        for (term, path) in [
+            ("message", "m1"),
+            ("task", "job1?kind=run"),
+            ("receipt", "job1?kind=receipt"),
+            ("tool", "tool1?kind=receipt"),
+        ] {
+            let uri = format!("/api/v1/contexts/search?q={label}{term}&clientId=maya&contextId=s1");
+            let result = get(&app, &uri, Some(auth), StatusCode::OK).await;
+            assert_eq!(result["count"], 1, "{uri}");
+            assert_eq!(
+                get(&app, &uri, Some(other), StatusCode::OK).await["count"],
+                0
+            );
+            let detail = get(
+                &app,
+                &format!("/api/v1/contexts/maya/s1/records/{path}"),
+                Some(auth),
+                StatusCode::OK,
+            )
+            .await;
+            assert!(detail.to_string().contains(&format!("{label}{term}")));
+        }
+    }
+    root.accounts.revoke_account("studio", false).await.unwrap();
+    get(&app, SEARCH, Some(&token), StatusCode::UNAUTHORIZED).await;
+    get(&app, RECORD, Some(&token), StatusCode::UNAUTHORIZED).await;
+}
+
+#[tokio::test]
+async fn terminal_receipts_survive_long_delta_streams_and_exclude_untrusted_fields() {
+    let state = state().await;
+    session(&state, "s1", "maya").await;
+    for _ in 0..140 {
+        state
+            .store
+            .append_event(&event(
+                "s1",
+                "prompt.delta",
+                json!({
+                    "run_id":"job1","delta":"internalsensitive"
+                }),
+            ))
+            .await
+            .unwrap();
+    }
+    standalone_history(&state, "s1", "maya", "1", "late").await;
+    state
+        .store
+        .append_event(&event(
+            "s1",
+            "prompt.tool.failed",
+            json!({
+                "run_id":"job1", "tool_name":"latereceipt","status":"failed"
+            }),
+        ))
+        .await
+        .unwrap();
+    state
+        .store
+        .append_event(&event(
+            "s1",
+            "prompt.tool.completed",
+            json!({
+                "run_id":"nonexistent", "tool_name":"orphanreceipt","status":"done"
+            }),
+        ))
+        .await
+        .unwrap();
+    state
+        .store
+        .append_event(&event(
+            "s1",
+            "prompt.tool.completed",
+            json!({
+                "run_id":"job1","tool_name":{"args":"nestedsecret"},"status":["nestedsecret"]
+            }),
+        ))
+        .await
+        .unwrap();
+    let app = router(state.clone());
+    let search = "/api/v1/contexts/search?q=latereceipt";
+    assert_eq!(ok(&app, search).await["count"], 1);
+    let read = "/api/v1/contexts/maya/s1/records/job1?kind=receipt";
+    let detail = ok(&app, read).await;
+    assert_eq!(detail["receipts"][0]["eventSeq"], 140);
+    assert_eq!(detail["receipts"][1]["status"], "failed");
+    assert_eq!(detail["receipts"].as_array().unwrap().len(), 2);
+    for term in [
+        "private_args",
+        "private_result",
+        "private_title",
+        "private_server",
+        "internalsensitive",
+        "orphanreceipt",
+        "nestedsecret",
+    ] {
+        let uri = format!("/api/v1/contexts/search?q={term}");
+        assert_eq!(ok(&app, &uri).await["count"], 0, "{term}");
+    }
+    state
+        .store
+        .merge_settings(
+            SESSION_THREADS_SETTINGS_KEY,
+            0,
+            json!({"s1":{"deleted":true}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok(&app, search).await["count"], 0);
+    get(&app, read, Some(TOKEN), StatusCode::NOT_FOUND).await;
+}
+
 #[tokio::test]
 async fn existing_history_is_searchable_and_exact_reads_are_bounded() {
     let state = state().await;
@@ -114,6 +352,14 @@ async fn existing_history_is_searchable_and_exact_reads_are_bounded() {
     )
     .await;
     assert_eq!(detail["reference"], item["reference"]);
+    assert_eq!(
+        detail,
+        ok(&app, "/api/v1/contexts/maya/s1/records/m1").await
+    );
+    assert_eq!(
+        detail,
+        ok(&app, "/api/v1/contexts/maya/s1/records/m1?kind=message").await
+    );
     assert_eq!(detail["seq"], 1);
     assert_eq!(detail["truncated"], true);
     assert_eq!(
@@ -180,7 +426,7 @@ async fn rejects_missing_authority_and_non_search_parameters() {
         "/api/v1/contexts/search?q=lighting&clientId=",
         "/api/v1/contexts/maya/s1/records/m1?seq=-1",
         "/api/v1/contexts/maya/s1/records/m1?seq=0&kind=run",
-        "/api/v1/contexts/maya/s1/records/m1?kind=message",
+        "/api/v1/contexts/maya/s1/records/m1?kind=unsupported",
     ] {
         get(&app, uri, Some(TOKEN), StatusCode::BAD_REQUEST).await;
     }
@@ -350,6 +596,21 @@ async fn plan_detail_requires_studio_provenance_and_excludes_instance_payloads()
     let app = router(state);
     let path = "/api/v1/contexts/maya/s1/records/msg_propose_assistant?seq=0";
     let detail = ok(&app, &format!("{path}&kind=plan")).await;
+    assert_eq!(
+        detail,
+        ok(
+            &app,
+            "/api/v1/contexts/maya/s1/records/msg_propose_assistant?kind=plan"
+        )
+        .await
+    );
+    get(
+        &app,
+        "/api/v1/contexts/maya/s1/records/msg_propose_assistant?kind=plan&seq=1",
+        Some(TOKEN),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     assert_eq!(detail["reference"]["kind"], "plan");
     assert_eq!(
         detail["plan"],

@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS context_vectors(
 CREATE TRIGGER IF NOT EXISTS context_vector_removed AFTER DELETE ON context_records
 BEGIN DELETE FROM context_vectors WHERE record_seq = OLD.seq; END;";
 
-fn normalized(input: &[f32]) -> Result<Vec<f32>, PersistError> {
+pub(crate) fn normalized(input: &[f32]) -> Result<Vec<f32>, PersistError> {
     if input.is_empty() || input.len() > MAX_DIM || !input.iter().all(|v| v.is_finite()) {
         return Err(PersistError::InvalidInput("invalid embedding"));
     }

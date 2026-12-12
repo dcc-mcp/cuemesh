@@ -3,10 +3,10 @@
 use super::*;
 use axum::Extension;
 use cuemesh_core::platform::{AuthMethod, Principal};
-use std::collections::hash_map::Entry;
+use cuemesh_persist::memory_fts::ContextSource;
+mod retrieval;
 
 const MAX_HITS: usize = 50;
-const MAX_CANDIDATES: usize = 200; // Store::search_messages_fts hard limit.
 const SUMMARY_CHARS: usize = 180;
 const CONTENT_CHARS: usize = 4096;
 const MAX_RECEIPTS: usize = 12;
@@ -15,6 +15,10 @@ const MAX_RECEIPTS: usize = 12;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SearchQuery {
     q: String,
+    #[serde(default)]
+    retrieval: crate::local_recall::Mode,
+    #[serde(default)]
+    scope: retrieval::Corpus,
     client_id: Option<String>,
     context_id: Option<String>,
     limit: Option<usize>,
@@ -23,6 +27,7 @@ pub(super) struct SearchQuery {
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Kind {
+    Memory,
     Message,
     Plan,
     Run,
@@ -82,11 +87,7 @@ pub(super) async fn read_handler(
     Query(query): Query<ReadQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
     let recall = Recall::http(&state, principal, &headers)?;
-    let kind = query.kind.unwrap_or(if query.seq.is_some() {
-        Kind::Message
-    } else {
-        Kind::Run
-    });
+    let kind = query.kind.unwrap_or(Kind::Message);
     let reference = Reference {
         client_id,
         context_id,
@@ -94,10 +95,13 @@ pub(super) async fn read_handler(
         kind,
     };
     let result = recall
-        .read(ReadRequest {
-            reference,
-            seq: query.seq,
-        })
+        .read_inner(
+            ReadRequest {
+                reference,
+                seq: query.seq,
+            },
+            query.kind.is_none(),
+        )
         .await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
 }
@@ -111,16 +115,6 @@ fn valid_id(id: &str) -> bool {
         && id == id.trim()
         && !matches!(id, "." | "..")
         && !id.contains(['/', '\\'])
-}
-
-fn visible(meta: &Value, id: &str) -> bool {
-    meta.is_object()
-        && meta.get(id).is_none_or(|entry| {
-            entry.is_object()
-                && ["deleted", "archived", "private", "hidden"]
-                    .iter()
-                    .all(|key| entry.get(*key).is_none_or(|value| value == false))
-        })
 }
 
 fn public_message(id: &str, role: &str) -> bool {
@@ -205,28 +199,22 @@ impl<'a> Recall<'a> {
         {
             return Err(ServerError::Forbidden);
         }
-        let (_, meta) = load_session_threads_meta(state).await?;
-        if Self(state).client(&meta, session).await?.as_deref() != Some(agent) {
+        if Self(state).client(session).await?.as_deref() != Some(agent) {
             return Err(ServerError::Forbidden);
         }
         Ok(Self(state))
     }
 
-    async fn client(&self, meta: &Value, id: &str) -> Result<Option<String>, ServerError> {
-        if !valid_id(id) || !visible(meta, id) {
+    async fn client(&self, id: &str) -> Result<Option<String>, ServerError> {
+        if !valid_id(id) {
             return Ok(None);
         }
         Ok(self
             .0
             .store
-            .get_session(id)
+            .visible_context_client(id)
             .await?
-            .filter(|s| {
-                s.id == id
-                    && valid_id(&s.agent_id)
-                    && !matches!(s.status.as_str(), "deleted" | "archived")
-            })
-            .map(|s| s.agent_id))
+            .filter(|client| valid_id(client)))
     }
 
     pub(super) async fn search(&self, query: SearchQuery) -> Result<Value, ServerError> {
@@ -245,93 +233,92 @@ impl<'a> Recall<'a> {
             ));
         }
         let limit = query.limit.unwrap_or(15).clamp(1, MAX_HITS);
-        let (_, meta) = load_session_threads_meta(self.0).await?;
-        let mut clients = HashMap::new();
+        self.retrieve(&query, q, limit).await
+    }
+
+    async fn search_text(
+        &self,
+        query: &SearchQuery,
+        q: &str,
+        limit: usize,
+    ) -> Result<Value, ServerError> {
         if let Some(id) = &query.context_id {
-            let client = self.client(&meta, id).await?.ok_or_else(missing)?;
+            let client = self.client(id).await?.ok_or_else(missing)?;
             if query.client_id.as_ref().is_some_and(|c| c != &client) {
                 return Err(missing());
             }
-            clients.insert(id.clone(), Some(client));
         }
-
         let mut items = Vec::new();
         if valid_id(q) && (q.starts_with("run_") || q.starts_with("task_")) {
-            if let Some(item) = self.exact_run(q, &query, &meta).await? {
+            if let Some(item) = self.exact_run(q, query).await? {
                 items.push(item);
                 if items.len() == limit {
                     return Ok(json!({"count": items.len(), "items": items}));
                 }
             }
         }
-
-        // Push the session filter down. The Store cannot filter by agent or
-        // thread metadata, so over-fetch a single bounded page, never a timeline.
-        let candidates = if query.client_id.is_some() && query.context_id.is_none() {
-            MAX_CANDIDATES
-        } else {
-            (limit * 4).min(MAX_CANDIDATES)
-        };
+        // Rank only the visible, requested sessions. A page of unrelated
+        // higher-ranked hits must never crowd out the selected client.
         let hits = self
             .0
             .store
-            .search_messages_fts(query.context_id.as_deref(), q, candidates)
+            .search_context_history(
+                query.client_id.as_deref(),
+                query.context_id.as_deref(),
+                q,
+                limit,
+            )
             .await?;
         for hit in hits {
-            if !public_message(&hit.message_id, &hit.role)
-                || hit.seq < 0
+            if !valid_id(&hit.agent_id)
+                || !valid_id(&hit.session_id)
+                || !valid_id(&hit.record_id)
+                || query.client_id.as_ref().is_some_and(|c| c != &hit.agent_id)
                 || query
                     .context_id
                     .as_ref()
-                    .is_some_and(|id| id != &hit.session_id)
+                    .is_some_and(|s| s != &hit.session_id)
             {
                 continue;
             }
-            let owner = match clients.entry(hit.session_id.clone()) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(self.client(&meta, &hit.session_id).await?),
+            let (kind, source) = match &hit.source {
+                ContextSource::Message { role, seq, .. }
+                    if *seq >= 0 && public_message(&hit.record_id, role) =>
+                {
+                    (Kind::Message, "messages")
+                }
+                ContextSource::Message { .. } => continue,
+                ContextSource::Task => (Kind::Run, "tasks"),
+                ContextSource::ToolRun => (Kind::Receipt, "runs"),
+                ContextSource::ToolEvent => (Kind::Receipt, "events"),
             };
-            let Some(client) = owner.as_ref() else {
-                continue;
+            let reference = Reference {
+                client_id: hit.agent_id,
+                context_id: hit.session_id,
+                record_id: hit.record_id,
+                kind,
             };
-            if query.client_id.as_ref().is_some_and(|c| c != client) {
+            // The optional exact-ID shortcut and a text match can identify
+            // the same task. Do not spend a second result slot on it.
+            if items
+                .first()
+                .is_some_and(|item| item["reference"] == json!(reference))
+            {
                 continue;
             }
-            // Remove FTS highlighting before redaction, including matches on
-            // the key in a password/token assignment.
-            let snippet = hit.snippet.replace(['«', '»'], "");
             let mut item = json!({
-                "reference": Reference {
-                    client_id: client.clone(), context_id: hit.session_id.clone(),
-                    record_id: hit.message_id.clone(), kind: Kind::Message,
-                },
-                "seq": hit.seq, "source": "messages", "role": hit.role,
+                "reference": reference, "source": source,
                 "createdAt": bounded(&hit.created_at, 64).0,
-                "summary": bounded(snippet.trim_start_matches('…'), SUMMARY_CHARS).0,
+                "summary": bounded(hit.summary.trim_start_matches('…'), SUMMARY_CHARS).0,
             });
-            // The naming convention is a hint only. Imports can use arbitrary IDs.
-            if let Some(id) = hit
-                .message_id
-                .strip_prefix("msg_")
-                .and_then(|s| {
-                    s.strip_suffix(if hit.role == "user" {
-                        "_user"
-                    } else {
-                        "_assistant"
-                    })
-                })
-                .filter(|id| valid_id(id))
-            {
-                if let Some(task) = self.0.store.get_task(id).await?.filter(|t| {
-                    t.kind == "prompt"
-                        && t.agent_id == *client
-                        && t.session_id.as_ref() == Some(&hit.session_id)
-                }) {
+            if let ContextSource::Message { role, seq, run_id } = hit.source {
+                item["seq"] = json!(seq);
+                item["role"] = json!(role);
+                if let Some(record_id) = run_id.filter(|id| valid_id(id)) {
                     item["runReference"] = json!(Reference {
-                        client_id: task.agent_id,
-                        context_id: hit.session_id,
-                        record_id: task.id,
+                        record_id,
                         kind: Kind::Run,
+                        ..reference
                     });
                 }
             }
@@ -345,12 +332,7 @@ impl<'a> Recall<'a> {
 
     /// A known run ID can resolve even before a user message was persisted.
     /// Never enumerate all tasks/runs or fetch event payloads on the search path.
-    async fn exact_run(
-        &self,
-        id: &str,
-        query: &SearchQuery,
-        meta: &Value,
-    ) -> Result<Option<Value>, ServerError> {
+    async fn exact_run(&self, id: &str, query: &SearchQuery) -> Result<Option<Value>, ServerError> {
         let store = &self.0.store;
         let (session, agent, source, kind, status) = if let Some(t) = store.get_task(id).await? {
             (t.session_id, t.agent_id, "tasks", Kind::Run, t.status)
@@ -369,7 +351,7 @@ impl<'a> Recall<'a> {
         };
         if query.context_id.as_ref().is_some_and(|s| s != &context_id)
             || query.client_id.as_ref().is_some_and(|s| s != &agent)
-            || self.client(meta, &context_id).await?.as_ref() != Some(&agent)
+            || self.client(&context_id).await?.as_ref() != Some(&agent)
         {
             return Ok(None);
         }
@@ -380,6 +362,14 @@ impl<'a> Recall<'a> {
     }
 
     pub(super) async fn read(&self, request: ReadRequest) -> Result<Value, ServerError> {
+        self.read_inner(request, false).await
+    }
+
+    async fn read_inner(
+        &self,
+        request: ReadRequest,
+        infer_kind: bool,
+    ) -> Result<Value, ServerError> {
         let r = request.reference;
         if ![&r.client_id, &r.context_id, &r.record_id]
             .iter()
@@ -389,25 +379,43 @@ impl<'a> Recall<'a> {
                 "invalid context reference".into(),
             ));
         }
-        let (_, meta) = load_session_threads_meta(self.0).await?;
-        if self.client(&meta, &r.context_id).await?.as_ref() != Some(&r.client_id) {
+        if r.kind == Kind::Memory {
+            return self.read_memory(r, request.seq).await;
+        }
+        if self.client(&r.context_id).await?.as_ref() != Some(&r.client_id) {
             return Err(missing());
         }
         match (r.kind, request.seq) {
-            (Kind::Message | Kind::Plan, Some(seq)) if seq >= 0 => {
-                let message = self
-                    .0
-                    .store
-                    .read_message_window(&r.context_id, seq, seq, 1)
-                    .await?
-                    .pop()
+            (Kind::Message | Kind::Plan, seq) if seq.is_none_or(|n| n >= 0) => {
+                let row = match seq {
+                    Some(n) => self
+                        .0
+                        .store
+                        .read_message_window(&r.context_id, n, n, 1)
+                        .await?
+                        .pop(),
+                    None => {
+                        self.0
+                            .store
+                            .get_message(&r.context_id, &r.record_id)
+                            .await?
+                    }
+                };
+                // Old HTTP links omitted kind for runs. Only an untyped request
+                // with no message and no sequence may resolve as a run.
+                if infer_kind && seq.is_none() && row.is_none() {
+                    return self.read_run(&r.with_kind(Kind::Run)).await;
+                }
+                let message = row
                     .filter(|m| {
                         m.id == r.record_id
                             && m.session_id == r.context_id
-                            && m.seq == seq
+                            && m.seq >= 0
+                            && seq.is_none_or(|n| n == m.seq)
                             && public_message(&m.id, &m.role)
                     })
                     .ok_or_else(missing)?;
+                let seq = message.seq;
                 let (content, truncated) = bounded(&message.content, CONTENT_CHARS);
                 let mut result = json!({
                     "reference": r, "source": "messages", "seq": seq, "role": message.role,
@@ -437,38 +445,29 @@ impl<'a> Recall<'a> {
                 }
                 Ok(result)
             }
-            (Kind::Run | Kind::Receipt, None) => self.read_run(&r, &meta).await,
+            (Kind::Run | Kind::Receipt, None) => self.read_run(&r).await,
             _ => Err(ServerError::InvalidRequest(
-                "supply a non-negative seq only for messages and plans".into(),
+                "seq must be non-negative and can only be supplied for messages and plans".into(),
             )),
         }
     }
 
-    async fn read_run(&self, r: &Reference, meta: &Value) -> Result<Value, ServerError> {
+    async fn read_run(&self, r: &Reference) -> Result<Value, ServerError> {
         let store = &self.0.store;
         if let Some(task) = store.get_task(&r.record_id).await? {
             if task.agent_id != r.client_id || task.session_id.as_ref() != Some(&r.context_id) {
                 return Err(missing());
             }
-            let events = store
-                .event_page(&r.context_id, Some(&r.record_id), -1)
-                .await?;
-            let receipts: Vec<_> = events
-                .iter()
-                .filter(|e| {
-                    e.session_id == r.context_id
-                        && e.data["run_id"] == r.record_id
-                        && matches!(
-                            e.event_type.as_str(),
-                            "prompt.tool.completed" | "prompt.tool.failed"
-                        )
-                })
-                .take(MAX_RECEIPTS)
-                .map(|e| {
+            let receipts: Vec<_> = store
+                .context_tool_receipts(&r.context_id, &r.record_id, MAX_RECEIPTS)
+                .await?
+                .into_iter()
+                .map(|receipt| {
                     json!({
-                        "eventSeq": e.seq, "eventType": e.event_type,
-                        "tool": bounded(e.data["tool_name"].as_str().unwrap_or_default(), 96).0,
-                        "status": bounded(e.data["status"].as_str().unwrap_or_default(), 48).0,
+                        "eventSeq": receipt.seq,
+                        "eventType": receipt.event_type,
+                        "tool": bounded(&receipt.tool, 96).0,
+                        "status": bounded(&receipt.status, 48).0,
                     })
                 })
                 .collect();
@@ -487,7 +486,7 @@ impl<'a> Recall<'a> {
                 let (content, truncated) = bounded(&task.prompt, CONTENT_CHARS);
                 result["content"] = json!(content);
                 result["truncated"] = json!(truncated);
-                if let Some(parent) = self.parent_reference(&task.id, meta).await? {
+                if let Some(parent) = self.parent_reference(&task.id).await? {
                     result["parentReference"] = json!(parent);
                 }
             }
@@ -516,11 +515,7 @@ impl<'a> Recall<'a> {
         Ok(result)
     }
 
-    async fn parent_reference(
-        &self,
-        id: &str,
-        meta: &Value,
-    ) -> Result<Option<Reference>, ServerError> {
+    async fn parent_reference(&self, id: &str) -> Result<Option<Reference>, ServerError> {
         let Some(link) = self.0.store.run_parent(id).await? else {
             return Ok(None);
         };
@@ -531,7 +526,7 @@ impl<'a> Recall<'a> {
             return Ok(None);
         };
         if !valid_id(&parent.id)
-            || self.client(meta, &context_id).await?.as_ref() != Some(&parent.agent_id)
+            || self.client(&context_id).await?.as_ref() != Some(&parent.agent_id)
         {
             return Ok(None);
         }
@@ -544,7 +539,7 @@ impl<'a> Recall<'a> {
     }
 }
 
-fn bounded(text: &str, limit: usize) -> (String, bool) {
+pub(crate) fn bounded(text: &str, limit: usize) -> (String, bool) {
     // Historical imports can be much larger than the output budget. Bound the
     // scratch space as well, leaving some room for redaction to shorten words.
     let end = text.char_indices().nth(limit * 2).map(|(pos, _)| pos);
