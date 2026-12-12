@@ -1636,6 +1636,8 @@ mod image_tests {
                 store: &store,
                 task: &claim,
                 approvals: &approvals,
+                media: None,
+                privacy: &crate::stream_privacy::Stream::default(),
             },
             &user,
             None,

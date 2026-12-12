@@ -1,6 +1,8 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+pub(super) mod publication;
+
 const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -21,6 +23,14 @@ impl<'a> Content<'a> {
         mime_type: Option<&'a str>,
         data: Option<&'a str>,
     ) -> Result<Self, ServerError> {
+        Self::check(mime_type, data, false)
+    }
+
+    fn check(
+        mime_type: Option<&'a str>,
+        data: Option<&'a str>,
+        publication: bool,
+    ) -> Result<Self, ServerError> {
         let invalid =
             || ServerError::InvalidRequest("Expected a PNG, JPEG or WebP image up to 1 MiB".into());
         let mime_type = mime_type.ok_or_else(invalid)?;
@@ -34,7 +44,24 @@ impl<'a> Content<'a> {
             "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
             _ => false,
         };
-        if !valid_signature || bytes.len() > MAX_IMAGE_BYTES {
+        // The legacy prompt transport accepts signatures. Publishing a
+        // preview also requires a complete container, without decoding pixels.
+        let complete = !publication
+            || match mime_type {
+                "image/png" => {
+                    bytes.len() >= 45
+                        && bytes.get(12..16) == Some(b"IHDR")
+                        && bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+                }
+                "image/jpeg" => bytes.len() >= 5 && bytes.ends_with(b"\xff\xd9"),
+                "image/webp" => {
+                    bytes.len() >= 20
+                        && matches!(bytes.get(12..16), Some(b"VP8X" | b"VP8L" | b"VP8 "))
+                        && bytes[4..8] == ((bytes.len() - 8) as u32).to_le_bytes()
+                }
+                _ => false,
+            };
+        if !valid_signature || !complete || bytes.len() > MAX_IMAGE_BYTES {
             return Err(invalid());
         }
         Ok(Self { mime_type, data })
@@ -117,10 +144,15 @@ pub(super) async fn for_prompt(
     task: &TaskRecord,
     session: &str,
     user_message_id: &str,
+    media: &mut publication::Turn,
 ) -> Result<Option<Value>, ServerError> {
     let context = task.context.as_ref().unwrap_or(&Value::Null);
     let image = match reference(context) {
-        Some(id) => load(state, session, id).await?,
+        Some(id) => {
+            let image = load(state, session, id).await?;
+            media.bind(id, &image);
+            image
+        }
         None => {
             let history = state.store.list_messages(session).await?;
             let Some(id) = history

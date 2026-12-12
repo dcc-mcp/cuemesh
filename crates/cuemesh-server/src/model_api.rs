@@ -724,6 +724,8 @@ pub(crate) async fn execute_prompt(
         store: state.store.as_ref(),
         task,
         approvals: &state.pending_run_approvals,
+        media: None,
+        privacy: &stream_privacy::Stream::new(state),
     };
 
     let mut attempt = 0usize;
