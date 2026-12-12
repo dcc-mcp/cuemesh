@@ -1,0 +1,1310 @@
+{
+  "conditions": {
+    "python": "3.12.13 (main, Jun  2 2026, 22:47:20) [MSC v.1944 64 bit (AMD64)]",
+    "os": "win32",
+    "os_release": [
+      10,
+      0,
+      26100
+    ],
+    "cpu": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
+    "sqlite": "3.53.1",
+    "numpy": "2.2.6",
+    "tokenizers": "0.21.4",
+    "onnxruntime": "1.22.1",
+    "provider": "CPUExecutionProvider",
+    "intra_threads": 2,
+    "inter_threads": 1,
+    "batch": 1,
+    "max_tokens": 512,
+    "model": "Xenova/multilingual-e5-small",
+    "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
+    "assets": {
+      "tokenizer.json": {
+        "bytes": 17082730,
+        "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+      },
+      "onnx/model_quantized.onnx": {
+        "bytes": 118308185,
+        "sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+      }
+    },
+    "seed": 45023,
+    "fixture_sha256": "d51be9a7f741f4db081d01fa3344b74734c0328f08e60a7db8a14df584ae72c6",
+    "rows": 1200,
+    "kinds": {
+      "chat": 290,
+      "receipt": 200,
+      "handoff": 115,
+      "marker": 205,
+      "plan": 195,
+      "task": 195
+    },
+    "authorized": 1008,
+    "scope": {
+      "owner": "studio-a",
+      "client": "client-27",
+      "context": "ctx-river",
+      "instances": [
+        "Maya-1",
+        "Houdini-1",
+        "Blender-1",
+        "Nuke-1"
+      ]
+    },
+    "increment": 100,
+    "queries": 48,
+    "repeats": 5,
+    "depth": 50,
+    "rrf_k": 60,
+    "model_bytes": 135390915,
+    "sqlite_cache_kib": 8192,
+    "journal": "DELETE",
+    "synchronous": "FULL"
+  },
+  "startup": {
+    "worker_to_first_reply_ms": [
+      2777.722,
+      1977.2,
+      2062.339
+    ],
+    "encoder_init_ms": 1853.604,
+    "first_query_ms": 6.634
+  },
+  "passage_encoding": {
+    "n": 1200,
+    "p50_ms": 8.9112,
+    "p95_ms": 15.5415,
+    "total_ms": 11312.576
+  },
+  "indexes": {
+    "fts5": {
+      "bulk_db_ms": 74.687,
+      "bulk_plus_encoding_ms": 74.687,
+      "bulk_bytes": 430080,
+      "increment_db_ms": 955.196,
+      "increment_plus_encoding_ms": 955.196,
+      "per_insert_db": {
+        "n": 100,
+        "p50_ms": 9.3177,
+        "p95_ms": 11.8439
+      },
+      "max_insert_db_ms": 17.3714,
+      "per_insert_plus_encoding": {
+        "n": 100,
+        "p50_ms": 9.3177,
+        "p95_ms": 11.8439
+      },
+      "final_bytes": 610304,
+      "reopen_first_search_ms": 0.9676
+    },
+    "cosine": {
+      "bulk_db_ms": 70.702,
+      "bulk_plus_encoding_ms": 10743.047,
+      "bulk_bytes": 2535424,
+      "increment_db_ms": 938.749,
+      "increment_plus_encoding_ms": 1578.98,
+      "per_insert_db": {
+        "n": 100,
+        "p50_ms": 8.8484,
+        "p95_ms": 13.7117
+      },
+      "max_insert_db_ms": 15.6884,
+      "per_insert_plus_encoding": {
+        "n": 100,
+        "p50_ms": 15.2897,
+        "p95_ms": 19.2271
+      },
+      "final_bytes": 2756608,
+      "reopen_first_search_ms": 4.767
+    },
+    "rrf_id": {
+      "bulk_db_ms": 664.046,
+      "bulk_plus_encoding_ms": 11336.391,
+      "bulk_bytes": 2732032,
+      "increment_db_ms": 1370.427,
+      "increment_plus_encoding_ms": 2010.658,
+      "per_insert_db": {
+        "n": 100,
+        "p50_ms": 8.4328,
+        "p95_ms": 12.3767
+      },
+      "max_insert_db_ms": 469.5768,
+      "per_insert_plus_encoding": {
+        "n": 100,
+        "p50_ms": 14.8965,
+        "p95_ms": 18.5846
+      },
+      "final_bytes": 3121152,
+      "reopen_first_search_ms": 5.2497
+    }
+  },
+  "latency": {
+    "query_encoding": {
+      "n": 240,
+      "p50_ms": 5.6963,
+      "p95_ms": 10.7842
+    },
+    "fts5": {
+      "search": {
+        "n": 240,
+        "p50_ms": 0.7118,
+        "p95_ms": 1.4454
+      }
+    },
+    "cosine": {
+      "search": {
+        "n": 240,
+        "p50_ms": 3.9525,
+        "p95_ms": 6.9288
+      },
+      "search_plus_encoding": {
+        "n": 240,
+        "p50_ms": 9.7907,
+        "p95_ms": 17.5151
+      }
+    },
+    "rrf_id": {
+      "search": {
+        "n": 240,
+        "p50_ms": 4.6612,
+        "p95_ms": 9.178
+      },
+      "search_plus_encoding": {
+        "n": 240,
+        "p50_ms": 10.5663,
+        "p95_ms": 21.5321
+      }
+    }
+  },
+  "rankings_sha256": "e5d3150d56f354d1f3573b4f23efdad21f37af6776cd61936a1cb43f1132ad22",
+  "overall": {
+    "fts5": {
+      "n": 48,
+      "hits_at_1": 24,
+      "hits_at_5": 24,
+      "recall_at_1": 0.5,
+      "recall_at_5": 0.5,
+      "mrr": 0.503472
+    },
+    "cosine": {
+      "n": 48,
+      "hits_at_1": 28,
+      "hits_at_5": 31,
+      "recall_at_1": 0.583333,
+      "recall_at_5": 0.645833,
+      "mrr": 0.629606
+    },
+    "rrf_id": {
+      "n": 48,
+      "hits_at_1": 26,
+      "hits_at_5": 30,
+      "recall_at_1": 0.541667,
+      "recall_at_5": 0.625,
+      "mrr": 0.583579
+    }
+  },
+  "exhaustive": {
+    "fts5": {
+      "n": 48,
+      "hits_at_1": 24,
+      "hits_at_5": 24,
+      "recall_at_1": 0.5,
+      "recall_at_5": 0.5,
+      "mrr": 0.50446
+    },
+    "cosine": {
+      "n": 48,
+      "hits_at_1": 28,
+      "hits_at_5": 31,
+      "recall_at_1": 0.583333,
+      "recall_at_5": 0.645833,
+      "mrr": 0.630162
+    },
+    "rrf_id": {
+      "n": 48,
+      "hits_at_1": 26,
+      "hits_at_5": 29,
+      "recall_at_1": 0.541667,
+      "recall_at_5": 0.604167,
+      "mrr": 0.577594
+    }
+  },
+  "groups": {
+    "ambiguity": {
+      "fts5": {
+        "n": 8,
+        "hits_at_1": 4,
+        "hits_at_5": 4,
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "mrr": 0.5
+      },
+      "cosine": {
+        "n": 8,
+        "hits_at_1": 5,
+        "hits_at_5": 6,
+        "recall_at_1": 0.625,
+        "recall_at_5": 0.75,
+        "mrr": 0.707031
+      },
+      "rrf_id": {
+        "n": 8,
+        "hits_at_1": 4,
+        "hits_at_5": 5,
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.625,
+        "mrr": 0.542397
+      }
+    },
+    "cross_language": {
+      "fts5": {
+        "n": 8,
+        "hits_at_1": 0,
+        "hits_at_5": 0,
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "mrr": 0.0
+      },
+      "cosine": {
+        "n": 8,
+        "hits_at_1": 1,
+        "hits_at_5": 1,
+        "recall_at_1": 0.125,
+        "recall_at_5": 0.125,
+        "mrr": 0.131579
+      },
+      "rrf_id": {
+        "n": 8,
+        "hits_at_1": 0,
+        "hits_at_5": 0,
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "mrr": 0.023882
+      }
+    },
+    "id": {
+      "fts5": {
+        "n": 8,
+        "hits_at_1": 8,
+        "hits_at_5": 8,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0
+      },
+      "cosine": {
+        "n": 8,
+        "hits_at_1": 6,
+        "hits_at_5": 6,
+        "recall_at_1": 0.75,
+        "recall_at_5": 0.75,
+        "mrr": 0.767857
+      },
+      "rrf_id": {
+        "n": 8,
+        "hits_at_1": 8,
+        "hits_at_5": 8,
+        "recall_at_1": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0
+      }
+    },
+    "paraphrase": {
+      "fts5": {
+        "n": 8,
+        "hits_at_1": 1,
+        "hits_at_5": 1,
+        "recall_at_1": 0.125,
+        "recall_at_5": 0.125,
+        "mrr": 0.145833
+      },
+      "cosine": {
+        "n": 8,
+        "hits_at_1": 4,
+        "hits_at_5": 6,
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.75,
+        "mrr": 0.637835
+      },
+      "rrf_id": {
+        "n": 8,
+        "hits_at_1": 1,
+        "hits_at_5": 4,
+        "recall_at_1": 0.125,
+        "recall_at_5": 0.5,
+        "mrr": 0.294568
+      }
+    },
+    "scene": {
+      "fts5": {
+        "n": 8,
+        "hits_at_1": 7,
+        "hits_at_5": 7,
+        "recall_at_1": 0.875,
+        "recall_at_5": 0.875,
+        "mrr": 0.875
+      },
+      "cosine": {
+        "n": 8,
+        "hits_at_1": 7,
+        "hits_at_5": 7,
+        "recall_at_1": 0.875,
+        "recall_at_5": 0.875,
+        "mrr": 0.895833
+      },
+      "rrf_id": {
+        "n": 8,
+        "hits_at_1": 7,
+        "hits_at_5": 7,
+        "recall_at_1": 0.875,
+        "recall_at_5": 0.875,
+        "mrr": 0.890625
+      }
+    },
+    "short": {
+      "fts5": {
+        "n": 8,
+        "hits_at_1": 4,
+        "hits_at_5": 4,
+        "recall_at_1": 0.5,
+        "recall_at_5": 0.5,
+        "mrr": 0.5
+      },
+      "cosine": {
+        "n": 8,
+        "hits_at_1": 5,
+        "hits_at_5": 5,
+        "recall_at_1": 0.625,
+        "recall_at_5": 0.625,
+        "mrr": 0.6375
+      },
+      "rrf_id": {
+        "n": 8,
+        "hits_at_1": 6,
+        "hits_at_5": 6,
+        "recall_at_1": 0.75,
+        "recall_at_5": 0.75,
+        "mrr": 0.75
+      }
+    }
+  },
+  "failures": [
+    {
+      "query": "RCPT-48271",
+      "gold": "r001",
+      "misses": {
+        "cosine": {
+          "rank": 7,
+          "exhaustive_rank": 7,
+          "top5": [
+            "n0922",
+            "n0622",
+            "n0682",
+            "n0538",
+            "n0058"
+          ],
+          "first": "Maya SQ03_SH020 v097 | RCPT-48922 | reference edits validation complete, no warnings."
+        }
+      }
+    },
+    {
+      "query": "SIM-307 的下一步计划",
+      "gold": "r007",
+      "misses": {
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 929,
+          "top5": [
+            "n0784",
+            "n0796",
+            "n0364",
+            "n0352",
+            "n0640"
+          ],
+          "first": "Houdini SQ03_SH017 v097 | 周三计划：布料碰撞 出两版对照，之后rebuild constraints。"
+        }
+      }
+    },
+    {
+      "query": "滑步",
+      "gold": "r010",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [],
+          "first": null
+        }
+      }
+    },
+    {
+      "query": "黑帧",
+      "gold": "r011",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [],
+          "first": null
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 981,
+          "top5": [
+            "n0945",
+            "n0501",
+            "n0908",
+            "n0765",
+            "n0321"
+          ],
+          "first": "Blender SQ03_SH020 v094 | 黄签 f173 / Apply Scale 从本帧开始变化。"
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 981,
+          "top5": [
+            "n0945",
+            "n0501",
+            "n0908",
+            "n0765",
+            "n0321"
+          ],
+          "first": "Blender SQ03_SH020 v094 | 黄签 f173 / Apply Scale 从本帧开始变化。"
+        }
+      }
+    },
+    {
+      "query": "漏光",
+      "gold": "r013",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [],
+          "first": null
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 979,
+          "top5": [
+            "r037",
+            "r014",
+            "n0083",
+            "n0380",
+            "n0182"
+          ],
+          "first": "帧 184 红色批注：船头遮罩漏了一小块，被浪花挡住的部分也要补上。"
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 979,
+          "top5": [
+            "r037",
+            "r014",
+            "n0083",
+            "n0380",
+            "n0182"
+          ],
+          "first": "帧 184 红色批注：船头遮罩漏了一小块，被浪花挡住的部分也要补上。"
+        }
+      }
+    },
+    {
+      "query": "断骨",
+      "gold": "r015",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [],
+          "first": null
+        }
+      }
+    },
+    {
+      "query": "白沫",
+      "gold": "r016",
+      "misses": {
+        "cosine": {
+          "rank": 10,
+          "exhaustive_rank": 10,
+          "top5": [
+            "n0405",
+            "n0501",
+            "n0408",
+            "n0264",
+            "n0261"
+          ],
+          "first": "Houdini SQ03_SH009 v094 | 黄签 f65 / FLIP 白水 从本帧开始变化。"
+        }
+      }
+    },
+    {
+      "query": "如何找回丢失的贴图路径",
+      "gold": "r017",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0250",
+            "n0298",
+            "n0730",
+            "n0826",
+            "n0874"
+          ],
+          "first": "Maya SQ03_SH006 v092 | RCPT-48250 | 贴图路径 validation complete, no warnings."
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 774,
+          "top5": [
+            "n0875",
+            "n0011",
+            "n0250",
+            "n0923",
+            "n0730"
+          ],
+          "first": "Maya SQ03_SH019 v108 | 工具回执 JOB-48875，贴图路径 写入成功，别忘了核对 UDIM 编号。"
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 774,
+          "top5": [
+            "n0250",
+            "n0730",
+            "n0298",
+            "n0826",
+            "n0874"
+          ],
+          "first": "Maya SQ03_SH006 v092 | RCPT-48250 | 贴图路径 validation complete, no warnings."
+        }
+      }
+    },
+    {
+      "query": "谁负责清掉绿幕反色",
+      "gold": "r018",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0430",
+            "n0718",
+            "r043",
+            "n0811",
+            "n0426"
+          ],
+          "first": "Nuke SQ03_SH009 v110 | RCPT-48430 | 绿幕抠像 validation complete, no warnings."
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 990,
+          "top5": [
+            "n0430",
+            "n0718",
+            "n0811",
+            "n0613",
+            "n0573"
+          ],
+          "first": "Nuke SQ03_SH009 v110 | RCPT-48430 | 绿幕抠像 validation complete, no warnings."
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 990,
+          "top5": [
+            "n0430",
+            "n0718",
+            "n0811",
+            "n0474",
+            "n0858"
+          ],
+          "first": "Nuke SQ03_SH009 v110 | RCPT-48430 | 绿幕抠像 validation complete, no warnings."
+        }
+      }
+    },
+    {
+      "query": "让布料稳定下来再开拍",
+      "gold": "r019",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "r046",
+            "r045",
+            "n0070",
+            "n0358",
+            "n0694"
+          ],
+          "first": "先对手持素材做运动稳定，再裁去四周空出来的边。"
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 867,
+          "top5": [
+            "n0834",
+            "r046",
+            "n0642",
+            "n0263",
+            "n0736"
+          ],
+          "first": "Houdini SQ03_SH018 v095 | TASK-48834 分给小柏，布料碰撞 还要rebuild constraints。"
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 867,
+          "top5": [
+            "r046",
+            "n0834",
+            "n0547",
+            "n0642",
+            "n0931"
+          ],
+          "first": "先对手持素材做运动稳定，再裁去四周空出来的边。"
+        }
+      }
+    },
+    {
+      "query": "why does the glass look opaque",
+      "gold": "r020",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "r013",
+            "r011",
+            "r019",
+            "r017",
+            "r007"
+          ],
+          "first": "Close the gap under the door to stop light leaking into the interior."
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 85,
+          "top5": [
+            "r022",
+            "n0698",
+            "r019",
+            "n0566",
+            "n0722"
+          ],
+          "first": "Lens undistortion finished successfully. Straight lines now remain straight at the image borders."
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 122,
+          "top5": [
+            "r019",
+            "r022",
+            "r013",
+            "n0338",
+            "r011"
+          ],
+          "first": "Add a preroll so the cloth simulation settles before the first visible frame."
+        }
+      }
+    },
+    {
+      "query": "recover the broken facial controls",
+      "gold": "r021",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "r013",
+            "r011",
+            "r019",
+            "r017",
+            "r007"
+          ],
+          "first": "Close the gap under the door to stop light leaking into the interior."
+        },
+        "rrf_id": {
+          "rank": 6,
+          "exhaustive_rank": 15,
+          "top5": [
+            "r017",
+            "r022",
+            "r044",
+            "r007",
+            "r013"
+          ],
+          "first": "Lin: reconnect missing texture files by remapping the old network drive to the project root."
+        }
+      }
+    },
+    {
+      "query": "镜头边缘变形的校正回执",
+      "gold": "r022",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0239",
+            "n0287",
+            "n0431",
+            "n0767",
+            "n0863"
+          ],
+          "first": "Nuke SQ03_SH005 v093 | 工具回执 JOB-48239，镜头畸变 写入成功，别忘了check overscan。"
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 994,
+          "top5": [
+            "n0287",
+            "n0239",
+            "n0863",
+            "n0767",
+            "n0431"
+          ],
+          "first": "Nuke SQ03_SH006 v110 | 工具回执 JOB-48287，镜头畸变 写入成功，别忘了check overscan。"
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 994,
+          "top5": [
+            "n0239",
+            "n0287",
+            "n0431",
+            "n0863",
+            "n0767"
+          ],
+          "first": "Nuke SQ03_SH005 v093 | 工具回执 JOB-48239，镜头畸变 写入成功，别忘了check overscan。"
+        }
+      }
+    },
+    {
+      "query": "where did the smoke vanish",
+      "gold": "r023",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "r013",
+            "r011",
+            "r019",
+            "r017",
+            "r007"
+          ],
+          "first": "Close the gap under the door to stop light leaking into the interior."
+        },
+        "cosine": {
+          "rank": 19,
+          "exhaustive_rank": 19,
+          "top5": [
+            "n0862",
+            "n0622",
+            "n0814",
+            "n0350",
+            "n0538"
+          ],
+          "first": "Nuke SQ03_SH018 v092 | RCPT-48862 | CameraTracker validation complete, no warnings."
+        },
+        "rrf_id": {
+          "rank": 41,
+          "exhaustive_rank": 70,
+          "top5": [
+            "r011",
+            "r007",
+            "r022",
+            "n0350",
+            "n0242"
+          ],
+          "first": "Read verification found a single black frame in the middle of the plate."
+        }
+      }
+    },
+    {
+      "query": "打包外部资源的结果",
+      "gold": "r024",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0077",
+            "n0461",
+            "n0749",
+            "n0893",
+            "n0941"
+          ],
+          "first": "Blender SQ03_SH002 v103 | Next pass for 集合实例: 核对外部引用 before client review."
+        },
+        "cosine": {
+          "rank": null,
+          "exhaustive_rank": 136,
+          "top5": [
+            "n0940",
+            "n0604",
+            "n0460",
+            "n0707",
+            "n0275"
+          ],
+          "first": "Blender SQ03_SH020 v092 | 周三计划：集合实例 出两版对照，之后核对外部引用。"
+        },
+        "rrf_id": {
+          "rank": null,
+          "exhaustive_rank": 139,
+          "top5": [
+            "n0078",
+            "n0749",
+            "n0604",
+            "n0940",
+            "n0460"
+          ],
+          "first": "Blender SQ03_SH002 v102 | TASK-48078 分给小柏，集合实例 还要核对外部引用。"
+        }
+      }
+    },
+    {
+      "query": "Blender 里应用缩放前的提醒",
+      "gold": "r026",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": 214,
+          "top5": [
+            "n0269",
+            "n0557",
+            "n0653",
+            "n0029",
+            "n0317"
+          ],
+          "first": "Blender SQ03_SH006 v104 | Next pass for Apply Scale: 检查负缩放 before client review."
+        },
+        "cosine": {
+          "rank": 32,
+          "exhaustive_rank": 32,
+          "top5": [
+            "n0653",
+            "n0317",
+            "n0701",
+            "n0557",
+            "n0029"
+          ],
+          "first": "Blender SQ03_SH014 v102 | Next pass for Apply Scale: 检查负缩放 before client review."
+        },
+        "rrf_id": {
+          "rank": 44,
+          "exhaustive_rank": 68,
+          "top5": [
+            "n0653",
+            "n0557",
+            "n0269",
+            "n0317",
+            "n0029"
+          ],
+          "first": "Blender SQ03_SH014 v102 | Next pass for Apply Scale: 检查负缩放 before client review."
+        }
+      }
+    },
+    {
+      "query": "Nuke 怎么释放缓存占用",
+      "gold": "r028",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": 53,
+          "top5": [
+            "n0142",
+            "n0286",
+            "n0574",
+            "n0766",
+            "n0065"
+          ],
+          "first": "Nuke SQ03_SH003 v095 | RCPT-48142 | Viewer 缓存 validation complete, no warnings."
+        },
+        "cosine": {
+          "rank": 2,
+          "exhaustive_rank": 2,
+          "top5": [
+            "n0959",
+            "r028",
+            "n0864",
+            "n0191",
+            "n0912"
+          ],
+          "first": "Nuke SQ03_SH020 v099 | 工具回执 JOB-48959，Viewer 缓存 写入成功，别忘了check free memory。"
+        },
+        "rrf_id": {
+          "rank": 34,
+          "exhaustive_rank": 15,
+          "top5": [
+            "n0142",
+            "n0766",
+            "n0286",
+            "n0574",
+            "n0139"
+          ],
+          "first": "Nuke SQ03_SH003 v095 | RCPT-48142 | Viewer 缓存 validation complete, no warnings."
+        }
+      }
+    },
+    {
+      "query": "Nuke camera tracking solve 结果",
+      "gold": "r031",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": 216,
+          "top5": [
+            "n0178",
+            "n0029",
+            "n0317",
+            "n0561",
+            "n0701"
+          ],
+          "first": "Blender SQ03_SH004 v107 | RCPT-48178 | camera tracking validation complete, no warnings."
+        },
+        "rrf_id": {
+          "rank": 4,
+          "exhaustive_rank": 20,
+          "top5": [
+            "n0467",
+            "n0947",
+            "n0178",
+            "r031",
+            "n0029"
+          ],
+          "first": "Blender SQ03_SH010 v100 | 工具回执 JOB-48467，camera tracking 写入成功，别忘了检查相机缩放。"
+        }
+      }
+    },
+    {
+      "query": "Houdini 的 UV 展开计划",
+      "gold": "r032",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": 52,
+          "top5": [
+            "n0148",
+            "n0388",
+            "n0676",
+            "n0154",
+            "n0586"
+          ],
+          "first": "Maya SQ03_SH004 v097 | 周三计划：UV 展开 出两版对照，之后标出接缝。"
+        },
+        "cosine": {
+          "rank": 8,
+          "exhaustive_rank": 8,
+          "top5": [
+            "n0352",
+            "n0640",
+            "n0880",
+            "n0693",
+            "n0597"
+          ],
+          "first": "Houdini SQ03_SH008 v092 | 周三计划：UV seams 出两版对照，之后检查密度。"
+        },
+        "rrf_id": {
+          "rank": 27,
+          "exhaustive_rank": 13,
+          "top5": [
+            "n0352",
+            "n0640",
+            "n0880",
+            "n0693",
+            "n0597"
+          ],
+          "first": "Houdini SQ03_SH008 v092 | 周三计划：UV seams 出两版对照，之后检查密度。"
+        }
+      }
+    },
+    {
+      "query": "哪段需要重算落石",
+      "gold": "r038",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "r003",
+            "r042"
+          ],
+          "first": "RIG_0619 · eyelid corrective blend shape 需要重画右眼外角权重。"
+        },
+        "cosine": {
+          "rank": 6,
+          "exhaustive_rank": 6,
+          "top5": [
+            "n0354",
+            "n0018",
+            "n0786",
+            "n0212",
+            "n0788"
+          ],
+          "first": "Houdini SQ03_SH008 v097 | TASK-48354 分给小柏，碎石缓存 还要检查落点。"
+        },
+        "rrf_id": {
+          "rank": 8,
+          "exhaustive_rank": 8,
+          "top5": [
+            "n0354",
+            "r003",
+            "n0018",
+            "r042",
+            "n0786"
+          ],
+          "first": "Houdini SQ03_SH008 v097 | TASK-48354 分给小柏，碎石缓存 还要检查落点。"
+        }
+      }
+    },
+    {
+      "query": "渲染队列卡住以后怎么恢复的",
+      "gold": "r041",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0418",
+            "n0466",
+            "n0562",
+            "n0946",
+            "n0266"
+          ],
+          "first": "Blender SQ03_SH009 v106 | RCPT-48418 | 渲染队列 validation complete, no warnings."
+        },
+        "cosine": {
+          "rank": 32,
+          "exhaustive_rank": 32,
+          "top5": [
+            "n0755",
+            "n0315",
+            "n0035",
+            "n0418",
+            "n0607"
+          ],
+          "first": "Blender SQ03_SH016 v103 | 工具回执 JOB-48755，渲染队列 写入成功，别忘了compare samples。"
+        },
+        "rrf_id": {
+          "rank": 37,
+          "exhaustive_rank": 37,
+          "top5": [
+            "n0418",
+            "n0946",
+            "n0607",
+            "n0562",
+            "n0466"
+          ],
+          "first": "Blender SQ03_SH009 v106 | RCPT-48418 | 渲染队列 validation complete, no warnings."
+        }
+      }
+    },
+    {
+      "query": "把两眼看到的画面对调",
+      "gold": "r042",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "r039"
+          ],
+          "first": "屋顶追逐 previs 计划用低角度长焦机位，让远处的钟楼压住画面。"
+        },
+        "cosine": {
+          "rank": 2,
+          "exhaustive_rank": 2,
+          "top5": [
+            "r003",
+            "r042",
+            "n0410",
+            "n0026",
+            "n0712"
+          ],
+          "first": "RIG_0619 · eyelid corrective blend shape 需要重画右眼外角权重。"
+        },
+        "rrf_id": {
+          "rank": 3,
+          "exhaustive_rank": 3,
+          "top5": [
+            "r039",
+            "r003",
+            "r042",
+            "n0410",
+            "n0026"
+          ],
+          "first": "屋顶追逐 previs 计划用低角度长焦机位，让远处的钟楼压住画面。"
+        }
+      }
+    },
+    {
+      "query": "keep debris from passing through the floor",
+      "gold": "r044",
+      "misses": {
+        "fts5": {
+          "rank": 6,
+          "exhaustive_rank": 6,
+          "top5": [
+            "r013",
+            "r011",
+            "r019",
+            "r017",
+            "r007"
+          ],
+          "first": "Close the gap under the door to stop light leaking into the interior."
+        },
+        "rrf_id": {
+          "rank": 3,
+          "exhaustive_rank": 3,
+          "top5": [
+            "r013",
+            "r019",
+            "r044",
+            "r007",
+            "r017"
+          ],
+          "first": "Close the gap under the door to stop light leaking into the interior."
+        }
+      }
+    },
+    {
+      "query": "背景太抢眼怎么弱化",
+      "gold": "r045",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [],
+          "first": null
+        },
+        "cosine": {
+          "rank": 2,
+          "exhaustive_rank": 2,
+          "top5": [
+            "r046",
+            "r045",
+            "r020",
+            "n0909",
+            "r039"
+          ],
+          "first": "先对手持素材做运动稳定，再裁去四周空出来的边。"
+        },
+        "rrf_id": {
+          "rank": 2,
+          "exhaustive_rank": 2,
+          "top5": [
+            "r046",
+            "r045",
+            "r020",
+            "n0909",
+            "r039"
+          ],
+          "first": "先对手持素材做运动稳定，再裁去四周空出来的边。"
+        }
+      }
+    },
+    {
+      "query": "镜头抖得厉害的补救方案",
+      "gold": "r046",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0281",
+            "n0857",
+            "n0278",
+            "n0422",
+            "n0566"
+          ],
+          "first": "Nuke SQ03_SH006 v091 | Next pass for 镜头畸变: check overscan before client review."
+        },
+        "cosine": {
+          "rank": 14,
+          "exhaustive_rank": 14,
+          "top5": [
+            "r039",
+            "r014",
+            "r023",
+            "r042",
+            "r021"
+          ],
+          "first": "屋顶追逐 previs 计划用低角度长焦机位，让远处的钟楼压住画面。"
+        },
+        "rrf_id": {
+          "rank": 41,
+          "exhaustive_rank": 46,
+          "top5": [
+            "n0523",
+            "n0187",
+            "n0282",
+            "n0813",
+            "n0477"
+          ],
+          "first": "Nuke SQ03_SH011 v097 | 待办 | check overscan，确认 镜头畸变 后关单。"
+        }
+      }
+    },
+    {
+      "query": "重名物体自动改名了吗",
+      "gold": "r047",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0101",
+            "n0197",
+            "n0533",
+            "n0581",
+            "n0677"
+          ],
+          "first": "Maya SQ03_SH003 v101 | Next pass for Alembic 导出: 排除隐藏物体 before client review."
+        },
+        "rrf_id": {
+          "rank": 10,
+          "exhaustive_rank": 29,
+          "top5": [
+            "n0054",
+            "n0296",
+            "n0635",
+            "n0632",
+            "n0243"
+          ],
+          "first": "Maya SQ03_SH002 v101 | TASK-48054 分给小柏，Alembic 导出 还要排除隐藏物体。"
+        }
+      }
+    },
+    {
+      "query": "水流改慢这件事传给谁了",
+      "gold": "r048",
+      "misses": {
+        "fts5": {
+          "rank": null,
+          "exhaustive_rank": null,
+          "top5": [
+            "n0262",
+            "n0113",
+            "n0449",
+            "n0545",
+            "n0593"
+          ],
+          "first": "Houdini SQ03_SH006 v096 | RCPT-48262 | 水流速度 validation complete, no warnings."
+        },
+        "rrf_id": {
+          "rank": 26,
+          "exhaustive_rank": 26,
+          "top5": [
+            "n0309",
+            "n0733",
+            "n0541",
+            "n0109",
+            "n0211"
+          ],
+          "first": "Houdini SQ03_SH007 v097 | 黄签 f184 / 水流速度 从本帧开始变化。"
+        }
+      }
+    }
+  ]
+}

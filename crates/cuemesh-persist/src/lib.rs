@@ -1,5 +1,6 @@
 pub mod backup;
 mod bots;
+pub mod context_index;
 mod db;
 mod feed;
 mod subscription_migration;
