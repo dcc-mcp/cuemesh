@@ -145,7 +145,8 @@ const sessionPath = (id: string) => `/sessions/${encodeURIComponent(id)}`;
 
 export const api = {
   agents: (signal: AbortSignal) => request<{ agents: Agent[]; default_agent_id?: string | null; discovery_pending?: boolean }>("/agents", { signal }),
-  runtimes: (signal: AbortSignal) => request<Runtimes>("/runtimes", { signal, cache: "no-store" }),
+  runtimes: (signal: AbortSignal, refresh = false) =>
+    request<Runtimes>(refresh ? "/runtimes?refresh=true" : "/runtimes", { signal, cache: "no-store" }),
   preferences: async () => {
     const response = await fetchApi("/settings/preferences", { cache: "no-store" });
     const data = await response.json() as { default_agent_id?: string | null };
