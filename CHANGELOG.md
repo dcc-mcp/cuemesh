@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.9.0](https://github.com/dcc-mcp/cuemesh/compare/v0.8.1...v0.9.0) (2026-12-13)
+
+
+### Features
+
+* **acp:** support legacy models/modes, dynamic permissions, and blank stdout lines ([#91](https://github.com/dcc-mcp/cuemesh/issues/91)) ([5c358ba](https://github.com/dcc-mcp/cuemesh/commit/5c358baa78163a8caab74c841795a78c25f2ca05))
+* add reviewed playbooks for recall and skill suggestions ([0c5d78d](https://github.com/dcc-mcp/cuemesh/commit/0c5d78df82ded64c4c2c9c6472d245ebd533de36))
+* add scoped memory search and on-demand local semantic recall ([0326be9](https://github.com/dcc-mcp/cuemesh/commit/0326be9430263a1caf5228bfa2c0e577fbdf2090))
+* add typed transport metadata to tool events ([d0ce207](https://github.com/dcc-mcp/cuemesh/commit/d0ce2076fc46bf24cd093f8da5c67568e9fdea7d))
+* add typed transport metadata to tool events ([e0e6ae0](https://github.com/dcc-mcp/cuemesh/commit/e0e6ae017cc8521653628ed3e25ab59c66952916))
+* evolve recall rules and skill suggestions from verified examples ([656eff6](https://github.com/dcc-mcp/cuemesh/commit/656eff6e16fa35241855417d12a53dba58c71de7))
+* expose scoped scene inventories for Houdini Max and Unreal ([3cfe98b](https://github.com/dcc-mcp/cuemesh/commit/3cfe98be7f7e99b26068b1932d93d9e2f16c18fc))
+* index scoped context references and expose personal history recall ([4235c21](https://github.com/dcc-mcp/cuemesh/commit/4235c21d9d854d02c08d55e230321bcb896c63c4))
+* **model-api:** support Anthropic messages and Google Gemini protocols ([#93](https://github.com/dcc-mcp/cuemesh/issues/93)) ([c11611f](https://github.com/dcc-mcp/cuemesh/commit/c11611f61d912cefbde473d619a59c7b7d8d796e))
+* pin mesh dispatch to tenant-scoped service instances ([565c298](https://github.com/dcc-mcp/cuemesh/commit/565c298bbc7e06a46866c37a27fe10e29ab72a09))
+* preserve authorized reply images in session history ([ca01a22](https://github.com/dcc-mcp/cuemesh/commit/ca01a22267e807420f2a3772cef5b2ce59a5406c))
+* preserve authorized reply images in session history ([fafa84d](https://github.com/dcc-mcp/cuemesh/commit/fafa84df4886de443a846a3642bcbd5ef9afab6e))
+* **runtime:** expand built-in ACP runtime discovery, bounded probing, and presets ([#87](https://github.com/dcc-mcp/cuemesh/issues/87)) ([25b33c9](https://github.com/dcc-mcp/cuemesh/commit/25b33c9392aa31ba419b9af74d442b5691fd9675))
+* **web-chat:** add manual runtime re-detection and group uninstalled runtimes ([#96](https://github.com/dcc-mcp/cuemesh/issues/96)) ([a08745b](https://github.com/dcc-mcp/cuemesh/commit/a08745bb3cb8128d8bf9b3cde62aad9204cee0ee))
+
+
+### Bug Fixes
+
+* include the offline encoder in server builds ([10456d8](https://github.com/dcc-mcp/cuemesh/commit/10456d8b3dd4c88ede284171cc4d71660827a8b8))
+* match skill prompts containing tool and asset IDs ([5a178ab](https://github.com/dcc-mcp/cuemesh/commit/5a178abfd4060879b66859a91c3cf9fa15092d04))
+* match skill prompts that include DCC tool names ([1e97a36](https://github.com/dcc-mcp/cuemesh/commit/1e97a36f1392a9541566fa3bc054abc29cfa9591))
+* **server:** mask credentials before replacing markers in stream deltas ([26bc467](https://github.com/dcc-mcp/cuemesh/commit/26bc4675e09f7d5136a567e91844cc5162693147))
+
 ## [0.8.1](https://github.com/dcc-mcp/cuemesh/compare/v0.8.0...v0.8.1) (2026-12-11)
 
 
