@@ -45,61 +45,181 @@ pub enum Evolution {
         #[arg(long)]
         prompt: String,
     },
+    /// Read the active Super Agent execution/routing strategy playbook and history.
+    Strategies,
+    /// Preview a strategy playbook experiment (GEPA + optional DarwinX fresh check).
+    EvaluateStrategy {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Promote a reviewed strategy playbook revision.
+    PromoteStrategy {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        digest: String,
+    },
+    /// Roll back the active strategy playbook to a retained revision (0 = empty).
+    RollbackStrategy {
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        to: u64,
+    },
+    /// Match a prompt against the promoted strategy playbook without starting a run.
+    SuggestStrategy {
+        #[arg(long)]
+        prompt: String,
+    },
+    /// Run failure-mode diagnosis over stored or supplied verified execution evidence.
+    Diagnose {
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Inspect the failure-driven Curriculum regression suite and train/holdout/fresh splits.
+    Curriculum,
+    /// Ingest verified execution evidence into the Curriculum regression suite.
+    IngestCurriculum {
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Inspect the OPRO score-ordered instruction optimization trajectory.
+    Opro {
+        #[arg(long, default_value_t = 8)]
+        top_k: usize,
+    },
+    /// Screen candidate matrices with RRSI early pruning (exact fallback for small suites).
+    ScreenRrsi {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Re-verify a candidate playbook on a disjoint fresh sample split with DarwinX.
+    VerifyFresh {
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 fn experiment(file: PathBuf) -> Result<Value> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    fs::File::open(file)?.take(131073).read_to_end(&mut bytes)?;
-    if bytes.len() > 131072 {
-        return Err("evolution experiment exceeds 128 KiB".into());
+    fs::File::open(file)?.take(262_145).read_to_end(&mut bytes)?;
+    if bytes.len() > 262_144 {
+        return Err("evolution payload exceeds 256 KiB".into());
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 impl Evolution {
     pub fn operation(self) -> Result<Operation> {
-        let (target, action, body, revision) = match self {
-            Self::Show(target) => (target, "", None, None),
-            Self::Evaluate { target, file } => (target, "evaluate", Some(experiment(file)?), None),
+        match self {
+            Self::Show(target) => {
+                let mut op = Operation::get(&["contexts", &target.client, "evolution"]);
+                op.scope = Some(target.scope);
+                Ok(op)
+            }
+            Self::Evaluate { target, file } => {
+                let mut op = Operation::post(
+                    &["contexts", &target.client, "evolution", "evaluate"],
+                    experiment(file)?,
+                );
+                op.scope = Some(target.scope);
+                Ok(op)
+            }
             Self::Promote {
                 target,
                 file,
                 revision,
                 digest,
-            } => (
-                target,
-                "promote",
-                Some(json!({"digest":digest,"experiment":experiment(file)?})),
-                Some(revision),
-            ),
+            } => {
+                let mut op = Operation::post(
+                    &["contexts", &target.client, "evolution", "promote"],
+                    json!({"digest": digest, "experiment": experiment(file)?}),
+                );
+                op.scope = Some(target.scope);
+                op.revision = Some(revision);
+                Ok(op)
+            }
             Self::Rollback {
                 target,
                 revision,
                 to,
-            } => (
-                target,
-                "rollback",
-                Some(json!({"revision":to})),
-                Some(revision),
-            ),
-            Self::Suggest { client, prompt } => (
-                Target {
-                    client,
-                    scope: "skills".into(),
-                },
-                "suggest",
-                Some(json!({"q":prompt})),
-                None,
-            ),
-        };
-        let mut op = if let Some(body) = body {
-            Operation::post(&["contexts", &target.client, "evolution", action], body)
-        } else {
-            Operation::get(&["contexts", &target.client, "evolution"])
-        };
-        op.scope = Some(target.scope);
-        op.revision = revision;
-        Ok(op)
+            } => {
+                let mut op = Operation::post(
+                    &["contexts", &target.client, "evolution", "rollback"],
+                    json!({"revision": to}),
+                );
+                op.scope = Some(target.scope);
+                op.revision = Some(revision);
+                Ok(op)
+            }
+            Self::Suggest { client, prompt } => {
+                let mut op = Operation::post(
+                    &["contexts", &client, "evolution", "suggest"],
+                    json!({"q": prompt}),
+                );
+                op.scope = Some("skills".into());
+                Ok(op)
+            }
+            Self::Strategies => Ok(Operation::get(&["evolution", "strategies"])),
+            Self::EvaluateStrategy { file } => Ok(Operation::post(
+                &["evolution", "strategies", "evaluate"],
+                experiment(file)?,
+            )),
+            Self::PromoteStrategy {
+                file,
+                revision,
+                digest,
+            } => {
+                let mut op = Operation::post(
+                    &["evolution", "strategies", "promote"],
+                    json!({"digest": digest, "experiment": experiment(file)?}),
+                );
+                op.revision = Some(revision);
+                Ok(op)
+            }
+            Self::RollbackStrategy { revision, to } => {
+                let mut op = Operation::post(
+                    &["evolution", "strategies", "rollback"],
+                    json!({"revision": to}),
+                );
+                op.revision = Some(revision);
+                Ok(op)
+            }
+            Self::SuggestStrategy { prompt } => Ok(Operation::post(
+                &["evolution", "strategies", "suggest"],
+                json!({"q": prompt}),
+            )),
+            Self::Diagnose { file } => {
+                let body = match file {
+                    Some(path) => experiment(path)?,
+                    None => json!({}),
+                };
+                Ok(Operation::post(&["evolution", "diagnose"], body))
+            }
+            Self::Curriculum => Ok(Operation::get(&["evolution", "curriculum"])),
+            Self::IngestCurriculum { file } => {
+                let body = match file {
+                    Some(path) => experiment(path)?,
+                    None => json!({}),
+                };
+                Ok(Operation::post(&["evolution", "curriculum", "ingest"], body))
+            }
+            Self::Opro { top_k } => {
+                let mut op = Operation::get(&["evolution", "opro"]);
+                op.query_pairs.push(("topK".into(), top_k.to_string()));
+                Ok(op)
+            }
+            Self::ScreenRrsi { file } => Ok(Operation::post(
+                &["evolution", "rrsi", "screen"],
+                experiment(file)?,
+            )),
+            Self::VerifyFresh { file } => Ok(Operation::post(
+                &["evolution", "darwinx", "verify"],
+                experiment(file)?,
+            )),
+        }
     }
 }

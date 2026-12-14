@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Rank {
     Miss,
@@ -44,6 +44,14 @@ impl<'a> Sample<'a> {
             query,
             holdout: true,
         }
+    }
+
+    pub fn query(&self) -> &'a str {
+        self.query
+    }
+
+    pub fn is_holdout(&self) -> bool {
+        self.holdout
     }
 }
 
@@ -144,7 +152,7 @@ pub struct Report {
 
 /// Indexed by the input position, training first. Never includes queries,
 /// expected records or document text.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outcome {
     pub before: Rank,
     pub after: Rank,

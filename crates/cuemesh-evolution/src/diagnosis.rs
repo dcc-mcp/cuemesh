@@ -1,0 +1,340 @@
+//! Structured, secret-free execution evidence and deterministic failure-mode attribution.
+//! Captures verified execution outcomes without storing transcripts, secrets, or raw prompts.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::strategy::{ExecutionMode, StrategyEdit, StrategyRule};
+
+const MAX_EVIDENCE_ITEMS: usize = 256;
+const MAX_PATTERNS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+    ApprovalDenied,
+    RecursionBlocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailureClass {
+    ToolError,
+    MissingSkill,
+    WrongRoute,
+    Timeout,
+    ApprovalDenied,
+    OutputRegression,
+    RecursionBlocked,
+    Unknown,
+}
+
+/// Secret-free summary of one executed run or subagent attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionEvidence {
+    pub run_id: String,
+    pub agent_id: String,
+    pub mode: ExecutionMode,
+    pub intent_tag: String,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    pub outcome: RunOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<FailureClass>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default = "default_iterations")]
+    pub iterations: u8,
+    #[serde(default)]
+    pub tool_calls: u32,
+    /// True only when verified by an independent check or explicit human/test confirmation.
+    #[serde(default)]
+    pub verified: bool,
+}
+
+fn default_iterations() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SuggestedAction {
+    SwitchAgent {
+        agent_id: String,
+    },
+    EnableSkill {
+        skill_id: String,
+    },
+    SwitchMode {
+        mode: ExecutionMode,
+        max_iterations: u8,
+    },
+    AddRegressionCase,
+    ReviewPolicyOrBudget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailurePattern {
+    pub failure_class: FailureClass,
+    pub intent_tag: String,
+    pub occurrences: usize,
+    pub affected_agents: Vec<String>,
+    pub sample_run_ids: Vec<String>,
+    pub suggested_action: SuggestedAction,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosisReport {
+    pub total_evidence: usize,
+    pub verified_failures: usize,
+    pub verified_successes: usize,
+    pub patterns: Vec<FailurePattern>,
+    pub proposed_edits: Vec<StrategyEdit>,
+}
+
+/// Deterministically cluster verified failures and synthesize candidate `StrategyEdit`
+/// proposals only when contrastive verified successes (or safe retry escalation) support them.
+pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
+    let slice = if evidence.len() > MAX_EVIDENCE_ITEMS {
+        &evidence[evidence.len() - MAX_EVIDENCE_ITEMS..]
+    } else {
+        evidence
+    };
+
+    let mut verified_failures = 0usize;
+    let mut verified_successes = 0usize;
+
+    // Track verified successes by intent_tag to find proven winning agent/skill/mode.
+    let mut successes_by_intent: BTreeMap<String, Vec<&ExecutionEvidence>> = BTreeMap::new();
+    // Group verified failures by (intent_tag, failure_class).
+    let mut failure_groups: BTreeMap<(String, FailureClass), Vec<&ExecutionEvidence>> =
+        BTreeMap::new();
+
+    for item in slice {
+        if !item.verified {
+            continue;
+        }
+        let tag = item.intent_tag.trim().to_lowercase();
+        if tag.len() < 2 || tag.len() > 96 {
+            continue;
+        }
+        if item.outcome == RunOutcome::Succeeded {
+            verified_successes += 1;
+            successes_by_intent.entry(tag).or_default().push(item);
+        } else {
+            verified_failures += 1;
+            let class = item.failure_class.unwrap_or(match item.outcome {
+                RunOutcome::TimedOut => FailureClass::Timeout,
+                RunOutcome::ApprovalDenied => FailureClass::ApprovalDenied,
+                RunOutcome::RecursionBlocked => FailureClass::RecursionBlocked,
+                _ => FailureClass::Unknown,
+            });
+            failure_groups.entry((tag, class)).or_default().push(item);
+        }
+    }
+
+    let mut patterns = Vec::new();
+    let mut proposed_edits = Vec::new();
+    let mut seen_rule_ids = BTreeSet::new();
+
+    for ((intent_tag, failure_class), rows) in failure_groups {
+        let affected_agents: Vec<String> = rows
+            .iter()
+            .map(|r| r.agent_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sample_run_ids: Vec<String> = rows.iter().take(5).map(|r| r.run_id.clone()).collect();
+
+        let winning = successes_by_intent
+            .get(&intent_tag)
+            .and_then(|wins| best_contrast(wins, &affected_agents));
+
+        let suggested_action = match failure_class {
+            FailureClass::ApprovalDenied | FailureClass::RecursionBlocked => {
+                // Evolution must NEVER widen permissions or disable anti-recursion guards.
+                SuggestedAction::ReviewPolicyOrBudget
+            }
+            FailureClass::WrongRoute => {
+                if let Some((best_agent, _, _)) = &winning {
+                    if !affected_agents.contains(best_agent) {
+                        SuggestedAction::SwitchAgent {
+                            agent_id: best_agent.clone(),
+                        }
+                    } else {
+                        SuggestedAction::AddRegressionCase
+                    }
+                } else {
+                    SuggestedAction::AddRegressionCase
+                }
+            }
+            FailureClass::MissingSkill => {
+                if let Some((_, Some(skill), _)) = &winning {
+                    SuggestedAction::EnableSkill {
+                        skill_id: skill.clone(),
+                    }
+                } else {
+                    SuggestedAction::AddRegressionCase
+                }
+            }
+            FailureClass::ToolError | FailureClass::OutputRegression => {
+                if let Some((_, Some(skill), _)) = &winning {
+                    SuggestedAction::EnableSkill {
+                        skill_id: skill.clone(),
+                    }
+                } else if rows.iter().all(|r| r.mode != ExecutionMode::Hyra) {
+                    SuggestedAction::SwitchMode {
+                        mode: ExecutionMode::Hyra,
+                        max_iterations: 3,
+                    }
+                } else {
+                    SuggestedAction::AddRegressionCase
+                }
+            }
+            FailureClass::Timeout => SuggestedAction::SwitchMode {
+                mode: ExecutionMode::Fast,
+                max_iterations: 1,
+            },
+            FailureClass::Unknown => SuggestedAction::AddRegressionCase,
+        };
+
+        // Synthesize a typed, safe StrategyEdit whenever actionable and valid.
+        let rule_id = stable_rule_id(&intent_tag, failure_class);
+        if seen_rule_ids.insert(rule_id.clone()) {
+            let candidate_rule = match &suggested_action {
+                SuggestedAction::SwitchAgent { agent_id } => Some(StrategyRule {
+                    id: rule_id,
+                    trigger: intent_tag.clone(),
+                    preferred_agent: Some(agent_id.clone()),
+                    preferred_mode: winning.as_ref().map(|(_, _, m)| *m),
+                    skill_ids: winning
+                        .as_ref()
+                        .and_then(|(_, s, _)| s.clone())
+                        .into_iter()
+                        .collect(),
+                    max_iterations: None,
+                    verification_hint: Some("verified-route-contrast".into()),
+                }),
+                SuggestedAction::EnableSkill { skill_id } => Some(StrategyRule {
+                    id: rule_id,
+                    trigger: intent_tag.clone(),
+                    preferred_agent: None,
+                    preferred_mode: None,
+                    skill_ids: vec![skill_id.clone()],
+                    max_iterations: None,
+                    verification_hint: Some("verified-skill-contrast".into()),
+                }),
+                SuggestedAction::SwitchMode {
+                    mode,
+                    max_iterations,
+                } => Some(StrategyRule {
+                    id: rule_id,
+                    trigger: intent_tag.clone(),
+                    preferred_agent: None,
+                    preferred_mode: Some(*mode),
+                    skill_ids: Vec::new(),
+                    max_iterations: Some(*max_iterations),
+                    verification_hint: Some("verified-mode-escalation".into()),
+                }),
+                SuggestedAction::AddRegressionCase | SuggestedAction::ReviewPolicyOrBudget => None,
+            };
+            if let Some(rule) = candidate_rule {
+                if rule.validate().is_ok() {
+                    proposed_edits.push(StrategyEdit::Add(rule));
+                }
+            }
+        }
+
+        patterns.push(FailurePattern {
+            failure_class,
+            intent_tag,
+            occurrences: rows.len(),
+            affected_agents,
+            sample_run_ids,
+            suggested_action,
+        });
+    }
+
+    patterns.sort_by(|a, b| {
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then_with(|| a.intent_tag.cmp(&b.intent_tag))
+            .then_with(|| a.failure_class.cmp(&b.failure_class))
+    });
+    patterns.truncate(MAX_PATTERNS);
+    proposed_edits.truncate(MAX_PATTERNS);
+
+    DiagnosisReport {
+        total_evidence: slice.len(),
+        verified_failures,
+        verified_successes,
+        patterns,
+        proposed_edits,
+    }
+}
+
+fn best_contrast(
+    wins: &[&ExecutionEvidence],
+    failed_agents: &[String],
+) -> Option<(String, Option<String>, ExecutionMode)> {
+    // Count verified wins per (agent_id, primary_skill, mode), preferring non-failed agents.
+    let mut tally: BTreeMap<(bool, String, Option<String>, ExecutionMode), usize> = BTreeMap::new();
+    for win in wins {
+        let is_different = !failed_agents.contains(&win.agent_id);
+        let primary_skill = win.skill_ids.first().cloned();
+        *tally
+            .entry((is_different, win.agent_id.clone(), primary_skill, win.mode))
+            .or_insert(0) += 1;
+    }
+    tally
+        .into_iter()
+        .max_by(|(k1, c1), (k2, c2)| {
+            k1.0.cmp(&k2.0)
+                .then_with(|| c1.cmp(c2))
+                .then_with(|| k2.1.cmp(&k1.1))
+        })
+        .map(|((_, agent, skill, mode), _)| (agent, skill, mode))
+}
+
+fn stable_rule_id(intent_tag: &str, class: FailureClass) -> String {
+    let prefix = match class {
+        FailureClass::ToolError => "tool",
+        FailureClass::MissingSkill => "skill",
+        FailureClass::WrongRoute => "route",
+        FailureClass::Timeout => "timeout",
+        FailureClass::ApprovalDenied => "approval",
+        FailureClass::OutputRegression => "regress",
+        FailureClass::RecursionBlocked => "recurse",
+        FailureClass::Unknown => "unknown",
+    };
+    let mut slug = String::new();
+    for ch in intent_tag.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if (ch == ' ' || ch == '-' || ch == '_') && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 24 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        // Non-ASCII phrase: deterministic FNV-1a hex suffix.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in intent_tag.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("strat-{prefix}-{h:012x}")
+    } else {
+        format!("strat-{prefix}-{slug}")
+    }
+}

@@ -119,6 +119,8 @@ pub struct Operation {
     events: Option<(i64, u64)>,
     scope: Option<String>,
     revision: Option<u64>,
+    pub(crate) query_pairs: Vec<(String, String)>,
+    pub(crate) extra_headers: Vec<(String, String)>,
 }
 
 impl Operation {
@@ -131,14 +133,16 @@ impl Operation {
             events: None,
             scope: None,
             revision: None,
+            query_pairs: Vec::new(),
+            extra_headers: Vec::new(),
         }
     }
 
-    fn get(path: &[&str]) -> Self {
+    pub(crate) fn get(path: &[&str]) -> Self {
         Self::new(Method::GET, path)
     }
 
-    fn post(path: &[&str], body: Value) -> Self {
+    pub(crate) fn post(path: &[&str], body: Value) -> Self {
         let mut operation = Self::new(Method::POST, path);
         operation.body = Some(body);
         operation
@@ -355,6 +359,9 @@ impl Service {
         if let Some(scope) = operation.scope {
             url.query_pairs_mut().append_pair("scope", &scope);
         }
+        for (k, v) in operation.query_pairs {
+            url.query_pairs_mut().append_pair(&k, &v);
+        }
         if let Some((after, _)) = operation.events {
             url.query_pairs_mut()
                 .append_pair("after", &after.to_string());
@@ -367,6 +374,9 @@ impl Service {
                 "application/json"
             },
         );
+        for (k, v) in operation.extra_headers {
+            request = request.header(&k, &v);
+        }
         if let Some((_, seconds)) = operation.events {
             request = request.timeout(Duration::from_secs(seconds));
         }
