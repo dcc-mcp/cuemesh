@@ -18,6 +18,7 @@ mod evolution_engine;
 mod external_import;
 mod federation;
 mod feishu;
+mod harness_runtime;
 mod images;
 mod inbox;
 mod integrations;
@@ -133,6 +134,8 @@ pub struct AppState {
     pub(crate) live_calls: live_call::LiveCallRegistry,
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
+    /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
+    pub(crate) harness: Arc<harness_runtime::HarnessRuntime>,
     /// Pluggable audit destination for sensitive account operations (ADR 0001).
     pub(crate) audit: Arc<dyn cuemesh_core::platform::AuditSink>,
     pub(crate) accounts: Arc<accounts::AccountRegistry>,
@@ -266,6 +269,23 @@ impl AppState {
         self
     }
 
+    /// Mount a resolved DSH/Hunyuan layered profile onto this service instance.
+    pub fn with_resolved_profile(
+        mut self,
+        resolved: cuemesh_manifest::profile::ResolvedProfile,
+    ) -> Self {
+        let runtime = Arc::new(harness_runtime::HarnessRuntime::from_resolved(resolved));
+        self.audit = Arc::new(runtime.audit_sink.clone());
+        self.harness = runtime;
+        self
+    }
+
+    /// Register additional filesystem directories scanned by SEP-2640 `skills/list`.
+    pub fn with_skills_dirs(self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.harness.add_skill_dirs(dirs);
+        self
+    }
+
     /// Return an `AppState` view bound to `account_id`'s isolated scope.
     ///
     /// `"default"` returns the root view unchanged (zero-migration single-user
@@ -344,6 +364,21 @@ impl AppState {
         let sync = sync::SyncRuntime::from_env().map_err(AdapterError::Failed)?;
         let dcc_mcp_adapter = DccMcpAdapter::from_env()?;
         let web_session_key = Uuid::new_v4();
+        let resolved_profile = cuemesh_manifest::profile::resolve_profile(
+            "default",
+            &directory.team().plugins,
+            &[],
+            &[],
+        )
+        .unwrap_or_else(|_| {
+            cuemesh_manifest::profile::resolve_profile("default", &[], &[], &[])
+                .expect("default profile must resolve")
+        });
+        let harness = Arc::new(harness_runtime::HarnessRuntime::from_resolved(
+            resolved_profile,
+        ));
+        let audit: Arc<dyn cuemesh_core::platform::AuditSink> =
+            Arc::new(harness.audit_sink.clone());
         let scope =
             accounts::AccountScope::new_root(store, web_session_key, accounts::DEFAULT_ACCOUNT_ID);
         Ok(Self {
@@ -385,7 +420,8 @@ impl AppState {
             live_calls: live_call::LiveCallRegistry::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
-            audit: accounts::noop_audit_sink(),
+            harness,
+            audit,
             accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
             scope,
         })
@@ -593,6 +629,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/contexts/search", get(context_recall::search_handler))
         .merge(context_recall::evolution::routes())
         .merge(evolution_engine::routes())
+        .merge(harness_runtime::routes())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
             get(context_recall::read_handler),
@@ -1177,6 +1214,9 @@ struct RuntimeResponse {
     storage_mode: &'static str,
     scheduler: &'static str,
     upgrade_policy: String,
+    profile: String,
+    harness_revision: u64,
+    features: Value,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1262,6 +1302,16 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
         storage_mode: "local-first",
         scheduler: "durable",
         upgrade_policy: std::env::var("CUEMESH_AUTO_UPGRADE").unwrap_or_else(|_| "off".to_string()),
+        profile: state.harness.kernel.profile_name(),
+        harness_revision: state.harness.kernel.revision(),
+        features: json!({
+            "dsh_profiles": true,
+            "harness_topology": true,
+            "dcc_capability_profiles": state.harness.kernel.is_enabled("dcc-capabilities"),
+            "skills_over_mcp": state.harness.kernel.is_enabled("skills-provider"),
+            "gear_evolution": state.harness.kernel.is_enabled("evolution-engine"),
+            "super_agent": state.harness.kernel.is_enabled("super-router"),
+        }),
     })
 }
 

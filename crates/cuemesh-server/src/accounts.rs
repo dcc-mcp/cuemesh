@@ -1078,6 +1078,7 @@ pub(crate) async fn delete_account(
     Ok(Json(json!({ "id": id, "revoked": true, "purged": query.purge })))
 }
 
+#[allow(dead_code)]
 pub(crate) fn noop_audit_sink() -> Arc<dyn AuditSink> {
     Arc::new(NoopAuditSink)
 }

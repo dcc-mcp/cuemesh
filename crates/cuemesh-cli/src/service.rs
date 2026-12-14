@@ -59,6 +59,25 @@ pub struct ServiceArgs {
         help = "Exit when this process exits, for hosts that embed CueMesh"
     )]
     pub owner_pid: Option<u32>,
+    #[arg(
+        long,
+        env = "CUEMESH_PROFILE",
+        default_value = "default",
+        help = "Layered harness profile bundle (default, desktop, superagent, headless, or custom)"
+    )]
+    pub profile: String,
+    #[arg(
+        long = "patch",
+        value_name = "FILE",
+        help = "DSH-style YAML/JSON plugin patch file (may be repeated)"
+    )]
+    pub patches: Vec<PathBuf>,
+    #[arg(
+        long = "skills-dir",
+        value_name = "DIR",
+        help = "Additional directory scanned for SEP-2640 SKILL.md bundles (may be repeated)"
+    )]
+    pub skills_dirs: Vec<PathBuf>,
 }
 
 impl ServiceArgs {
@@ -91,6 +110,8 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
         Failure::lock(error, &holder, &lock_path)
     })?;
     let directory = load_manifests(args.mode, &args.dir, &default_manifests())?;
+    let resolved_profile =
+        resolve_profile_for_args(&home, &directory.team.plugins, &args.profile, &args.patches)?;
     let store = database.open().await?;
     store.migrate().await.map_err(Failure::runtime)?;
     let listener = TcpListener::bind(address)
@@ -106,6 +127,8 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
         args.token().map(str::to_owned),
     )
     .map_err(Failure::configuration)?
+    .with_resolved_profile(resolved_profile)
+    .with_skills_dirs(args.skills_dirs.clone())
     .with_backup_directory(home.backups())
     .with_manifest_directory(std::fs::canonicalize(&args.dir)?)
     .with_owner_pid(owner_pid);
@@ -131,6 +154,25 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     cuemesh_lifecycle::kill_all();
     drop(publication);
     Ok(())
+}
+
+pub fn resolve_profile_for_args(
+    home: &Home,
+    manifest_patches: &[cuemesh_manifest::profile::PatchDirective],
+    profile_name: &str,
+    explicit_patches: &[PathBuf],
+) -> Result<cuemesh_manifest::profile::ResolvedProfile, Failure> {
+    let mut files = cuemesh_manifest::profile::discover_profile_patches(home.root(), profile_name);
+    for extra in explicit_patches {
+        files.push(extra.clone());
+    }
+    let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    cuemesh_manifest::profile::resolve_profile(profile_name, manifest_patches, &refs, &[])
+        .map_err(Failure::configuration)
+}
+
+pub fn load_manifests_for_dump(dir: &Path) -> Result<ManifestSet, Failure> {
+    load_manifests(RunMode::Local, dir, &default_manifests())
 }
 
 fn load_manifests(

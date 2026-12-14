@@ -681,6 +681,33 @@ class CueMeshClient:
         """Verify a candidate playbook on a disjoint fresh split via Gear DarwinX."""
         return self.request("POST", "/api/v1/evolution/darwinx/verify", body=payload)
 
+    def harness_topology(self) -> Any:
+        """Return the live Three-Role Seam and BGPD Harness topology."""
+        return self.request("GET", "/api/v1/harness/topology")
+
+    def harness_config(self) -> Any:
+        """Return the resolved DSH layered plugin configuration dump."""
+        return self.request("GET", "/api/v1/harness/config")
+
+    def harness_plugins(self) -> Any:
+        """List mounted Harness plugins and their active revision."""
+        return self.request("GET", "/api/v1/harness/plugins")
+
+    def toggle_harness_plugin(
+        self, plugin_id: str, *, enabled: bool | None = None, config: Mapping[str, Any] | None = None
+    ) -> Any:
+        """Reversibly toggle or replace config (full-block) for a mounted Harness plugin."""
+        body: dict[str, Any] = {}
+        if enabled is not None:
+            body["enabled"] = enabled
+        if config is not None:
+            body["config"] = dict(config)
+        return self.request("PATCH", f"/api/v1/harness/plugins/{quote(plugin_id, safe='')}", body=body)
+
+    def dcc_profiles(self) -> Any:
+        """List declarative DCC capability profiles registered on this service."""
+        return self.request("GET", "/api/v1/harness/dcc-profiles")
+
     def inbox(
         self, *, view: str | None = None, kind: str | None = None,
         agent_id: str | None = None, limit: int | None = None, cursor: str | None = None,
@@ -930,6 +957,9 @@ class AsyncCueMeshClient:
 
     async def verify_evolution_darwinx(self, payload: Mapping[str, Any]) -> Any:
         return await asyncio.to_thread(self._sync.verify_evolution_darwinx, payload)
+
+    async def harness_topology(self) -> Any:
+        return await asyncio.to_thread(self._sync.harness_topology)
 
     async def create_session(self, agent_id: str) -> Any:
         return await asyncio.to_thread(self._sync.create_session, agent_id)

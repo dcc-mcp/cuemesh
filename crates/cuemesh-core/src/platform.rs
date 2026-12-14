@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -297,6 +298,192 @@ pub struct NoopAuditSink;
 #[async_trait]
 impl AuditSink for NoopAuditSink {
     async fn record(&self, _event: AuditEvent) {}
+}
+
+/// Bounded in-memory ring-buffer [`AuditSink`] (optionally teeing to a local JSONL file)
+/// so Desktop, CLI, and MCP clients can inspect live audit history without external infra.
+#[derive(Clone)]
+pub struct MemoryAuditSink {
+    events: Arc<RwLock<VecDeque<AuditEvent>>>,
+    max_events: usize,
+    jsonl_path: Option<PathBuf>,
+}
+
+impl MemoryAuditSink {
+    pub fn new(max_events: usize, jsonl_path: Option<PathBuf>) -> Self {
+        Self {
+            events: Arc::new(RwLock::new(VecDeque::with_capacity(max_events.min(256)))),
+            max_events: max_events.max(1),
+            jsonl_path,
+        }
+    }
+
+    pub fn recent(&self, limit: usize) -> Vec<AuditEvent> {
+        let Ok(guard) = self.events.read() else {
+            return Vec::new();
+        };
+        guard.iter().rev().take(limit.max(1)).cloned().collect()
+    }
+}
+
+#[async_trait]
+impl AuditSink for MemoryAuditSink {
+    async fn record(&self, event: AuditEvent) {
+        if let Some(path) = &self.jsonl_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(line) = serde_json::to_string(&event) {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+        }
+        if let Ok(mut guard) = self.events.write() {
+            if guard.len() >= self.max_events {
+                guard.pop_front();
+            }
+            guard.push_back(event);
+        }
+    }
+}
+
+/// Declarative registry of [`DccCapabilityProfile`] entries across creative DCC hosts.
+#[derive(Debug, Clone, Default)]
+pub struct DccCapabilityRegistry {
+    profiles: BTreeMap<String, DccCapabilityProfile>,
+}
+
+impl DccCapabilityRegistry {
+    pub fn with_builtins() -> Self {
+        let mut registry = Self::default();
+        for profile in builtin_dcc_profiles() {
+            registry.register(profile);
+        }
+        registry
+    }
+
+    pub fn register(&mut self, profile: DccCapabilityProfile) {
+        self.profiles
+            .insert(profile.app.to_ascii_lowercase(), profile);
+    }
+
+    pub fn get(&self, app: &str) -> Option<&DccCapabilityProfile> {
+        self.profiles.get(&app.to_ascii_lowercase())
+    }
+
+    pub fn all(&self) -> Vec<&DccCapabilityProfile> {
+        self.profiles.values().collect()
+    }
+
+    pub fn supports_app(&self, app: &str) -> bool {
+        self.get(app).is_some()
+    }
+}
+
+/// Built-in declarative DCC capability profiles aligned with `studio/inventory.rs` and DCC-MCP adapters.
+pub fn builtin_dcc_profiles() -> Vec<DccCapabilityProfile> {
+    let binding = |skill: &str, tool: &str| DccToolBinding {
+        skill: skill.into(),
+        tool: tool.into(),
+    };
+    vec![
+        DccCapabilityProfile {
+            app: "maya".into(),
+            scene_list: Some(binding("maya-scene", "maya_scene__list_objects")),
+            viewport_capture: Some(binding(
+                "maya-render",
+                "maya_render__capture_viewport_frame",
+            )),
+            actions: BTreeMap::from([
+                (
+                    "create_sphere".into(),
+                    binding("maya-primitives", "maya_primitives__create_sphere"),
+                ),
+                (
+                    "create_cube".into(),
+                    binding("maya-primitives", "maya_primitives__create_cube"),
+                ),
+                (
+                    "create_cylinder".into(),
+                    binding("maya-primitives", "maya_primitives__create_cylinder"),
+                ),
+                (
+                    "set_transform".into(),
+                    binding("maya-primitives", "maya_primitives__set_transform"),
+                ),
+            ]),
+        },
+        DccCapabilityProfile {
+            app: "blender".into(),
+            scene_list: Some(binding("blender-scene", "blender_scene__list_objects")),
+            viewport_capture: Some(binding(
+                "blender-render",
+                "blender_render__capture_viewport_frame",
+            )),
+            actions: BTreeMap::from([
+                (
+                    "create".into(),
+                    binding("blender-objects", "blender_objects__create_object"),
+                ),
+                (
+                    "move".into(),
+                    binding("blender-objects", "blender_objects__move_object"),
+                ),
+                (
+                    "delete".into(),
+                    binding("blender-objects", "blender_objects__delete_object"),
+                ),
+            ]),
+        },
+        DccCapabilityProfile {
+            app: "houdini".into(),
+            scene_list: Some(binding("houdini-scene", "houdini_scene__list_obj_nodes")),
+            viewport_capture: Some(binding(
+                "houdini-render",
+                "houdini_render__capture_viewport_frame",
+            )),
+            actions: BTreeMap::new(),
+        },
+        DccCapabilityProfile {
+            app: "3dsmax".into(),
+            scene_list: Some(binding("3dsmax-scene", "3dsmax_scene__list_scene_nodes")),
+            viewport_capture: Some(binding(
+                "3dsmax-render",
+                "3dsmax_render__capture_viewport_frame",
+            )),
+            actions: BTreeMap::new(),
+        },
+        DccCapabilityProfile {
+            app: "unreal".into(),
+            scene_list: Some(binding("unreal-actors", "unreal_actors__list_actors")),
+            viewport_capture: Some(binding(
+                "unreal-render",
+                "unreal_render__capture_viewport_frame",
+            )),
+            actions: BTreeMap::new(),
+        },
+        DccCapabilityProfile {
+            app: "photoshop".into(),
+            scene_list: Some(binding("photoshop-layers", "photoshop_layers__list_layers")),
+            viewport_capture: Some(binding(
+                "photoshop-document",
+                "photoshop_document__export_preview",
+            )),
+            actions: BTreeMap::new(),
+        },
+        DccCapabilityProfile {
+            app: "nuke".into(),
+            scene_list: Some(binding("nuke-nodes", "nuke_nodes__list_nodes")),
+            viewport_capture: Some(binding("nuke-viewer", "nuke_viewer__capture_frame")),
+            actions: BTreeMap::new(),
+        },
+    ]
 }
 
 /// Tool mapping for a specific capability inside a DCC host.

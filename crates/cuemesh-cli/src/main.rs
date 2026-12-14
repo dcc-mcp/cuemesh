@@ -61,6 +61,16 @@ enum Command {
         #[command(subcommand)]
         command: control::Runs,
     },
+    /// Inspect or toggle live Harness plugins and seam topology.
+    Plugins {
+        #[command(subcommand)]
+        command: control::Plugins,
+    },
+    /// Inspect resolved DSH layered profile configuration.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     Paths,
     Backup {
         #[command(subcommand)]
@@ -84,6 +94,19 @@ enum Command {
     Check {
         #[arg(long, env = "CUEMESH_DIR", default_value_os_t = default_manifests())]
         dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Dump the resolved layered profile & plugin config tree (DSH --dump-config).
+    Dump {
+        #[arg(long, env = "CUEMESH_PROFILE", default_value = "default")]
+        profile: String,
+        #[arg(long, env = "CUEMESH_DIR", default_value_os_t = default_manifests())]
+        dir: PathBuf,
+        #[arg(long = "patch", value_name = "FILE")]
+        patches: Vec<PathBuf>,
     },
 }
 
@@ -124,6 +147,26 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Runs { command } => {
             control::execute(command.operation(), cli.url, cli.output).await?;
+        }
+        Command::Plugins { command } => {
+            control::execute(command.operation(), cli.url, cli.output).await?;
+        }
+        Command::Config {
+            command:
+                ConfigCommand::Dump {
+                    profile,
+                    dir,
+                    patches,
+                },
+        } => {
+            let home = Home::current();
+            let manifest_plugins = service::load_manifests_for_dump(&dir)
+                .map(|m| m.team.plugins)
+                .unwrap_or_default();
+            let resolved =
+                service::resolve_profile_for_args(&home, &manifest_plugins, &profile, &patches)?;
+            let kernel = cuemesh_core::harness::HarnessKernel::from_resolved(resolved);
+            println!("{}", serde_json::to_string_pretty(&kernel.dump_config())?);
         }
         Command::Update { command } => upgrade::run(command, &Home::current().upgrades())?,
         Command::Backup {

@@ -1,0 +1,60 @@
+# Example DSH-style CueMesh Super Agent + Gear Evolution profile patch
+#
+# Place under: ~/.cuemesh/profiles/superagent/cuemesh.patch.yaml
+# Inspect with: cuemesh config dump --profile superagent --patch examples/profiles/superagent/cuemesh.patch.yaml
+# Launch with:  cuemesh serve --profile superagent --patch examples/profiles/superagent/cuemesh.patch.yaml
+
+# 1. Mount a custom specialist worker preset (DSH insert directive)
+- insert:
+    - id: studio-worker-preset
+      name: "@cuemesh/worker-preset"
+      order: 85
+      config:
+        default_capabilities: [blender, maya, houdini, review]
+        max_steps: 16
+
+# 2. Full-block replacement for Policy Guard (DSH invariant: restate required keys)
+- id: policy-guard
+  config:
+    enforcement: enforce
+    default_decision: ask
+    approval_timeout_secs: 300
+    allow_readonly_dcc: true
+    rules:
+      - id: allow-local-blender-readonly
+        match:
+          app: blender
+          categories: [dcc_readonly]
+        decision: allow
+        note: Auto-allow read-only Blender inspection
+
+# 3. Extend declarative DCC capability profiles with a custom studio host
+- id: dcc-capabilities
+  config:
+    include_builtins: true
+    profiles:
+      substance:
+        scene_list:
+          skill: substance-layers
+          tool: substance_layers__list_stack
+        viewport_capture:
+          skill: substance-viewport
+          tool: substance_viewport__capture_frame
+
+# 4. Configure SEP-2640 Skills over MCP progressive loader
+- id: skills-provider
+  config:
+    protocol: io.modelcontextprotocol/skills
+    directory_read: true
+    include_live_dcc_skills: true
+    dirs:
+      - ./skills
+
+# 5. Tune Gear Evolution Engine (ACE + GEPA + RRSI + OPRO + DarwinX + Curriculum)
+- id: evolution-engine
+  config:
+    algorithms: [ace, gepa, rrsi, opro, darwinx, curriculum]
+    require_review_before_promote: true
+    auto_ingest_curriculum: true
+    small_suite_exact_threshold: 48
+    darwinx_max_gap_bps: 1500

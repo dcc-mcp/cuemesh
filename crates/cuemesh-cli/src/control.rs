@@ -111,6 +111,20 @@ pub enum Runs {
     },
 }
 
+#[derive(Subcommand)]
+pub enum Plugins {
+    /// List mounted harness plugins and their current status.
+    List,
+    /// Inspect the live Three-Role Seam & BGPD Harness topology.
+    Topology,
+    /// Toggle a harness plugin on or off at runtime (reversible).
+    Toggle {
+        id: String,
+        #[arg(long)]
+        enabled: bool,
+    },
+}
+
 pub struct Operation {
     method: Method,
     path: Vec<String>,
@@ -146,6 +160,24 @@ impl Operation {
         let mut operation = Self::new(Method::POST, path);
         operation.body = Some(body);
         operation
+    }
+
+    pub(crate) fn patch(path: &[&str], body: Value) -> Self {
+        let mut operation = Self::new(Method::PATCH, path);
+        operation.body = Some(body);
+        operation
+    }
+}
+
+impl Plugins {
+    pub fn operation(self) -> Operation {
+        match self {
+            Self::List => Operation::get(&["harness", "plugins"]),
+            Self::Topology => Operation::get(&["harness", "topology"]),
+            Self::Toggle { id, enabled } => {
+                Operation::patch(&["harness", "plugins", &id], json!({ "enabled": enabled }))
+            }
+        }
     }
 }
 
