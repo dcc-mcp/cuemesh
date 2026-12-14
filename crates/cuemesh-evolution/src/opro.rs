@@ -161,34 +161,42 @@ impl OproTrajectory {
 
         let regressed =
             training.regressions > 0 || holdout.as_ref().is_some_and(|h| h.regressions > 0);
+        // An empty trajectory let the first valid candidate seed the search;
+        // afterwards acceptance requires a strict gain that also meets the
+        // configured minimum, so a tied candidate with min=0 is not accepted.
+        let improved = score_bps > prev_best
+            && score_bps.saturating_sub(prev_best) >= config.min_improvement_bps;
         let verdict = if regressed {
             OproVerdict::RejectedRegression
-        } else if self.entries.is_empty()
-            || score_bps >= prev_best.saturating_add(config.min_improvement_bps)
-        {
+        } else if self.entries.is_empty() || improved {
             OproVerdict::Accepted
         } else {
             OproVerdict::RejectedInsufficientGain
         };
 
         let candidate_id = candidate.id.clone();
-        self.entries.push(OproEntry {
-            candidate,
-            score_bps,
-            training,
-            holdout,
-            failure_summary,
-        });
-        // Sort ascending by score_bps (OPRO invariant: best examples appear last).
-        self.entries.sort_by(|a, b| {
-            a.score_bps
-                .cmp(&b.score_bps)
-                .then_with(|| a.candidate.id.cmp(&b.candidate.id))
-        });
-        let cap = config.max_history.clamp(1, MAX_HISTORY);
-        if self.entries.len() > cap {
-            let drain = self.entries.len() - cap;
-            self.entries.drain(0..drain);
+        // Only accepted candidates enter the trajectory. Rejected candidates
+        // must not become the reported best, appear in proposal context, or
+        // raise the threshold for later candidates.
+        if verdict == OproVerdict::Accepted {
+            self.entries.push(OproEntry {
+                candidate,
+                score_bps,
+                training,
+                holdout,
+                failure_summary,
+            });
+            // Sort ascending by score_bps (OPRO invariant: best examples appear last).
+            self.entries.sort_by(|a, b| {
+                a.score_bps
+                    .cmp(&b.score_bps)
+                    .then_with(|| a.candidate.id.cmp(&b.candidate.id))
+            });
+            let cap = config.max_history.clamp(1, MAX_HISTORY);
+            if self.entries.len() > cap {
+                let drain = self.entries.len() - cap;
+                self.entries.drain(0..drain);
+            }
         }
 
         let best_score_bps = self.best().map_or(score_bps, |b| b.score_bps);
@@ -236,8 +244,10 @@ pub fn comparison_bps(comp: &Comparison) -> u32 {
     if comp.total == 0 {
         return 0;
     }
-    let total = comp.total as u64;
-    let top1 = (comp.after.top1 as u64 * 7000) / total;
-    let top5 = (comp.after.top5 as u64 * 3000) / total;
+    // Use wide intermediates: a large but valid count on a 64-bit target can
+    // otherwise overflow u64 multiplication before the final clamp.
+    let total = comp.total as u128;
+    let top1 = (comp.after.top1 as u128 * 7000) / total;
+    let top5 = (comp.after.top5 as u128 * 3000) / total;
     (top1 + top5).min(10_000) as u32
 }

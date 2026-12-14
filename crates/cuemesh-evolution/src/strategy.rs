@@ -179,7 +179,7 @@ impl ExecutionPlaybook {
     /// Match a user intent or prompt to at most one reviewed execution rule.
     /// Longest phrase wins; explicit identifier queries never trigger fuzzy rewriting.
     pub fn match_intent(&self, query: &str) -> Option<&StrategyRule> {
-        if self.0.is_empty() {
+        if self.0.is_empty() || is_explicit_identifier(query) {
             return None;
         }
         let lower = query.to_lowercase();
@@ -489,6 +489,12 @@ pub(crate) fn normalize_phrase(text: &str) -> Result<String, InvalidStrategy> {
     Ok(value)
 }
 
+/// Explicit identifiers (paths, slugs, IDs with digits or separators) are never
+/// subject to fuzzy strategy rewriting, matching the recall playbook guard.
+fn is_explicit_identifier(query: &str) -> bool {
+    query.chars().any(char::is_numeric) || query.contains(['_', '/', '\\', '@', ':'])
+}
+
 pub(crate) fn contains_forbidden_directive(text: &str) -> bool {
     let lower = text.to_lowercase();
     const FORBIDDEN: &[&str] = &[
@@ -506,9 +512,27 @@ pub(crate) fn contains_forbidden_directive(text: &str) -> bool {
 }
 
 fn matches_phrase(query: &str, phrase: &str) -> bool {
-    let ascii = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
-    query.match_indices(phrase).any(|(pos, _)| {
-        !(ascii(phrase.as_bytes().first()) && ascii(query.as_bytes()[..pos].last())
-            || ascii(phrase.as_bytes().last()) && ascii(query.as_bytes().get(pos + phrase.len())))
-    })
+    // Check word boundaries by Unicode character, not by byte: the byte before
+    // an ASCII match can be a continuation byte of a multi-byte character
+    // (e.g. "café" inside "décafé"), which a byte check misreads as a boundary.
+    let phrase_chars: Vec<char> = phrase.chars().collect();
+    if phrase_chars.is_empty() {
+        return false;
+    }
+    let query_chars: Vec<char> = query.chars().collect();
+    let phrase_len = phrase_chars.len();
+    let left_alnum = phrase_chars[0].is_alphanumeric();
+    let right_alnum = phrase_chars[phrase_len - 1].is_alphanumeric();
+    query_chars
+        .windows(phrase_len)
+        .enumerate()
+        .any(|(pos, window)| {
+            if window != phrase_chars.as_slice() {
+                return false;
+            }
+            let before = pos.checked_sub(1).and_then(|i| query_chars.get(i));
+            let after = query_chars.get(pos + phrase_len);
+            !(left_alnum && before.is_some_and(|c| c.is_alphanumeric())
+                || right_alnum && after.is_some_and(|c| c.is_alphanumeric()))
+        })
 }

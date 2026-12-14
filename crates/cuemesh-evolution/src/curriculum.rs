@@ -7,10 +7,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use crate::diagnosis::{ExecutionEvidence, FailureClass, RunOutcome};
+use crate::diagnosis::{classify_failure, ExecutionEvidence, FailureClass, RunOutcome};
 use crate::strategy::ExecutionMode;
 
 const MAX_CURRICULUM_CASES: usize = 64;
+/// Generous cap on remembered run identities; well above the stored evidence
+/// window so replaying the full log stays idempotent while the set stays bounded.
+const MAX_PROCESSED_RUNS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +57,10 @@ pub struct CurriculumSplits {
 pub struct CurriculumSuite {
     #[serde(default)]
     cases: Vec<CurriculumCase>,
+    /// Verified run identities already applied to the cases above. Replaying the
+    /// same evidence must not increment occurrences or clear a pass streak.
+    #[serde(default)]
+    processed_runs: BTreeSet<String>,
 }
 
 impl CurriculumSuite {
@@ -77,19 +84,16 @@ impl CurriculumSuite {
 
         let mut touched = Vec::new();
         for item in evidence {
-            if !item.verified || item.outcome == RunOutcome::Succeeded {
+            if !is_ingestible(item) {
+                continue;
+            }
+            // Replaying an already-ingested run must not count it again or reset
+            // a pass streak earned since the previous ingest.
+            if self.processed_runs.contains(&item.run_id) {
                 continue;
             }
             let intent_tag = item.intent_tag.trim().to_lowercase();
-            if intent_tag.len() < 2 || intent_tag.len() > 96 {
-                continue;
-            }
-            let failure_class = item.failure_class.unwrap_or(match item.outcome {
-                RunOutcome::TimedOut => FailureClass::Timeout,
-                RunOutcome::ApprovalDenied => FailureClass::ApprovalDenied,
-                RunOutcome::RecursionBlocked => FailureClass::RecursionBlocked,
-                _ => FailureClass::Unknown,
-            });
+            let failure_class = classify_failure(item);
             let id = case_id(&intent_tag, failure_class, &item.agent_id);
             let win = winning_by_intent.get(&intent_tag).copied();
 
@@ -106,6 +110,11 @@ impl CurriculumSuite {
                 }
                 if existing.expected_skill.is_none() {
                     existing.expected_skill = win.and_then(|w| w.skill_ids.first().cloned());
+                }
+                // A verified contrast may become available only after the case
+                // was first created; fill the mode without overwriting one.
+                if existing.expected_mode.is_none() {
+                    existing.expected_mode = win.map(|w| w.mode);
                 }
                 touched.push(id);
             } else {
@@ -142,6 +151,23 @@ impl CurriculumSuite {
             }
         }
 
+        // Remember every successfully processed verified failure run so a replay
+        // of the full evidence log is idempotent.
+        for item in evidence {
+            if !self.processed_runs.contains(&item.run_id) && is_ingestible(item) {
+                self.processed_runs.insert(item.run_id.clone());
+            }
+        }
+        while self.processed_runs.len() > MAX_PROCESSED_RUNS {
+            let oldest = self.processed_runs.iter().next().cloned();
+            match oldest {
+                Some(id) => {
+                    self.processed_runs.remove(&id);
+                }
+                None => break,
+            }
+        }
+
         // Prioritize unmastered and harder cases, keep bounded.
         self.cases.sort_by(|a, b| {
             a.pass_streak
@@ -151,10 +177,12 @@ impl CurriculumSuite {
                 .then_with(|| a.id.cmp(&b.id))
         });
         self.cases.truncate(MAX_CURRICULUM_CASES);
+        let retained: BTreeSet<&str> = self.cases.iter().map(|c| c.id.as_str()).collect();
 
-        // Deduplicate touched IDs preserving order.
+        // Deduplicate and drop IDs of cases discarded during truncation so the
+        // caller never receives an ID that cannot be recorded as a pass.
         let mut seen = BTreeSet::new();
-        touched.retain(|id| seen.insert(id.clone()));
+        touched.retain(|id| retained.contains(id.as_str()) && seen.insert(id.clone()));
         touched
     }
 
@@ -170,12 +198,17 @@ impl CurriculumSuite {
 
     /// Deterministically partition cases into disjoint `training` (~50%), `holdout` (~25%),
     /// and `fresh` (~25%) splits suitable for GEPA + DarwinX evaluation.
+    ///
+    /// The split is derived from each case's normalized intent, not from its
+    /// position or ID. Adding or evicting unrelated cases therefore never moves
+    /// an existing case into a different split, and all cases that share an
+    /// intent always land in the same split.
     pub fn split_for_verification(&self) -> CurriculumSplits {
         let mut sorted = self.cases.clone();
         sorted.sort_by(|a, b| a.id.cmp(&b.id));
         let mut splits = CurriculumSplits::default();
-        for (idx, case) in sorted.into_iter().enumerate() {
-            match idx % 4 {
+        for case in sorted {
+            match intent_bucket(&case.intent_tag) {
                 0 | 1 => splits.training.push(case),
                 2 => splits.holdout.push(case),
                 _ => splits.fresh.push(case),
@@ -185,9 +218,25 @@ impl CurriculumSuite {
     }
 }
 
+fn is_ingestible(item: &ExecutionEvidence) -> bool {
+    if !item.verified || item.outcome == RunOutcome::Succeeded {
+        return false;
+    }
+    let tag = item.intent_tag.trim();
+    (2..=96).contains(&tag.len())
+}
+
 fn case_id(intent_tag: &str, class: FailureClass, agent_id: &str) -> String {
+    format!(
+        "curr-{:012x}",
+        fnv1a(&[intent_tag, &format!("{class:?}"), agent_id])
+    )
+}
+
+/// Stable FNV-1a over UTF-8 parts with a separator, used for derived identities.
+fn fnv1a(parts: &[&str]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for part in [intent_tag, &format!("{class:?}"), agent_id] {
+    for part in parts {
         for b in part.as_bytes() {
             h ^= u64::from(*b);
             h = h.wrapping_mul(0x100000001b3);
@@ -195,5 +244,11 @@ fn case_id(intent_tag: &str, class: FailureClass, agent_id: &str) -> String {
         h ^= 0xff;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("curr-{h:012x}")
+    h
+}
+
+/// Split bucket derived solely from the normalized intent tag so membership is
+/// stable across additions/evictions and shared by all cases of the same intent.
+fn intent_bucket(intent_tag: &str) -> u64 {
+    fnv1a(&[&intent_tag.trim().to_lowercase()]) % 4
 }

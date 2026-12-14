@@ -16,8 +16,8 @@ pub mod strategy;
 pub use curriculum::{CurriculumCase, CurriculumSplits, CurriculumSuite, Difficulty};
 pub use darwinx::{verify_fresh, DarwinXConfig, DarwinXError, DarwinXReport, DarwinXVerdict};
 pub use diagnosis::{
-    diagnose, DiagnosisReport, ExecutionEvidence, FailureClass, FailurePattern, RunOutcome,
-    SuggestedAction,
+    classify_failure, diagnose, DiagnosisReport, ExecutionEvidence, FailureClass, FailurePattern,
+    RunOutcome, SuggestedAction,
 };
 pub use opro::{
     comparison_bps, InstructionCandidate, InvalidCandidate, OproConfig, OproEntry, OproStepResult,

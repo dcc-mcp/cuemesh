@@ -26,6 +26,22 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 JsonObject = dict[str, Any]
 
 
+def _jsonable(value: Any) -> Any:
+    """Recursively convert arbitrary mappings to plain JSON objects.
+
+    The declared SDK signatures accept ``Mapping``, which includes read-only
+    implementations such as ``MappingProxyType`` that ``json.dumps`` cannot
+    encode. Normalising at the encoding boundary keeps the sync and async entry
+    points consistent for evidence, diagnosis, strategies, curriculum, OPRO,
+    RRSI and DarwinX payloads.
+    """
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -193,7 +209,7 @@ class CueMeshClient:
             headers["Authorization"] = f"Bearer {self.token}"
             headers["x-cuemesh-token"] = self.token
         if body is not None:
-            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            payload = json.dumps(_jsonable(body), ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = Request(url, data=payload, headers=headers, method=method.upper())
         try:
@@ -784,7 +800,7 @@ class CueMeshClient:
             headers["x-cuemesh-token"] = self.token
         data = None
         if body is not None:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(_jsonable(body), ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
             with self._opener.open(Request(url, data=data, headers=headers, method=method), timeout=self.timeout) as response:

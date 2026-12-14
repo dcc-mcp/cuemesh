@@ -14,6 +14,12 @@ use crate::{Rank, Score};
 
 const MAX_CANDIDATES: usize = 32;
 const MAX_SAMPLES: usize = 128;
+/// Maximum candidate ID length accepted by the screening boundary. Bounds the
+/// memory used by repeated stage survivor copies and JSON serialization.
+const MAX_CANDIDATE_ID_LEN: usize = 128;
+/// Exact mode can need `MAX_CANDIDATES * small_suite_exact_threshold` calls;
+/// size the default budget to cover the whole advertised fallback pool.
+const DEFAULT_MAX_EVALUATIONS: usize = MAX_CANDIDATES * 48;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -34,7 +40,7 @@ impl Default for RrsiConfig {
         Self {
             stage_survivors: vec![4, 3, 2],
             small_suite_exact_threshold: 48,
-            max_evaluations: 512,
+            max_evaluations: DEFAULT_MAX_EVALUATIONS,
             zero_regression_veto: true,
         }
     }
@@ -90,6 +96,8 @@ pub enum RrsiError<E> {
     InvalidSamples,
     #[error("invalid RRSI config")]
     InvalidConfig,
+    #[error("candidate id exceeds maximum length (128)")]
+    InvalidCandidateId,
     #[error("RRSI evaluation budget exhausted")]
     Exhausted,
     #[error("evaluation failed")]
@@ -122,12 +130,21 @@ pub async fn screen_candidates<E: CandidateEvaluator>(
     if config.max_evaluations == 0 || config.max_evaluations > 4096 {
         return Err(RrsiError::InvalidConfig);
     }
+    // Bound the number of screening stages so repeated sample caps cannot copy
+    // survivor ID vectors without bound. 8 stages is well above any useful
+    // schedule for at most 32 candidates.
+    if config.stage_survivors.len() > MAX_CANDIDATES {
+        return Err(RrsiError::InvalidConfig);
+    }
 
     let mut ordered_ids: Vec<String> = candidate_ids.to_vec();
     ordered_ids.sort();
     ordered_ids.dedup();
     if ordered_ids.len() != candidate_ids.len() || ordered_ids.iter().any(|s| s.trim().is_empty()) {
         return Err(RrsiError::InvalidCandidates);
+    }
+    if candidate_ids.iter().any(|s| s.len() > MAX_CANDIDATE_ID_LEN) {
+        return Err(RrsiError::InvalidCandidateId);
     }
 
     let n = baseline_ranks.len();

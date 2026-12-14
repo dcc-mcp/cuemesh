@@ -13,6 +13,19 @@ use crate::{Comparison, Evaluator, Outcome, Playbook, Rank, Score};
 
 const MAX_FRESH_SAMPLES: usize = 64;
 
+/// Stable case identity for overlap checks: lowercase, trim, and strip
+/// punctuation-only variations so `"render image"` and `"render image!"` are
+/// recognized as the same evaluated query.
+fn case_identity(query: &str) -> String {
+    query
+        .trim()
+        .to_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DarwinXConfig {
@@ -66,6 +79,8 @@ pub enum DarwinXError<E> {
     LeakageDetected,
     #[error("fresh split exceeds maximum size (64)")]
     TooManySamples,
+    #[error("min_fresh_samples must be positive")]
+    InvalidConfig,
     #[error("evaluation failed")]
     Evaluation(E),
 }
@@ -84,14 +99,16 @@ pub async fn verify_fresh<E: Evaluator>(
     if fresh_queries.len() > MAX_FRESH_SAMPLES {
         return Err(DarwinXError::TooManySamples);
     }
+    // A zero minimum with require_fresh_gain disabled could confirm a candidate
+    // with zero evaluations; require at least one fresh sample at the boundary.
+    if config.min_fresh_samples == 0 {
+        return Err(DarwinXError::InvalidConfig);
+    }
 
-    let prior_norm: BTreeSet<String> = prior_queries
-        .iter()
-        .map(|q| q.trim().to_lowercase())
-        .collect();
+    let prior_norm: BTreeSet<String> = prior_queries.iter().map(|q| case_identity(q)).collect();
     let mut fresh_norm = BTreeSet::new();
     for q in fresh_queries {
-        let norm = q.trim().to_lowercase();
+        let norm = case_identity(q);
         if norm.is_empty() || prior_norm.contains(&norm) || !fresh_norm.insert(norm) {
             return Err(DarwinXError::LeakageDetected);
         }

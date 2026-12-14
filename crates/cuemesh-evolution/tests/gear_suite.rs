@@ -519,9 +519,16 @@ fn curriculum_synthesizes_deduplicated_cases_and_disjoint_splits() {
     assert_eq!(maya_case.difficulty, Difficulty::Medium);
 
     let splits = suite.split_for_verification();
-    assert_eq!(splits.training.len(), 2);
-    assert_eq!(splits.holdout.len(), 1);
-    assert_eq!(splits.fresh.len(), 1);
+    // Splits are derived from each case's intent, not its position, so adding
+    // or evicting other cases never moves an existing case between splits.
+    assert_eq!(
+        splits.training.len() + splits.holdout.len() + splits.fresh.len(),
+        4
+    );
+    assert_eq!(splits.training.len() + splits.holdout.len(), 2);
+    assert_eq!(splits.fresh.len(), 2);
+    // The split is stable across re-ingestion of the same evidence.
+    assert_eq!(splits, suite.split_for_verification());
     assert!(suite.record_pass(&maya_case_id));
     assert_eq!(
         suite
@@ -532,4 +539,346 @@ fn curriculum_synthesizes_deduplicated_cases_and_disjoint_splits() {
             .pass_streak,
         1
     );
+}
+
+// --- Regression coverage for PR #97 review findings -----------------------
+
+fn evidence(
+    run_id: &str,
+    tag: &str,
+    outcome: RunOutcome,
+    class: Option<FailureClass>,
+) -> ExecutionEvidence {
+    ExecutionEvidence {
+        run_id: run_id.into(),
+        agent_id: "worker-a".into(),
+        mode: ExecutionMode::Fast,
+        intent_tag: tag.into(),
+        skill_ids: vec![],
+        outcome,
+        failure_class: class,
+        duration_ms: 100,
+        iterations: 1,
+        tool_calls: 1,
+        verified: true,
+    }
+}
+
+fn cmp(total: usize, top5: usize, top1: usize, regressions: usize) -> Comparison {
+    Comparison {
+        total,
+        before: Score::default(),
+        after: Score { top5, top1 },
+        regressions,
+    }
+}
+
+#[test]
+fn curriculum_replay_is_idempotent_and_keeps_pass_streak() {
+    let mut suite = CurriculumSuite::default();
+    let fail = evidence(
+        "r1",
+        "maya rig",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    );
+    let touched = suite.ingest_evidence(&[fail.clone()]);
+    assert_eq!(touched.len(), 1);
+    let id = touched[0].clone();
+    assert_eq!(suite.cases()[0].occurrences, 1);
+    assert!(suite.record_pass(&id));
+
+    // Replaying the same stored evidence must not count the failure again or
+    // clear the pass streak earned since the first ingest.
+    let touched_again = suite.ingest_evidence(&[fail]);
+    assert!(touched_again.is_empty());
+    assert_eq!(suite.cases()[0].occurrences, 1);
+    assert_eq!(suite.cases()[0].pass_streak, 1);
+
+    // A distinct failing run for the same case still counts and resets streak.
+    let other = evidence(
+        "r2",
+        "maya rig",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    );
+    suite.ingest_evidence(&[other]);
+    assert_eq!(suite.cases()[0].occurrences, 2);
+    assert_eq!(suite.cases()[0].pass_streak, 0);
+}
+
+#[test]
+fn curriculum_fills_expected_mode_from_late_verified_contrast() {
+    let mut suite = CurriculumSuite::default();
+    let fail = evidence(
+        "r1",
+        "maya rig",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    );
+    suite.ingest_evidence(&[fail.clone()]);
+    assert!(suite.cases()[0].expected_mode.is_none());
+
+    // A distinct repeat failure arrives with the verified contrast.
+    let repeat_fail = evidence(
+        "r3",
+        "maya rig",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    );
+    let mut win = evidence("r2", "maya rig", RunOutcome::Succeeded, None);
+    win.mode = ExecutionMode::Hyra;
+    win.agent_id = "specialist".into();
+    suite.ingest_evidence(&[repeat_fail, win]);
+    assert_eq!(suite.cases()[0].expected_mode, Some(ExecutionMode::Hyra));
+}
+
+#[test]
+fn curriculum_split_is_stable_when_unrelated_cases_change() {
+    let mut suite = CurriculumSuite::default();
+    suite.ingest_evidence(&[evidence(
+        "a",
+        "maya rig",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    )]);
+    let before = suite.split_for_verification();
+    let maya_before = before
+        .training
+        .iter()
+        .chain(&before.holdout)
+        .chain(&before.fresh)
+        .find(|c| c.intent_tag == "maya rig")
+        .cloned()
+        .unwrap();
+
+    // Add many other intents; the maya case must not change split membership.
+    for i in 0..8 {
+        suite.ingest_evidence(&[evidence(
+            &format!("x{i}"),
+            &format!("other task {i}"),
+            RunOutcome::Failed,
+            Some(FailureClass::ToolError),
+        )]);
+    }
+    let after = suite.split_for_verification();
+    let maya_after = after
+        .training
+        .iter()
+        .chain(&after.holdout)
+        .chain(&after.fresh)
+        .find(|c| c.intent_tag == "maya rig")
+        .cloned()
+        .unwrap();
+    let is_in = |c: &cuemesh_evolution::CurriculumCase,
+                 group: &[cuemesh_evolution::CurriculumCase]| {
+        group.iter().any(|x| x.id == c.id)
+    };
+    let before_group = |s: &cuemesh_evolution::CurriculumSplits,
+                        c: &cuemesh_evolution::CurriculumCase| {
+        is_in(c, &s.training) || is_in(c, &s.holdout) || is_in(c, &s.fresh)
+    };
+    assert!(before_group(&before, &maya_before) && before_group(&after, &maya_after));
+    assert_eq!(
+        (
+            is_in(&maya_before, &before.training),
+            is_in(&maya_before, &before.holdout)
+        ),
+        (
+            is_in(&maya_after, &after.training),
+            is_in(&maya_after, &after.holdout)
+        ),
+    );
+}
+
+#[test]
+fn diagnosis_classifies_policy_stops_from_outcome_not_explicit_class() {
+    let mut denied = evidence(
+        "d1",
+        "delete scene",
+        RunOutcome::ApprovalDenied,
+        Some(FailureClass::ToolError),
+    );
+    assert_eq!(
+        cuemesh_evolution::classify_failure(&denied),
+        FailureClass::ApprovalDenied
+    );
+    let mut blocked = evidence(
+        "d2",
+        "loop",
+        RunOutcome::RecursionBlocked,
+        Some(FailureClass::ToolError),
+    );
+    assert_eq!(
+        cuemesh_evolution::classify_failure(&blocked),
+        FailureClass::RecursionBlocked
+    );
+    denied.intent_tag = "delete scene".into();
+    let report = diagnose(&[denied, blocked]);
+    assert!(report
+        .patterns
+        .iter()
+        .all(|p| p.suggested_action == SuggestedAction::ReviewPolicyOrBudget));
+    assert!(report.proposed_edits.is_empty());
+}
+
+#[test]
+fn diagnosis_rule_ids_are_unique_for_distinct_intents() {
+    let e1 = diagnose(&[evidence("a", "maya rig", RunOutcome::TimedOut, None)]);
+    let e2 = diagnose(&[evidence("b", "maya-rig", RunOutcome::TimedOut, None)]);
+    let id1 = &e1.proposed_edits[0].id();
+    let id2 = &e2.proposed_edits[0].id();
+    assert_ne!(id1, id2);
+    assert!(id1.len() <= 48 && id2.len() <= 48);
+}
+
+#[test]
+fn opro_rejects_ties_at_zero_minimum_and_keeps_rejected_candidates_out() {
+    let mut traj = OproTrajectory::default();
+    let cfg = OproConfig {
+        min_improvement_bps: 0,
+        ..OproConfig::default()
+    };
+    let c1 = InstructionCandidate {
+        id: "v1".into(),
+        label: "Base".into(),
+        guidance: "Verify transforms before export.".into(),
+    };
+    traj.record(c1.clone(), cmp(10, 5, 3, 0), None, None, &cfg)
+        .unwrap();
+    let before_best = traj.best().unwrap().score_bps;
+
+    // Tie at zero minimum: must not be accepted. Use a distinct tied candidate
+    // (duplicate guidance would be rejected as a duplicate instead).
+    let c2 = InstructionCandidate {
+        id: "v2".into(),
+        label: "Tie".into(),
+        guidance: "Check scales and hide collections first.".into(),
+    };
+    let tie = traj.record(c2, cmp(10, 5, 3, 0), None, None, &cfg).unwrap();
+    assert_eq!(tie.verdict, OproVerdict::RejectedInsufficientGain);
+    assert_eq!(traj.best().unwrap().score_bps, before_best);
+    assert_eq!(traj.entries().len(), 1);
+
+    // Regressing high-scoring candidate must not become best or raise threshold.
+    let c3 = InstructionCandidate {
+        id: "v3".into(),
+        label: "Regress".into(),
+        guidance: "Export fast without verifying object transforms now.".into(),
+    };
+    let r = traj
+        .record(c3, cmp(10, 10, 8, 1), None, None, &cfg)
+        .unwrap();
+    assert_eq!(r.verdict, OproVerdict::RejectedRegression);
+    assert_eq!(traj.best().unwrap().candidate.id, "v1");
+    assert!(!traj.render_history_context(8).contains("v3"));
+}
+
+#[test]
+fn comparison_bps_handles_large_counts_without_overflow() {
+    let big = Comparison {
+        total: usize::MAX / 2,
+        before: Score::default(),
+        after: Score {
+            top5: usize::MAX / 2,
+            top1: usize::MAX / 2,
+        },
+        regressions: 0,
+    };
+    assert!(big.validate());
+    assert_eq!(cuemesh_evolution::comparison_bps(&big), 10_000);
+}
+
+#[tokio::test]
+async fn rrsi_default_budget_covers_exact_fallback_and_bounds_ids() {
+    let cfg = RrsiConfig::default();
+    assert!(cfg.max_evaluations >= cfg.small_suite_exact_threshold * 32);
+    let baseline = vec![Rank::Miss; 48];
+    let mut table = BTreeMap::new();
+    for i in 0..11 {
+        table.insert(format!("c{i}"), vec![Rank::First; 48]);
+    }
+    let ids: Vec<String> = table.keys().cloned().collect();
+    let eval = TableCandidateEval {
+        scores: table,
+        calls: AtomicUsize::new(0),
+    };
+    let report = screen_candidates(&ids, &baseline, &cfg, &eval)
+        .await
+        .unwrap();
+    assert!(report.winner_id.is_some());
+
+    let long = vec!["x".repeat(200)];
+    let tiny_eval = TableCandidateEval {
+        scores: BTreeMap::new(),
+        calls: AtomicUsize::new(0),
+    };
+    let failed = screen_candidates(&long, &[Rank::Miss], &cfg, &tiny_eval).await;
+    assert!(failed.is_err());
+}
+
+#[tokio::test]
+async fn darwinx_rejects_zero_minimum_and_punctuation_only_copies() {
+    let base = Playbook::default();
+    let cfg = DarwinXConfig {
+        min_fresh_samples: 0,
+        require_fresh_gain: false,
+        ..DarwinXConfig::default()
+    };
+    let holdout = cmp(2, 2, 2, 0);
+    let eval = FreshEval {
+        expected_alt: "x",
+        fail_second: false,
+    };
+    assert!(matches!(
+        verify_fresh(&base, &base, &[], &["render image"], &holdout, &cfg, &eval).await,
+        Err(DarwinXError::InvalidConfig)
+    ));
+
+    let good_cfg = DarwinXConfig::default();
+    let leaked = verify_fresh(
+        &base,
+        &base,
+        &["render image"],
+        &["render image!"],
+        &holdout,
+        &good_cfg,
+        &eval,
+    )
+    .await;
+    assert!(matches!(leaked, Err(DarwinXError::LeakageDetected)));
+}
+
+#[test]
+fn strategy_matching_skips_identifiers_and_uses_char_boundaries() {
+    let rule = StrategyRule {
+        id: "r1".into(),
+        trigger: "blender".into(),
+        preferred_agent: Some("artist".into()),
+        preferred_mode: None,
+        skill_ids: vec![],
+        max_iterations: None,
+        verification_hint: None,
+    };
+    let book = ExecutionPlaybook::default()
+        .apply(&[StrategyEdit::Add(rule)])
+        .unwrap();
+    assert!(book.match_intent("export with blender").is_some());
+    assert!(book.match_intent("asset/blender-v2").is_none());
+
+    // char-based boundary: "café" trigger must not match inside "décafé".
+    let rule2 = StrategyRule {
+        id: "r2".into(),
+        trigger: "café".into(),
+        preferred_agent: Some("artist".into()),
+        preferred_mode: None,
+        skill_ids: vec![],
+        max_iterations: None,
+        verification_hint: None,
+    };
+    let book2 = ExecutionPlaybook::default()
+        .apply(&[StrategyEdit::Add(rule2)])
+        .unwrap();
+    assert!(book2.match_intent("un café").is_some());
+    assert!(book2.match_intent("décafé").is_none());
 }

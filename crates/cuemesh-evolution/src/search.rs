@@ -105,6 +105,16 @@ impl Comparison {
     fn improves(&self) -> bool {
         self.regressions == 0 && self.after > self.before
     }
+
+    /// Reject logically impossible count combinations supplied by a client:
+    /// `top1 <= top5 <= total` for both scores and `regressions <= total`.
+    pub fn validate(&self) -> bool {
+        self.before.top1 <= self.before.top5
+            && self.before.top5 <= self.total
+            && self.after.top1 <= self.after.top5
+            && self.after.top5 <= self.total
+            && self.regressions <= self.total
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

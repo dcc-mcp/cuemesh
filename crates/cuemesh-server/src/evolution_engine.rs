@@ -218,6 +218,11 @@ pub(crate) async fn record_evidence_internal(
     validate_evidence(&item)?;
     for _ in 0..5 {
         let (rev, mut store) = load_evidence_store(state).await?;
+        // A retry after a curriculum-ingestion conflict must not append the
+        // same event twice. Key idempotency on the verified run identity.
+        if store.items.iter().any(|e| e.run_id == item.run_id) {
+            return Ok(());
+        }
         store.items.push(item.clone());
         if store.items.len() > MAX_STORED_EVIDENCE {
             let drain = store.items.len() - MAX_STORED_EVIDENCE;
@@ -294,15 +299,29 @@ pub(crate) async fn summary_snapshot(state: &AppState) -> Value {
     })
 }
 
+/// Trusted identifiers and tags may contain only ASCII alphanumerics and the
+/// separators `-`, `_`, `.` and `/`. Raw free-form text (prompts, transcripts,
+/// secrets) never qualifies, so evidence stays secret-free at rest.
+fn valid_evidence_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+}
+
 fn validate_evidence(item: &ExecutionEvidence) -> Result<(), ServerError> {
-    if item.run_id.trim().is_empty()
-        || item.run_id.len() > 96
-        || item.agent_id.trim().is_empty()
+    if item.run_id.len() > 96
         || item.agent_id.len() > 64
-        || item.intent_tag.trim().len() < 2
+        || !(2..=96).contains(&item.intent_tag.trim().len())
         || item.intent_tag.len() > 96
-        || item.intent_tag.contains("[REDACTED]")
         || item.skill_ids.len() > 8
+        || !valid_evidence_token(item.run_id.trim())
+        || !valid_evidence_token(item.agent_id.trim())
+        || !valid_evidence_token(item.intent_tag.trim())
+        || item
+            .skill_ids
+            .iter()
+            .any(|s| !valid_evidence_token(s.trim()))
     {
         return Err(ServerError::InvalidRequest(
             "invalid execution evidence payload".into(),
@@ -478,6 +497,19 @@ impl StrategyEvaluator for CaseStrategyEvaluator<'_> {
     }
 }
 
+/// Stable case identity for overlap checks: lowercase, trim whitespace, and
+/// strip leading/trailing punctuation so punctuation-only copies of the same
+/// evaluated query cannot be split across training, holdout and fresh sets.
+fn case_identity(query: &str) -> String {
+    query
+        .trim()
+        .to_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn score_strategy_case(case: &StrategyCase, rule: Option<&StrategyRule>) -> Rank {
     let Some(rule) = rule else {
         return Rank::Miss;
@@ -525,7 +557,9 @@ async fn run_strategy_review(
             "supply non-empty training and holdout strategy cases".into(),
         ));
     }
-    // Enforce zero leakage across training, holdout, and fresh queries.
+    // Enforce zero leakage across training, holdout, and fresh queries. Use a
+    // normalized case identity that ignores trailing punctuation so variants
+    // like "render image!" cannot masquerade as a distinct fresh case.
     let mut seen = BTreeSet::new();
     for row in experiment
         .training
@@ -533,8 +567,8 @@ async fn run_strategy_review(
         .chain(&experiment.holdout)
         .chain(&experiment.fresh)
     {
-        let norm = row.q.trim().to_lowercase();
-        if norm.is_empty() || row.q.len() > 256 || !seen.insert(norm) {
+        let identity = case_identity(&row.q);
+        if identity.is_empty() || row.q.len() > 256 || !seen.insert(identity) {
             return Err(ServerError::InvalidRequest(
                 "strategy cases must be distinct, non-empty, and disjoint across splits".into(),
             ));
@@ -971,6 +1005,12 @@ async fn record_opro(
     Json(input): Json<RecordOproInput>,
 ) -> Result<Response, ServerError> {
     let principal = require_write(principal.as_deref())?;
+    if !input.training.validate() || input.holdout.as_ref().is_some_and(|c| !c.validate()) {
+        return Err(ServerError::InvalidRequest(
+            "comparison counts must satisfy top1 <= top5 <= total and regressions <= total"
+                .into(),
+        ));
+    }
     for _ in 0..5 {
         let (rev, mut trajectory) = load_opro_trajectory(&state).await?;
         let step = trajectory
@@ -1113,6 +1153,11 @@ async fn verify_darwinx(
     ScopedState(_state): ScopedState,
     Json(input): Json<DarwinXVerifyInput>,
 ) -> Result<Json<DarwinXReport>, ServerError> {
+    if !input.holdout.validate() {
+        return Err(ServerError::InvalidRequest(
+            "holdout comparison counts are inconsistent".into(),
+        ));
+    }
     let prior_refs: Vec<&str> = input.prior_queries.iter().map(String::as_str).collect();
     let fresh_refs: Vec<&str> = input.fresh_cases.iter().map(|c| c.q.as_str()).collect();
     let eval = ExpectedAltEvaluator {
@@ -1132,7 +1177,9 @@ async fn verify_darwinx(
         DarwinXError::LeakageDetected => {
             ServerError::InvalidRequest("DarwinX leakage detected: fresh query overlaps prior split".into())
         }
-        DarwinXError::TooManySamples => ServerError::InvalidRequest(err.to_string()),
+        DarwinXError::TooManySamples | DarwinXError::InvalidConfig => {
+            ServerError::InvalidRequest(err.to_string())
+        }
         DarwinXError::Evaluation(e) => e,
     })?;
     Ok(Json(report))

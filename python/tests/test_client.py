@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import ProxyHandler
 
 from cuemesh import CueMeshClient, SseEvent
+from cuemesh.client import _jsonable
+from types import MappingProxyType
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -157,6 +159,22 @@ class ClientTests(unittest.TestCase):
 
     def test_sse_parser_shape(self):
         self.assertIsInstance(SseEvent("done", {"ok": True}), SseEvent)
+
+    def test_mapping_inputs_are_json_serializable(self):
+        # Read-only mappings accepted by the SDK signatures must normalize to
+        # plain JSON values, including mappings nested in lists/envelopes.
+        payload = _jsonable({
+            "experiment": MappingProxyType({"training": [MappingProxyType({"q": "a"})]}),
+            "list": [MappingProxyType({"k": 1})],
+        })
+        self.assertEqual(
+            payload,
+            {"experiment": {"training": [{"q": "a"}]}, "list": [{"k": 1}]},
+        )
+        self.assertIsInstance(payload["experiment"], dict)
+        self.assertIsInstance(payload["list"][0], dict)
+        # Encoding must not raise TypeError for a mapping wrappee.
+        self.assertIn("experiment", json.dumps(payload))
 
 
 if __name__ == "__main__":

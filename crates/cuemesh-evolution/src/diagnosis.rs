@@ -61,6 +61,23 @@ fn default_iterations() -> u8 {
     1
 }
 
+/// Classify a verified run into one failure class.
+///
+/// Policy-stop outcomes (approval denial, recursion guard) take precedence over
+/// any explicit class so evolution never proposes a retry that would widen
+/// permissions or bypass an anti-recursion guard. Ordinary failures keep their
+/// explicit class when present.
+pub fn classify_failure(item: &ExecutionEvidence) -> FailureClass {
+    match item.outcome {
+        RunOutcome::ApprovalDenied => FailureClass::ApprovalDenied,
+        RunOutcome::RecursionBlocked => FailureClass::RecursionBlocked,
+        _ => item.failure_class.unwrap_or(match item.outcome {
+            RunOutcome::TimedOut => FailureClass::Timeout,
+            _ => FailureClass::Unknown,
+        }),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SuggestedAction {
@@ -130,12 +147,7 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
             successes_by_intent.entry(tag).or_default().push(item);
         } else {
             verified_failures += 1;
-            let class = item.failure_class.unwrap_or(match item.outcome {
-                RunOutcome::TimedOut => FailureClass::Timeout,
-                RunOutcome::ApprovalDenied => FailureClass::ApprovalDenied,
-                RunOutcome::RecursionBlocked => FailureClass::RecursionBlocked,
-                _ => FailureClass::Unknown,
-            });
+            let class = classify_failure(item);
             failure_groups.entry((tag, class)).or_default().push(item);
         }
     }
@@ -321,20 +333,24 @@ fn stable_rule_id(intent_tag: &str, class: FailureClass) -> String {
         } else if (ch == ' ' || ch == '-' || ch == '_') && !slug.ends_with('-') {
             slug.push('-');
         }
-        if slug.len() >= 24 {
+        if slug.len() >= 20 {
             break;
         }
     }
     let slug = slug.trim_matches('-');
+    // Always append a stable suffix derived from the full normalized intent so
+    // distinct intents that share a readable prefix (e.g. "maya rig" vs
+    // "maya-rig") never collapse to the same rule ID. Keep the slug short so
+    // the result stays within the 48-byte rule ID limit.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in intent_tag.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let suffix = format!("{h:010x}");
     if slug.is_empty() {
-        // Non-ASCII phrase: deterministic FNV-1a hex suffix.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in intent_tag.as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        format!("strat-{prefix}-{h:012x}")
+        format!("strat-{prefix}-{suffix}")
     } else {
-        format!("strat-{prefix}-{slug}")
+        format!("strat-{prefix}-{slug}-{suffix}")
     }
 }

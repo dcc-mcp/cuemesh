@@ -103,13 +103,39 @@ pub enum Evolution {
 }
 
 fn experiment(file: PathBuf) -> Result<Value> {
+    read_experiment(file, 262_144)
+}
+
+fn read_experiment(file: PathBuf, max: usize) -> Result<Value> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    fs::File::open(file)?.take(262_145).read_to_end(&mut bytes)?;
-    if bytes.len() > 262_144 {
-        return Err("evolution payload exceeds 256 KiB".into());
+    fs::File::open(file)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err("evolution payload exceeds the route limit".into());
     }
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Reserve room for the `{"digest":...,"experiment":...}` envelope plus the
+/// digest string so a payload that previews cleanly still promotes cleanly.
+fn promotion_experiment(file: PathBuf) -> Result<Value> {
+    read_experiment(file, 262_144 - 512)
+}
+
+/// Legacy context-scoped routes cap requests at 128 KiB.
+fn legacy_experiment(file: PathBuf) -> Result<Value> {
+    read_experiment(file, 128 * 1024)
+}
+
+/// Check the final serialized body against the destination route limit.
+fn checked_body(body: &Value, max: usize) -> Result<Value> {
+    let serialized = serde_json::to_vec(body)?;
+    if serialized.len() > max {
+        return Err("evolution request exceeds the destination route limit".into());
+    }
+    Ok(body.clone())
 }
 
 impl Evolution {
@@ -121,9 +147,10 @@ impl Evolution {
                 Ok(op)
             }
             Self::Evaluate { target, file } => {
+                let body = legacy_experiment(file)?;
                 let mut op = Operation::post(
                     &["contexts", &target.client, "evolution", "evaluate"],
-                    experiment(file)?,
+                    checked_body(&body, 128 * 1024)?,
                 );
                 op.scope = Some(target.scope);
                 Ok(op)
@@ -134,9 +161,10 @@ impl Evolution {
                 revision,
                 digest,
             } => {
+                let body = json!({"digest": digest, "experiment": legacy_experiment(file)?});
                 let mut op = Operation::post(
                     &["contexts", &target.client, "evolution", "promote"],
-                    json!({"digest": digest, "experiment": experiment(file)?}),
+                    checked_body(&body, 128 * 1024)?,
                 );
                 op.scope = Some(target.scope);
                 op.revision = Some(revision);
@@ -173,9 +201,10 @@ impl Evolution {
                 revision,
                 digest,
             } => {
+                let body = json!({"digest": digest, "experiment": promotion_experiment(file)?});
                 let mut op = Operation::post(
                     &["evolution", "strategies", "promote"],
-                    json!({"digest": digest, "experiment": experiment(file)?}),
+                    checked_body(&body, 256 * 1024)?,
                 );
                 op.revision = Some(revision);
                 Ok(op)
