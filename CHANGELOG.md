@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.10.0](https://github.com/dcc-mcp/cuemesh/compare/v0.9.0...v0.10.0) (2026-12-15)
+
+
+### Features
+
+* add durable super agent orchestration and MCP skills ([#99](https://github.com/dcc-mcp/cuemesh/issues/99)) ([ad81ae8](https://github.com/dcc-mcp/cuemesh/commit/ad81ae8f493d5eebd187118bf3fd8bfacac7b5d7))
+* add layered harness profiles and scoped audit access ([#98](https://github.com/dcc-mcp/cuemesh/issues/98)) ([e15e7ff](https://github.com/dcc-mcp/cuemesh/commit/e15e7ff0e17bfe98269a9a02cc33ba5c979ec342))
+* add reviewed execution strategies and evolution workflows ([#97](https://github.com/dcc-mcp/cuemesh/issues/97)) ([29b4088](https://github.com/dcc-mcp/cuemesh/commit/29b408831d7c7d44cc035d2a18d0212d54bf7902))
+* **evolution:** add complete Gear evolution suite (diagnosis, strategies, RRSI, OPRO, DarwinX, curriculum) ([971e046](https://github.com/dcc-mcp/cuemesh/commit/971e046c95464601465e80ac988e1b0fb8cfec3f))
+* **harness:** add DSH layered profiles, HarnessKernel, and declarative DCC capability profiles ([361febe](https://github.com/dcc-mcp/cuemesh/commit/361febe4d0cbfa068a70d4d63a4ee1e16269c206))
+* integrate WorkBuddy Code, Grok Bot, OpenMausBot and DSH ([f470d62](https://github.com/dcc-mcp/cuemesh/commit/f470d62be23e0fe09a6d192e887bd8142ff1a374))
+* integrate WorkBuddy Code, Grok Bot, OpenMausBot and DSH ([#103](https://github.com/dcc-mcp/cuemesh/issues/103)) ([a8c8648](https://github.com/dcc-mcp/cuemesh/commit/a8c8648431e0cfcb01110028262fa7bc84da8ed0))
+* **super-agent:** add cuemesh_dcc and cuemesh_surface ecosystem meta-tools, PolicyGuard approval gate, and superagent profile tool groups ([8085a87](https://github.com/dcc-mcp/cuemesh/commit/8085a87b1847cf0ab68c5a788c9c2a2055096274))
+* **super-agent:** unify SEP-2640 skills over MCP, SuperRun orchestration, Gear evolution loop, and A2A auto-route ([61ed321](https://github.com/dcc-mcp/cuemesh/commit/61ed321b1c9a3c44f578ac644aecd2e8bdfa2346))
+
+
+### Bug Fixes
+
+* admit super runs atomically and reconcile terminal outcomes ([a75278f](https://github.com/dcc-mcp/cuemesh/commit/a75278f2e1bf1ec7629479d369b3d945f89a39ed))
+* deduplicate failures within each curriculum batch ([03a0b6d](https://github.com/dcc-mcp/cuemesh/commit/03a0b6d6c53a2af0f81a25e52d7360a0fe759c99))
+* distinguish confirmed provider failures from uncertain dispatches ([0a98bb9](https://github.com/dcc-mcp/cuemesh/commit/0a98bb943c8cc19fb6ebe9994d2c900ff09a7f26))
+* **evolution:** address review findings across Gear evolution suite ([e1d748c](https://github.com/dcc-mcp/cuemesh/commit/e1d748cc744142628141b237ce8baa1d1330092b))
+* **evolution:** harden replay eviction and evidence upgrade validation ([484a805](https://github.com/dcc-mcp/cuemesh/commit/484a8052d058045749905ed9482a9eeb5ff5fb87))
+* **evolution:** merge diagnosis edits per trigger and bound rule ID hash suffix to 48 bytes ([c610d19](https://github.com/dcc-mcp/cuemesh/commit/c610d1990b70068cfd81468cf9f612e52e73952b))
+* **evolution:** resolve data-integrity review findings across evolution suite ([93d9088](https://github.com/dcc-mcp/cuemesh/commit/93d90889ad52632edfa1a29b902843d7e2da8d27))
+* **harness:** add cloud zero-DCC/zero-Magpie profile bundle and strictly gate DCC profiles ([0d7741a](https://github.com/dcc-mcp/cuemesh/commit/0d7741ac58921881fe14eac78e2a5a35d013081f))
+* **hotspots:** normalize UTC timestamp parsing, sort/dedup desktop surface hotspots before truncation, and unify cuemesh_feed hot_topics ([b796cda](https://github.com/dcc-mcp/cuemesh/commit/b796cdaeefc147d7685fac63652e4873b43bfa56))
+* isolate account secret bindings and runtime fixtures ([59127cc](https://github.com/dcc-mcp/cuemesh/commit/59127ccf5e264635801d6f7805ffb91c284cbfcd))
+* isolate desktop sessions and enforce MCP tool profiles ([a270239](https://github.com/dcc-mcp/cuemesh/commit/a270239e19448659d040012f1711dc452bb8a3d7))
+* preserve curriculum replay state and late success evidence ([bf6bb9e](https://github.com/dcc-mcp/cuemesh/commit/bf6bb9e3d59713370690d8d5383f2eafdb7d125a))
+* restrict harness mutations and isolate audit and skill configuration ([6aa768d](https://github.com/dcc-mcp/cuemesh/commit/6aa768dcd183b35384a54385354b9481cb4555c6))
+* **super-agent:** decouple MCP tool groups, add cuemesh_feed with deterministic hot-topic ordering, hydrate context_refs, and fix mcp --url ([bf08540](https://github.com/dcc-mcp/cuemesh/commit/bf08540e4641745f3e8d0b9e1148d4fd06fb2034))
+
 ## [0.9.0](https://github.com/dcc-mcp/cuemesh/compare/v0.8.1...v0.9.0) (2026-12-13)
 
 
