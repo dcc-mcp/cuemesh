@@ -1,6 +1,20 @@
 import { createInterface } from "node:readline";
+import assert from "node:assert/strict";
 
 const mode = process.argv[2] ?? "ready";
+const args = process.argv.slice(3);
+if (mode === "native-grok") assert.deepEqual(args, ["agent", "stdio"]);
+if (mode === "grok-bridge") assert.deepEqual(args, ["--acp"]);
+if (mode === "dsh") assert.deepEqual(args, ["--profile", "acp"]);
+if (mode === "workbuddy") {
+  assert.equal(args[0], "--acp");
+  assert.ok(args.includes("--no-session-persistence"));
+  assert.ok(args.includes("--strict-mcp-config"));
+}
+if (["native-grok", "grok-bridge", "workbuddy", "dsh"].includes(mode)) {
+  assert.equal(process.env.CUEMESH_OPENMAUSBOT_KEY, undefined);
+  assert.equal(process.env.CUEMESH_ACCOUNT_STUDIO_CUEMESH_OPENMAUSBOT_KEY, undefined);
+}
 let model = "opencode/default-model";
 let sessionMode = "build";
 

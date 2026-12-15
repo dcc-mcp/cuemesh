@@ -5,6 +5,11 @@ use cuemesh_manifest::{AgentManifest, GatewayManifest};
 use std::time::Instant;
 
 const SOURCE: &str = "integration";
+const BOT_SOURCE: &str = "integration-openmausbot";
+
+pub(super) fn reserved_source(source: &str) -> bool {
+    matches!(source, SOURCE | BOT_SOURCE)
+}
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -134,12 +139,28 @@ async fn models(
     Ok(Json(catalog))
 }
 
+fn source(agent: &AgentManifest) -> &'static str {
+    if agent
+        .entrypoints
+        .get("acp")
+        .is_some_and(openmausbot::matches)
+    {
+        BOT_SOURCE
+    } else {
+        SOURCE
+    }
+}
+
 fn native(agent: &AgentManifest) -> bool {
     !agent.id.starts_with("multica-")
         && agent.enabled != Some(false)
         && agent.capabilities.acp == Capability::Supported
         && agent.capabilities.sessions != Capability::Unsupported
         && agent.entrypoints.get("acp").is_some_and(|entry| {
+            if openmausbot::matches(entry) {
+                return entry.command.is_none()
+                    && entry.endpoint.as_deref() == Some(openmausbot::ENDPOINT);
+            }
             // HTTP takes precedence at execution time; a mixed declaration is
             // NOT a local-only binding, even if the endpoint is an env ref.
             entry.endpoint.is_none()
@@ -154,7 +175,7 @@ fn native(agent: &AgentManifest) -> bool {
 fn metadata(agent: &AgentManifest) -> Value {
     json!({
         "id": agent.id,
-        "kind": "local-runtime",
+        "kind": if source(agent) == BOT_SOURCE { "local-bot" } else { "local-runtime" },
         "name": agent.name.as_deref().unwrap_or(&agent.id),
         "capabilities": ["tasks.create", "tasks.get"]
     })
@@ -173,8 +194,13 @@ fn native_instance<'a>(state: &'a AppState, id: &str) -> Result<&'a AgentManifes
 /// have been removed or rebound to a different transport since admission.
 /// Never broaden a local-runtime admission into an upstream HTTP call.
 pub(super) fn check_task_target(state: &AppState, task: &TaskRecord) -> Result<(), ServerError> {
-    if task.source == SOURCE {
-        native_instance(state, &task.agent_id)?;
+    if reserved_source(&task.source) {
+        let agent = native_instance(state, &task.agent_id)?;
+        if source(agent) != task.source {
+            return Err(ServerError::InvalidRequest(
+                "integration transport changed since admission".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -251,7 +277,7 @@ async fn submit(
     headers: HeaderMap,
     Json(body): Json<Submit>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    native_instance(&state, &id)?;
+    let agent = native_instance(&state, &id)?;
     let key = request_key(&headers)?
         .ok_or_else(|| ServerError::InvalidRequest("Idempotency-Key is required".into()))?;
     identifier(&body.session_id, "session_id")?;
@@ -259,7 +285,7 @@ async fn submit(
     if session.agent_id != id {
         return Err(ServerError::NotFound(body.session_id));
     }
-    let task = enqueue_prompt(&state, &session, &body.content, SOURCE, Some(key)).await?;
+    let task = enqueue_prompt(&state, &session, &body.content, source(agent), Some(key)).await?;
     Ok((StatusCode::ACCEPTED, receipt(&task)))
 }
 
@@ -267,13 +293,13 @@ async fn task(
     State(state): State<AppState>,
     Path((id, task_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
-    native_instance(&state, &id)?;
+    let agent = native_instance(&state, &id)?;
     let task = state
         .store
         .get_task(&task_id)
         .await?
         .filter(|record| {
-            record.agent_id == id && record.kind == "prompt" && record.source == SOURCE
+            record.agent_id == id && record.kind == "prompt" && record.source == source(agent)
         })
         .ok_or(ServerError::NotFound(task_id))?;
     Ok(receipt(&task))
@@ -459,6 +485,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_queued_command_cannot_be_rebound_to_a_local_bot_or_vice_versa() {
+        let mut state = fixture().await;
+        let session = new_session("alpha");
+        state.store.upsert_session(&session).await.unwrap();
+        let mut task = enqueue_prompt(&state, &session, "same agent", SOURCE, None)
+            .await
+            .unwrap();
+        assert!(check_task_target(&state, &task).is_ok());
+        let mut set = state.directory.set().clone();
+        let agent = set
+            .team
+            .agents
+            .iter_mut()
+            .find(|a| a.id == "alpha")
+            .unwrap();
+        agent.entrypoints.insert(
+            "acp".into(),
+            serde_json::from_value(json!({
+                "endpoint":openmausbot::ENDPOINT, "protocol":openmausbot::PROTOCOL
+            }))
+            .unwrap(),
+        );
+        let commands = state.directory.clone();
+        state.directory = Arc::new(Directory::new(set));
+        assert!(check_task_target(&state, &task).is_err());
+        task.source = BOT_SOURCE.into();
+        assert!(check_task_target(&state, &task).is_ok());
+        state.directory = commands;
+        assert!(check_task_target(&state, &task).is_err());
+    }
+
+    #[tokio::test]
     async fn scoped_dispatch_replays_one_durable_task_and_queued_event() {
         let state = fixture().await;
         let session = new_session("alpha");
@@ -482,9 +540,11 @@ mod tests {
             call(&app, "POST", alpha, key, untrusted).await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        assert_eq!(call(&app, "POST", "/api/v1/tasks", None,
-            json!({"session_id":session.id,"agent_id":"alpha","prompt":"not an adapter call", "source":"integration"})
-        ).await.0, StatusCode::BAD_REQUEST);
+        for source in [SOURCE, BOT_SOURCE] {
+            assert_eq!(call(&app, "POST", "/api/v1/tasks", None,
+                json!({"session_id":session.id,"agent_id":"alpha","prompt":"not an adapter call", "source":source})
+            ).await.0, StatusCode::BAD_REQUEST);
+        }
         assert!(state.store.list_tasks().await.unwrap().is_empty());
 
         let (status, first) = call(&app, "POST", alpha, key, body.clone()).await;

@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-grok-bot
+agents:
+  - id: grok-bot
+    type: cloud-bot
+    name: Grok Bot
+    provider: xai
+    entrypoints:
+      acp:
+        # CueMesh maps this to "grok agent stdio" for the native Grok CLI.
+        command: [grok-bot, --acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

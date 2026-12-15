@@ -1,0 +1,17 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-openmausbot
+agents:
+  - id: openmausbot
+    type: cloud-bot
+    name: OpenMausBot
+    provider: openmausbot
+    entrypoints:
+      acp:
+        # The per-bot key is read from CUEMESH_OPENMAUSBOT_KEY.
+        protocol: openmausbot
+        endpoint: env:CUEMESH_OPENMAUSBOT_URL
+    capabilities:
+      sessions: supported
+      acp: supported

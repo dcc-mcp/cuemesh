@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,7 +14,8 @@ const codexFixture = fileURLToPath(new URL("./fixtures/codex-catalog.mjs", impor
 const acpProbeFixture = fileURLToPath(new URL("./fixtures/acp-probe.mjs", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "cuemesh-runtime-test-"));
 const env = { ...process.env, CUEMESH_HOME: root };
-for (const key of ["CUEMESH_DATABASE_URL", "CUEMESH_TOKEN", "CUEMESH_DIR"]) delete env[key];
+for (const key of ["CUEMESH_DATABASE_URL", "CUEMESH_TOKEN", "CUEMESH_DIR", "WORKBUDDY_CODE_BIN",
+  "GROK_BOT_BIN", "CUEMESH_OPENMAUSBOT_URL", "CUEMESH_OPENMAUSBOT_KEY"]) delete env[key];
 
 const until = async (fn, label) => {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -62,7 +64,7 @@ async function start(args = [], customEnv = env) {
   }
 }
 
-const cleanPath = { ...env, PATH: "", Path: "" };
+const cleanPath = { ...env, PATH: "", Path: "", LOCALAPPDATA: root };
 let service = await start([], cleanPath);
 try {
   const { data: catalog } = await service.request("/runtimes");
@@ -73,10 +75,12 @@ try {
     "cursor", "opencode", "gemini-cli", "github-copilot",
     "qwen-code", "kimi-cli", "goose", "kiro-cli",
     "hermes-agent", "openclaw", "cline", "qoder",
-    "auggie", "mistral-vibe", "pi-acp",
+    "auggie", "mistral-vibe", "pi-acp", "dsh", "openmausbot",
   ];
-  assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.availability),
-    Array(expectedIds.length).fill("missing"));
+  for (const item of catalog.local_discovery.runtimes) {
+    // A desktop installation alone cannot authorize the Bot API.
+    assert.equal(item.availability, item.id === "openmausbot" && item.installed ? "needs_configuration" : "missing");
+  }
   assert.deepEqual(catalog.local_discovery.runtimes.map((runtime) => runtime.id), expectedIds);
   const { data: agents } = await service.request("/agents");
   assert.equal(agents.default_agent_id, null);
@@ -150,7 +154,7 @@ try {
   assert.ok(catalog.installed_commands.some((item) => item.id === "gemini-cli" && item.command === "gemini"));
   assert.ok(catalog.installed_commands.some((item) => item.id === "opencode" && item.command === "opencode"));
   const { data: refreshed } = await service.request("/runtimes?refresh=true");
-  assert.equal(refreshed.local_discovery.runtimes.length, 19);
+  assert.equal(refreshed.local_discovery.runtimes.length, 21);
   const settled = await until(async () => {
     const { data } = await service.request("/runtimes");
     return !data.discovery_pending && data;
@@ -172,6 +176,141 @@ try {
   assert.deepEqual(updatedMode.map((item) => item.currentValue), ["opencode/test-model", "plan"]);
 } finally {
   await service.stop();
+}
+
+// Exercise the actual discovery, admission, scheduling and ACP loop without
+// invoking an installed model or using any real bot credentials.
+await writeShim("workbuddy-code", "workbuddy");
+await writeShim("grok", "native-grok");
+await writeShim("dsh", "dsh");
+const botKey = "fixture-only-per-bot-key";
+const botPath = "/hooks/api/bots/fixture/messages";
+const sends = [];
+const reads = [];
+let authStatus = 404;
+const bot = createServer(async (req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  assert.equal(url.pathname, botPath);
+  assert.equal(req.headers.authorization, "Bearer " + botKey);
+  const reply = (status, value) => {
+    res.writeHead(status, { "Content-Type": "application/json", "Retry-After": "1" });
+    res.end(JSON.stringify(value));
+  };
+  if (req.method === "GET") {
+    const thread = url.searchParams.get("thread");
+    if (thread.startsWith("omb-check-")) return reply(authStatus, { error: "no such thread" });
+    reads.push(thread);
+    if (reads.length === 1) return reply(202, { thread, status: "working" });
+    return reply(200, { thread, reply: "done" });
+  }
+  assert.equal(req.method, "POST");
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+  const data = JSON.parse(raw);
+  sends.push(data);
+  const thread = data.thread ?? "thread-" + sends.length;
+  if (data.message.includes("pending-test")) return reply(202, { thread, status: "needs_approval" });
+  if (data.message.includes("mismatch-test")) return reply(200, { thread: "foreign", reply: botKey });
+  return reply(200, { thread, reply: "follow-up" });
+});
+await new Promise((resolve) => bot.listen(0, "127.0.0.1", resolve));
+const localEnv = {
+  ...discoveredEnv, LOCALAPPDATA: root,
+  CUEMESH_ACCOUNTS_DIR: join(root, "accounts"),
+  CUEMESH_OPENMAUSBOT_URL: "http://127.0.0.1:" + bot.address().port + botPath,
+  CUEMESH_OPENMAUSBOT_KEY: botKey,
+  CUEMESH_ACCOUNT_STUDIO_CUEMESH_OPENMAUSBOT_KEY: botKey,
+};
+service = await start([], localEnv);
+try {
+  const ready = async () => until(async () => {
+    const { data } = await service.request("/runtimes");
+    return !data.discovery_pending && data;
+  }, "local CLI and Bot API probes");
+  const catalog = await ready();
+  const integrations = (await service.request("/integrations")).data.integrations;
+  for (const id of ["workbuddy", "grok-bot", "dsh", "openmausbot"]) {
+    const runtime = catalog.local_discovery.runtimes.find(item => item.id === id);
+    assert.equal(runtime.availability, "available", JSON.stringify(runtime));
+    assert.ok(integrations.some(item => item.id === id));
+  }
+  assert.equal(catalog.default_agent_id, "workbuddy");
+  assert.equal(catalog.runtimes.find(item => item.agent_id === "workbuddy").name, "WorkBuddy Code");
+  assert.equal(catalog.runtimes.find(item => item.agent_id === "openmausbot").entrypoints.acp.protocol, "openmausbot");
+  assert.ok(!JSON.stringify(catalog).includes(botKey));
+  assert.equal(sends.length, 0);
+  const { data: isolated } = await service.request("/accounts", "POST", { id: "isolated" });
+  const headers = { Authorization: "Bearer " + isolated.token };
+  const { data: isolatedCatalog } = await service.request("/runtimes", "GET", undefined, { headers });
+  assert.equal(isolatedCatalog.local_discovery.runtimes.find(item => item.id === "openmausbot").availability,
+    "needs_configuration");
+  await service.request("/agents/openmausbot/acp", "POST", { id: 1, method: "session/new", params: {} },
+    { status: 503, headers });
+  const { data: scoped } = await service.request("/accounts", "POST", { id: "studio" });
+  const { data: scopedCatalog } = await service.request("/runtimes", "GET", undefined, {
+    headers: { Authorization: "Bearer " + scoped.token },
+  });
+  assert.equal(scopedCatalog.local_discovery.runtimes.find(item => item.id === "openmausbot").availability, "available");
+  const open = async agent_id => (await service.request("/sessions", "POST", { agent_id })).data.id;
+  for (const id of ["grok-bot", "dsh", "workbuddy"]) {
+    const session = await open(id);
+    const options = (await service.request(`/sessions/${session}/acp-options`)).data.configOptions;
+    assert.equal(options[0].id, "model");
+  }
+  const session = await open("openmausbot");
+  const dispatch = async (session_id, content, key) => {
+    const root = "/integrations/openmausbot/tasks";
+    const { data: receipt } = await service.request(root, "POST", { session_id, content },
+      { status: 202, headers: { "Idempotency-Key": key } });
+    const completed = await until(async () => {
+      const { data } = await service.request(root + "/" + receipt.id);
+      return ["completed", "failed"].includes(data.status) && data;
+    }, "OpenMausBot run");
+    assert.ok(!JSON.stringify(completed).includes(botKey));
+    return completed;
+  };
+  const first = await dispatch(session, "pending-test", "bot-key-one");
+  assert.equal(first.status, "completed");
+  assert.equal((await dispatch(session, "pending-test", "bot-key-one")).id, first.id);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(reads, ["thread-1", "thread-1"]);
+  const { data: firstRun } = await service.request("/runs/" + first.id);
+  assert.equal(firstRun.output, "done");
+  assert.equal((await dispatch(session, "continue", "bot-key-two")).status, "completed");
+  assert.equal(sends[1].thread, "thread-1");
+  assert.equal((await dispatch(await open("openmausbot"), "new", "bot-key-three")).status, "completed");
+  assert.equal(sends[2].thread, undefined);
+  const ambiguous = await dispatch(session, "mismatch-test", "bot-key-four");
+  assert.equal(ambiguous.status, "failed");
+  assert.equal(ambiguous.needs_reconciliation, true);
+  assert.equal(sends.length, 4);
+  // Workflow child sessions share a team thread ID. Only turns in the
+  // same CueMesh session and lane may use an earlier bot thread.
+  const laneTurn = async session_id => {
+    const { data: task } = await service.request("/tasks", "POST", {
+      agent_id: "openmausbot", session_id, thread_id: "team-one", prompt: "child turn",
+    }, { status: 202 });
+    const result = await until(async () => {
+      const { data } = await service.request("/tasks/" + task.id);
+      return ["completed", "failed"].includes(data.status) && data;
+    }, "child session turn");
+    assert.equal(result.status, "completed");
+    return sends.at(-1).thread;
+  };
+  const lane = await open("openmausbot");
+  assert.equal(await laneTurn(lane), undefined);
+  assert.equal(await laneTurn(await open("openmausbot")), undefined);
+  assert.equal(await laneTurn(lane), "thread-5");
+  authStatus = 401;
+  await writeShim("grok-bot", "grok-bridge");
+  await service.request("/runtimes?refresh=true");
+  const changed = (await ready()).local_discovery.runtimes;
+  assert.equal(changed.find(item => item.id === "openmausbot").availability, "needs_login");
+  assert.equal(changed.find(item => item.id === "grok-bot").availability, "available");
+  await service.request("/sessions", "POST", { agent_id: "openmausbot" }, { status: 400 });
+} finally {
+  await service.stop();
+  bot.close();
 }
 
 const dir = join(root, "declared");
@@ -288,4 +427,4 @@ try {
   await service.stop();
   await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
-console.log("First-run no-runtime handling, 19-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");
+console.log("First-run no-runtime handling, 21-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");

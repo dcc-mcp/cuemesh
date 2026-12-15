@@ -6,13 +6,13 @@ The Windows x86-64 archive contains `cuemesh.exe`, the runtime presets under `ex
 
 From the extracted archive, run `.\cuemesh.exe serve` and open
 `http://127.0.0.1:7474/`. With the default local manifest directory empty,
-CueMesh checks the service host for Claude Code, Codex, WorkBuddy / CodeBuddy,
+CueMesh checks the service host for Claude Code, Codex, WorkBuddy Code,
 Grok Bot, Cursor, OpenCode, Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI,
 Goose, Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe,
-and Pi ACP in that order (with up to 4 concurrent probes, a 300-second cache,
+Pi ACP, DeepSeek Harness and OpenMausBot in that order (with up to 4 concurrent probes, a 300-second cache,
 fast `PATH` diffing, and `?refresh=true` support). It chooses the first ready
 runtime as soon as all higher-priority runtimes have returned a result. Checks
-continue in the background using CLI login status or an ACP session handshake.
+continue in the background using CLI login status, an ACP session handshake or a read-only Bot API key check.
 Provider quotas and network access are checked when the provider receives a real message.
 
 Open **运行时设置** in Web Chat to see installation and readiness, or see
@@ -41,7 +41,10 @@ All providers require their own authentication and network access for live repli
 | `claude-code` | Install Claude Code, run `claude --version`, and authenticate it as the service user. For an unattended Anthropic API deployment, inject `ANTHROPIC_API_KEY`. CueMesh uses Claude Code's non-interactive stream-JSON mode. This preset disables Claude's tools. [Claude Code setup and authentication](https://code.claude.com/docs/en/setup) |
 | `claude-acp` | Optional ACP adapter for Claude Code (`npm install -g @agentclientprotocol/claude-agent-acp`); launches `claude-agent-acp` over stdio. |
 | `codex` | With Node.js installed, run `npm install -g @agentclientprotocol/codex-acp@2.12.1` explicitly and verify `codex-acp --version`. The npm package provides `codex-acp.cmd` on Windows. Put its npm global prefix on `PATH` as reported by `npm prefix -g`. Authenticate the adapter using an existing Codex login or the API-key setup below. CueMesh starts the installed command using generic stdio ACP. [Codex ACP 2.12.1](https://github.com/agentclientprotocol/codex-acp/tree/v2.12.1) |
-| `workbuddy` / `codebuddy` | Install the WorkBuddy/CodeBuddy CLI for your account, run `codebuddy --version`, and complete the CLI's authentication. CueMesh launches `codebuddy --acp` over stdio (accepting both `type: workbuddy` and `type: codebuddy`). In a headless deployment use the supported `CODEBUDDY_API_KEY` setup with the environment appropriate for your tenant. [CodeBuddy ACP setup](https://www.codebuddy.ai/docs/cli/acp) |
+| `workbuddy` / `codebuddy` | Install the WorkBuddy Code CLI for your account, run `codebuddy --version`, and complete the CLI's authentication. CueMesh launches `codebuddy --acp` over stdio (accepting both `type: workbuddy` and `type: codebuddy`). In a headless deployment use the supported `CODEBUDDY_API_KEY` setup with the environment appropriate for your tenant. [WorkBuddy Code CLI](https://www.workbuddy.ai/docs/cli/reference) |
+| `grok-bot` | Authenticate the Grok CLI. CueMesh uses `grok agent stdio` when no `grok-bot` or `grokbot` ACP bridge is installed. `GROK_BOT_BIN` selects a specific executable. |
+| `dsh` | Install `@deepseek-ai/dsh` and configure the local ACP profile. CueMesh runs `dsh --profile acp`. |
+| `openmausbot` | Enable Bot API on the target bot. Give the CueMesh service the local URL from the Bot API card as `CUEMESH_OPENMAUSBOT_URL` and the dedicated key as `CUEMESH_OPENMAUSBOT_KEY`. Use a loopback URL ending in `/hooks/api/bots/<botId>/messages`. Keep the key out of manifests. |
 | `cursor` | Install the Cursor CLI (`cursor-agent` or `agent` on `PATH`), sign in via `cursor-agent login` (or set `CURSOR_API_KEY`), and verify `cursor-agent --version` (or `agent --version`). CueMesh launches `cursor-agent acp` (falling back to `agent` during discovery). |
 | `opencode` | Install the OpenCode CLI (`npm install -g @opencode/cli` or native binary), sign in via `opencode auth login` or configure `opencode.json`, and verify `opencode --version`. CueMesh launches `opencode acp` over stdio. |
 | `gemini-cli` | Install Gemini CLI (`npm install -g @google/gemini-cli`), sign in or set `GEMINI_API_KEY`, and verify `gemini --version`. Launches `gemini --acp`. |

@@ -1,6 +1,6 @@
-# WorkBuddy and real channels
+# WorkBuddy Code and real channels
 
-This directory declares the real local WorkBuddy ACP entrypoint and channel
+This directory declares the real local WorkBuddy Code ACP entrypoint and channel
 routes. It contains no credentials.
 
 Set the environment values before starting CueMesh.
@@ -24,7 +24,7 @@ cuemesh serve --mode local --bind 127.0.0.1:7474 --dir .\examples\workbuddy
 The WeCom route uses the official long-connection transport. The Feishu route
 expects the application event callback to reach
 `/api/v1/channels/feishu/events`, verifies the callback signature, maps the
-message to the WorkBuddy ACP session, and replies through the Feishu Open API
+message to the WorkBuddy Code ACP session, and replies through the Feishu Open API
 when app credentials are configured.
 
 ## Driving the Entire CueMesh Ecosystem from WorkBuddy Desktop (MCP)

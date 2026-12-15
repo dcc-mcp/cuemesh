@@ -30,6 +30,7 @@ mod mcp_apps;
 mod mcp_skills;
 mod model_api;
 mod multica_feed;
+mod openmausbot;
 mod personal;
 mod plugins;
 pub mod relay;
@@ -1393,13 +1394,11 @@ async fn local_runtime_discovery(
     state: &AppState,
     force_refresh: bool,
 ) -> Option<runtime_discovery::LocalDiscovery> {
-    Some(
-        runtime_discovery::LocalDiscovery::snapshot(
-            state.local_discovery.as_ref()?,
-            force_refresh,
-        )
-        .await,
-    )
+    let mut discovery =
+        runtime_discovery::LocalDiscovery::snapshot(state.local_discovery.as_ref()?, force_refresh)
+            .await;
+    discovery.apply_account(&state.scope).await;
+    Some(discovery)
 }
 
 /// Availability of a single agent entrypoint. This is the single source of
@@ -1418,6 +1417,14 @@ fn entrypoint_availability(
             available: model_api::is_available(directory.team(), agent, &state.scope),
             pending: false,
         };
+    }
+    if openmausbot::matches(entrypoint) {
+        return discovery
+            .and_then(|d| d.availability(&agent.id))
+            .unwrap_or_else(|| runtime_discovery::RuntimeAvailability {
+                available: openmausbot::configured(&state.scope),
+                pending: false,
+            });
     }
     let command = entrypoint
         .command
@@ -1542,7 +1549,11 @@ async fn list_runtimes(
                             } else {
                                 "endpoint"
                             },
-                            command.is_some() || endpoint.is_some(),
+                            if openmausbot::matches(entrypoint) {
+                                openmausbot::configured(&state.scope)
+                            } else {
+                                command.is_some() || endpoint.is_some()
+                            },
                             controls,
                         )
                     };
@@ -1550,6 +1561,8 @@ async fn list_runtimes(
                         "model-api"
                     } else if protocol != "acp" {
                         protocol.as_str()
+                    } else if openmausbot::matches(entrypoint) {
+                        openmausbot::PROTOCOL
                     } else if codex_app_server::matches(entrypoint) {
                         "codex-app-server"
                     } else if is_claude_cli(entrypoint) {
@@ -2550,7 +2563,11 @@ async fn create_task(
 ) -> Result<(StatusCode, Json<TaskRecord>), ServerError> {
     // These routes assign provenance themselves. Generic jobs must never opt
     // into a leader's private recall or appear in the integration receipt API.
-    if matches!(request.source.as_deref(), Some("web" | "integration")) {
+    if request
+        .source
+        .as_deref()
+        .is_some_and(|source| source == "web" || integrations::reserved_source(source))
+    {
         return Err(ServerError::InvalidRequest("reserved task source".into()));
     }
     let session = if let Some(session_id) = request.session_id {
@@ -2724,8 +2741,8 @@ async fn prompt_acp_session(
         .entrypoints
         .get("acp")
         .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-    let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
-    let runtime = state.runtime_sessions.get(runtime_key).await;
+    let runtime_key = session_runtime::key(session_id, task);
+    let runtime = state.runtime_sessions.get(&runtime_key).await;
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
     let upstream = if native_codex {
@@ -2733,7 +2750,7 @@ async fn prompt_acp_session(
     } else {
         Some(
             runtime
-                .connect(state, agent, runtime_key, entrypoint)
+                .connect(state, agent, &runtime_key, entrypoint)
                 .await?,
         )
     };
@@ -2888,7 +2905,7 @@ async fn prompt_acp_session(
             timeout_ms: Some(acp_timeout_ms),
         },
         Some(sink),
-        Some(session_id),
+        Some(&runtime_key),
     )
     .await?;
     // Claude's wrapper synthesizes end_turn. Only its native result can
@@ -3084,7 +3101,7 @@ struct AcpRequest {
 }
 
 async fn acp_request(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(request): Json<AcpRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -3207,6 +3224,9 @@ async fn acp_request_inner(
         if let Some(cwd) = entrypoint_cwd(entrypoint) {
             rpc["params"]["cwd"] = json!(cwd);
         }
+    }
+    if openmausbot::matches(entrypoint) {
+        return openmausbot::request(state, id, scope, &rpc, request.timeout_ms, delta_sink).await;
     }
     if let Some(endpoint) = entrypoint_endpoint(entrypoint) {
         if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
@@ -3614,13 +3634,12 @@ async fn spawn_agent_process(
     let program = command
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
-    let mut process = runtime_discovery::runtime_command(program);
+    let mut process = runtime_discovery::agent_command(program, &command[1..]);
     agent_env::withhold_service_environment(&mut process);
     agent_env::augment_dccmcp_path(&mut process);
     if let Some((depth, chain)) = call_lineage {
         agent_env::apply_call_lineage(&mut process, *depth, chain);
     }
-    process.args(&command[1..]);
     if let Some((config, strict)) = mcp_config {
         if strict {
             process.arg("--strict-mcp-config");
@@ -4626,7 +4645,10 @@ struct A2aRequest {
     params: Value,
 }
 
-async fn a2a_message(State(state): State<AppState>, Json(request): Json<A2aRequest>) -> Response {
+async fn a2a_message(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Json(request): Json<A2aRequest>,
+) -> Response {
     let id = request.id.clone();
     match request.method.as_str() {
         "message/send" | "tasks/send" => match a2a_send(&state, &request.params).await {
@@ -4958,7 +4980,7 @@ struct AguiRequest {
 }
 
 async fn agui_run(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(request): Json<AguiRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     let text = request

@@ -104,6 +104,7 @@ pub struct AccountScope {
     pub artifact_runtime_txs:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
     pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
+    pub(crate) bot_sessions: openmausbot::Sessions,
     pub(crate) runtime_sessions: session_runtime::Sessions,
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
@@ -139,6 +140,7 @@ impl AccountScope {
             artifact_events_tx,
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             hot_memory: Default::default(),
@@ -561,6 +563,7 @@ impl AccountRegistry {
             artifact_events_tx,
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             hot_memory: Default::default(),

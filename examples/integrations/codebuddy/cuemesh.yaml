@@ -5,7 +5,7 @@ metadata:
 agents:
   - id: codebuddy
     type: codebuddy
-    name: CodeBuddy
+    name: WorkBuddy Code
     provider: codebuddy
     model: codebuddy-runtime
     entrypoints:

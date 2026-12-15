@@ -1,4 +1,17 @@
 use super::*;
+use std::borrow::Cow;
+
+/// A workflow can give multiple child sessions the same thread ID. Scope
+/// each secondary lane to its session while retaining the ordinary session
+/// key for options, resets and single-lane conversations.
+pub(super) fn key<'a>(session: &'a str, task: &TaskRecord) -> Cow<'a, str> {
+    match task.thread_id.as_deref() {
+        Some(thread) if thread != session => {
+            Cow::Owned(format!("lane:{}:{session}:{thread}", session.len()))
+        }
+        _ => Cow::Borrowed(session),
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Sessions(Arc<Mutex<HashMap<String, Arc<Handle>>>>);
@@ -90,6 +103,7 @@ impl RuntimeSession {
         self.prompted = false;
         if let Some(upstream) = self.upstream.take() {
             let key = acp_session_key(agent, &upstream, Some(session));
+            state.bot_sessions.close(&key).await;
             let process = state.acp_sessions.lock().await.remove(&key);
             if let Some(process) = process {
                 process.lock().await.terminate().await;
