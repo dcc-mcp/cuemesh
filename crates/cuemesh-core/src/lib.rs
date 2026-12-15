@@ -1,3 +1,4 @@
+pub mod harness;
 pub mod mesh;
 pub mod platform;
 
@@ -22,6 +23,10 @@ pub struct AgentView {
     pub model: Option<String>,
     pub description: Option<String>,
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +193,8 @@ impl Directory {
             model: agent.model.clone(),
             description: agent.description.clone(),
             instructions: agent.instructions.clone(),
+            role: agent.role.clone(),
+            tags: agent.tags.clone(),
             transport,
             available: None,
             available_pending: None,

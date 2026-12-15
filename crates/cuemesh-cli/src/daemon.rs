@@ -70,6 +70,7 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
             "--dir",
         ])
         .arg(&service.dir)
+        .args(["--profile", &service.profile])
         .args(["--restart-delay-ms", &args.restart_delay_ms.to_string()])
         .args([
             "--max-restart-delay-ms",
@@ -82,6 +83,12 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    for patch in &service.patches {
+        command.arg("--patch").arg(patch);
+    }
+    for skills_dir in &service.skills_dirs {
+        command.arg("--skills-dir").arg(skills_dir);
+    }
     if let Some(owner) = service.owner_pid {
         command.args(["--owner-pid", &owner.to_string()]);
     }

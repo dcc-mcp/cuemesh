@@ -1,3 +1,5 @@
+pub mod profile;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -286,6 +288,10 @@ pub struct AgentManifest {
     pub description: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub entrypoints: BTreeMap<String, Entrypoint>,
     #[serde(default)]
@@ -324,6 +330,8 @@ pub struct TeamManifest {
     pub workflows: Vec<TeamWorkflow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gateways: Vec<GatewayManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<profile::PatchDirective>,
 }
 
 /// A model gateway CueMesh may read a catalog from. The manifest carries the
@@ -550,6 +558,8 @@ struct TeamDocument {
     workflows: Vec<TeamWorkflow>,
     #[serde(default)]
     gateways: Vec<GatewayManifest>,
+    #[serde(default)]
+    plugins: Vec<profile::PatchDirective>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -570,6 +580,10 @@ struct AgentDocument {
     description: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
     #[serde(default)]
     entrypoints: Option<BTreeMap<String, Entrypoint>>,
     #[serde(default)]
@@ -927,13 +941,17 @@ fn resolve_model_api_from_gateways(
         .map(str::to_string);
     if let Some(ref var) = token_env {
         if !is_valid_env_var_name(var) {
-            return Err(format!("token_env '{var}' must be a valid environment variable name"));
+            return Err(format!(
+                "token_env '{var}' must be a valid environment variable name"
+            ));
         }
     }
 
     for (header, env_name) in &model_ep.headers_env {
         if !is_valid_http_header_name(header) {
-            return Err(format!("headers_env contains invalid header name '{header}'"));
+            return Err(format!(
+                "headers_env contains invalid header name '{header}'"
+            ));
         }
         if !is_valid_env_var_name(env_name) {
             return Err(format!(
@@ -948,7 +966,10 @@ fn resolve_model_api_from_gateways(
 
     // `max_tool_steps` is accepted by the contract but no tool loop is executed
     // in v1, so a non-default value would silently do nothing.
-    if model_ep.max_tool_steps.is_some_and(|steps| steps != DEFAULT_MAX_TOOL_STEPS) {
+    if model_ep
+        .max_tool_steps
+        .is_some_and(|steps| steps != DEFAULT_MAX_TOOL_STEPS)
+    {
         return Err(format!(
             "entrypoints.model.max_tool_steps is not implemented in v1; omit it or set {DEFAULT_MAX_TOOL_STEPS}"
         ));
@@ -1006,10 +1027,7 @@ fn resolve_model_api_from_gateways(
         }
     }
 
-    let provider = agent
-        .provider
-        .clone()
-        .or_else(|| gateway_id.clone());
+    let provider = agent.provider.clone().or_else(|| gateway_id.clone());
 
     Ok(ResolvedModelApi {
         gateway_id,
@@ -1080,6 +1098,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
     let mut agents = Vec::<AgentManifest>::new();
     let mut workflows = Vec::<TeamWorkflow>::new();
     let mut gateways = Vec::<GatewayManifest>::new();
+    let mut plugins = Vec::<profile::PatchDirective>::new();
     let mut records = Vec::new();
     let mut file_ids = HashSet::new();
 
@@ -1132,6 +1151,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
             }
             workflows.push(workflow);
         }
+        plugins.extend(document.plugins);
 
         let relative = loaded
             .path
@@ -1180,6 +1200,7 @@ fn compose(root: &Path, documents: Vec<LoadedDocument>) -> Result<ManifestSet, C
             agents,
             workflows,
             gateways,
+            plugins,
         },
         files: records,
     })
@@ -1284,6 +1305,14 @@ fn merge_agent(
         merge_optional(&mut existing.model, incoming.model);
         merge_optional(&mut existing.description, incoming.description);
         merge_optional(&mut existing.instructions, incoming.instructions);
+        merge_optional(&mut existing.role, incoming.role);
+        if let Some(tags) = incoming.tags {
+            for tag in tags {
+                if !existing.tags.iter().any(|item| item == &tag) {
+                    existing.tags.push(tag);
+                }
+            }
+        }
         if let Some(entrypoints) = incoming.entrypoints {
             for (protocol, entrypoint) in entrypoints {
                 if let Some(existing_entrypoint) = existing.entrypoints.get(&protocol) {
@@ -1318,6 +1347,8 @@ fn merge_agent(
             model: incoming.model,
             description: incoming.description,
             instructions: incoming.instructions,
+            role: incoming.role,
+            tags: incoming.tags.unwrap_or_default(),
             entrypoints: incoming.entrypoints.unwrap_or_default(),
             skills: incoming.skills.unwrap_or_default(),
             mcp_servers: incoming.mcp_servers.unwrap_or_default(),
@@ -1456,10 +1487,7 @@ mod tests {
         // Permission handling differs across platforms (especially Windows), so
         // inject a PermissionDenied at the read_dir boundary to verify the
         // error is propagated instead of being collapsed into NoManifests.
-        let error = std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "permission denied",
-        );
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
         let result: Result<Vec<PathBuf>, ComposeError> =
             read_manifest_entries(|| Err(error), Path::new("dir"));
         match result {
@@ -1707,7 +1735,10 @@ agents:
         assert_eq!(resolved.token_env.as_deref(), Some("MODEL_API_KEY"));
         assert_eq!(resolved.protocol, ModelApiProtocol::Responses);
         assert_eq!(resolved.model.as_deref(), Some("muse-wonder-1.0"));
-        assert_eq!(resolved.allowed_models, vec!["muse-wonder-1.0", "muse-spark-1.3"]);
+        assert_eq!(
+            resolved.allowed_models,
+            vec!["muse-wonder-1.0", "muse-spark-1.3"]
+        );
         assert_eq!(resolved.effort.as_deref(), Some("high"));
         assert!(resolved.stream);
         assert_eq!(resolved.timeout_ms, 300_000);
@@ -1854,7 +1885,10 @@ agents:
         )
         .unwrap();
         let err = ManifestSet::load(dir.path()).unwrap_err();
-        assert!(err.to_string().contains("environment variable name"), "{err}");
+        assert!(
+            err.to_string().contains("environment variable name"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1949,11 +1983,15 @@ agents:
         .unwrap();
 
         let set = ManifestSet::load(dir.path()).unwrap();
-        let anthropic = set.resolve_model_api(set.agent("claude-http").unwrap()).unwrap();
+        let anthropic = set
+            .resolve_model_api(set.agent("claude-http").unwrap())
+            .unwrap();
         assert_eq!(anthropic.protocol, ModelApiProtocol::Messages);
         assert_eq!(anthropic.protocol.as_str(), "messages");
 
-        let gemini = set.resolve_model_api(set.agent("gemini-http").unwrap()).unwrap();
+        let gemini = set
+            .resolve_model_api(set.agent("gemini-http").unwrap())
+            .unwrap();
         assert_eq!(gemini.protocol, ModelApiProtocol::Gemini);
         assert_eq!(gemini.protocol.as_str(), "gemini");
     }

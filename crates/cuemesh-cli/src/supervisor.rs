@@ -254,12 +254,19 @@ fn start_worker(executable: &Path, service: &ServiceArgs) -> Result<ContainedChi
             "--dir",
         ])
         .arg(&service.dir)
+        .args(["--profile", &service.profile])
         .args(["--owner-pid", &supervisor])
         .env("CUEMESH_SUPERVISOR_PID", &supervisor)
         .env("CUEMESH_DATABASE_URL", &service.database)
         .env_remove("CUEMESH_OWNER_PID")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    for patch in &service.patches {
+        command.arg("--patch").arg(patch);
+    }
+    for skills_dir in &service.skills_dirs {
+        command.arg("--skills-dir").arg(skills_dir);
+    }
     match service.token() {
         Some(token) => command.env("CUEMESH_TOKEN", token),
         None => command.env_remove("CUEMESH_TOKEN"),
