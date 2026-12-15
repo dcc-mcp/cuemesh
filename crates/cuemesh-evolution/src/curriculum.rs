@@ -88,8 +88,9 @@ impl CurriculumSuite {
         }
 
         let mut touched = Vec::new();
+        let mut batch_runs = BTreeSet::new();
         for item in evidence {
-            if !is_ingestible(item) {
+            if !is_ingestible(item) || !batch_runs.insert(&item.run_id) {
                 continue;
             }
             let intent_tag = item.intent_tag.trim().to_lowercase();
@@ -328,6 +329,18 @@ mod tests {
             tool_calls: 1,
             verified: true,
         }
+    }
+
+    #[test]
+    fn duplicate_failures_in_one_batch_count_once_per_run() {
+        let mut suite = CurriculumSuite::default();
+        let first = failure("first");
+        let mut pending = first.clone();
+        pending.verified = false;
+        let touched = suite.ingest_evidence(&[pending, first.clone(), first, failure("second")]);
+        assert_eq!(touched.len(), 1);
+        assert_eq!(suite.cases()[0].occurrences, 2);
+        assert_eq!(suite.processed_order.len(), 2);
     }
 
     /// A suite serialized before `processed_order` existed loads with a full
