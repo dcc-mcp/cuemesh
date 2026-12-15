@@ -3,7 +3,7 @@
   "bootstrap-sha": "195a8e0e0f299479256fedf457d675f0acbefea1",
   "release-type": "simple",
   "include-component-in-tag": false,
-  "draft": true,
+  "draft": false,
   "force-tag-creation": true,
   "packages": {
     ".": {
