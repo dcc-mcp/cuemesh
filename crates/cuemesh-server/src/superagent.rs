@@ -675,22 +675,92 @@ fn is_highlight_style(style: Option<&str>) -> bool {
     )
 }
 
+/// Parse heterogeneous timestamps (RFC 3339 with arbitrary offsets/fractional
+/// seconds, RFC 2822 RSS `pubDate`, naive ISO/slash datetimes, or Unix epoch
+/// seconds/milliseconds) into UTC epoch milliseconds for accurate ordering.
+pub(crate) fn parse_timestamp_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(dt.timestamp_millis());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt.and_utc().timestamp_millis());
+        }
+    }
+    for fmt in ["%Y-%m-%d", "%Y/%m/%d"] {
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, fmt) {
+            if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+                return Some(ndt.and_utc().timestamp_millis());
+            }
+        }
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(val) = s.parse::<i64>() {
+            if (1_000_000_000_000..=99_999_999_999_999).contains(&val) {
+                return Some(val);
+            }
+            if (1_000_000_000..=99_999_999_999).contains(&val) {
+                return Some(val.saturating_mul(1000));
+            }
+        }
+    }
+    None
+}
+
+fn feed_entry_effective_ts_ms(entry: &cuemesh_persist::FeedEntry) -> Option<i64> {
+    if entry.observed_at_ms > 0 {
+        Some(entry.observed_at_ms)
+    } else {
+        parse_timestamp_ms(&entry.created_at)
+    }
+}
+
+pub(crate) fn compare_created_at_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    let ta = parse_timestamp_ms(a);
+    let tb = parse_timestamp_ms(b);
+    tb.is_some()
+        .cmp(&ta.is_some())
+        .then_with(|| tb.cmp(&ta))
+        .then_with(|| b.cmp(a))
+}
+
 /// Deterministically sort feed entries so multi-device sync `seq` inversions or
 /// delayed backfills never float older items above newer ones.
 pub(crate) fn sort_feed_entries(items: &mut [cuemesh_persist::FeedEntry], sort_mode: &str) {
     match sort_mode {
-        "seq" => items.sort_by(|a, b| b.seq.cmp(&a.seq)),
-        "highlight_first" => items.sort_by(|a, b| {
+        "seq" => items.sort_by_key(|a| std::cmp::Reverse(a.seq)),
+        "highlight_first" | "liked_first" => items.sort_by(|a, b| {
+            let ta = feed_entry_effective_ts_ms(a);
+            let tb = feed_entry_effective_ts_ms(b);
             is_highlight_style(b.entry.style.as_deref())
                 .cmp(&is_highlight_style(a.entry.style.as_deref()))
-                .then_with(|| b.observed_at_ms.cmp(&a.observed_at_ms))
-                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| tb.is_some().cmp(&ta.is_some()))
+                .then_with(|| tb.cmp(&ta))
+                .then_with(|| compare_created_at_desc(&a.created_at, &b.created_at))
                 .then_with(|| b.seq.cmp(&a.seq))
         }),
         _ => items.sort_by(|a, b| {
-            b.observed_at_ms
-                .cmp(&a.observed_at_ms)
-                .then_with(|| b.created_at.cmp(&a.created_at))
+            let ta = feed_entry_effective_ts_ms(a);
+            let tb = feed_entry_effective_ts_ms(b);
+            tb.is_some()
+                .cmp(&ta.is_some())
+                .then_with(|| tb.cmp(&ta))
+                .then_with(|| compare_created_at_desc(&a.created_at, &b.created_at))
                 .then_with(|| b.seq.cmp(&a.seq))
         }),
     }
@@ -721,9 +791,18 @@ pub(crate) async fn list_sorted_feed(
     Ok(items)
 }
 
-/// Aggregate active saved subscriptions into a deduplicated, deterministically
-/// ordered hot-topic list (falling back to non-run feed entries when no
-/// subscriptions are configured).
+struct UnifiedHotTopic {
+    ts_ms: Option<i64>,
+    seq: i64,
+    highlighted: bool,
+    created_raw: String,
+    payload: Value,
+}
+
+/// Aggregate active saved subscriptions (plus mirrored desktop hotspots when a
+/// surface client is connected) into a deduplicated, deterministically ordered
+/// hot-topic list (falling back to non-run feed entries when no subscriptions
+/// are configured).
 pub(crate) async fn collect_hot_topics(
     state: &AppState,
     agent_id: Option<&str>,
@@ -734,7 +813,7 @@ pub(crate) async fn collect_hot_topics(
     let subs = state.store.subscriptions().await?;
     let active_subs: Vec<_> = subs.into_iter().filter(|s| s.config.active).collect();
     let per_sub_limit = limit.saturating_mul(2).clamp(limit, 100);
-    let mut merged: BTreeMap<(String, String), (cuemesh_persist::FeedEntry, Vec<String>)> =
+    let mut merged: BTreeMap<(String, String, String), (cuemesh_persist::FeedEntry, Vec<String>)> =
         BTreeMap::new();
 
     for sub in &active_subs {
@@ -752,7 +831,11 @@ pub(crate) async fn collect_hot_topics(
                         continue;
                     }
                 }
-                let key = (item.entry.source.clone(), item.entry.event_key.clone());
+                let key = (
+                    item.entry.agent_id.clone().unwrap_or_default(),
+                    item.entry.source.clone(),
+                    item.entry.event_key.clone(),
+                );
                 let entry = merged
                     .entry(key)
                     .or_insert_with(|| (item.clone(), Vec::new()));
@@ -766,43 +849,116 @@ pub(crate) async fn collect_hot_topics(
     // Fallback to general non-run feed entries if no active subscriptions matched.
     if merged.is_empty() {
         for item in list_sorted_feed(state, agent_id, limit, include_runs, sort_mode).await? {
-            let key = (item.entry.source.clone(), item.entry.event_key.clone());
+            let key = (
+                item.entry.agent_id.clone().unwrap_or_default(),
+                item.entry.source.clone(),
+                item.entry.event_key.clone(),
+            );
             merged.entry(key).or_insert_with(|| (item, Vec::new()));
         }
     }
 
-    let mut pairs: Vec<(cuemesh_persist::FeedEntry, Vec<String>)> = merged.into_values().collect();
+    let mut seen_titles: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut unified: Vec<UnifiedHotTopic> = Vec::new();
+
+    for (item, matched_subscriptions) in merged.into_values() {
+        seen_titles.insert((
+            item.entry.source.trim().to_ascii_lowercase(),
+            item.entry.title.trim().to_ascii_lowercase(),
+        ));
+        let ts_ms = feed_entry_effective_ts_ms(&item);
+        let highlighted = is_highlight_style(item.entry.style.as_deref());
+        let seq = item.seq;
+        let created_raw = item.created_at.clone();
+        let mut v = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "matched_subscriptions".into(),
+                json!(matched_subscriptions),
+            );
+            obj.insert("origin".into(), json!("cuemesh_feed"));
+        }
+        unified.push(UnifiedHotTopic {
+            ts_ms,
+            seq,
+            highlighted,
+            created_raw,
+            payload: v,
+        });
+    }
+
+    // Also include mirrored desktop surface hotspots when querying global hot
+    // topics so external agents (e.g. WorkBuddy) see both CueMesh subscriptions
+    // and live desktop curated hotspots in one deterministically sorted stream.
+    if agent_id.is_none() {
+        if let Some(snap) = state.surface_bridge.snapshot().await {
+            for h in snap.hotspots {
+                let src_key = h
+                    .source
+                    .as_deref()
+                    .unwrap_or("desktop_feed")
+                    .trim()
+                    .to_ascii_lowercase();
+                let title_key = h.title.trim().to_ascii_lowercase();
+                if !seen_titles.insert((src_key, title_key)) {
+                    continue;
+                }
+                let ts_ms = h.published_at.as_deref().and_then(parse_timestamp_ms);
+                let created_raw = h.published_at.clone().unwrap_or_default();
+                let payload = json!({
+                    "id": h.id,
+                    "title": h.title,
+                    "body": h.summary.as_deref().unwrap_or(""),
+                    "summary": h.summary,
+                    "topic_tag": h.topic_tag,
+                    "source": h.source.as_deref().unwrap_or("desktop_feed"),
+                    "link_url": h.link_url,
+                    "published_at": h.published_at,
+                    "created_at": h.published_at.as_deref().unwrap_or(""),
+                    "observed_at_ms": ts_ms.unwrap_or(0),
+                    "liked": h.liked,
+                    "origin": "desktop_feed",
+                    "matched_subscriptions": ["desktop_surface"],
+                });
+                unified.push(UnifiedHotTopic {
+                    ts_ms,
+                    seq: 0,
+                    highlighted: h.liked,
+                    created_raw,
+                    payload,
+                });
+            }
+        }
+    }
+
     match sort_mode {
-        "seq" => pairs.sort_by(|(a, _), (b, _)| b.seq.cmp(&a.seq)),
-        "highlight_first" => pairs.sort_by(|(a, _), (b, _)| {
-            is_highlight_style(b.entry.style.as_deref())
-                .cmp(&is_highlight_style(a.entry.style.as_deref()))
-                .then_with(|| b.observed_at_ms.cmp(&a.observed_at_ms))
-                .then_with(|| b.created_at.cmp(&a.created_at))
+        "seq" => unified.sort_by(|a, b| {
+            b.seq
+                .cmp(&a.seq)
+                .then_with(|| b.ts_ms.is_some().cmp(&a.ts_ms.is_some()))
+                .then_with(|| b.ts_ms.cmp(&a.ts_ms))
+        }),
+        "highlight_first" | "liked_first" => unified.sort_by(|a, b| {
+            b.highlighted
+                .cmp(&a.highlighted)
+                .then_with(|| b.ts_ms.is_some().cmp(&a.ts_ms.is_some()))
+                .then_with(|| b.ts_ms.cmp(&a.ts_ms))
+                .then_with(|| compare_created_at_desc(&a.created_raw, &b.created_raw))
                 .then_with(|| b.seq.cmp(&a.seq))
         }),
-        _ => pairs.sort_by(|(a, _), (b, _)| {
-            b.observed_at_ms
-                .cmp(&a.observed_at_ms)
-                .then_with(|| b.created_at.cmp(&a.created_at))
+        _ => unified.sort_by(|a, b| {
+            b.ts_ms
+                .is_some()
+                .cmp(&a.ts_ms.is_some())
+                .then_with(|| b.ts_ms.cmp(&a.ts_ms))
+                .then_with(|| compare_created_at_desc(&a.created_raw, &b.created_raw))
                 .then_with(|| b.seq.cmp(&a.seq))
         }),
     }
-    pairs.truncate(limit.clamp(1, 100));
+    unified.truncate(limit.clamp(1, 100));
 
-    Ok(pairs
-        .into_iter()
-        .map(|(item, matched_subscriptions)| {
-            let mut v = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert(
-                    "matched_subscriptions".into(),
-                    json!(matched_subscriptions),
-                );
-            }
-            v
-        })
-        .collect())
+    Ok(unified.into_iter().map(|u| u.payload).collect())
 }
 
 async fn hydrate_context_refs(state: &AppState, refs: &[String]) -> (Vec<String>, Option<String>) {
@@ -853,9 +1009,20 @@ async fn hydrate_context_refs(state: &AppState, refs: &[String]) -> (Vec<String>
                     block.push_str("### Subscribed Hot Topics (newest first)\n");
                     for item in items {
                         let title = item["title"].as_str().unwrap_or("");
-                        let body = item["body"].as_str().unwrap_or("");
-                        let created = item["created_at"].as_str().unwrap_or("");
-                        block.push_str(&format!("- [{}] {}: {}\n", created, title, body));
+                        let body = item["body"]
+                            .as_str()
+                            .or_else(|| item["summary"].as_str())
+                            .unwrap_or("");
+                        let created = item["created_at"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| item["published_at"].as_str())
+                            .unwrap_or("");
+                        let link = item["link_url"]
+                            .as_str()
+                            .map(|u| format!(" ({u})"))
+                            .unwrap_or_default();
+                        block.push_str(&format!("- [{}] {}: {}{}\n", created, title, body, link));
                     }
                 }
             }
@@ -879,7 +1046,7 @@ async fn hydrate_context_refs(state: &AppState, refs: &[String]) -> (Vec<String>
                         b.memory
                             .priority
                             .cmp(&a.memory.priority)
-                            .then_with(|| b.created_at.cmp(&a.created_at))
+                            .then_with(|| compare_created_at_desc(&a.created_at, &b.created_at))
                             .then_with(|| b.id.cmp(&a.id))
                     });
                     if !items.is_empty() {
@@ -1722,5 +1889,32 @@ mod tests {
         sort_feed_entries(&mut items, "seq");
         let seq_keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
         assert_eq!(seq_keys, vec!["synced-old-highlight", "local-mid", "local-newest"]);
+    }
+
+    #[test]
+    fn parse_timestamp_ms_normalizes_heterogeneous_formats_for_accurate_ordering() {
+        // RFC 3339 with +08:00 offset (02:00 UTC) vs Z (05:00 UTC): naive string compare
+        // wrongly puts "10:00:00+08:00" ahead of "05:00:00Z".
+        let cn_older = parse_timestamp_ms("2026-12-15T10:00:00+08:00").unwrap();
+        let utc_newer = parse_timestamp_ms("2026-12-15T05:00:00Z").unwrap();
+        assert!(utc_newer > cn_older);
+
+        // Fractional seconds: ".500Z" is 500ms newer than "Z" even though '.' < 'Z' in ASCII.
+        let frac_newer = parse_timestamp_ms("2026-12-15T05:00:00.500Z").unwrap();
+        assert_eq!(frac_newer - utc_newer, 500);
+
+        // RFC 2822 RSS pubDate: Friday Dec 18 > Tuesday Dec 15 even though "Fri" < "Tue".
+        let rss_tue = parse_timestamp_ms("Tue, 15 Dec 2026 08:00:00 GMT").unwrap();
+        let rss_fri = parse_timestamp_ms("Fri, 18 Dec 2026 01:00:00 +0000").unwrap();
+        assert!(rss_fri > rss_tue);
+
+        // Naive date & Unix epoch seconds/ms.
+        let unix_s = parse_timestamp_ms("1765785600").unwrap();
+        let unix_ms = parse_timestamp_ms("1765785600500").unwrap();
+        assert_eq!(unix_ms - unix_s, 500);
+        assert!(parse_timestamp_ms("2026-12-15 09:30:00").is_some());
+        assert!(parse_timestamp_ms("2026-12-15").is_some());
+        assert_eq!(parse_timestamp_ms("3 hours ago"), None);
+        assert_eq!(parse_timestamp_ms(""), None);
     }
 }

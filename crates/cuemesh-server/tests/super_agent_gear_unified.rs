@@ -971,3 +971,177 @@ async fn cloud_profile_decouples_dcc_orders_hot_topics_and_hydrates_context_refs
         .prompt
         .contains("Always cite the exact hot-topic title."));
 }
+
+#[tokio::test]
+async fn desktop_surface_hotspots_merge_and_sort_deterministically_with_cuemesh_feed() {
+    let dir = tempdir().expect("tempdir");
+    let manifest_dir = dir.path().join("manifests");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    fs::write(manifest_dir.join("team.cuemesh.yaml"), TEAM_YAML).unwrap();
+
+    let set = ManifestSet::load(&manifest_dir).expect("load manifests");
+    let resolved = resolve_profile("cloud", &set.team.plugins, &[], &[]).expect("resolve");
+    let db_path = dir.path().join("cuemesh.db");
+    let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
+    store.migrate().await.expect("migrate");
+
+    // Seed a CueMesh native feed item plus an internal `cuemesh.run` entry (as
+    // emitted by `project_terminal`) and a sync-inverted older feed row with a
+    // higher `seq` but older `observed_ms`.
+    store
+        .append_feed(cuemesh_persist::NewFeedEntry {
+            agent_id: Some("generalist".into()),
+            source: "hot-topics".into(),
+            event_key: "sub-mid".into(),
+            kind: "digest".into(),
+            style: None,
+            title: "CueMesh Native Mid Topic".into(),
+            body: "Native feed item.".into(),
+        })
+        .await
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute(
+            "INSERT INTO feed_entries(agent_id,source,event_key,kind,title,body,created_at,style,observed_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                "generalist",
+                "cuemesh.run",
+                "run-noise-99:1:completed",
+                "run.completed",
+                "Run completed",
+                "",
+                "2099-12-31T23:59:59Z",
+                Option::<String>::None,
+                4_102_444_799_000_i64,
+            ],
+        )
+        .expect("insert cuemesh.run noise row");
+    }
+
+    let state = AppState::new(
+        Directory::new(set),
+        store.clone(),
+        "local",
+        "127.0.0.1:0",
+        Some("surface-hotspot-token".into()),
+    )
+    .expect("state")
+    .with_resolved_profile(resolved)
+    .with_manifest_directory(manifest_dir);
+    let app = router(state);
+    let auth = [("Authorization", "Bearer surface-hotspot-token")];
+
+    // Push unsorted desktop hotspots with mixed RFC 3339 offsets (+08:00 vs Z),
+    // RFC 2822 RSS dates, and an undated item via POST /api/v1/client/state.
+    let (st, _, pushed) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/client/state",
+        &auth,
+        Some(json!({
+            "clientId": "dcc-mcp-desktop",
+            "appName": "DCC Buddy Desktop",
+            "hotspots": [
+                {
+                    "id": "undated-desktop",
+                    "title": "Undated Desktop Note",
+                    "publishedAt": "just now"
+                },
+                {
+                    "id": "cn-older",
+                    "title": "Desktop CST 10:00+08:00 (02:00 UTC)",
+                    "source": "RSS",
+                    "publishedAt": "2026-12-15T10:00:00+08:00"
+                },
+                {
+                    "id": "utc-newer",
+                    "title": "Desktop UTC 05:00Z",
+                    "source": "GitHub",
+                    "publishedAt": "2026-12-15T05:00:00Z",
+                    "liked": true
+                },
+                {
+                    "id": "rss-future-newest",
+                    "title": "Desktop RSS Breaking 2099",
+                    "source": "HN",
+                    "linkUrl": "https://news.ycombinator.com/item?id=99999",
+                    "publishedAt": "Fri, 18 Dec 2099 09:00:00 GMT"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pushed}");
+
+    // GET /api/v1/client/state must already expose hotspots sorted newest-first.
+    let (st, _, client_state) =
+        send_json(&app, Method::GET, "/api/v1/client/state", &auth, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_ids: Vec<&str> = client_state["state"]["hotspots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        snap_ids,
+        vec!["rss-future-newest", "utc-newer", "cn-older", "undated-desktop"]
+    );
+
+    // Calling MCP `cuemesh_feed(action="hot_topics", sort="latest")` merges desktop
+    // hotspots + CueMesh native feed in strict UTC timestamp order with zero run noise.
+    let (st, _, r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &auth,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "cuemesh_feed",
+                "arguments": { "action": "hot_topics", "sort": "latest" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let payload: Value =
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let items = payload["items"].as_array().unwrap();
+    assert!(
+        !items.iter().any(|i| i["source"] == "cuemesh.run"),
+        "cuemesh.run noise must be excluded: {payload}"
+    );
+    let titles: Vec<&str> = items
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    // 2099 desktop RSS item MUST rank #1, current-time CueMesh feed item #2 (or ahead of 2026-12-15),
+    // and undated desktop item MUST rank last.
+    assert_eq!(titles[0], "Desktop RSS Breaking 2099");
+    let idx_utc = titles
+        .iter()
+        .position(|t| *t == "Desktop UTC 05:00Z")
+        .unwrap();
+    let idx_cn = titles
+        .iter()
+        .position(|t| *t == "Desktop CST 10:00+08:00 (02:00 UTC)")
+        .unwrap();
+    let idx_undated = titles
+        .iter()
+        .position(|t| *t == "Undated Desktop Note")
+        .unwrap();
+    assert!(
+        idx_utc < idx_cn,
+        "05:00Z MUST sort ahead of 10:00+08:00 (02:00 UTC): {titles:?}"
+    );
+    assert_eq!(
+        idx_undated,
+        titles.len() - 1,
+        "undated item MUST sink to the end: {titles:?}"
+    );
+}

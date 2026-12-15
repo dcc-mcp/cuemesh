@@ -916,7 +916,12 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
                             b.memory
                                 .priority
                                 .cmp(&a.memory.priority)
-                                .then_with(|| b.created_at.cmp(&a.created_at))
+                                .then_with(|| {
+                                    superagent::compare_created_at_desc(
+                                        &a.created_at,
+                                        &b.created_at,
+                                    )
+                                })
                                 .then_with(|| b.id.cmp(&a.id))
                         });
                         json!({ "revision": p.revision, "items": items })
@@ -953,7 +958,7 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
                     superagent::list_sorted_feed(state, agent_id, limit, include_runs, sort_mode)
                         .await?;
                 cuemesh_persist::FeedPage {
-                    next_before: items.last().map(|e| e.seq),
+                    next_before: items.iter().map(|e| e.seq).min(),
                     items,
                 }
             };
@@ -1026,7 +1031,7 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
                 b.memory
                     .priority
                     .cmp(&a.memory.priority)
-                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| superagent::compare_created_at_desc(&a.created_at, &b.created_at))
                     .then_with(|| b.id.cmp(&a.id))
             });
             Ok(json!({ "revision": page.revision, "items": items }))
@@ -1043,11 +1048,12 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
                             .into_iter()
                             .enumerate()
                             .collect();
-                    // Sort newest-first by (ts DESC, reverse append index).
+                    // Sort newest-first by parsed UTC timestamp DESC, then reverse append index.
                     indexed.sort_by(|(idx_a, a), (idx_b, b)| {
                         let ts_a = a.get("ts").and_then(Value::as_str).unwrap_or("");
                         let ts_b = b.get("ts").and_then(Value::as_str).unwrap_or("");
-                        ts_b.cmp(ts_a).then_with(|| idx_b.cmp(idx_a))
+                        superagent::compare_created_at_desc(ts_a, ts_b)
+                            .then_with(|| idx_b.cmp(idx_a))
                     });
                     let recent_events: Vec<Value> = indexed
                         .into_iter()
