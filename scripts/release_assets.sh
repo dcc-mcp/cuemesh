@@ -10,7 +10,7 @@ require_current_main() {
 
 draft_id() {
   gh api --paginate --slurp "$repo/releases?per_page=100" |
-    jq -r --arg tag "$version_tag" '[.[][] | select(.draft and .tag_name == $tag) | .id] | first // empty'
+    jq -r --arg tag "$version_tag" '[.[][] | select(.tag_name == $tag) | .id] | first // empty'
 }
 
 tag_commit() {
