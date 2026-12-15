@@ -277,10 +277,16 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
                         if priority > *existing_prio {
                             let mut merged = normalized;
                             if merged.preferred_mode.is_none() {
-                                merged.preferred_mode = existing_rule.preferred_mode;
-                            }
-                            if merged.max_iterations.is_none() && merged.preferred_mode == Some(ExecutionMode::Hyra) {
-                                merged.max_iterations = existing_rule.max_iterations;
+                                if let Some(mode) = existing_rule.preferred_mode {
+                                    merged.preferred_mode = Some(mode);
+                                    // Adopting a compatible mode must carry its
+                                    // cap with it (e.g. Fast/max_iterations=1),
+                                    // otherwise the timeout recommendation is
+                                    // silently dropped from the merged edit.
+                                    if merged.max_iterations.is_none() {
+                                        merged.max_iterations = existing_rule.max_iterations;
+                                    }
+                                }
                             }
                             for sk in &existing_rule.skill_ids {
                                 if !merged.skill_ids.contains(sk) {
@@ -297,7 +303,14 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
                                 merged.preferred_agent = normalized.preferred_agent;
                             }
                             if merged.preferred_mode.is_none() {
-                                merged.preferred_mode = normalized.preferred_mode;
+                                if let Some(mode) = normalized.preferred_mode {
+                                    merged.preferred_mode = Some(mode);
+                                    // Adopting a compatible mode must carry its
+                                    // cap with it (e.g. Fast/max_iterations=1).
+                                    if merged.max_iterations.is_none() {
+                                        merged.max_iterations = normalized.max_iterations;
+                                    }
+                                }
                             }
                             for sk in &normalized.skill_ids {
                                 if !merged.skill_ids.contains(sk) {
