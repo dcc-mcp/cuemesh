@@ -1,0 +1,722 @@
+//! Unified integration tests verifying:
+//! 1. DSH layered profiles, HarnessKernel reversible toggles, BGPD topology & DCC profiles
+//! 2. Unified `/mcp` endpoint: SEP-2640 (`io.modelcontextprotocol/skills`) + Magpie artifacts + compact Super Agent meta-tools
+//! 3. Complete Gear Evolution HTTP lifecycle (Evidence -> Diagnose -> Strategy GEPA + DarwinX -> Promote/Rollback -> Curriculum -> OPRO -> RRSI)
+//! 4. Super Agent delegation (`POST /api/v1/super/runs`, `cuemesh_delegate`, `/a2a` auto-route) honoring promoted strategies + anti-recursion 409 guard + multi-account isolation (ADR 0008).
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use cuemesh_core::Directory;
+use cuemesh_manifest::profile::{parse_patch_str, resolve_profile};
+use cuemesh_manifest::ManifestSet;
+use cuemesh_persist::{SqliteStore, Store};
+use cuemesh_server::{router, AppState};
+use serde_json::{json, Value};
+use std::fs;
+use std::sync::Arc;
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+async fn build_app(
+    manifests_yaml: &str,
+    profile: &str,
+    patch_yaml: Option<&str>,
+    extra_skill_dirs: Vec<std::path::PathBuf>,
+) -> (axum::Router, tempfile::TempDir) {
+    let dir = tempdir().expect("tempdir");
+    let manifest_dir = dir.path().join("manifests");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    fs::write(manifest_dir.join("team.cuemesh.yaml"), manifests_yaml).unwrap();
+
+    let set = ManifestSet::load(&manifest_dir).expect("load manifests");
+    let inline = match patch_yaml {
+        Some(raw) => vec![(
+            "test-patch".to_string(),
+            parse_patch_str(raw, "test-patch").expect("parse patch"),
+        )],
+        None => Vec::new(),
+    };
+    let resolved = resolve_profile(profile, &set.team.plugins, &[], &inline).expect("resolve");
+    let db_path = dir.path().join("cuemesh.db");
+    let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
+    store.migrate().await.expect("migrate");
+    let accounts_dir = dir.path().join("accounts");
+    fs::create_dir_all(&accounts_dir).unwrap();
+
+    let state = AppState::new(
+        Directory::new(set),
+        store,
+        "local",
+        "127.0.0.1:0",
+        None,
+    )
+    .expect("state")
+    .with_resolved_profile(resolved)
+    .with_skills_dirs(extra_skill_dirs)
+    .with_manifest_directory(manifest_dir)
+    .with_accounts_directory(accounts_dir);
+
+    (router(state), dir)
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let hdrs = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, hdrs, val)
+}
+
+const TEAM_YAML: &str = r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: studio-superagent
+agents:
+  - id: generalist
+    type: claude
+    role: general-coder
+    tags: [coding, review]
+    capabilities: { sessions: supported, acp: supported, skills: supported }
+    entrypoints:
+      acp:
+        protocol: claude-cli
+        command: ["echo", "generalist"]
+  - id: blender-specialist
+    type: claude
+    role: blender-3d-artist
+    tags: [blender, fbx, export, uv]
+    capabilities: { sessions: supported, acp: supported, skills: supported }
+    entrypoints:
+      acp:
+        protocol: claude-cli
+        command: ["echo", "blender"]
+"#;
+
+#[tokio::test]
+async fn dsh_profiles_harness_topology_and_reversible_toggles_work_end_to_end() {
+    let patch = r#"
+- insert:
+    - id: custom-studio-preset
+      name: "@studio/worker-preset"
+      order: 85
+      config:
+        specialty: houdini
+- id: dcc-capabilities
+  config:
+    include_builtins: true
+    profiles:
+      substance:
+        scene_list:
+          skill: substance-layers
+          tool: substance_layers__list_stack
+"#;
+    let (app, _tmp) = build_app(TEAM_YAML, "superagent", Some(patch), vec![]).await;
+
+    let (status, _, runtime) = send_json(&app, Method::GET, "/api/v1/runtime", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(runtime["profile"], "superagent");
+    assert_eq!(runtime["features"]["dsh_profiles"], true);
+    assert_eq!(runtime["features"]["skills_over_mcp"], true);
+    assert_eq!(runtime["features"]["gear_evolution"], true);
+
+    let (status, _, topo) =
+        send_json(&app, Method::GET, "/api/v1/harness/topology", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(topo["warnings"], json!([]));
+    assert!(topo["seams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["seam"] == "evolution" && s["active"] == true));
+
+    let (status, _, dcc) =
+        send_json(&app, Method::GET, "/api/v1/harness/dcc-profiles", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let apps: Vec<&str> = dcc["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["app"].as_str())
+        .collect();
+    assert!(apps.contains(&"houdini"));
+    assert!(apps.contains(&"3dsmax"));
+    assert!(apps.contains(&"unreal"));
+    assert!(apps.contains(&"substance"));
+
+    // Reversible toggle disables skills-provider, surfaces warning, then restores cleanly.
+    let (status, _, toggled) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/harness/plugins/skills-provider",
+        &[],
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(toggled["enabled"], false);
+
+    let (_, _, degraded) =
+        send_json(&app, Method::GET, "/api/v1/harness/topology", &[], None).await;
+    assert!(!degraded["warnings"].as_array().unwrap().is_empty());
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/harness/plugins/skills-provider",
+        &[],
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, restored) =
+        send_json(&app, Method::GET, "/api/v1/harness/topology", &[], None).await;
+    assert_eq!(restored["warnings"], json!([]));
+
+    // Audit sink recorded the plugin mutations.
+    let (status, _, audit) =
+        send_json(&app, Method::GET, "/api/v1/harness/audit", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(audit["count"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn unified_mcp_exposes_sep2640_skills_superagent_tools_and_magpie_artifacts() {
+    let skills_root = tempdir().unwrap();
+    let sample_skill = skills_root.path().join("blender-fbx-audit");
+    fs::create_dir_all(sample_skill.join("scripts")).unwrap();
+    fs::write(
+        sample_skill.join("SKILL.md"),
+        "---\nname: blender-fbx-audit\ndescription: Verify transforms and instances before FBX export.\n---\n# Checklist\n1. Apply scale.\n",
+    )
+    .unwrap();
+    fs::write(
+        sample_skill.join("scripts").join("check.py"),
+        "print('ok')\n",
+    )
+    .unwrap();
+
+    let (app, _tmp) = build_app(
+        TEAM_YAML,
+        "superagent",
+        None,
+        vec![skills_root.path().to_path_buf()],
+    )
+    .await;
+
+    // 1. Initialize advertises SEP-2640 skills extension.
+    let (status, hdrs, init) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(hdrs.get("mcp-session-id").is_some());
+    assert_eq!(
+        init["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"],
+        true
+    );
+
+    // 2. tools/list retains Magpie artifacts + mesh + adds compact Super Agent & Evolution tools.
+    let (_, _, tools_resp) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })),
+    )
+    .await;
+    let names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"publish_artifact"));
+    assert!(names.contains(&"mesh_list_nodes"));
+    assert!(names.contains(&"cuemesh_discover"));
+    assert!(names.contains(&"cuemesh_delegate"));
+    assert!(names.contains(&"cuemesh_evolution"));
+
+    // 3. SEP-2640 3-tier progressive skill loading: skills/list -> skills/get -> resources/read + directory/read.
+    let (_, _, listed) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({ "jsonrpc": "2.0", "id": 3, "method": "skills/list" })),
+    )
+    .await;
+    let skills = listed["result"]["skills"].as_array().unwrap();
+    let fbx = skills
+        .iter()
+        .find(|s| s["uri"] == "skill://blender-fbx-audit/SKILL.md")
+        .expect("local skill discovered");
+    assert!(fbx["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["digest"].as_str().unwrap().starts_with("sha256:")));
+    assert!(skills.iter().any(|s| s["uri"] == "skill://cuemesh-harness/SKILL.md"));
+    assert!(skills.iter().any(|s| s["uri"] == "skill://cuemesh-evolution/SKILL.md"));
+
+    // Tier 2: read SKILL.md
+    let (_, _, read_md) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "skill://blender-fbx-audit/SKILL.md" }
+        })),
+    )
+    .await;
+    assert!(read_md["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Apply scale."));
+
+    // Tier 3: directory read + traversal blocked.
+    let (_, _, dir_read) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/directory/read",
+            "params": { "uri": "skill://blender-fbx-audit/scripts" }
+        })),
+    )
+    .await;
+    assert_eq!(dir_read["result"]["entries"][0]["name"], "check.py");
+
+    let (_, _, traversal) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/read",
+            "params": { "uri": "skill://blender-fbx-audit/../../secret.txt" }
+        })),
+    )
+    .await;
+    assert!(traversal.get("error").is_some());
+
+    // Read dynamic evolution summary resource.
+    let (_, _, evo_res) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/read",
+            "params": { "uri": "cuemesh://evolution/summary" }
+        })),
+    )
+    .await;
+    let evo_txt = evo_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(evo_txt.contains("darwinx"));
+    assert!(evo_txt.contains("curriculum"));
+}
+
+#[tokio::test]
+async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blocks_recursion() {
+    let (app, _tmp) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+
+    // 1. Record verified failure + success contrast and run Gear failure diagnosis.
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/evidence",
+        &[],
+        Some(json!({
+            "evidence": {
+                "runId": "run_fail_1",
+                "agentId": "generalist",
+                "mode": "fast",
+                "intentTag": "batch fbx export",
+                "outcome": "failed",
+                "failureClass": "wrongRoute",
+                "durationMs": 500,
+                "iterations": 1,
+                "verified": true
+            },
+            "ingestCurriculum": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/evidence",
+        &[],
+        Some(json!({
+            "evidence": {
+                "runId": "run_win_1",
+                "agentId": "blender-specialist",
+                "mode": "hyra",
+                "intentTag": "batch fbx export",
+                "outcome": "succeeded",
+                "durationMs": 700,
+                "iterations": 2,
+                "verified": true
+            },
+            "ingestCurriculum": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, diag) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/diagnose",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(diag["verifiedFailures"], 1);
+    assert_eq!(diag["verifiedSuccesses"], 1);
+    let proposed_edits = diag["proposedEdits"].as_array().unwrap().clone();
+    assert_eq!(proposed_edits.len(), 1);
+
+    // 2. Evaluate proposed strategy with training + holdout + DarwinX disjoint fresh split!
+    let experiment = json!({
+        "training": [
+            { "q": "run batch fbx export on prop", "expectedAgent": "blender-specialist" },
+            { "q": "start batch fbx export now", "expectedAgent": "blender-specialist" }
+        ],
+        "holdout": [
+            { "q": "verify batch fbx export pipeline", "expectedAgent": "blender-specialist" }
+        ],
+        "fresh": [
+            { "q": "today batch fbx export assets", "expectedAgent": "blender-specialist" },
+            { "q": "studio batch fbx export job", "expectedAgent": "blender-specialist" }
+        ],
+        "edits": proposed_edits
+    });
+
+    let (status, _, preview) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/evaluate",
+        &[],
+        Some(experiment.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["report"]["decision"], "improved");
+    assert_eq!(preview["freshCheck"]["verdict"], "confirmed");
+    let digest = preview["digest"].as_str().unwrap().to_string();
+
+    // Unpromoted preview MUST NOT affect live suggestion!
+    let (_, _, before_suggest) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/suggest",
+        &[],
+        Some(json!({ "q": "please do batch fbx export" })),
+    )
+    .await;
+    assert!(before_suggest["rule"].is_null());
+
+    // 3. Promote with CAS If-Match header -> active revision becomes 1!
+    let (status, _, promoted) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/promote",
+        &[("If-Match", "\"0\"")],
+        Some(json!({ "digest": digest, "experiment": experiment })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(promoted["revision"], 1);
+
+    // Stale revision is rejected with 412 Precondition Failed.
+    let (stale_status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/rollback",
+        &[("If-Match", "\"0\"")],
+        Some(json!({ "revision": 0 })),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::PRECONDITION_FAILED);
+
+    // 4. Super Agent delegation (wait=false) routes directly to blender-specialist via promoted strategy!
+    let (status, _, super_run) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/super/runs",
+        &[("X-CueMesh-Caller", "codex")],
+        Some(json!({
+            "goal": "please do batch fbx export for hero mesh",
+            "mode": "auto",
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(super_run["primary_agent_id"], "blender-specialist");
+    assert_eq!(super_run["effective_mode"], "hyra");
+    assert_eq!(super_run["evolution_applied"]["strategy_revision"], 1);
+
+    // 5. Anti-recursion guard blocks call cycle / exceeded depth with HTTP 409!
+    let (blocked_status, _, blocked_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/super/runs",
+        &[
+            ("X-CueMesh-Call-Depth", "4"),
+            ("X-CueMesh-Call-Chain", "codex,blender-specialist"),
+        ],
+        Some(json!({
+            "goal": "please do batch fbx export again",
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(blocked_status, StatusCode::CONFLICT);
+    assert!(blocked_body["error"].as_str().unwrap().contains("call depth"));
+
+    // 6. Curriculum, OPRO, RRSI, and DarwinX endpoints all succeed end-to-end.
+    let (status, _, curr) =
+        send_json(&app, Method::GET, "/api/v1/evolution/curriculum", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(curr["count"], 1);
+    let case_id = curr["cases"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/evolution/curriculum/{case_id}/pass"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, opro_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/opro/record",
+        &[],
+        Some(json!({
+            "candidate": {
+                "id": "fbx-v1",
+                "label": "Scale check",
+                "guidance": "Apply transforms and check hidden collections before exporting FBX."
+            },
+            "training": {
+                "total": 4,
+                "before": { "top5": 2, "top1": 1 },
+                "after": { "top5": 4, "top1": 4 },
+                "regressions": 0
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opro_res["step"]["verdict"], "accepted");
+
+    let (status, _, rrsi_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/rrsi/screen",
+        &[],
+        Some(json!({
+            "baselineRanks": ["miss", "miss", "miss", "first"],
+            "candidateRanks": {
+                "weak": ["miss", "miss", "miss", "first"],
+                "best": ["first", "first", "first", "first"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rrsi_res["exactMode"], true);
+    assert_eq!(rrsi_res["winnerId"], "best");
+
+    let (status, _, dx_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/darwinx/verify",
+        &[],
+        Some(json!({
+            "base": [],
+            "candidate": [{ "id": "zh-black", "trigger": "黑帧", "alternative": "black frame" }],
+            "priorQueries": ["查黑帧"],
+            "freshCases": [
+                { "q": "今天导出黑帧", "expectedAlternative": "black frame" },
+                { "q": "检查黑帧原因", "expectedAlternative": "black frame" }
+            ],
+            "holdout": {
+                "total": 2,
+                "before": { "top5": 0, "top1": 0 },
+                "after": { "top5": 2, "top1": 2 },
+                "regressions": 0
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dx_res["verdict"], "confirmed");
+
+    // 7. Rollback cleanly restores empty strategy playbook.
+    let (status, _, rolled) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/rollback",
+        &[("If-Match", "\"1\"")],
+        Some(json!({ "revision": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rolled["revision"], 2);
+    assert_eq!(rolled["playbook"], json!([]));
+}
+
+#[tokio::test]
+async fn gear_evolution_strategies_and_super_runs_stay_isolated_per_account() {
+    let dir = tempdir().expect("tempdir");
+    let manifest_dir = dir.path().join("manifests");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    fs::write(manifest_dir.join("team.cuemesh.yaml"), TEAM_YAML).unwrap();
+
+    let set = ManifestSet::load(&manifest_dir).expect("load manifests");
+    let resolved = resolve_profile("superagent", &set.team.plugins, &[], &[]).expect("resolve");
+    let store = Arc::new(SqliteStore::open(&dir.path().join("cuemesh.db")).expect("sqlite"));
+    store.migrate().await.expect("migrate");
+    let accounts_dir = dir.path().join("accounts");
+    fs::create_dir_all(&accounts_dir).unwrap();
+
+    let state = AppState::new(
+        Directory::new(set),
+        store,
+        "local",
+        "127.0.0.1:0",
+        Some("owner-secret-token-for-multi-account-test".into()),
+    )
+    .expect("state")
+    .with_resolved_profile(resolved)
+    .with_manifest_directory(manifest_dir)
+    .with_accounts_directory(accounts_dir);
+
+    let app = router(state);
+    let owner_auth = ("Authorization", "Bearer owner-secret-token-for-multi-account-test");
+
+    // Create two isolated accounts via the public accounts API.
+    let (s_a, _, acc_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        &[owner_auth],
+        Some(json!({ "id": "studio-alpha" })),
+    )
+    .await;
+    assert_eq!(s_a, StatusCode::CREATED, "{acc_a}");
+    let tok_a = format!("Bearer {}", acc_a["token"].as_str().unwrap());
+
+    let (s_b, _, acc_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        &[owner_auth],
+        Some(json!({ "id": "studio-beta" })),
+    )
+    .await;
+    assert_eq!(s_b, StatusCode::CREATED, "{acc_b}");
+    let tok_b = format!("Bearer {}", acc_b["token"].as_str().unwrap());
+
+    // Promote a strategy in studio-alpha.
+    let exp = json!({
+        "training": [
+            { "q": "alpha fbx export mesh", "expectedAgent": "blender-specialist" },
+            { "q": "alpha fbx export scene", "expectedAgent": "blender-specialist" }
+        ],
+        "holdout": [
+            { "q": "alpha fbx export asset", "expectedAgent": "blender-specialist" }
+        ],
+        "edits": [{
+            "op": "add",
+            "id": "alpha-fbx",
+            "trigger": "alpha fbx export",
+            "preferredAgent": "blender-specialist",
+            "preferredMode": "fast"
+        }]
+    });
+    let (st, _, prev) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/evaluate",
+        &[("Authorization", tok_a.as_str())],
+        Some(exp.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev}");
+    let (st, _, prom) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/evolution/strategies/promote",
+        &[("Authorization", tok_a.as_str()), ("If-Match", "\"0\"")],
+        Some(json!({ "digest": prev["digest"], "experiment": exp })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prom}");
+    assert_eq!(prom["revision"], 1);
+
+    // studio-beta MUST still see revision 0 and empty playbook (ADR 0008 isolation)!
+    let (st, _, beta_strat) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/evolution/strategies",
+        &[("Authorization", tok_b.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(beta_strat["revision"], 0);
+    assert_eq!(beta_strat["playbook"], json!([]));
+}

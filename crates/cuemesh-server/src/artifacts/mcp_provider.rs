@@ -6,13 +6,22 @@
 use super::store::{ArtifactStore, ArtifactStoreError};
 use super::types::*;
 use crate::accounts::ScopedState;
-use crate::AppState;
+use crate::{
+    context_recall, conversations, evolution_engine, mcp_skills, superagent, AppState, ServerError,
+};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
+use cuemesh_core::platform::Principal;
 use serde_json::{json, Value};
+use std::time::Duration;
+use uuid::Uuid;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+
+pub async fn handle_mcp_delete() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
 
 pub async fn handle_mcp_get() -> impl IntoResponse {
     (
@@ -21,29 +30,107 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
             "name": "cuemesh-artifacts",
             "version": env!("CARGO_PKG_VERSION"),
             "transport": "streamable-http",
-            "capabilities": ["publish_artifact", "read_artifact", "list_artifacts", "open_artifact", "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments"]
+            "skillsExtension": mcp_skills::SKILLS_EXTENSION_ID,
+            "capabilities": [
+                "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
+                "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
+                "cuemesh_discover", "cuemesh_delegate", "cuemesh_status",
+                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution"
+            ]
         })),
     )
 }
 
 pub async fn handle_mcp_post(
     ScopedState(state): ScopedState,
+    principal: Option<Extension<Principal>>,
     headers: HeaderMap,
-    Json(request): Json<Value>,
+    Json(payload): Json<Value>,
 ) -> Response {
-    let id = request.get("id").cloned();
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return json_rpc_error(id, -32600, "Invalid JSON-RPC request: missing method");
-    };
-
-    if method.starts_with("notifications/") {
-        return StatusCode::ACCEPTED.into_response();
+    if !state.harness.kernel.is_enabled("mcp-server") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "mcp-server plugin is disabled in the active harness profile" })),
+        )
+            .into_response();
     }
 
+    let session_header = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("mcp_{}", Uuid::new_v4().simple()));
     let base_url = resolve_external_origin(&state, &headers);
+    let principal_ref = principal.as_deref();
+
+    if let Some(batch) = payload.as_array() {
+        let mut replies = Vec::new();
+        for item in batch {
+            if let Some(resp) =
+                dispatch_rpc_item(&state, principal_ref, &headers, &base_url, item).await
+            {
+                replies.push(resp);
+            }
+        }
+        if replies.is_empty() {
+            return (
+                StatusCode::ACCEPTED,
+                [("mcp-session-id", session_header)],
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL.as_str(), "no-store".to_string()),
+                ("mcp-session-id", session_header),
+            ],
+            Json(Value::Array(replies)),
+        )
+            .into_response();
+    }
+
+    match dispatch_rpc_item(&state, principal_ref, &headers, &base_url, &payload).await {
+        Some(reply) => (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL.as_str(), "no-store".to_string()),
+                ("mcp-session-id", session_header),
+            ],
+            Json(reply),
+        )
+            .into_response(),
+        None => (
+            StatusCode::ACCEPTED,
+            [("mcp-session-id", session_header)],
+        )
+            .into_response(),
+    }
+}
+
+async fn dispatch_rpc_item(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    base_url: &str,
+    request: &Value,
+) -> Option<Value> {
+    let id = request.get("id").cloned();
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return Some(json_rpc_error_value(
+            id,
+            -32600,
+            "Invalid JSON-RPC request: missing method",
+        ));
+    };
+
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    match method {
+    Some(match method {
         "initialize" => {
             let version = params
                 .get("protocolVersion")
@@ -55,7 +142,32 @@ pub async fn handle_mcp_post(
                     )
                 })
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            json_rpc_ok(
+            let mcp_cfg = state
+                .harness
+                .kernel
+                .plugin_config("mcp-server")
+                .unwrap_or_default();
+            let skills_enabled = state.harness.kernel.is_enabled("skills-provider")
+                && mcp_cfg["skills_extension"].as_bool().unwrap_or(true);
+            let directory_read = state
+                .harness
+                .kernel
+                .plugin_config("skills-provider")
+                .and_then(|c| c["directory_read"].as_bool())
+                .unwrap_or(true);
+            let list_changed = mcp_cfg["tools_list_changed"].as_bool().unwrap_or(true);
+            let mut capabilities = json!({
+                "tools": { "listChanged": list_changed },
+                "resources": {},
+            });
+            if skills_enabled {
+                capabilities["extensions"] = json!({
+                    mcp_skills::SKILLS_EXTENSION_ID: {
+                        "directoryRead": directory_read
+                    }
+                });
+            }
+            json_rpc_ok_value(
                 id,
                 json!({
                     "protocolVersion": version,
@@ -63,18 +175,42 @@ pub async fn handle_mcp_post(
                         "name": "cuemesh-artifacts",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": ARTIFACT_SERVER_INSTRUCTIONS,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    }
+                    "instructions": format!(
+                        "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution."
+                    ),
+                    "capabilities": capabilities
                 }),
             )
         }
-        "ping" => json_rpc_ok(id, json!({})),
-        "tools/list" => json_rpc_ok(id, json!({ "tools": mcp_tool_descriptors() })),
+        "ping" => json_rpc_ok_value(id, json!({})),
+        "tools/list" => json_rpc_ok_value(id, json!({ "tools": mcp_tool_descriptors() })),
+        "skills/list" => match mcp_skills::handle_skills_list(state, &params).await {
+            Ok(res) => json_rpc_ok_value(id, res),
+            Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+        },
+        "skills/get" => match mcp_skills::handle_skills_get(state, &params).await {
+            Ok(res) => json_rpc_ok_value(id, res),
+            Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+        },
+        "resources/list" => match mcp_skills::handle_resources_list(state).await {
+            Ok(res) => json_rpc_ok_value(id, res),
+            Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+        },
+        "resources/read" => match mcp_skills::handle_resources_read(state, &params).await {
+            Ok(res) => json_rpc_ok_value(id, res),
+            Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+        },
+        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await {
+            Ok(res) => json_rpc_ok_value(id, res),
+            Err((code, msg)) => json_rpc_error_value(id, code, &msg),
+        },
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return json_rpc_error(id, -32602, "tools/call requires params.name");
+                return Some(json_rpc_error_value(
+                    id,
+                    -32602,
+                    "tools/call requires params.name",
+                ));
             };
             let args = params
                 .get("arguments")
@@ -83,16 +219,35 @@ pub async fn handle_mcp_post(
             let store = match state.artifact_store() {
                 Ok(s) => s,
                 Err(err) => {
-                    return json_rpc_ok(id, tool_error_payload(&err.to_string()));
+                    return Some(json_rpc_ok_value(id, tool_error_payload(&err.to_string())));
                 }
             };
-            match dispatch_tool(&state, &store, &base_url, name, args).await {
-                Ok(payload) => json_rpc_ok(id, tool_success_payload(payload)),
-                Err(err) => json_rpc_ok(id, tool_error_payload(&err)),
+            match dispatch_tool(state, principal, headers, &store, base_url, name, args).await {
+                Ok(payload) => json_rpc_ok_value(id, tool_success_payload(payload)),
+                Err(err) => json_rpc_ok_value(id, tool_error_payload(&err)),
             }
         }
-        _ => json_rpc_error(id, -32601, &format!("Method not found: {method}")),
-    }
+        _ => json_rpc_error_value(id, -32601, &format!("Method not found: {method}")),
+    })
+}
+
+fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": result
+    })
+}
+
+fn json_rpc_error_value(id: Option<Value>, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
 }
 
 /// Invoke a built-in CueMesh MCP tool directly in-process (used by local mesh dispatch).
@@ -103,7 +258,8 @@ pub(crate) async fn invoke_builtin_tool(
 ) -> Result<Value, String> {
     let store = state.artifact_store().map_err(|e| e.to_string())?;
     let base_url = format!("http://{}", state.bind);
-    Box::pin(dispatch_tool(state, &store, &base_url, name, args)).await
+    let headers = HeaderMap::new();
+    Box::pin(dispatch_tool(state, None, &headers, &store, &base_url, name, args)).await
 }
 
 fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
@@ -116,12 +272,32 @@ fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
 
 async fn dispatch_tool(
     state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
     store: &ArtifactStore,
     base_url: &str,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
     match name {
+        "cuemesh_discover" => superagent::discover_snapshot(state)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_delegate" => call_super_delegate(state, principal, headers, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_status" => call_super_status(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_cancel" => call_super_cancel(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_approve" => call_super_approve(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_evolution" => call_super_evolution(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
         "mesh_list_nodes" => {
             let tenant_id = mesh_tenant(state, &args)?;
             let nodes = crate::relay::mesh::list_mesh_nodes(state, &tenant_id).await;
@@ -404,6 +580,265 @@ async fn dispatch_tool(
     }
 }
 
+async fn call_super_delegate(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    args: &Value,
+) -> Result<Value, ServerError> {
+    let goal = args
+        .get("goal")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ServerError::InvalidRequest("cuemesh_delegate requires 'goal'".into()))?
+        .to_string();
+    let mode: superagent::SuperMode = args
+        .get("mode")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let capabilities: Vec<String> = args
+        .get("capabilities")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let skill_ids: Vec<String> = args
+        .get("skill_ids")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let dcc_target: Option<superagent::DccTargetSpec> = args
+        .get("dcc_target")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    let workers: Vec<superagent::SubagentTaskSpec> = args
+        .get("workers")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let budget: superagent::SuperBudget = args
+        .get("budget")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let caller = args.get("caller").and_then(Value::as_str).map(str::to_owned);
+    let call_depth = args.get("call_depth").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let call_chain: Vec<String> = args
+        .get("call_chain")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let lineage = superagent::CallLineage::from_headers_and_body(
+        headers,
+        Some(superagent::CallLineage {
+            depth: call_depth,
+            chain: call_chain,
+            caller,
+        }),
+    );
+    let req = superagent::SuperRunRequest {
+        goal,
+        mode,
+        agent_id: args.get("agent_id").and_then(Value::as_str).map(str::to_owned),
+        capabilities,
+        skill_ids,
+        dcc_target,
+        workers,
+        session_id: args.get("session_id").and_then(Value::as_str).map(str::to_owned),
+        use_evolution: args.get("use_evolution").and_then(Value::as_bool),
+        record_evidence: args.get("record_evidence").and_then(Value::as_bool),
+        intent_tag: args.get("intent_tag").and_then(Value::as_str).map(str::to_owned),
+        budget,
+        wait: args.get("wait").and_then(Value::as_bool).unwrap_or(true),
+        call_lineage: None,
+        source: Some("mcp".into()),
+    };
+    let idem = args.get("idempotency_key").and_then(Value::as_str);
+    let (_, receipt) = superagent::delegate_internal(state, req, lineage, idem, principal).await?;
+    Ok(receipt)
+}
+
+async fn call_super_status(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ServerError::InvalidRequest("cuemesh_status requires 'id'".into()))?;
+    let wait_secs = args
+        .get("wait_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+    loop {
+        if id.starts_with("super_") {
+            let rec = superagent::load_super_run(state, id).await?;
+            if conversations::terminal(&rec.status) || tokio::time::Instant::now() >= deadline {
+                return Ok(superagent::super_run_receipt(state, &rec).await);
+            }
+        } else {
+            let task = state
+                .store
+                .get_task(id)
+                .await?
+                .ok_or_else(|| ServerError::NotFound(id.into()))?;
+            if conversations::terminal(&task.status) || tokio::time::Instant::now() >= deadline {
+                let mut view = conversations::prompt_run(&task);
+                if task.status == "completed" {
+                    view["output"] = json!(conversations::run_output(state, &task).await?);
+                }
+                return Ok(view);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+async fn call_super_cancel(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ServerError::InvalidRequest("cuemesh_cancel requires 'id'".into()))?;
+    if id.starts_with("super_") {
+        return superagent::cancel_super_run_internal(state, id).await;
+    }
+    let cancelled = conversations::request_cancel(state, id).await?;
+    Ok(conversations::prompt_run(&cancelled))
+}
+
+async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            let run_filter = args.get("run_id").and_then(Value::as_str);
+            let session_filter = args.get("session_id").and_then(Value::as_str);
+            let durable: Vec<cuemesh_core::ApprovalRecord> = state
+                .store
+                .list_approvals()
+                .await?
+                .into_iter()
+                .filter(|item| run_filter.is_none_or(|run| item.run_id.as_deref() == Some(run)))
+                .collect();
+            let pending_run = if let Some(sid) = session_filter {
+                state.pending_run_approvals.for_session(sid).await
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "approvals": durable,
+                "pending_run_approvals": pending_run
+            }))
+        }
+        "decide" => {
+            let approval_id = args
+                .get("approval_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("approval_id is required for decide".into())
+                })?;
+            if let (Some(run_id), Some(option_id)) = (
+                args.get("run_id").and_then(Value::as_str),
+                args.get("option_id").and_then(Value::as_str),
+            ) {
+                let resolved = state
+                    .pending_run_approvals
+                    .resolve_pending(run_id, approval_id, option_id)
+                    .await;
+                if resolved {
+                    return Ok(json!({
+                        "resolved": true,
+                        "run_id": run_id,
+                        "approval_id": approval_id,
+                        "option_id": option_id
+                    }));
+                }
+            }
+            let decision = args
+                .get("decision")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
+                })?;
+            if decision != "allow" && decision != "deny" {
+                return Err(ServerError::InvalidRequest(
+                    "decision must be allow or deny".into(),
+                ));
+            }
+            let mut approval = state
+                .store
+                .get_approval(approval_id)
+                .await?
+                .ok_or_else(|| ServerError::NotFound(approval_id.into()))?;
+            approval.status = if decision == "allow" {
+                "approved".into()
+            } else {
+                "denied".into()
+            };
+            approval.decided_by = args
+                .get("decided_by")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| Some("mcp-client".into()));
+            approval.decided_at = Some(crate::now());
+            state.store.upsert_approval(&approval).await?;
+            Ok(json!({ "approval": approval }))
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown approval action: {other}"
+        ))),
+    }
+}
+
+async fn call_super_evolution(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("summary");
+    match action {
+        "summary" => Ok(evolution_engine::summary_snapshot(state).await),
+        "suggest_strategy" => {
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("suggest_strategy requires 'prompt'".into())
+                })?;
+            let (rev, book) = evolution_engine::active_strategy_playbook(state).await?;
+            Ok(json!({
+                "revision": rev,
+                "rule": book.match_intent(prompt)
+            }))
+        }
+        "suggest_skill" => {
+            let client_id = args
+                .get("client_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("suggest_skill requires 'client_id'".into())
+                })?;
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("suggest_skill requires 'prompt'".into())
+                })?;
+            let found = context_recall::evolution::suggestion(state, client_id, prompt).await?;
+            Ok(json!({
+                "revision": found.revision,
+                "skillId": found.skill_id
+            }))
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown evolution action '{other}' (use summary, suggest_strategy, or suggest_skill; promotions require reviewed HTTP/CLI approval)"
+        ))),
+    }
+}
+
 fn format_store_err(err: ArtifactStoreError) -> String {
     err.to_string()
 }
@@ -449,32 +884,6 @@ fn tool_error_payload(message: &str) -> Value {
         "content": [{ "type": "text", "text": message }],
         "isError": true
     })
-}
-
-fn json_rpc_ok(id: Option<Value>, result: Value) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": id.unwrap_or(Value::Null),
-            "result": result
-        })),
-    )
-        .into_response()
-}
-
-fn json_rpc_error(id: Option<Value>, code: i32, message: &str) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": id.unwrap_or(Value::Null),
-            "error": { "code": code, "message": message }
-        })),
-    )
-        .into_response()
 }
 
 const ARTIFACT_SERVER_INSTRUCTIONS: &str = "CueMesh Magpie-compatible Interactive Artifact Server. \
@@ -707,6 +1116,125 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "limit": { "type": "integer", "description": "Max rows (1..200, default 50)" }
                 }
             }
+        }),
+        json!({
+            "name": "cuemesh_discover",
+            "description": "Inspect live CueMesh agents, capabilities, online DCC instances, declarative DCC profiles, workflows, active harness seams, SEP-2640 skills, and Gear evolution status in one call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "cuemesh_delegate",
+            "description": "Delegate a goal to the CueMesh Super Agent (auto/fast/fanout/hyra), consulting reviewed Gear evolution strategies, binding optional DCC targets, and enforcing anti-recursion call-chain safety.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "goal": { "type": "string", "description": "Task or objective to complete." },
+                    "mode": { "type": "string", "enum": ["auto", "fast", "fanout", "hyra"], "default": "auto" },
+                    "agent_id": { "type": "string", "description": "Target agent ID or 'auto'." },
+                    "capabilities": { "type": "array", "items": { "type": "string" } },
+                    "skill_ids": { "type": "array", "items": { "type": "string" } },
+                    "dcc_target": {
+                        "type": "object",
+                        "properties": {
+                            "app": { "type": "string" },
+                            "instance_id": { "type": "string" }
+                        }
+                    },
+                    "workers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["instruction"],
+                            "properties": {
+                                "role": { "type": "string" },
+                                "instruction": { "type": "string" },
+                                "agent_id": { "type": "string" },
+                                "capabilities": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    "session_id": { "type": "string" },
+                    "use_evolution": { "type": "boolean" },
+                    "record_evidence": { "type": "boolean" },
+                    "intent_tag": { "type": "string" },
+                    "wait": { "type": "boolean", "default": true },
+                    "budget": {
+                        "type": "object",
+                        "properties": {
+                            "max_runs": { "type": "integer" },
+                            "max_subagents": { "type": "integer" },
+                            "max_iterations": { "type": "integer" },
+                            "timeout_secs": { "type": "integer" }
+                        }
+                    },
+                    "idempotency_key": { "type": "string" },
+                    "caller": { "type": "string" },
+                    "call_depth": { "type": "integer" },
+                    "call_chain": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cuemesh_status",
+            "description": "Inspect or long-poll a CueMesh super_run_id or run_id and return its structured receipt and outputs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 120, "default": 0 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "cuemesh_cancel",
+            "description": "Cascade-cancel a CueMesh super run or prompt run and stop child runs via ADR 0006 lineage.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cuemesh_approve",
+            "description": "List pending approvals or decide an approval ID (bridging both durable approvals and live ACP run permissions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "decide"], "default": "list" },
+                    "run_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "approval_id": { "type": "string" },
+                    "option_id": { "type": "string" },
+                    "decision": { "type": "string", "enum": ["allow", "deny"] },
+                    "decided_by": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cuemesh_evolution",
+            "description": "Read-only inspection of CueMesh Gear evolution status, promoted strategy routing advice, and reviewed skill suggestions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["summary", "suggest_strategy", "suggest_skill"], "default": "summary" },
+                    "client_id": { "type": "string" },
+                    "prompt": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
         }),
         json!({
             "name": "mesh_list_nodes",

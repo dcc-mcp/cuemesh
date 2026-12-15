@@ -9,6 +9,7 @@ on:
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/evolution.py'
+      - 'tests/e2e/super-agent-gear.py'
       - 'tests/e2e/subscription-flow.py'
       - 'tests/e2e/hybrid-sync.py'
       - 'tests/e2e/a2a.py'
@@ -28,6 +29,7 @@ on:
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/evolution.py'
+      - 'tests/e2e/super-agent-gear.py'
       - 'tests/e2e/subscription-flow.py'
       - 'tests/e2e/hybrid-sync.py'
       - 'tests/e2e/a2a.py'
@@ -70,7 +72,9 @@ jobs:
           vx python tests/e2e/a2a.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/fanout-lineage.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify reviewed recall and skill suggestions with a local fixture
-        run: vx python tests/e2e/evolution.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+        run: |
+          vx python tests/e2e/evolution.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python tests/e2e/super-agent-gear.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify subscription clients and relay without external accounts
         run: |
           PYTHONPATH=python vx python -m unittest discover -s python/tests -v

@@ -101,6 +101,16 @@ pub(crate) fn augment_dccmcp_path(command: &mut Command) {
     }
 }
 
+/// Propagate anti-recursion call lineage (`CUEMESH_CALL_DEPTH` and `CUEMESH_CALL_CHAIN`)
+/// into spawned child runtimes so external agents (Codex, WorkBuddy, Claude Code) calling
+/// back into CueMesh cannot form unbounded delegation loops.
+pub(crate) fn apply_call_lineage(command: &mut Command, depth: u32, chain: &[String]) {
+    command.env("CUEMESH_CALL_DEPTH", depth.to_string());
+    if !chain.is_empty() {
+        command.env("CUEMESH_CALL_CHAIN", chain.join(","));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{path_with_appended, withheld};

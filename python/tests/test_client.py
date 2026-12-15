@@ -176,6 +176,41 @@ class ClientTests(unittest.TestCase):
         # Encoding must not raise TypeError for a mapping wrappee.
         self.assertIn("experiment", json.dumps(payload))
 
+    def test_super_agent_and_gear_evolution_sdk_surface(self):
+        from cuemesh import SuperAgentClient
+
+        client = CueMeshClient("http://127.0.0.1:7474", token="owner")
+        facade = SuperAgentClient(client)
+        for name in (
+            "evolution_evidence",
+            "record_evolution_evidence",
+            "diagnose_evolution",
+            "evolution_strategies",
+            "evaluate_evolution_strategies",
+            "promote_evolution_strategies",
+            "rollback_evolution_strategies",
+            "suggest_strategy",
+            "evolution_curriculum",
+            "ingest_evolution_curriculum",
+            "pass_evolution_curriculum",
+            "evolution_opro",
+            "record_evolution_opro",
+            "screen_evolution_rrsi",
+            "verify_evolution_darwinx",
+            "harness_topology",
+            "harness_config",
+            "harness_plugins",
+            "toggle_harness_plugin",
+            "dcc_profiles",
+            "super_discover",
+            "delegate",
+            "super_run",
+            "cancel_super_run",
+        ):
+            self.assertTrue(callable(getattr(client, name)), f"missing CueMeshClient.{name}")
+        for name in ("discover", "delegate", "status", "cancel", "topology", "diagnose", "strategies", "curriculum", "opro"):
+            self.assertTrue(callable(getattr(facade, name)), f"missing SuperAgentClient.{name}")
+
 
 if __name__ == "__main__":
     unittest.main()

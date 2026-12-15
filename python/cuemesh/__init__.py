@@ -1,7 +1,7 @@
 """Python client for the CueMesh HTTP API."""
 
 from .client import AsyncCueMeshClient, CueMeshClient, CueMeshError, SseEvent
-from .superagent import TeamStep, TeamStepResult, run_team
+from .superagent import SuperAgentClient, TeamStep, TeamStepResult, run_team
 from .terminal_cache import TerminalCache
 
 __all__ = [
@@ -9,6 +9,7 @@ __all__ = [
     "CueMeshClient",
     "CueMeshError",
     "SseEvent",
+    "SuperAgentClient",
     "TerminalCache",
     "TeamStep",
     "TeamStepResult",
