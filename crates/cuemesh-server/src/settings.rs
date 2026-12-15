@@ -235,7 +235,11 @@ async fn provider(
     }
     let entrypoint = launched_provider(agent)?;
     let installed = command_installed(entrypoint);
-    let configured = installed.is_some() || entrypoint_endpoint(entrypoint).is_some();
+    let configured = if openmausbot::matches(entrypoint) {
+        openmausbot::configured(&state.scope)
+    } else {
+        installed.is_some() || entrypoint_endpoint(entrypoint).is_some()
+    };
     let latest = tasks
         .iter()
         .filter(|task| task.agent_id == agent.id && task.source == PROBE_SOURCE)
@@ -307,6 +311,9 @@ pub(super) async fn check_provider(
         }
     } else {
         let entrypoint = launched_provider(agent)?;
+        if openmausbot::matches(entrypoint) && !openmausbot::configured(&state.scope) {
+            return Err(ServerError::InvalidRequest(openmausbot::SETUP.into()));
+        }
         if command_installed(entrypoint).map_or_else(
             || entrypoint_endpoint(entrypoint).is_none(),
             |installed| !installed,

@@ -703,8 +703,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         }
         Err(error) => {
             if let Some(session_id) = task.session_id.as_deref() {
-                let runtime_key = task.thread_id.as_deref().unwrap_or(session_id);
-                discard_upstream(state, &task.agent_id, runtime_key).await;
+                let key = session_runtime::key(session_id, &task);
+                discard_upstream(state, &task.agent_id, &key).await;
             }
             let error_text = stream_privacy::Stream::new(state).complete(&error.to_string());
             // Retry policy branches on the structured error, never on message text.
@@ -768,8 +768,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     }
     if usage.is_some() && !completed {
         if let Some(session) = task.session_id.as_deref() {
-            let runtime_key = task.thread_id.as_deref().unwrap_or(session);
-            discard_upstream(state, &task.agent_id, runtime_key).await;
+            let key = session_runtime::key(session, &task);
+            discard_upstream(state, &task.agent_id, &key).await;
         }
     }
 }

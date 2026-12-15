@@ -1,0 +1,16 @@
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cuemesh-dsh
+agents:
+  - id: dsh
+    type: generic
+    name: DeepSeek Harness (DSH)
+    provider: deepseek
+    entrypoints:
+      acp:
+        command: [dsh, --profile, acp]
+        cwd: env:CUEMESH_WORKSPACE
+    capabilities:
+      sessions: supported
+      acp: supported

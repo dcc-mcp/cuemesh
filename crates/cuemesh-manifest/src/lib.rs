@@ -33,7 +33,12 @@ pub enum AgentType {
     Openbot,
     Monica,
     Claude,
-    #[serde(rename = "workbuddy", alias = "codebuddy")]
+    #[serde(
+        rename = "workbuddy",
+        alias = "workbuddy-code",
+        alias = "codebuddy",
+        alias = "codebuddy-code"
+    )]
     WorkBuddy,
     Cursor,
     #[serde(rename = "opencode")]
@@ -199,6 +204,9 @@ pub struct Entrypoint {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
+
+pub const OPENMAUSBOT_PROTOCOL: &str = "openmausbot";
+pub const OPENMAUSBOT_ENDPOINT: &str = "env:CUEMESH_OPENMAUSBOT_URL";
 
 impl Entrypoint {
     fn equivalent(&self, other: &Self) -> bool {
@@ -784,6 +792,17 @@ fn validate_document(path: &Path, document: &TeamDocument) -> Result<(), Compose
                 return Err(ComposeError::EntrypointShapeConflict {
                     id: agent.id.clone(),
                     protocol: protocol.clone(),
+                });
+            }
+            if entrypoint.extra.get("protocol").and_then(Value::as_str)
+                == Some(OPENMAUSBOT_PROTOCOL)
+                && (protocol != "acp"
+                    || entrypoint.endpoint.as_deref() != Some(OPENMAUSBOT_ENDPOINT)
+                    || entrypoint.extra.keys().any(|key| key != "protocol"))
+            {
+                return Err(ComposeError::InvalidDocument {
+                    path: path.display().to_string(),
+                    message: format!("{} must use entrypoints.acp with protocol openmausbot and endpoint {OPENMAUSBOT_ENDPOINT} only", agent.id),
                 });
             }
         }
@@ -1913,14 +1932,34 @@ agents:
             serde_json::from_str::<AgentType>(r#""workbuddy""#).unwrap(),
             AgentType::WorkBuddy
         );
-        assert_eq!(
-            serde_json::from_str::<AgentType>(r#""codebuddy""#).unwrap(),
-            AgentType::WorkBuddy
-        );
+        for alias in ["workbuddy-code", "codebuddy", "codebuddy-code"] {
+            assert_eq!(
+                serde_json::from_value::<AgentType>(serde_json::json!(alias)).unwrap(),
+                AgentType::WorkBuddy
+            );
+        }
         assert_eq!(
             serde_json::to_string(&AgentType::WorkBuddy).unwrap(),
             r#""workbuddy""#
         );
+    }
+
+    #[test]
+    fn openmausbot_only_accepts_the_service_bot_api_binding() {
+        let dir = tempdir().unwrap();
+        for entry in [
+            "protocol: openmausbot, command: [openmausbot]",
+            "protocol: openmausbot, endpoint: 'https://example.org'",
+            "protocol: openmausbot, endpoint: 'env:CUEMESH_OPENMAUSBOT_URL', token_env: OTHER_KEY",
+        ] {
+            fs::write(dir.path().join("cuemesh.yaml"), format!(
+                "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: {{name: test}}\nagents:\n- id: bot\n  type: cloud-bot\n  entrypoints:\n    acp: {{{entry}}}\n"
+            )).unwrap();
+            assert!(matches!(
+                ManifestSet::load(dir.path()),
+                Err(ComposeError::InvalidDocument { .. })
+            ));
+        }
     }
 
     #[test]

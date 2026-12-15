@@ -1,4 +1,4 @@
-use super::{acp_send_request, spawn_agent_process};
+use super::{acp_send_request, openmausbot, spawn_agent_process};
 use cuemesh_manifest::{AgentManifest, AgentType, Capabilities, Capability, Entrypoint};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -38,7 +38,7 @@ struct RuntimeDefinition {
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 19] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
@@ -61,9 +61,9 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 19] = [
     },
     RuntimeDefinition {
         id: "workbuddy",
-        name: "WorkBuddy / CodeBuddy",
+        name: "WorkBuddy Code",
         program: "codebuddy",
-        aliases: &[],
+        aliases: &["workbuddy-code", "codebuddy-code"],
         provider: "codebuddy",
         agent_type: AgentType::WorkBuddy,
         args: &[
@@ -239,6 +239,26 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 19] = [
         args: &[],
         protocol: None,
     },
+    RuntimeDefinition {
+        id: "dsh",
+        name: "DeepSeek Harness (DSH)",
+        program: "dsh",
+        aliases: &[],
+        provider: "deepseek",
+        agent_type: AgentType::Generic,
+        args: &["--profile", "acp"],
+        protocol: None,
+    },
+    RuntimeDefinition {
+        id: "openmausbot",
+        name: "OpenMausBot",
+        program: "openmausbot",
+        aliases: &[],
+        provider: "openmausbot",
+        agent_type: AgentType::CloudBot,
+        args: &[],
+        protocol: Some(openmausbot::PROTOCOL),
+    },
 ];
 
 #[derive(Clone, Serialize)]
@@ -381,6 +401,27 @@ impl LocalDiscovery {
             .any(|runtime| runtime.availability == Availability::Checking)
     }
 
+    // A host-level credential probe must never grant an isolated account
+    // access to the default owner's bot, or block its separately supplied key.
+    pub(super) async fn apply_account(&mut self, scope: &super::accounts::AccountScope) {
+        if scope.account_id == super::accounts::DEFAULT_ACCOUNT_ID {
+            return;
+        }
+        if let Some(bot) = self
+            .runtimes
+            .iter_mut()
+            .find(|item| item.id == "openmausbot" && item.installed)
+        {
+            bot.last_availability = None;
+            bot.probe_start_ms = None;
+            bot.probe_finish_ms = None;
+            bot.probe_duration_ms = None;
+            bot.availability = bot_availability(
+                openmausbot::probe_account(scope, self.generation, &self.probe_limit).await,
+            );
+        }
+    }
+
     pub(super) fn recommendation(&self) -> Recommendation {
         primary(&self.runtimes)
     }
@@ -426,26 +467,21 @@ impl LocalDiscovery {
 
 impl RuntimeDefinition {
     fn entrypoint(&self, workspace: &Path) -> Entrypoint {
-        let program = if self.id == "grok-bot" {
-            find_grok_command()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.program.to_owned())
+        let mut entry = Entrypoint::default();
+        if self.protocol == Some(openmausbot::PROTOCOL) {
+            entry.endpoint = Some(openmausbot::ENDPOINT.into());
         } else {
-            self.program.to_owned()
-        };
-        let mut command = vec![program];
-        command.extend(self.args.iter().map(|arg| (*arg).to_owned()));
-        let mut entry = Entrypoint {
-            command: Some(command),
-            ..Entrypoint::default()
-        };
+            let mut command = vec![self.program.to_owned()];
+            command.extend(self.args.iter().map(|arg| (*arg).to_owned()));
+            entry.command = Some(command);
+            entry.extra.insert("cwd".into(), json!(workspace));
+        }
         if let Some(protocol) = self.protocol {
             entry.extra.insert("protocol".into(), json!(protocol));
         }
         if self.id == "claude-code" {
             entry.extra.insert("tools".into(), json!(""));
         }
-        entry.extra.insert("cwd".into(), json!(workspace));
         entry
             .extra
             .insert("local_runtime_default".into(), json!(true));
@@ -529,6 +565,9 @@ async fn command_output(program: &str, arguments: &[&str]) -> Option<std::proces
 }
 
 fn installation(definition: RuntimeDefinition) -> bool {
+    if definition.protocol == Some(openmausbot::PROTOCOL) {
+        return openmausbot::installed();
+    }
     resolve_command(definition.program).is_some()
 }
 
@@ -538,6 +577,14 @@ pub(super) fn resolve_command(program: &str) -> Option<PathBuf> {
     }
     if program.eq_ignore_ascii_case("grok-bot") {
         return find_grok_command();
+    }
+    if program.eq_ignore_ascii_case("codebuddy") {
+        if let Some(explicit) = env::var("WORKBUDDY_CODE_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return find_command(explicit.trim());
+        }
     }
     if let Some(found) = find_command(program) {
         return Some(found);
@@ -567,11 +614,24 @@ pub(super) fn find_grok_command() -> Option<PathBuf> {
         .find_map(find_command)
 }
 
+fn bot_availability(result: Result<(), openmausbot::Error>) -> Availability {
+    match result {
+        Ok(()) => Availability::Available,
+        Err(openmausbot::Error::Configuration) => Availability::NeedsConfiguration,
+        Err(openmausbot::Error::Unauthorized) => Availability::NeedsLogin,
+        Err(openmausbot::Error::Transport) => Availability::Unavailable,
+        Err(_) => Availability::NeedsVerification,
+    }
+}
+
 async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability {
     match definition.id {
         "claude-code" => probe_claude(definition.program).await,
         "codex" => probe_codex(definition.program).await,
-        _ => probe_acp(definition.entrypoint(workspace), workspace).await,
+        "openmausbot" => bot_availability(openmausbot::probe().await),
+        // DSH mounts a complete plugin profile before it reads initialize.
+        "dsh" => probe_acp(definition.entrypoint(workspace), workspace, 30_000).await,
+        _ => probe_acp(definition.entrypoint(workspace), workspace, 12_000).await,
     }
 }
 
@@ -619,7 +679,7 @@ fn is_acp_auth_error(response: &Value) -> bool {
     })
 }
 
-async fn probe_acp(entry: Entrypoint, workspace: &Path) -> Availability {
+async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> Availability {
     let Ok(mut process) = spawn_agent_process(&entry, None, None, None, None).await else {
         return Availability::Unavailable;
     };
@@ -631,7 +691,7 @@ async fn probe_acp(entry: Entrypoint, workspace: &Path) -> Availability {
                 "clientInfo":{"name":"cuemesh", "version":env!("CARGO_PKG_VERSION")}
             }
         }),
-        12_000,
+        initialize_ms,
         None,
     )
     .await
@@ -671,7 +731,29 @@ async fn probe_acp(entry: Entrypoint, workspace: &Path) -> Availability {
 }
 
 pub(super) fn runtime_command(program: &str) -> Command {
+    resolved_command(program, resolve_command(program))
+}
+
+/// Resolve the program and its dialect together at launch. PATH can change
+/// after the directory was built, including when the service is already up.
+pub(super) fn agent_command(program: &str, args: &[String]) -> Command {
     let executable = resolve_command(program);
+    let native_grok = program.eq_ignore_ascii_case("grok-bot")
+        && args == ["--acp"]
+        && executable
+            .as_deref()
+            .and_then(Path::file_stem)
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("grok"));
+    let mut command = resolved_command(program, executable);
+    if native_grok {
+        command.args(["agent", "stdio"]);
+    } else {
+        command.args(args);
+    }
+    command
+}
+
+fn resolved_command(program: &str, executable: Option<PathBuf>) -> Command {
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(windows)]
@@ -731,7 +813,10 @@ fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
     let entry = match program.to_ascii_lowercase().as_str() {
         "claude" => "@anthropic-ai/claude-code/cli.js",
         "codex" => "@openai/codex/bin/codex.js",
-        "codebuddy" => "@tencent-ai/codebuddy-code/bin/codebuddy",
+        "codebuddy" | "codebuddy-code" | "workbuddy-code" => {
+            "@tencent-ai/codebuddy-code/bin/codebuddy"
+        }
+        "dsh" => "@deepseek-ai/dsh/lib/bin.js",
         "gemini" => "@google/gemini-cli/bundle/gemini.js",
         "copilot" => "@github/copilot/npm-loader.js",
         "qwen" => [
@@ -768,13 +853,14 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
     [
         ("claude-code", "Claude Code", "claude"),
         ("codex", "Codex", "codex"),
-        ("workbuddy", "WorkBuddy / CodeBuddy", "codebuddy"),
+        ("workbuddy", "WorkBuddy Code", "codebuddy"),
         ("grok-bot", "Grok Bot", "grok-bot"),
         ("grokbot", "Grok Bot", "grokbot"),
         ("grok", "Grok CLI", "grok"),
         ("gemini-cli", "Gemini CLI", "gemini"),
         ("opencode", "OpenCode", "opencode"),
-        ("dsh", "DSH", "dsh"),
+        ("dsh", "DeepSeek Harness (DSH)", "dsh"),
+        ("openmausbot", "OpenMausBot", "openmausbot"),
         ("monica", "Monica", "monica"),
         ("multica", "Multica", "multica"),
         ("cursor", "Cursor", "cursor-agent"),
@@ -1179,6 +1265,8 @@ mod tests {
                 "auggie",
                 "mistral-vibe",
                 "pi-acp",
+                "dsh",
+                "openmausbot",
             ]
         );
         for agent in &agents {

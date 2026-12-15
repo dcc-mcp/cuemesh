@@ -6,17 +6,17 @@ metadata:
 agents:
   - id: workbuddy
     type: workbuddy
-    name: CueMesh WorkBuddy
+    name: WorkBuddy Code
     avatar: 🧩
     provider: workbuddy
     model: workbuddy-runtime
-    description: WorkBuddy desktop runtime through its configured ACP endpoint
+    description: WorkBuddy Code CLI through its configured ACP entrypoint
     instructions: |
-      You are the WorkBuddy agent behind CueMesh.
+      You are the WorkBuddy Code agent behind CueMesh.
       Keep task state recoverable and report actions with concise evidence.
     entrypoints:
       acp:
-        # Official local WorkBuddy/CodeBuddy ACP entrypoint.
+        # WorkBuddy Code retains the codebuddy CLI.
         # Override this with an endpoint overlay for WorkBuddy Enterprise.
         command: [codebuddy, --acp]
         cwd: env:CUEMESH_WORKSPACE

@@ -14,7 +14,8 @@ An internal registry selects an adapter from the manifest entrypoint.
 | Adapter | Model and option contract |
 | --- | --- |
 | Native Codex app-server | Reuse the process-scoped validated model catalog; validate and persist a session selection. Confirm the actual selection when the next turn starts. |
-| Managed stdio ACP across mainstream CLIs: WorkBuddy / CodeBuddy (`codebuddy --acp`), Grok Bot (`grok-bot --acp`), Cursor (`cursor-agent acp` / `agent acp`), OpenCode (`opencode acp`), Gemini CLI (`gemini --acp`), GitHub Copilot (`copilot --acp --stdio`), Qwen Code (`qwen --acp`), Kimi CLI (`kimi acp`), Goose (`goose acp`), Kiro CLI (`kiro-cli acp`), Hermes Agent (`hermes acp`), OpenClaw (`openclaw acp`), Cline (`cline --acp`), Qoder (`qoder --acp`), Auggie (`auggie --acp`), Mistral Vibe (`vibe-acp`), Pi ACP (`pi-acp`), and the optional Codex / Claude ACP adapters | Read advertised session options, wait for `session/set_config_option` acknowledgement, and persist the confirmed values for replay. |
+| Managed stdio ACP across mainstream CLIs: WorkBuddy Code (`codebuddy --acp`), Grok Bot (`grok-bot --acp` or `grok agent stdio`), DeepSeek Harness (`dsh --profile acp`), Cursor (`cursor-agent acp` / `agent acp`), OpenCode (`opencode acp`), Gemini CLI (`gemini --acp`), GitHub Copilot (`copilot --acp --stdio`), Qwen Code (`qwen --acp`), Kimi CLI (`kimi acp`), Goose (`goose acp`), Kiro CLI (`kiro-cli acp`), Hermes Agent (`hermes acp`), OpenClaw (`openclaw acp`), Cline (`cline --acp`), Qoder (`qoder --acp`), Auggie (`auggie --acp`), Mistral Vibe (`vibe-acp`), Pi ACP (`pi-acp`), and the optional Codex / Claude ACP adapters | Read advertised session options, wait for `session/set_config_option` acknowledgement, and persist the confirmed values for replay. |
+| OpenMausBot Bot API | The ACP facade accepts text sessions. The bot owns its model, tools and approvals. |
 | Claude Code CLI | Keep the existing agent run-options API. It does not advertise managed ACP session options. |
 
 The registry and its async trait are internal Rust contracts. A new session
@@ -46,10 +47,9 @@ Discovery/readiness, Claude CLI configuration, and prompt execution still have
 their existing protocol dispatch. This change does not make every runtime
 capability pluggable. Extract these independently with fixtures proving host
 ownership, readiness distinct from a cached catalog, per-model options and
-execution. Preserve first-run priority (Claude Code, Codex, WorkBuddy, Grok Bot, Cursor,
+execution. Preserve first-run priority (Claude Code, Codex, WorkBuddy Code, Grok Bot, Cursor,
 OpenCode, followed by Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Goose,
-Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, and
-Pi ACP), explicit choices and existing sessions. Local discovery bounds
+Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, Pi ACP, DeepSeek Harness and OpenMausBot), explicit choices and existing sessions. Local discovery bounds
 concurrent probes to 4, caches snapshots for 300s with fast `PATH` diffing
 for newly installed or removed binaries, and supports `GET /api/v1/runtimes?refresh=true`.
 A remote runner must advertise its own host;
@@ -94,6 +94,69 @@ through `entrypoints.model` without requiring a local agent CLI binary.
   redirects are disabled, response sizes are capped, and tokens are never logged
   or persisted.
 
+## Local runtime setup
+
+Start `cuemesh serve` with an empty default manifest directory for discovery.
+For an explicit team, copy the chosen agent definitions from
+[the presets](../examples/integrations/) and set `CUEMESH_WORKSPACE` for CLI agents.
+`GET /api/v1/runtimes?refresh=true` starts new checks. Poll `GET /api/v1/runtimes`
+until `discovery_pending` is false, then inspect `local_discovery.runtimes`.
+Discovery sends no model prompt. A provider check or a real task can consume quota.
+
+### WorkBuddy Code
+
+The [WorkBuddy Code CLI](https://www.workbuddy.ai/docs/cli/reference) retains
+`codebuddy --acp`. The default ID and serialized manifest type stay `workbuddy`.
+The type aliases `workbuddy-code`, `codebuddy` and `codebuddy-code` resolve to
+the same adapter. CueMesh tries `WORKBUDDY_CODE_BIN` when set, otherwise
+`codebuddy`, `workbuddy-code`, then `codebuddy-code` on the service PATH.
+Use the CLI executable. A desktop launcher may open an IDE instead of speaking ACP.
+
+### DeepSeek Harness
+
+The `dsh` runtime starts the ACP profile with `dsh --profile acp`. Install
+`@deepseek-ai/dsh` and configure its provider as the service user. The first
+initialization can take up to 30 seconds while DSH loads its plugins.
+This runtime is independent of CueMesh's own layered profile settings.
+
+### OpenMausBot
+
+Enable **Bot API** on the target bot and start the local server. Supply the
+full messages URL and the per-bot key to the service process. In PowerShell 7
+the following prompts keep the key out of command history.
+
+```powershell
+$env:CUEMESH_OPENMAUSBOT_URL = Read-Host "Local Bot API messages URL"
+$env:CUEMESH_OPENMAUSBOT_KEY = Read-Host "Bot API key" -MaskInput
+.\cuemesh.exe serve
+```
+
+Use an HTTP or HTTPS loopback URL like
+`http://127.0.0.1:<port>/hooks/api/bots/<botId>/messages` with the port and ID
+from the bot's card. Keep the key in the service environment or the isolated
+account's secrets. Leave **Acts as me** off for normal use. CueMesh never
+reads a desktop pairing token, changes bot access or follows redirects.
+
+For isolated accounts, prefer storing `CUEMESH_OPENMAUSBOT_KEY` in the
+account's secret store. The [account environment mapping](adr/0008-local-multi-account-isolation.md#account-environment-variables)
+also supports a separate key per account. Migrate any account ID containing
+`-` or `_` away from the ambiguous legacy variable name.
+
+The [Bot API](https://github.com/milind-soni/OpenMausBot/blob/main/docs/bot-api.md)
+has its own authorization. A detected installation without the URL or key
+reports `needs_configuration`. A rejected key reports `needs_login`. Discovery
+checks a random absent thread with GET. Only the Bot API's specific
+`404 no such thread` proves the key was accepted.
+
+Send text through CueMesh sessions or [integration tasks](integration-api.md).
+The limit is 20,000 UTF-16 units including any assembled context. A live
+session reuses its Bot API thread. After a service restart, a new bot thread
+receives the usual CueMesh history. On HTTP 202 CueMesh polls the same thread
+for up to five minutes. A pending approval produces an
+`openmausbot.needs_approval` event. Approve in OpenMausBot. An unconfirmed
+outcome requires reconciliation before another send. Cancelling a local wait
+does not stop a bot that has already accepted the message.
+
 ## Grok Bot (`grok-bot`) runtime
 
 CueMesh supports scheduling Grok Bot in two ways:
@@ -102,7 +165,9 @@ CueMesh supports scheduling Grok Bot in two ways:
    `GROK_BOT_BIN` (if set) followed by `grok-bot`, `grokbot`, and `grok` on
    `PATH`, exposing `grok-bot` (`type: cloud-bot`) across `/api/v1/runtimes`,
    `/api/v1/providers`, and `/api/v1/integrations`. Any stdio ACP-compatible
-   bridge (`initialize` + `session/new` + `session/prompt`) works out of the box.
+   bridge (`initialize` + `session/new` + `session/prompt`) can run with `--acp`.
+   The native `grok` executable uses `agent stdio` instead. It opens its own
+   CLI session and does not import a Grok Bot desktop conversation.
 2. **Cloud API (`type: model-api`)**: When no local Grok Bot CLI is installed,
    schedule Grok models directly via `type: model-api` pointing to
    `https://api.x.ai/v1` with `token_env: XAI_API_KEY` and `protocol: chat` or

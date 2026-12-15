@@ -17,7 +17,7 @@ Each first check assumes a local `cuemesh serve` at `http://127.0.0.1:7474` from
 
 | Path | First check | Credentials and run mode | Read next |
 | --- | --- | --- | --- |
-| **Agents and SDKs** | Run `cuemesh serve`, then `cuemesh agents list` or `GET /api/v1/agents` from a second terminal. | No CueMesh token on a local loopback service. Live replies need the runtime's own sign-in for Claude Code, Codex or WorkBuddy. Remote mode requires `CUEMESH_TOKEN`. | [First-run walkthrough](skills/cuemesh-quickstart/references/first-run.md) · [Quickstart Skill](skills/cuemesh-quickstart/SKILL.md) · [Runtime presets](examples/integrations/) · [Python client](python/README.md) |
+| **Agents and SDKs** | Run `cuemesh serve`, then `cuemesh agents list` or `GET /api/v1/agents` from a second terminal. | No CueMesh token on a local loopback service. Live replies need the runtime's own sign-in for Claude Code, Codex or WorkBuddy Code. Remote mode requires `CUEMESH_TOKEN`. | [First-run walkthrough](skills/cuemesh-quickstart/references/first-run.md) · [Quickstart Skill](skills/cuemesh-quickstart/SKILL.md) · [Runtime presets](examples/integrations/) · [Python client](python/README.md) |
 | **Chat and frontends** | Open `http://127.0.0.1:7474/` for Web Chat or `/console` for the Console. A custom client checks that `GET /api/v1/runtime` returns `api_version: "v1"`. | Remote services need the token at Web Chat sign-in or as `Authorization: Bearer`. A frontend on another origin needs `CUEMESH_CORS_ORIGINS`. Self-hosted Web Chat proxies `/api/v1` to CueMesh on the same origin. | [Frontend contract](docs/frontend-contract.md#connect) · [Host Web Chat separately](skills/cuemesh-quickstart/references/first-run.md#host-the-static-web-chat-separately) |
 | **Bots, channels and bridges** | Add an overlay from `examples/channels/` to a manifest directory, run `cuemesh check --dir ./my-team`, start with the same `--dir`, and read each channel's `status` from `GET /api/v1/channels`. | Inject platform credentials into the service or bridge at runtime. Personal WeChat pairs by QR code. Custom bridges post to `/api/v1/channels/{id}/ingress` with `CUEMESH_TOKEN`. Subscription relays use a scoped `cm_sub_` grant, never the owner token. | [Channel overlays](skills/cuemesh-quickstart/references/channels.md) · [Personal WeChat](docs/wechat.md) · [Channel adapters](docs/extensions.md#channel-adapters) · [Subscription relays](docs/subscriptions.md#remote-and-enterprise-wechat-wecom) |
 | **DCC and Desktop** | Find a live DCC with `dccmcp list`. A host app starts `cuemesh serve --mode local --bind 127.0.0.1:0 --owner-pid <host-pid>` and confirms `GET /api/v1/runtime` returns `api_version: "v1"`. | CueMesh reaches the DCC-MCP gateway at `http://127.0.0.1:9765` or `CUEMESH_DCC_MCP_URL`; keep it private. The host passes a private `CUEMESH_HOME` and a random `CUEMESH_TOKEN` of at least 32 bytes in the child environment. | [DCC-MCP Desktop integration](#dcc-mcp-desktop-integration) · [Desktop integration contract](docs/desktop-integration.md#start-an-owned-service) |
@@ -59,12 +59,11 @@ the lightweight Console. When the default local manifest directory is empty,
 CueMesh checks installed runtimes on the service host with bounded concurrency
 (up to 4 parallel probes, 300s cache TTL with fast `PATH` diffing, and
 `GET /api/v1/runtimes?refresh=true`) and recommends the first ready one in
-priority order: Claude Code, Codex, WorkBuddy / CodeBuddy, Grok Bot, Cursor,
+priority order: Claude Code, Codex, WorkBuddy Code, Grok Bot, Cursor,
 OpenCode, followed by Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Goose,
-Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe, and
-Pi ACP. Install and authenticate a
-runtime first; settings show missing or pending runtimes without starting a
-login. Existing manifests, explicit choices and saved sessions are preserved.
+Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe,
+Pi ACP, DeepSeek Harness (DSH) and OpenMausBot. Settings show missing or
+pending runtimes without starting a login. Existing manifests, explicit choices and saved sessions are preserved.
 Default sessions use a workspace under `CUEMESH_HOME`.
 Use `./cuemesh` on Linux or macOS. The packaged
 [first-run walkthrough](skills/cuemesh-quickstart/references/first-run.md)
@@ -108,7 +107,7 @@ handshake and provider-specific checks.
 
 ### Supported runtimes and Magpie bridge
 
-CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy / CodeBuddy** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**), and includes direct `type: model-api` presets (**Magpie**, **OpenAI Responses**, **OpenAI Chat**, **Anthropic Messages**, **Google Gemini**) under `examples/integrations/`.
+CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy Code** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**, **DeepSeek Harness**), connects to the local **OpenMausBot** Bot API, and includes direct `type: model-api` presets (**Magpie**, **OpenAI Responses**, **OpenAI Chat**, **Anthropic Messages**, **Google Gemini**) under `examples/integrations/`.
 
 If you need to connect other models, custom endpoints, or third-party gateways, we recommend bridging them through **[Magpie](https://github.com/dcc-mcp/magpie)** as a local relay rather than adding ad-hoc provider overrides directly to CueMesh. Magpie handles model catalog mapping and protocol translation while keeping CueMesh's runtime contract clean.
 
@@ -126,7 +125,7 @@ Web and Desktop clients can use the [integration catalog](docs/integration-api.m
 service to assess separately. Its public API is versioned independently of
 CueMesh. A compatible adapter must verify workspace authorization, task
 assignment, idempotency, progress and recovery against the selected upstream
-version before sending work. The packaged Claude Code, Codex and WorkBuddy
+version before sending work. The packaged Claude Code, Codex and WorkBuddy Code
 examples do not require an external task service.
 
 ### Maintainer release gate
@@ -200,8 +199,18 @@ and `instructions`. CueMesh returns these fields from `/api/v1/agents` so a
 frontend can bind a named Claude or other upstream agent without duplicating
 provider metadata.
 
-WorkBuddy is a first-class manifest agent type. The local WorkBuddy/CodeBuddy
-runtime can be launched through its official `codebuddy --acp` stdio entrypoint.
+### Local runtimes
+
+| Agent ID | Local entrypoint | Preset |
+| --- | --- | --- |
+| `workbuddy` | WorkBuddy Code uses `codebuddy --acp`. Existing `type: codebuddy` manifests still work. | [WorkBuddy Code](examples/integrations/workbuddy/cuemesh.yaml) |
+| `grok-bot` | Grok Bot ACP bridge or the native Grok CLI with `grok agent stdio` | [Grok Bot](examples/integrations/grok-bot/cuemesh.yaml) |
+| `dsh` | DeepSeek Harness with `dsh --profile acp` | [DSH](examples/integrations/dsh/cuemesh.yaml) |
+| `openmausbot` | Local Bot API with `CUEMESH_OPENMAUSBOT_URL` and `CUEMESH_OPENMAUSBOT_KEY` | [OpenMausBot](examples/integrations/openmausbot/cuemesh.yaml) |
+
+See [local setup and readiness checks](docs/runtime-adapters.md#local-runtime-setup).
+Each preset works independently with `cuemesh serve --dir examples/integrations/<id>`.
+
 WorkBuddy Enterprise uses a separate endpoint overlay because its ACP URL and
 short-lived token come from the OpenAPI session flow.
 

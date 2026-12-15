@@ -152,11 +152,15 @@ pub(crate) fn resolve_env_secret(
     }
     let account_id = scope.account_id.as_str();
     if account_id != accounts::DEFAULT_ACCOUNT_ID {
-        let normalized: String = account_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
-            .collect();
-        let scoped_key = format!("CUEMESH_ACCOUNT_{normalized}_{var_name}");
+        // Valid IDs are lowercase and start with a letter or digit. Reserve
+        // a leading underscore for encoded IDs so neither a plain account
+        // nor a legacy lossy name (team-a -> TEAM_A) can alias this binding.
+        let env_id = if account_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            account_id.to_ascii_uppercase()
+        } else {
+            format!("_{}", hex::encode_upper(account_id))
+        };
+        let scoped_key = format!("CUEMESH_ACCOUNT_{env_id}_{var_name}");
         if let Ok(val) = std::env::var(&scoped_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {

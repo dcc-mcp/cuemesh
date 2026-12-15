@@ -54,7 +54,7 @@ Each non-default account receives a physically isolated environment under `<acco
 | In-memory runtime state (ACP sessions, hot memory, approvals, SSE channels, identity locks) | Root `AccountScope` | Dedicated `AccountScope` |
 | Artifact capability HMAC key | `HMAC(master, "default")` | `HMAC(master, "<id>")` |
 | Scheduler lane quota | Root scope semaphore | Per-account semaphore |
-| `model-api` provider secrets (`token_env` / `headers_env`) | Process environment | Per-account secret store → `CUEMESH_ACCOUNT_<ID>_<VAR>` → host env **only when `inherit_host_secrets: true`** |
+| `model-api` provider secrets (`token_env` / `headers_env`) and OpenMausBot keys | Process environment | Per-account secret store → [account environment variable](#account-environment-variables) → host env **only when `inherit_host_secrets: true`** |
 
 The background scheduler claims and executes queued tasks, dispatches bot schedules and ticks the personal scheduler for the root scope **and** every active isolated account, each inside its own scoped `AppState` and its own lane quota. The personal scheduler's 10s throttle is keyed by `account_id` so one account's tick never suppresses another's.
 
@@ -65,6 +65,24 @@ Capability tokens are minted and verified with the **account's derived key** (`a
 ### 6. Secrets at Rest
 
 Per-account `model-api` secrets are stored as an AES-256-CBC + HMAC-SHA256 (encrypt-then-MAC) bundle keyed from `CUEMESH_ACCOUNTS_KEY`, resolved once per process so a mid-process change cannot encrypt with one key and decrypt with another. When no master key is configured, the bundle falls back to the permission-restricted plaintext file and the API reports `secrets_encrypted_at_rest: false`; an authenticated-but-undecryptable bundle fails loudly instead of silently degrading to "no secrets".
+
+#### Account environment variables
+
+The account secret store takes precedence over `CUEMESH_ACCOUNT_<ID>_<VAR>`.
+For lowercase alphanumeric account IDs, use the uppercase ID as before.
+For IDs containing `-` or `_`, use a leading underscore followed by the
+uppercase hexadecimal encoding of the entire ASCII ID. The leading underscore
+separates encoded IDs from all valid plain IDs.
+
+| Account | Environment variable for `API_KEY` |
+| --- | --- |
+| `studio` | `CUEMESH_ACCOUNT_STUDIO_API_KEY` |
+| `team-a` | `CUEMESH_ACCOUNT__7465616D2D61_API_KEY` |
+| `team_a` | `CUEMESH_ACCOUNT__7465616D5F61_API_KEY` |
+
+Both punctuated IDs previously mapped to `TEAM_A`. Move that credential
+to the intended account's secret store or rename its variable before upgrading.
+CueMesh ignores the old ambiguous spelling for both IDs.
 
 ### 7. Audit
 

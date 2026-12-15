@@ -22,7 +22,8 @@ const SERVICE_VARIABLES: [&str; 10] = [
     "DCC_MCP_DESKTOP_CUEMESH_TOKEN",
 ];
 
-const SERVICE_PREFIXES: [&str; 4] = [
+const SERVICE_PREFIXES: [&str; 5] = [
+    "CUEMESH_OPENMAUSBOT_",
     "CUEMESH_WEBHOOK_",
     "CUEMESH_MULTICA_",
     "CUEMESH_SUBSCRIPTION_",
@@ -32,6 +33,7 @@ const SERVICE_PREFIXES: [&str; 4] = [
 pub(crate) fn withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     SERVICE_VARIABLES.contains(&name.as_str())
+        || (name.starts_with("CUEMESH_ACCOUNT_") && name.ends_with("_CUEMESH_OPENMAUSBOT_KEY"))
         || SERVICE_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -205,6 +207,8 @@ mod tests {
             "CUEMESH_TOKEN",
             "cuemesh_database_url",
             "CUEMESH_OWNER_PID",
+            "CUEMESH_OPENMAUSBOT_KEY",
+            "cuemesh_account_team_cuemesh_openmausbot_key",
             "CUEMESH_WEBHOOK_GITHUB",
             "CUEMESH_MULTICA_INSTANCES",
             "cuemesh_multica_token_studio",

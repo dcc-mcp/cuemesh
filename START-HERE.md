@@ -1,10 +1,10 @@
 # Start CueMesh
 
 Read the [first-run walkthrough](skills/cuemesh-quickstart/references/first-run.md)
-to launch the Windows executable or Docker image, choose an ACP CLI runtime
-(Claude Code, Codex, WorkBuddy, CodeBuddy, Cursor, OpenCode, Gemini CLI,
+to launch the Windows executable or Docker image, choose a local runtime
+(Claude Code, Codex, WorkBuddy Code, Grok Bot, Cursor, OpenCode, Gemini CLI,
 GitHub Copilot, Qwen Code, Kimi CLI, Goose, Kiro CLI, Hermes Agent, OpenClaw,
-Cline, Qoder, Auggie, Mistral Vibe, Pi ACP), and verify that CueMesh restores
+Cline, Qoder, Auggie, Mistral Vibe, Pi ACP, DSH, OpenMausBot), and verify that CueMesh restores
 the same conversation after restart.
 
 - Run `.\cuemesh.exe serve` to use the local first-run defaults, then

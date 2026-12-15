@@ -19,7 +19,11 @@ impl runtime_options::Adapter for CodeBuddy {
             .and_then(|stem| stem.to_str());
         session_runtime::managed_stdio(entry)
             && (agent.agent_type == AgentType::WorkBuddy
-                || command.is_some_and(|name| name.eq_ignore_ascii_case("codebuddy")))
+                || command.is_some_and(|name| {
+                    ["codebuddy", "codebuddy-code", "workbuddy-code"]
+                        .iter()
+                        .any(|alias| name.eq_ignore_ascii_case(alias))
+                }))
     }
 
     fn options<'a>(
