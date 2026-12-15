@@ -167,6 +167,7 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                 "enforcement": "enforce",
                 "default_decision": "ask",
                 "approval_timeout_secs": 300,
+                "allow_readonly_tools": true,
                 "allow_readonly_dcc": true,
                 "rules": []
             }),
@@ -216,7 +217,7 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                 "max_call_depth": 3,
                 "reject_call_cycles": true,
                 "use_promoted_strategies": true,
-                "preferred_order": ["claude", "codex", "workbuddy"]
+                "preferred_order": ["deepseek-coder", "claude", "codex", "codebuddy", "workbuddy", "kimi-cli"]
             }),
         },
         PluginEntry {
@@ -240,7 +241,8 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                 "path": "/mcp",
                 "tools_list_changed": true,
                 "skills_extension": true,
-                "compact_meta_tools": true
+                "compact_meta_tools": true,
+                "tool_groups": ["superagent", "feeds", "memory", "mesh", "artifacts"]
             }),
         },
         PluginEntry {
@@ -274,7 +276,15 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                     "max_call_depth": 4,
                     "reject_call_cycles": true,
                     "use_promoted_strategies": true,
-                    "preferred_order": ["claude", "codex", "workbuddy"]
+                    "preferred_order": ["deepseek-coder", "claude", "codex", "codebuddy", "workbuddy", "kimi-cli"]
+                });
+            }
+            if let Some(skills) = plugins.iter_mut().find(|p| p.id == "skills-provider") {
+                skills.config = json!({
+                    "protocol": "io.modelcontextprotocol/skills",
+                    "directory_read": true,
+                    "include_live_dcc_skills": false,
+                    "dirs": []
                 });
             }
             if let Some(orch) = plugins.iter_mut().find(|p| p.id == "subagent-orchestrator") {
@@ -302,6 +312,7 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                     "enforcement": "enforce",
                     "default_decision": "ask",
                     "approval_timeout_secs": 600,
+                    "allow_readonly_tools": true,
                     "allow_readonly_dcc": true,
                     "inbox_notifications": true,
                     "rules": []
@@ -309,7 +320,27 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
             }
             "desktop"
         }
-        "headless" => {
+        "headless" | "cloud" => {
+            if let Some(dcc) = plugins.iter_mut().find(|p| p.id == "dcc-capabilities") {
+                dcc.disabled = true;
+            }
+            if let Some(skills) = plugins.iter_mut().find(|p| p.id == "skills-provider") {
+                skills.config = json!({
+                    "protocol": "io.modelcontextprotocol/skills",
+                    "directory_read": true,
+                    "include_live_dcc_skills": false,
+                    "dirs": []
+                });
+            }
+            if let Some(mcp) = plugins.iter_mut().find(|p| p.id == "mcp-server") {
+                mcp.config = json!({
+                    "path": "/mcp",
+                    "tools_list_changed": true,
+                    "skills_extension": true,
+                    "compact_meta_tools": true,
+                    "tool_groups": ["superagent", "feeds", "memory"]
+                });
+            }
             if let Some(watchers) = plugins.iter_mut().find(|p| p.id == "channel-watchers") {
                 watchers.disabled = true;
             }
@@ -318,11 +349,15 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                     "enforcement": "enforce",
                     "default_decision": "deny",
                     "approval_timeout_secs": 120,
-                    "allow_readonly_dcc": true,
+                    "allow_readonly_tools": true,
                     "rules": []
                 });
             }
-            "headless"
+            if profile_name == "cloud" {
+                "cloud"
+            } else {
+                "headless"
+            }
         }
         "local" | "default" => "default",
         _ => "default",

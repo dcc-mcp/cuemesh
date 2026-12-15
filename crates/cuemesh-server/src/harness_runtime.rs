@@ -62,7 +62,6 @@ impl HarnessRuntime {
         }
     }
 
-    #[allow(dead_code)]
     pub fn skill_dirs(&self) -> Vec<PathBuf> {
         self.extra_skill_dirs
             .read()
@@ -71,13 +70,15 @@ impl HarnessRuntime {
     }
 
     pub fn dcc_profiles(&self) -> Vec<DccCapabilityProfile> {
+        if !self.kernel.is_enabled("dcc-capabilities") {
+            return Vec::new();
+        }
         self.dcc_registry
             .read()
             .map(|g| g.all().into_iter().cloned().collect())
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub fn max_call_depth(&self) -> u32 {
         self.kernel
             .plugin_config("super-router")
@@ -86,7 +87,6 @@ impl HarnessRuntime {
             .unwrap_or(3)
     }
 
-    #[allow(dead_code)]
     pub fn reject_call_cycles(&self) -> bool {
         self.kernel
             .plugin_config("super-router")
@@ -94,7 +94,6 @@ impl HarnessRuntime {
             .unwrap_or(true)
     }
 
-    #[allow(dead_code)]
     pub fn default_super_mode(&self) -> String {
         self.kernel
             .plugin_config("super-router")
@@ -102,7 +101,6 @@ impl HarnessRuntime {
             .unwrap_or_else(|| "auto".into())
     }
 
-    #[allow(dead_code)]
     pub fn max_hyra_iterations(&self) -> u8 {
         self.kernel
             .plugin_config("subagent-orchestrator")
@@ -111,7 +109,6 @@ impl HarnessRuntime {
             .unwrap_or(3)
     }
 
-    #[allow(dead_code)]
     pub fn use_promoted_strategies(&self) -> bool {
         self.kernel.is_enabled("evolution-engine")
             && self
@@ -121,7 +118,6 @@ impl HarnessRuntime {
                 .unwrap_or(true)
     }
 
-    #[allow(dead_code)]
     pub fn auto_ingest_curriculum(&self) -> bool {
         self.kernel
             .plugin_config("evolution-engine")
