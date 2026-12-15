@@ -2,10 +2,11 @@
 //! Covers `dcc-mcp`, `dcc-cua`, `agent-buddy`, `cuemesh`, and `dcc-mcp-desktop`.
 
 use super::types::default_true;
-use super::workspace::personal_base_dir;
+use super::workspace::{atomic_write_raw, personal_base_dir};
 use crate::{now, AppState, ServerError};
 use axum::extract::State;
-use axum::Json;
+use axum::{Extension, Json};
+use cuemesh_core::platform::Principal;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,11 +14,11 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path as FsPath, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CANONICAL_COMPONENTS: [(&str, &str); 5] = [
     ("dcc-mcp", "dcc-mcp/dcc-mcp-cli"),
@@ -38,8 +39,14 @@ const AGENT_BUDDY_BIN_CANDIDATES: &[&str] = &[
 ];
 
 const MAX_RELEASE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHECKSUM_FILE_BYTES: usize = 16 * 1024;
 const RELEASE_CHECK_TIMEOUT_SECS: u64 = 8;
 const RELEASE_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLI_UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
+const ECOSYSTEM_CACHE_SCHEMA_VERSION: u32 = 1;
+
+static POLICY_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EcosystemUpdatePolicy {
@@ -57,6 +64,8 @@ pub struct EcosystemUpdatePolicy {
     pub last_upgrade_at: Option<String>,
     #[serde(default)]
     pub cached_latest: HashMap<String, String>,
+    #[serde(default)]
+    pub cache_schema_version: u32,
 }
 
 fn default_channel() -> String {
@@ -85,6 +94,7 @@ impl Default for EcosystemUpdatePolicy {
             last_checked_at: None,
             last_upgrade_at: None,
             cached_latest: HashMap::new(),
+            cache_schema_version: ECOSYSTEM_CACHE_SCHEMA_VERSION,
         }
     }
 }
@@ -204,12 +214,16 @@ impl SemVer {
             return None;
         }
         // Build metadata (`+...`) is valid syntax but does not affect precedence.
+        // SemVer 2.0.0 requires every dot-separated build identifier to be non-empty.
         let without_build = match without_v.split_once('+') {
             Some((before, build)) => {
                 if build.is_empty()
-                    || !build
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                    || build.split('.').any(|ident| {
+                        ident.is_empty()
+                            || !ident
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
                 {
                     return None;
                 }
@@ -222,10 +236,20 @@ impl SemVer {
             None => (without_build, None),
         };
 
+        let parse_semver_u64 = |part: &str| -> Option<u64> {
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+            {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
+
         let mut core_parts = core.split('.');
-        let major = core_parts.next()?.parse::<u64>().ok()?;
-        let minor = core_parts.next()?.parse::<u64>().ok()?;
-        let patch = core_parts.next()?.parse::<u64>().ok()?;
+        let major = parse_semver_u64(core_parts.next()?)?;
+        let minor = parse_semver_u64(core_parts.next()?)?;
+        let patch = parse_semver_u64(core_parts.next()?)?;
         if core_parts.next().is_some() {
             return None;
         }
@@ -244,7 +268,7 @@ impl SemVer {
                     return None;
                 }
                 if ident.bytes().all(|b| b.is_ascii_digit()) {
-                    let num = ident.parse::<u64>().ok()?;
+                    let num = parse_semver_u64(ident)?;
                     prerelease.push(PrereleaseIdent::Numeric(num));
                 } else {
                     prerelease.push(PrereleaseIdent::AlphaNumeric(ident.to_string()));
@@ -321,42 +345,66 @@ fn repo_for_component(canonical_id: &str) -> Option<&'static str> {
         .map(|(_, repo)| *repo)
 }
 
+fn component_alias_precedence(canonical_id: &str) -> &'static [&'static str] {
+    match canonical_id {
+        "agent-buddy" => &[
+            "agent-buddy",
+            "dcc-buddy",
+            "agent-buddy-daemon",
+            "dcc-buddy-daemon",
+        ],
+        "dcc-mcp" => &["dcc-mcp", "dcc-mcp-cli", "dccmcp", "cli"],
+        "dcc-cua" => &["dcc-cua"],
+        "cuemesh" => &["cuemesh"],
+        "dcc-mcp-desktop" => &["dcc-mcp-desktop", "desktop"],
+        _ => &[],
+    }
+}
+
 fn normalize_policy_keys(policy: &mut EcosystemUpdatePolicy) {
-    let old_toggles = std::mem::take(&mut policy.component_auto_upgrade);
+    let old_toggles_lower: BTreeMap<String, bool> =
+        std::mem::take(&mut policy.component_auto_upgrade)
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+            .collect();
     let mut normalized_toggles = HashMap::new();
-    // Insert legacy aliases first so explicit canonical keys always take precedence.
-    for (k, v) in &old_toggles {
-        let canon = normalize_component_id(k);
-        if canon != *k {
-            normalized_toggles.entry(canon).or_insert(*v);
-        }
+    for (canonical_id, _) in CANONICAL_COMPONENTS {
+        let picked = component_alias_precedence(canonical_id)
+            .iter()
+            .find_map(|alias| old_toggles_lower.get(*alias).copied())
+            .unwrap_or(true);
+        normalized_toggles.insert(canonical_id.to_string(), picked);
     }
-    for (k, v) in old_toggles {
+    for (k, v) in old_toggles_lower {
         let canon = normalize_component_id(&k);
-        if canon == k {
-            normalized_toggles.insert(canon, v);
+        if !canon.is_empty() && repo_for_component(&canon).is_none() {
+            normalized_toggles.entry(canon).or_insert(v);
         }
-    }
-    for (id, _) in CANONICAL_COMPONENTS {
-        normalized_toggles.entry(id.to_string()).or_insert(true);
     }
     policy.component_auto_upgrade = normalized_toggles;
 
-    let old_cached = std::mem::take(&mut policy.cached_latest);
-    let mut normalized_cached = HashMap::new();
-    for (k, v) in &old_cached {
-        let canon = normalize_component_id(k);
-        if canon != *k {
-            normalized_cached.entry(canon).or_insert_with(|| v.clone());
+    // Invalidate pre-schema-v1 cached release versions (e.g. stale `dcc-mcp` entries
+    // previously fetched from `dcc-mcp/dcc-mcp-core` instead of `dcc-mcp/dcc-mcp-cli`).
+    if policy.cache_schema_version < ECOSYSTEM_CACHE_SCHEMA_VERSION {
+        policy.cached_latest.clear();
+        policy.last_checked_at = None;
+        policy.cache_schema_version = ECOSYSTEM_CACHE_SCHEMA_VERSION;
+    } else {
+        let old_cached_lower: BTreeMap<String, String> = std::mem::take(&mut policy.cached_latest)
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+            .collect();
+        let mut normalized_cached = HashMap::new();
+        for (canonical_id, _) in CANONICAL_COMPONENTS {
+            if let Some(val) = component_alias_precedence(canonical_id)
+                .iter()
+                .find_map(|alias| old_cached_lower.get(*alias).cloned())
+            {
+                normalized_cached.insert(canonical_id.to_string(), val);
+            }
         }
+        policy.cached_latest = normalized_cached;
     }
-    for (k, v) in old_cached {
-        let canon = normalize_component_id(&k);
-        if canon == k {
-            normalized_cached.insert(canon, v);
-        }
-    }
-    policy.cached_latest = normalized_cached;
 }
 
 fn policy_path(base: &FsPath) -> PathBuf {
@@ -377,10 +425,45 @@ pub(crate) fn load_update_policy(base: &FsPath) -> EcosystemUpdatePolicy {
 }
 
 fn save_update_policy(base: &FsPath, policy: &EcosystemUpdatePolicy) -> Result<(), ServerError> {
-    let _ = fs::create_dir_all(base);
     let body = serde_json::to_string_pretty(policy)?;
-    fs::write(policy_path(base), body)
+    atomic_write_raw(&policy_path(base), &body)
         .map_err(|e| ServerError::InvalidRequest(format!("save update policy failed: {e}")))
+}
+
+fn update_policy_locked<F>(base: &FsPath, mutate: F) -> Result<EcosystemUpdatePolicy, ServerError>
+where
+    F: FnOnce(&mut EcosystemUpdatePolicy),
+{
+    let mtx = POLICY_WRITE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = mtx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut policy = load_update_policy(base);
+    mutate(&mut policy);
+    normalize_policy_keys(&mut policy);
+    save_update_policy(base, &policy)?;
+    Ok(policy)
+}
+
+fn commit_upgrade_policy_update(
+    base: &FsPath,
+    initial_channel: &str,
+    executed: bool,
+    refreshed_latest: Option<(&str, &str)>,
+) -> EcosystemUpdatePolicy {
+    update_policy_locked(base, |policy| {
+        if let Some((comp_id, latest_ver)) = refreshed_latest {
+            if policy.channel == initial_channel {
+                policy
+                    .cached_latest
+                    .insert(comp_id.to_string(), latest_ver.to_string());
+            }
+        }
+        if executed {
+            policy.last_upgrade_at = Some(now());
+        }
+    })
+    .unwrap_or_else(|_| load_update_policy(base))
 }
 
 pub(crate) fn load_binding_policy(base: &FsPath) -> DccMcpBindingPolicy {
@@ -406,6 +489,69 @@ fn hide_console_window(cmd: &mut Command) {
     #[cfg(not(windows))]
     {
         let _ = cmd;
+    }
+}
+
+/// Runs a subprocess with a bounded wall-clock timeout, draining stdout/stderr
+/// concurrently to avoid pipe deadlocks and killing + reaping the child on timeout.
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console_window(cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn process: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_thread.join().unwrap_or_default();
+                let stderr = stderr_thread.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("command timed out after {}ms", timeout.as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("failed waiting on child process: {e}"));
+            }
+        }
     }
 }
 
@@ -513,8 +659,7 @@ fn extract_semver_from_output(raw: &str) -> Option<String> {
 fn probe_cli_version(bin: &FsPath, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
-    hide_console_window(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = run_command_with_timeout(&mut cmd, CLI_PROBE_TIMEOUT).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -606,8 +751,7 @@ fn probe_dccmcp_component_status(dccmcp_bin: &FsPath, component: &str) -> Probed
         "status",
         component,
     ]);
-    hide_console_window(&mut cmd);
-    let Ok(out) = cmd.output() else {
+    let Ok(out) = run_command_with_timeout(&mut cmd, CLI_PROBE_TIMEOUT) else {
         return ProbedBinary {
             path: None,
             version: None,
@@ -819,15 +963,20 @@ fn build_component_cards(
                 managed_by,
                 upgrade_method,
             )| {
-                // Never fabricate latest_version from installed_version when unchecked.
+                // Never fabricate latest_version from installed_version when unchecked,
+                // and never claim up_to_date if either version is not parseable SemVer.
                 let latest = policy.cached_latest.get(id).cloned();
-                let update_available =
-                    compare_semver_newer(installed_version.as_deref(), latest.as_deref());
+                let installed_sv = installed_version.as_deref().and_then(SemVer::parse);
+                let latest_sv = latest.as_deref().and_then(SemVer::parse);
+                let (update_available, comparable) = match (&installed_sv, &latest_sv) {
+                    (Some(inst), Some(lat)) => (lat > inst, true),
+                    _ => (false, false),
+                };
                 let status = if installed_version.is_none() {
                     "not_installed"
                 } else if update_available {
                     "update_available"
-                } else if latest.is_some() {
+                } else if comparable {
                     "up_to_date"
                 } else {
                     "installed"
@@ -930,10 +1079,13 @@ fn parse_github_release_redirect(
 
 fn select_nightly_release_from_json(val: &Value) -> Option<ResolvedRelease> {
     let items = val.as_array()?;
-    let mut best_semver: Option<(SemVer, ResolvedRelease)> = None;
-    let mut first_non_draft: Option<ResolvedRelease> = None;
+    let mut best: Option<(
+        Option<chrono::DateTime<chrono::FixedOffset>>,
+        usize,
+        ResolvedRelease,
+    )> = None;
 
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         if item.get("draft").and_then(Value::as_bool).unwrap_or(false) {
             continue;
         }
@@ -945,27 +1097,33 @@ fn select_nightly_release_from_json(val: &Value) -> Option<ResolvedRelease> {
         else {
             continue;
         };
-        if let Some(sv) = SemVer::parse(tag) {
-            let candidate = ResolvedRelease {
-                tag: tag.to_string(),
-                version: sv.normalized(),
-            };
-            let replace = match &best_semver {
-                None => true,
-                Some((cur, _)) => sv > *cur,
-            };
-            if replace {
-                best_semver = Some((sv, candidate));
-            }
-        } else if first_non_draft.is_none() {
-            first_non_draft = Some(ResolvedRelease {
-                tag: tag.to_string(),
-                version: tag.trim_start_matches(['v', 'V']).to_string(),
-            });
+        let ts = item
+            .get("published_at")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("created_at").and_then(Value::as_str))
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let version = SemVer::parse(tag)
+            .map(|sv| sv.normalized())
+            .unwrap_or_else(|| tag.trim_start_matches(['v', 'V']).to_string());
+        let candidate = ResolvedRelease {
+            tag: tag.to_string(),
+            version,
+        };
+        let replace = match &best {
+            None => true,
+            Some((cur_ts, cur_idx, _)) => match (ts, *cur_ts) {
+                (Some(a), Some(b)) => a > b || (a == b && idx < *cur_idx),
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => idx < *cur_idx,
+            },
+        };
+        if replace {
+            best = Some((ts, idx, candidate));
         }
     }
 
-    best_semver.map(|(_, rel)| rel).or(first_non_draft)
+    best.map(|(_, _, rel)| rel)
 }
 
 fn github_auth_token() -> Option<String> {
@@ -1131,7 +1289,7 @@ pub(crate) async fn maybe_tick_background_updater(state: &AppState) {
 async fn refresh_latest_releases(
     base: &FsPath,
 ) -> (EcosystemUpdatePolicy, BTreeMap<String, String>) {
-    let mut policy = load_update_policy(base);
+    let snapshot = load_update_policy(base);
     let mut check_errors: BTreeMap<String, String> = BTreeMap::new();
 
     let no_redirect_client = match build_no_redirect_client() {
@@ -1140,7 +1298,7 @@ async fn refresh_latest_releases(
             for (comp_id, _) in CANONICAL_COMPONENTS {
                 check_errors.insert(comp_id.to_string(), e.clone());
             }
-            return (policy, check_errors);
+            return (snapshot, check_errors);
         }
     };
     let api_client = match build_api_client(RELEASE_CHECK_TIMEOUT_SECS) {
@@ -1149,17 +1307,17 @@ async fn refresh_latest_releases(
             for (comp_id, _) in CANONICAL_COMPONENTS {
                 check_errors.insert(comp_id.to_string(), e.clone());
             }
-            return (policy, check_errors);
+            return (snapshot, check_errors);
         }
     };
 
-    let channel = policy.channel.clone();
+    let checked_channel = snapshot.channel.clone();
     let token = github_auth_token();
 
     let checks = CANONICAL_COMPONENTS.iter().map(|(comp_id, repo)| {
         let no_redirect = &no_redirect_client;
         let api = &api_client;
-        let ch = channel.as_str();
+        let ch = checked_channel.as_str();
         let tok = token.as_deref();
         async move {
             let res = fetch_latest_release_for_repo(no_redirect, api, repo, ch, tok).await;
@@ -1167,12 +1325,11 @@ async fn refresh_latest_releases(
         }
     });
 
+    let mut fetched_versions: Vec<(String, String)> = Vec::new();
     for (comp_id, res) in join_all(checks).await {
         match res {
             Ok(rel) => {
-                policy
-                    .cached_latest
-                    .insert(comp_id.to_string(), rel.version);
+                fetched_versions.push((comp_id.to_string(), rel.version));
             }
             Err(err) => {
                 check_errors.insert(comp_id.to_string(), err);
@@ -1180,27 +1337,29 @@ async fn refresh_latest_releases(
         }
     }
 
-    policy.last_checked_at = Some(now());
-    let _ = save_update_policy(base, &policy);
+    let policy = update_policy_locked(base, |policy| {
+        // Only apply fetched versions if the user did not switch release channels in flight.
+        if policy.channel == checked_channel {
+            for (comp_id, ver) in fetched_versions {
+                policy.cached_latest.insert(comp_id, ver);
+            }
+            policy.last_checked_at = Some(now());
+        }
+    })
+    .unwrap_or_else(|_| load_update_policy(base));
     (policy, check_errors)
 }
 
-async fn refresh_single_component_release(
-    policy: &mut EcosystemUpdatePolicy,
+async fn fetch_single_component_release(
     canonical_id: &str,
+    channel: &str,
 ) -> Result<ResolvedRelease, String> {
     let repo = repo_for_component(canonical_id)
         .ok_or_else(|| format!("unknown component '{canonical_id}'"))?;
     let no_redirect = build_no_redirect_client()?;
     let api = build_api_client(RELEASE_CHECK_TIMEOUT_SECS)?;
     let token = github_auth_token();
-    let rel =
-        fetch_latest_release_for_repo(&no_redirect, &api, repo, &policy.channel, token.as_deref())
-            .await?;
-    policy
-        .cached_latest
-        .insert(canonical_id.to_string(), rel.version.clone());
-    Ok(rel)
+    fetch_latest_release_for_repo(&no_redirect, &api, repo, channel, token.as_deref()).await
 }
 
 pub(crate) async fn get_ecosystem_components(
@@ -1226,35 +1385,36 @@ pub(crate) struct PutUpdatePolicyRequest {
 
 pub(crate) async fn put_ecosystem_update_policy(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Json(req): Json<PutUpdatePolicyRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    crate::accounts::require_owner(&principal)?;
     let base = personal_base_dir(&state);
-    let mut policy = load_update_policy(&base);
-    if let Some(en) = req.auto_upgrade_enabled {
-        policy.auto_upgrade_enabled = en;
-    }
-    if let Some(ch) = req
-        .channel
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "stable" | "nightly"))
-    {
-        if policy.channel != ch {
-            policy.channel = ch;
-            policy.cached_latest.clear();
-            policy.last_checked_at = None;
+    let policy = update_policy_locked(&base, |policy| {
+        if let Some(en) = req.auto_upgrade_enabled {
+            policy.auto_upgrade_enabled = en;
         }
-    }
-    if let Some(iv) = req.check_interval_minutes {
-        policy.check_interval_minutes = iv.clamp(15, 1440);
-    }
-    if let (Some(cid), Some(c_en)) = (req.component_id, req.component_auto_upgrade) {
-        let canonical = normalize_component_id(&cid);
-        if !canonical.is_empty() {
-            policy.component_auto_upgrade.insert(canonical, c_en);
+        if let Some(ch) = req
+            .channel
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "stable" | "nightly"))
+        {
+            if policy.channel != ch {
+                policy.channel = ch;
+                policy.cached_latest.clear();
+                policy.last_checked_at = None;
+            }
         }
-    }
-    normalize_policy_keys(&mut policy);
-    save_update_policy(&base, &policy)?;
+        if let Some(iv) = req.check_interval_minutes {
+            policy.check_interval_minutes = iv.clamp(15, 1440);
+        }
+        if let (Some(cid), Some(c_en)) = (req.component_id, req.component_auto_upgrade) {
+            let canonical = normalize_component_id(&cid);
+            if !canonical.is_empty() {
+                policy.component_auto_upgrade.insert(canonical, c_en);
+            }
+        }
+    })?;
     let components = assemble_component_cards_async(policy.clone()).await;
     Ok(Json(json!({
         "ok": true,
@@ -1304,8 +1464,7 @@ struct CmdRun {
 fn run_cli_command(bin: &FsPath, args: &[&str]) -> CmdRun {
     let mut cmd = Command::new(bin);
     cmd.args(args);
-    hide_console_window(&mut cmd);
-    match cmd.output() {
+    match run_command_with_timeout(&mut cmd, CLI_UPGRADE_TIMEOUT) {
         Ok(out) => CmdRun {
             success: out.status.success(),
             stdout: out.stdout,
@@ -1849,9 +2008,7 @@ fn extract_cuemesh_archive(archive: &FsPath, dest_dir: &FsPath) -> Result<PathBu
     if is_zip {
         let mut tar_cmd = Command::new("tar");
         tar_cmd.arg("-xf").arg(archive).arg("-C").arg(dest_dir);
-        hide_console_window(&mut tar_cmd);
-        let tar_ok = tar_cmd
-            .output()
+        let tar_ok = run_command_with_timeout(&mut tar_cmd, CLI_UPGRADE_TIMEOUT)
             .map(|o| o.status.success())
             .unwrap_or(false);
 
@@ -1870,9 +2027,7 @@ fn extract_cuemesh_archive(archive: &FsPath, dest_dir: &FsPath) -> Result<PathBu
                 ])
                 .env("CUEMESH_ARCHIVE", archive)
                 .env("CUEMESH_DEST", dest_dir);
-                hide_console_window(&mut ps);
-                let out = ps
-                    .output()
+                let out = run_command_with_timeout(&mut ps, CLI_UPGRADE_TIMEOUT)
                     .map_err(|e| format!("failed to unpack zip archive: {e}"))?;
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1891,8 +2046,7 @@ fn extract_cuemesh_archive(archive: &FsPath, dest_dir: &FsPath) -> Result<PathBu
                     .arg(archive)
                     .arg("-d")
                     .arg(dest_dir);
-                let out = unzip
-                    .output()
+                let out = run_command_with_timeout(&mut unzip, CLI_UPGRADE_TIMEOUT)
                     .map_err(|e| format!("failed to unpack zip archive: {e}"))?;
                 if !out.status.success() {
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1906,9 +2060,7 @@ fn extract_cuemesh_archive(archive: &FsPath, dest_dir: &FsPath) -> Result<PathBu
     } else {
         let mut tar_cmd = Command::new("tar");
         tar_cmd.arg("-xzf").arg(archive).arg("-C").arg(dest_dir);
-        hide_console_window(&mut tar_cmd);
-        let out = tar_cmd
-            .output()
+        let out = run_command_with_timeout(&mut tar_cmd, CLI_UPGRADE_TIMEOUT)
             .map_err(|e| format!("failed to unpack tar.gz archive: {e}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2048,46 +2200,63 @@ fn atomic_swap_binary(
             None
         };
 
-        let mut backup_path = PathBuf::from(format!("{}.old", target_path.display()));
-        if backup_path.exists() && fs::remove_file(&backup_path).is_err() {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            backup_path = PathBuf::from(format!(
-                "{}.old.{}.{}",
-                target_path.display(),
-                std::process::id(),
-                ts
-            ));
-        }
-
-        let backed_up = if target_path.exists() {
-            fs::rename(target_path, &backup_path).map_err(|e| {
+        #[cfg(unix)]
+        {
+            // POSIX rename(2) atomically replaces target_path in a single syscall with zero gap,
+            // even while an older instance of the binary is currently running.
+            fs::rename(&staged_path, target_path).map_err(|err| {
                 format!(
-                    "failed to move active binary '{}' aside to '{}': {e}",
-                    target_path.display(),
-                    backup_path.display()
+                    "failed to atomically replace '{}': {err}",
+                    target_path.display()
                 )
             })?;
-            true
-        } else {
-            false
-        };
-
-        if let Err(err) = fs::rename(&staged_path, target_path) {
-            if backed_up {
-                let _ = fs::rename(&backup_path, target_path);
-            }
-            return Err(format!(
-                "failed to swap staged binary into '{}': {err}",
-                target_path.display()
-            ));
         }
 
-        if backed_up {
-            // On Windows a running binary renamed to `.old` stays locked until exit; ignore cleanup error.
-            let _ = fs::remove_file(&backup_path);
+        #[cfg(windows)]
+        {
+            // Windows does not permit replacing a running `.exe` in place, but allows renaming it
+            // aside on the same volume before moving the verified staged binary into position.
+            let mut backup_path = PathBuf::from(format!("{}.old", target_path.display()));
+            if backup_path.exists() && fs::remove_file(&backup_path).is_err() {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                backup_path = PathBuf::from(format!(
+                    "{}.old.{}.{}",
+                    target_path.display(),
+                    std::process::id(),
+                    ts
+                ));
+            }
+
+            let backed_up = if target_path.exists() {
+                fs::rename(target_path, &backup_path).map_err(|e| {
+                    format!(
+                        "failed to move active binary '{}' aside to '{}': {e}",
+                        target_path.display(),
+                        backup_path.display()
+                    )
+                })?;
+                true
+            } else {
+                false
+            };
+
+            if let Err(err) = fs::rename(&staged_path, target_path) {
+                if backed_up {
+                    let _ = fs::rename(&backup_path, target_path);
+                }
+                return Err(format!(
+                    "failed to swap staged binary into '{}': {err}",
+                    target_path.display()
+                ));
+            }
+
+            if backed_up {
+                // On Windows a running binary renamed to `.old` stays locked until exit; ignore cleanup error.
+                let _ = fs::remove_file(&backup_path);
+            }
         }
 
         Ok(verified_ver)
@@ -2100,22 +2269,56 @@ fn atomic_swap_binary(
     result
 }
 
-async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
+async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "{label} exceeds safety size limit ({len} bytes > {max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read {label} stream: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} exceeds safety size limit ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn upgrade_cuemesh(
+    channel: &str,
+    cached_latest: Option<String>,
+) -> (UpgradeOutcome, Option<String>) {
     let current_exe = std::env::current_exe().ok();
     let user_bins = user_dcc_mcp_bin_dirs();
     let target = match resolve_cuemesh_upgrade_target(current_exe.as_deref(), &user_bins) {
         Ok(t) => t,
         Err(err) => {
-            return UpgradeOutcome {
-                executed: false,
-                upgraded: false,
-                previous_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                installed_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                latest_version: policy.cached_latest.get("cuemesh").cloned(),
-                restart_required: false,
-                error: Some(err.clone()),
-                message: err,
-            };
+            return (
+                UpgradeOutcome {
+                    executed: false,
+                    upgraded: false,
+                    previous_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    installed_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    latest_version: cached_latest,
+                    restart_required: false,
+                    error: Some(err.clone()),
+                    message: err,
+                },
+                None,
+            );
         }
     };
 
@@ -2129,49 +2332,59 @@ async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
     .ok()
     .flatten();
 
-    let rel = match refresh_single_component_release(policy, "cuemesh").await {
+    let rel = match fetch_single_component_release("cuemesh", channel).await {
         Ok(r) => r,
         Err(err) => {
-            return UpgradeOutcome {
-                executed: false,
-                upgraded: false,
-                previous_version: previous.clone(),
-                installed_version: previous,
-                latest_version: policy.cached_latest.get("cuemesh").cloned(),
-                restart_required: false,
-                error: Some(err.clone()),
-                message: err,
-            };
+            return (
+                UpgradeOutcome {
+                    executed: false,
+                    upgraded: false,
+                    previous_version: previous.clone(),
+                    installed_version: previous,
+                    latest_version: cached_latest,
+                    restart_required: false,
+                    error: Some(err.clone()),
+                    message: err,
+                },
+                None,
+            );
         }
     };
+    let refreshed_ver = Some(rel.version.clone());
 
     if !compare_semver_newer(previous.as_deref(), Some(&rel.version)) {
         let current_ver = previous.clone().unwrap_or_else(|| rel.version.clone());
-        return UpgradeOutcome {
-            executed: true,
-            upgraded: false,
-            previous_version: previous.clone(),
-            installed_version: previous,
-            latest_version: Some(rel.version),
-            restart_required: false,
-            error: None,
-            message: format!("cuemesh is already up to date (v{current_ver})"),
-        };
-    }
-
-    let asset_name = match cuemesh_platform_archive_name(&rel.tag) {
-        Ok(name) => name,
-        Err(err) => {
-            return UpgradeOutcome {
-                executed: false,
+        return (
+            UpgradeOutcome {
+                executed: true,
                 upgraded: false,
                 previous_version: previous.clone(),
                 installed_version: previous,
                 latest_version: Some(rel.version),
                 restart_required: false,
-                error: Some(err.clone()),
-                message: err,
-            };
+                error: None,
+                message: format!("cuemesh is already up to date (v{current_ver})"),
+            },
+            refreshed_ver,
+        );
+    }
+
+    let asset_name = match cuemesh_platform_archive_name(&rel.tag) {
+        Ok(name) => name,
+        Err(err) => {
+            return (
+                UpgradeOutcome {
+                    executed: false,
+                    upgraded: false,
+                    previous_version: previous.clone(),
+                    installed_version: previous,
+                    latest_version: Some(rel.version),
+                    restart_required: false,
+                    error: Some(err.clone()),
+                    message: err,
+                },
+                refreshed_ver,
+            );
         }
     };
 
@@ -2184,16 +2397,19 @@ async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
     let client = match build_api_client(RELEASE_DOWNLOAD_TIMEOUT_SECS) {
         Ok(c) => c,
         Err(err) => {
-            return UpgradeOutcome {
-                executed: false,
-                upgraded: false,
-                previous_version: previous.clone(),
-                installed_version: previous,
-                latest_version: Some(rel.version),
-                restart_required: false,
-                error: Some(err.clone()),
-                message: err,
-            };
+            return (
+                UpgradeOutcome {
+                    executed: false,
+                    upgraded: false,
+                    previous_version: previous.clone(),
+                    installed_version: previous,
+                    latest_version: Some(rel.version),
+                    restart_required: false,
+                    error: Some(err.clone()),
+                    message: err,
+                },
+                refreshed_ver,
+            );
         }
     };
 
@@ -2213,10 +2429,11 @@ async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
                 sha_resp.status()
             ));
         }
-        let sha_text = sha_resp
-            .text()
-            .await
-            .map_err(|e| format!("failed to read cuemesh checksum response: {e}"))?;
+        let sha_bytes =
+            read_response_capped(sha_resp, MAX_CHECKSUM_FILE_BYTES, "cuemesh checksum file")
+                .await?;
+        let sha_text = String::from_utf8(sha_bytes)
+            .map_err(|e| format!("cuemesh checksum response is not valid UTF-8: {e}"))?;
         let expected_sha = parse_sha256_file(&sha_text, &asset_name)?;
 
         let mut arc_req = client.get(&archive_url);
@@ -2233,46 +2450,38 @@ async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
                 arc_resp.status()
             ));
         }
-        if let Some(len) = arc_resp.content_length() {
-            if len as usize > MAX_RELEASE_ARCHIVE_BYTES {
-                return Err(format!(
-                    "cuemesh release archive exceeds safety size limit ({len} bytes)"
-                ));
-            }
-        }
-        let bytes = arc_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed to read cuemesh archive bytes: {e}"))?;
-        if bytes.len() > MAX_RELEASE_ARCHIVE_BYTES {
-            return Err(format!(
-                "cuemesh release archive exceeds safety size limit ({} bytes)",
-                bytes.len()
-            ));
-        }
+        let bytes = read_response_capped(
+            arc_resp,
+            MAX_RELEASE_ARCHIVE_BYTES,
+            "cuemesh release archive",
+        )
+        .await?;
         let actual_sha = sha256_bytes(&bytes);
         if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
             return Err(format!(
                 "cuemesh archive SHA-256 mismatch for '{asset_name}': expected {expected_sha}, got {actual_sha}"
             ));
         }
-        Ok((expected_sha, bytes.to_vec()))
+        Ok((expected_sha, bytes))
     }
     .await;
 
     let (_verified_archive_sha, archive_bytes) = match download_result {
         Ok(ok) => ok,
         Err(err) => {
-            return UpgradeOutcome {
-                executed: false,
-                upgraded: false,
-                previous_version: previous.clone(),
-                installed_version: previous,
-                latest_version: Some(rel.version),
-                restart_required: false,
-                error: Some(err.clone()),
-                message: err,
-            };
+            return (
+                UpgradeOutcome {
+                    executed: false,
+                    upgraded: false,
+                    previous_version: previous.clone(),
+                    installed_version: previous,
+                    latest_version: Some(rel.version),
+                    restart_required: false,
+                    error: Some(err.clone()),
+                    message: err,
+                },
+                refreshed_ver,
+            );
         }
     };
 
@@ -2296,7 +2505,7 @@ async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
     .map_err(|e| format!("cuemesh upgrade task failed: {e}"))
     .and_then(|res| res);
 
-    match swap_result {
+    let outcome = match swap_result {
         Ok(swapped_ver) => {
             let new_ver = swapped_ver.or_else(|| Some(rel.version.clone()));
             let restart_note = match target {
@@ -2337,67 +2546,81 @@ async fn upgrade_cuemesh(policy: &mut EcosystemUpdatePolicy) -> UpgradeOutcome {
             error: Some(err.clone()),
             message: err,
         },
-    }
+    };
+    (outcome, refreshed_ver)
 }
 
 pub(crate) async fn trigger_ecosystem_upgrade(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Json(req): Json<UpgradeComponentRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    crate::accounts::require_owner(&principal)?;
     let base = personal_base_dir(&state);
-    let mut policy = load_update_policy(&base);
+    let initial_policy = load_update_policy(&base);
+    let initial_channel = initial_policy.channel.clone();
     let canonical_id = normalize_component_id(&req.component_id);
 
     // Ensure latest_version is populated when possible for CLI-driven upgrades so
     // fallback checks can tell whether `dccmcp components ensure` left an older version.
+    let mut refreshed_latest: Option<String> = None;
+    let mut cached_latest = initial_policy.cached_latest.get(&canonical_id).cloned();
     if matches!(canonical_id.as_str(), "dcc-cua" | "agent-buddy" | "dcc-mcp")
-        && !policy.cached_latest.contains_key(&canonical_id)
+        && cached_latest.is_none()
     {
-        let _ = refresh_single_component_release(&mut policy, &canonical_id).await;
+        if let Ok(rel) = fetch_single_component_release(&canonical_id, &initial_channel).await {
+            cached_latest = Some(rel.version.clone());
+            refreshed_latest = Some(rel.version);
+        }
     }
 
-    let cached_latest = policy.cached_latest.get(&canonical_id).cloned();
-
+    let latest_for_task = cached_latest.clone();
     let outcome = match canonical_id.as_str() {
-        "dcc-cua" => tokio::task::spawn_blocking(move || upgrade_dcc_cua_blocking(cached_latest))
+        "dcc-cua" => tokio::task::spawn_blocking(move || upgrade_dcc_cua_blocking(latest_for_task))
             .await
             .unwrap_or_else(|e| UpgradeOutcome {
                 executed: false,
                 upgraded: false,
                 previous_version: None,
                 installed_version: None,
-                latest_version: policy.cached_latest.get("dcc-cua").cloned(),
+                latest_version: cached_latest.clone(),
                 restart_required: false,
                 error: Some(format!("dcc-cua upgrade task panicked: {e}")),
                 message: format!("dcc-cua upgrade task panicked: {e}"),
             }),
         "agent-buddy" => {
-            tokio::task::spawn_blocking(move || upgrade_agent_buddy_blocking(cached_latest))
+            tokio::task::spawn_blocking(move || upgrade_agent_buddy_blocking(latest_for_task))
                 .await
                 .unwrap_or_else(|e| UpgradeOutcome {
                     executed: false,
                     upgraded: false,
                     previous_version: None,
                     installed_version: None,
-                    latest_version: policy.cached_latest.get("agent-buddy").cloned(),
+                    latest_version: cached_latest.clone(),
                     restart_required: false,
                     error: Some(format!("agent-buddy upgrade task panicked: {e}")),
                     message: format!("agent-buddy upgrade task panicked: {e}"),
                 })
         }
-        "dcc-mcp" => tokio::task::spawn_blocking(move || upgrade_dcc_mcp_blocking(cached_latest))
+        "dcc-mcp" => tokio::task::spawn_blocking(move || upgrade_dcc_mcp_blocking(latest_for_task))
             .await
             .unwrap_or_else(|e| UpgradeOutcome {
                 executed: false,
                 upgraded: false,
                 previous_version: None,
                 installed_version: None,
-                latest_version: policy.cached_latest.get("dcc-mcp").cloned(),
+                latest_version: cached_latest.clone(),
                 restart_required: false,
                 error: Some(format!("dcc-mcp upgrade task panicked: {e}")),
                 message: format!("dcc-mcp upgrade task panicked: {e}"),
             }),
-        "cuemesh" => upgrade_cuemesh(&mut policy).await,
+        "cuemesh" => {
+            let (out, new_latest) = upgrade_cuemesh(&initial_channel, cached_latest.clone()).await;
+            if let Some(ver) = new_latest {
+                refreshed_latest = Some(ver);
+            }
+            out
+        }
         "dcc-mcp-desktop" => {
             let desktop_ver = std::env::var("DCC_MCP_DESKTOP_VERSION")
                 .ok()
@@ -2430,10 +2653,14 @@ pub(crate) async fn trigger_ecosystem_upgrade(
         }
     };
 
-    if outcome.executed {
-        policy.last_upgrade_at = Some(now());
-    }
-    let _ = save_update_policy(&base, &policy);
+    let policy = commit_upgrade_policy_update(
+        &base,
+        &initial_channel,
+        outcome.executed,
+        refreshed_latest
+            .as_deref()
+            .map(|ver| (canonical_id.as_str(), ver)),
+    );
     let components = assemble_component_cards_async(policy.clone()).await;
 
     Ok(Json(json!({
@@ -2581,38 +2808,88 @@ mod tests {
     }
 
     #[test]
-    fn legacy_policy_keys_migrate_to_canonical_ids() {
+    fn legacy_policy_keys_migrate_deterministically_and_invalidate_v0_cache() {
         let tmp = tempfile::tempdir().unwrap();
-        let legacy_json = json!({
+        // Legacy v0 policy (no cache_schema_version) with conflicting legacy toggles and stale dcc-mcp-core cache
+        let legacy_v0 = json!({
             "auto_upgrade_enabled": true,
             "channel": "stable",
             "check_interval_minutes": 60,
+            "last_checked_at": "2026-12-01T00:00:00Z",
             "component_auto_upgrade": {
+                "dcc-buddy-daemon": true,
+                "agent-buddy-daemon": true,
                 "dcc-buddy": false,
                 "dccmcp": false
             },
             "cached_latest": {
+                "dcc-mcp": "0.14.0",
                 "dcc-buddy": "0.3.7"
             }
         });
         fs::write(
             policy_path(tmp.path()),
-            serde_json::to_string_pretty(&legacy_json).unwrap(),
+            serde_json::to_string_pretty(&legacy_v0).unwrap(),
         )
         .unwrap();
 
         let policy = load_update_policy(tmp.path());
+        // Deterministic alias precedence: `dcc-buddy` beats `agent-buddy-daemon` and `dcc-buddy-daemon`
         assert_eq!(
             policy.component_auto_upgrade.get("agent-buddy"),
             Some(&false)
         );
         assert!(!policy.component_auto_upgrade.contains_key("dcc-buddy"));
+        assert!(!policy
+            .component_auto_upgrade
+            .contains_key("dcc-buddy-daemon"));
+        assert!(!policy
+            .component_auto_upgrade
+            .contains_key("agent-buddy-daemon"));
         assert_eq!(policy.component_auto_upgrade.get("dcc-mcp"), Some(&false));
+
+        // Pre-v1 cache entries (including stale dcc-mcp from dcc-mcp-core) must be invalidated
+        assert_eq!(policy.cache_schema_version, ECOSYSTEM_CACHE_SCHEMA_VERSION);
+        assert!(policy.cached_latest.is_empty());
+        assert!(policy.last_checked_at.is_none());
+
+        // v1 policy preserves cached_latest and canonical key overrides legacy alias
+        let v1 = json!({
+            "auto_upgrade_enabled": true,
+            "channel": "stable",
+            "check_interval_minutes": 60,
+            "cache_schema_version": ECOSYSTEM_CACHE_SCHEMA_VERSION,
+            "component_auto_upgrade": {
+                "agent-buddy": true,
+                "dcc-buddy": false
+            },
+            "cached_latest": {
+                "dcc-buddy": "0.3.7",
+                "dcc-mcp": "0.23.4"
+            }
+        });
+        fs::write(
+            policy_path(tmp.path()),
+            serde_json::to_string_pretty(&v1).unwrap(),
+        )
+        .unwrap();
+        let policy_v1 = load_update_policy(tmp.path());
         assert_eq!(
-            policy.cached_latest.get("agent-buddy").map(String::as_str),
+            policy_v1.component_auto_upgrade.get("agent-buddy"),
+            Some(&true)
+        );
+        assert_eq!(
+            policy_v1
+                .cached_latest
+                .get("agent-buddy")
+                .map(String::as_str),
             Some("0.3.7")
         );
-        assert!(!policy.cached_latest.contains_key("dcc-buddy"));
+        assert_eq!(
+            policy_v1.cached_latest.get("dcc-mcp").map(String::as_str),
+            Some("0.23.4")
+        );
+        assert!(!policy_v1.cached_latest.contains_key("dcc-buddy"));
     }
 
     #[test]
@@ -2643,6 +2920,37 @@ mod tests {
         assert!(!compare_semver_newer(Some("0.4.0"), Some("not-a-version")));
         assert!(!compare_semver_newer(None, Some("0.4.0")));
         assert!(!compare_semver_newer(Some("0.4.0"), None));
+
+        // Strict SemVer 2.0.0 rejections: leading zeros and empty build identifiers
+        for invalid in [
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3-01",
+            "1.2.3-rc.01",
+            "1.2.3+build.",
+            "1.2.3+.build",
+            "1.2.3+a..b",
+            "1.2.3+",
+        ] {
+            assert!(
+                SemVer::parse(invalid).is_none(),
+                "expected invalid SemVer '{invalid}' to be rejected"
+            );
+        }
+        // Valid edge cases: zero identifiers, alphanumeric prerelease with leading zero, dotted build
+        for valid in [
+            "0.0.0",
+            "1.2.3-0",
+            "1.2.3-rc.0",
+            "1.2.3-01a",
+            "1.2.3+build.01",
+        ] {
+            assert!(
+                SemVer::parse(valid).is_some(),
+                "expected valid SemVer '{valid}' to parse"
+            );
+        }
     }
 
     #[test]
@@ -2727,15 +3035,44 @@ mod tests {
     }
 
     #[test]
-    fn nightly_selector_skips_drafts_and_picks_highest_semver_release() {
-        let payload = json!([
-            { "tag_name": "v9.9.9-draft.1", "draft": true, "prerelease": true },
-            { "tag_name": "v0.8.5", "draft": false, "prerelease": false },
-            { "tag_name": "v0.9.1-nightly.2", "draft": false, "prerelease": true },
-            { "tag_name": "v0.9.0", "draft": false, "prerelease": false }
+    fn nightly_selector_skips_drafts_and_picks_newest_by_timestamp_or_api_order() {
+        // Picks newest non-draft by published_at (even if an older release has a higher SemVer)
+        let by_timestamp = json!([
+            {
+                "tag_name": "v9.9.9-draft.1",
+                "draft": true,
+                "prerelease": true,
+                "published_at": "2026-12-16T00:00:00Z"
+            },
+            {
+                "tag_name": "v0.9.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-14T10:00:00Z"
+            },
+            {
+                "tag_name": "nightly",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-15T12:00:00Z"
+            }
         ]);
         assert_eq!(
-            select_nightly_release_from_json(&payload),
+            select_nightly_release_from_json(&by_timestamp),
+            Some(ResolvedRelease {
+                tag: "nightly".to_string(),
+                version: "nightly".to_string(),
+            })
+        );
+
+        // Falls back to created_at when published_at is absent, and API order when timestamps absent
+        let api_order = json!([
+            { "tag_name": "v9.9.9-draft.1", "draft": true },
+            { "tag_name": "v0.9.1-nightly.2", "draft": false },
+            { "tag_name": "v1.0.0", "draft": false }
+        ]);
+        assert_eq!(
+            select_nightly_release_from_json(&api_order),
             Some(ResolvedRelease {
                 tag: "v0.9.1-nightly.2".to_string(),
                 version: "0.9.1-nightly.2".to_string(),
@@ -2794,7 +3131,8 @@ mod tests {
         assert_eq!(by_id["dcc-mcp-desktop"].latest_version, None);
         assert_eq!(by_id["dcc-mcp-desktop"].status, "not_installed");
 
-        // After check populates cached_latest, statuses accurately reflect update_available vs up_to_date
+        // After check populates cached_latest, statuses accurately reflect update_available vs up_to_date,
+        // while non-SemVer tags (e.g. `nightly`) must NOT claim `up_to_date`.
         let mut checked_policy = policy;
         checked_policy
             .cached_latest
@@ -2802,6 +3140,9 @@ mod tests {
         checked_policy
             .cached_latest
             .insert("agent-buddy".to_string(), "0.3.7".to_string());
+        checked_policy
+            .cached_latest
+            .insert("cuemesh".to_string(), "nightly".to_string());
         let cards_after = build_component_cards(&checked_policy, probed);
         let after_by_id: HashMap<&str, &EcosystemComponentCard> =
             cards_after.iter().map(|c| (c.id.as_str(), c)).collect();
@@ -2819,6 +3160,85 @@ mod tests {
         );
         assert_eq!(after_by_id["agent-buddy"].status, "update_available");
         assert!(after_by_id["agent-buddy"].update_available);
+
+        assert_eq!(
+            after_by_id["cuemesh"].latest_version.as_deref(),
+            Some("nightly")
+        );
+        assert_eq!(after_by_id["cuemesh"].status, "installed");
+        assert!(!after_by_id["cuemesh"].update_available);
+    }
+
+    #[test]
+    fn bounded_subprocess_timeout_kills_and_reaps_hung_process() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let started = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(250)).unwrap_err();
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung subprocess was not terminated promptly: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn concurrent_policy_edits_are_preserved_when_upgrade_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+
+        // Initial policy on stable channel
+        update_policy_locked(base, |p| {
+            p.auto_upgrade_enabled = true;
+            p.channel = "stable".to_string();
+        })
+        .unwrap();
+
+        // Simulate concurrent user edit while upgrade is in flight (disable auto_upgrade, switch to nightly)
+        update_policy_locked(base, |p| {
+            p.auto_upgrade_enabled = false;
+            p.channel = "nightly".to_string();
+            p.component_auto_upgrade
+                .insert("dcc-cua".to_string(), false);
+        })
+        .unwrap();
+
+        // Upgrade that started on "stable" finishes and commits
+        let committed =
+            commit_upgrade_policy_update(base, "stable", true, Some(("dcc-cua", "1.29.0")));
+        assert!(!committed.auto_upgrade_enabled);
+        assert_eq!(committed.channel, "nightly");
+        assert_eq!(
+            committed.component_auto_upgrade.get("dcc-cua"),
+            Some(&false)
+        );
+        assert!(committed.last_upgrade_at.is_some());
+        // Channel changed while upgrade was in flight, so stable cached_latest must NOT pollute nightly
+        assert!(!committed.cached_latest.contains_key("dcc-cua"));
+
+        // When channel matches, cached_latest IS written without clobbering concurrent toggles
+        let committed2 = commit_upgrade_policy_update(
+            base,
+            "nightly",
+            true,
+            Some(("dcc-cua", "1.30.0-nightly.1")),
+        );
+        assert!(!committed2.auto_upgrade_enabled);
+        assert_eq!(
+            committed2.cached_latest.get("dcc-cua").map(String::as_str),
+            Some("1.30.0-nightly.1")
+        );
     }
 
     #[test]
@@ -2953,12 +3373,66 @@ agents:
         let directory = Directory::new(ManifestSet::load(dir).unwrap());
         let store = Arc::new(SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
-        let mut state =
-            crate::AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap();
+        let mut state = crate::AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+            .unwrap()
+            .with_accounts_directory(dir.join("accounts"));
         Arc::get_mut(&mut state.scope)
             .expect("unique AccountScope in test")
             .personal_dir_override = Some(dir.join("personal"));
         crate::router(state)
+    }
+
+    #[tokio::test]
+    async fn non_owner_account_token_is_rejected_for_upgrade_and_policy_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = test_router(tmp.path()).await;
+
+        // Create a non-owner account (`account-user` role) as local owner
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/accounts")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"id":"alice"}"#))
+            .unwrap();
+        let create_resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_body = axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let alice: Value = serde_json::from_slice(&create_body).unwrap();
+        let alice_token = alice["token"].as_str().unwrap();
+
+        // Non-owner cannot trigger upgrades
+        let upgrade_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/ecosystem/upgrade")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {alice_token}"))
+            .body(Body::from(r#"{"component_id":"dcc-mcp-desktop"}"#))
+            .unwrap();
+        let upgrade_resp = app.clone().oneshot(upgrade_req).await.unwrap();
+        assert_eq!(upgrade_resp.status(), StatusCode::FORBIDDEN);
+
+        // Non-owner cannot mutate ecosystem update policy
+        let policy_req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/ecosystem/update-policy")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {alice_token}"))
+            .body(Body::from(r#"{"auto_upgrade_enabled":false}"#))
+            .unwrap();
+        let policy_resp = app.clone().oneshot(policy_req).await.unwrap();
+        assert_eq!(policy_resp.status(), StatusCode::FORBIDDEN);
+
+        // Local loopback owner still succeeds per server auth contract
+        let owner_req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/ecosystem/update-policy")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"auto_upgrade_enabled":false}"#))
+            .unwrap();
+        let owner_resp = app.oneshot(owner_req).await.unwrap();
+        assert_eq!(owner_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
