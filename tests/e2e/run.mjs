@@ -131,7 +131,7 @@ try {
   const dcc = await ready(create("dcc", 8090, [fixtureImage, "dcc"]), 8090, "/health");
   const headers = {Authorization: `Bearer ${token}`};
   const server = create("cuemesh", 7474, ["-e", `CUEMESH_TOKEN=${token}`, "-e", `CUEMESH_WEBHOOK_E2E=${workSecret}`,
-    "-e", "CUEMESH_DCC_MCP_URL=http://dcc:8090", serverImage,
+    "-e", "CUEMESH_DCC_MCP_URL=http://dcc:8090", "-e", "CUEMESH_WEB_ENABLED=true", serverImage,
     "serve", "--mode", "remote", "--bind", "0.0.0.0:7474", "--dir", "/tmp/fixtures"]);
   cli(["cp", join(here, "fixtures"), `${server}:/tmp/`]);
   let base = await ready(server, 7474, "/api/v1/runtime", headers);

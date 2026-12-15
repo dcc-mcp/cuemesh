@@ -5,7 +5,7 @@ image="$2"
 python="${CUEMESH_SMOKE_PYTHON:-python3}"
 token="$("$python" -c 'import secrets; print(secrets.token_urlsafe(24))')"
 export CUEMESH_TOKEN="$token"
-container="$("$engine" run -d --rm -p 127.0.0.1::7474 -e CUEMESH_TOKEN "$image")"
+container="$("$engine" run -d --rm -p 127.0.0.1::7474 -e CUEMESH_TOKEN -e CUEMESH_WEB_ENABLED=true "$image")"
 trap '"$engine" stop "$container" >/dev/null 2>&1 || true' EXIT
 address="$("$engine" port "$container" 7474/tcp)"
 endpoint="http://$address/api/v1/agents"

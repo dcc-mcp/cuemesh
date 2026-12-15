@@ -19,7 +19,7 @@ const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 #[derive(Subcommand)]
 pub enum Command {
     /// Start a supervisor in the background.
-    Start(SuperviseArgs),
+    Start(Box<SuperviseArgs>),
     /// Report the supervisor and its published endpoint.
     Status(StateFile),
     /// Stop the supervisor and its service.
@@ -34,7 +34,7 @@ pub struct StateFile {
 
 pub async fn run(command: Command) -> Result<(), Failure> {
     match command {
-        Command::Start(args) => start(args).await,
+        Command::Start(args) => start(*args).await,
         Command::Status(options) => status(&options.state_file),
         Command::Stop(options) => stop(&options.state_file).await,
     }
@@ -88,6 +88,15 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
     }
     for skills_dir in &service.skills_dirs {
         command.arg("--skills-dir").arg(skills_dir);
+    }
+    command
+        .env_remove("CUEMESH_WEB_ENABLED")
+        .env_remove("CUEMESH_WEB_DIR");
+    if let Some(web_enabled) = service.web_enabled() {
+        command.args(["--web-enabled", if web_enabled { "true" } else { "false" }]);
+    }
+    if let Some(web_dir) = service.web_dir() {
+        command.arg("--web-dir").arg(web_dir);
     }
     if let Some(owner) = service.owner_pid {
         command.args(["--owner-pid", &owner.to_string()]);

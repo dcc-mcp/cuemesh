@@ -18,7 +18,7 @@ Each first check assumes a local `cuemesh serve` at `http://127.0.0.1:7474` from
 | Path | First check | Credentials and run mode | Read next |
 | --- | --- | --- | --- |
 | **Agents and SDKs** | Run `cuemesh serve`, then `cuemesh agents list` or `GET /api/v1/agents` from a second terminal. | No CueMesh token on a local loopback service. Live replies need the runtime's own sign-in for Claude Code, Codex or WorkBuddy Code. Remote mode requires `CUEMESH_TOKEN`. | [First-run walkthrough](skills/cuemesh-quickstart/references/first-run.md) · [Quickstart Skill](skills/cuemesh-quickstart/SKILL.md) · [Runtime presets](examples/integrations/) · [Python client](python/README.md) |
-| **Chat and frontends** | Open `http://127.0.0.1:7474/` for Web Chat or `/console` for the Console. A custom client checks that `GET /api/v1/runtime` returns `api_version: "v1"`. | Remote services need the token at Web Chat sign-in or as `Authorization: Bearer`. A frontend on another origin needs `CUEMESH_CORS_ORIGINS`. Self-hosted Web Chat proxies `/api/v1` to CueMesh on the same origin. | [Frontend contract](docs/frontend-contract.md#connect) · [Host Web Chat separately](skills/cuemesh-quickstart/references/first-run.md#host-the-static-web-chat-separately) |
+| **Chat and frontends** | Start with `--web-enabled true` (or `CUEMESH_WEB_ENABLED=true`, or enable `web-ui` in `cuemesh.patch.yaml`), then open `http://127.0.0.1:7474/` for Web Chat or `/console` for the Console. A custom client checks that `GET /api/v1/runtime` returns `api_version: "v1"`. | The built-in Web UI is disabled by default so API/headless hosts expose only APIs; pass `--web-dir <DIR>` / `CUEMESH_WEB_DIR` to serve a custom bundle. Remote services need the token at Web Chat sign-in or as `Authorization: Bearer`. A frontend on another origin needs `CUEMESH_CORS_ORIGINS`. Self-hosted Web Chat proxies `/api/v1` to CueMesh on the same origin. | [Frontend contract](docs/frontend-contract.md#connect) · [Host Web Chat separately](skills/cuemesh-quickstart/references/first-run.md#host-the-static-web-chat-separately) |
 | **Bots, channels and bridges** | Add an overlay from `examples/channels/` to a manifest directory, run `cuemesh check --dir ./my-team`, start with the same `--dir`, and read each channel's `status` from `GET /api/v1/channels`. | Inject platform credentials into the service or bridge at runtime. Personal WeChat pairs by QR code. Custom bridges post to `/api/v1/channels/{id}/ingress` with `CUEMESH_TOKEN`. Subscription relays use a scoped `cm_sub_` grant, never the owner token. | [Channel overlays](skills/cuemesh-quickstart/references/channels.md) · [Personal WeChat](docs/wechat.md) · [Channel adapters](docs/extensions.md#channel-adapters) · [Subscription relays](docs/subscriptions.md#remote-and-enterprise-wechat-wecom) |
 | **DCC and Desktop** | Find a live DCC with `dccmcp list`. A host app starts `cuemesh serve --mode local --bind 127.0.0.1:0 --owner-pid <host-pid>` and confirms `GET /api/v1/runtime` returns `api_version: "v1"`. | CueMesh reaches the DCC-MCP gateway at `http://127.0.0.1:9765` or `CUEMESH_DCC_MCP_URL`; keep it private. The host passes a private `CUEMESH_HOME` and a random `CUEMESH_TOKEN` of at least 32 bytes in the child environment. | [DCC-MCP Desktop integration](#dcc-mcp-desktop-integration) · [Desktop integration contract](docs/desktop-integration.md#start-an-owned-service) |
 | **Tasks, workflows and automation** | Queue a prompt from `/console` or `POST /api/v1/tasks`, then run `cuemesh tasks list`. A five-minute bot schedule reports its receipts at `GET /api/v1/runs`. | Send the API token when the service requires one. A webhook trigger needs a `CUEMESH_WEBHOOK_*` secret of at least 32 bytes on the service host. Agent processes never receive the service token. | [Durable work](docs/frontend-contract.md#durable-work) · [Team workflows](docs/frontend-contract.md#team-workflows) · [Automation](docs/automation.md) · [Automation Skill](skills/cuemesh-automation/SKILL.md) |
@@ -51,10 +51,13 @@ Run the executable from the extracted directory in PowerShell.
 ```powershell
 .\cuemesh.exe --version
 .\cuemesh.exe update check --manifest release.json
-.\cuemesh.exe serve
+.\cuemesh.exe serve --web-enabled true
 ```
 
-Open `http://127.0.0.1:7474/` for the embedded Web Chat and `/console` for
+The built-in Web UI (`/` and `/console`) is disabled by default; enable it with
+`--web-enabled true`, `CUEMESH_WEB_ENABLED=true`, a custom bundle via
+`--web-dir <DIR>` / `CUEMESH_WEB_DIR`, or a profile patch (`{ id: "web-ui", disabled: false }`).
+When enabled, open `http://127.0.0.1:7474/` for the embedded Web Chat and `/console` for
 the lightweight Console. When the default local manifest directory is empty,
 CueMesh checks installed runtimes on the service host with bounded concurrency
 (up to 4 parallel probes, 300s cache TTL with fast `PATH` diffing, and
@@ -84,11 +87,11 @@ the release's `cuemesh-image-digest.txt` when available. Export a unique
 
 ```sh
 docker volume create cuemesh-runtime
-docker run --rm -p 127.0.0.1:7474:7474 -e CUEMESH_TOKEN \
+docker run --rm -p 127.0.0.1:7474:7474 -e CUEMESH_TOKEN -e CUEMESH_WEB_ENABLED=true \
   -v cuemesh-runtime:/var/lib/cuemesh cuemesh-ci:COMMIT_FROM_DOCKER_LOAD
 ```
 
-Use the same commands with Podman. Sign in to Web Chat using the CueMesh
+Use the same commands with Podman (omit `CUEMESH_WEB_ENABLED=true` to run API-only). Sign in to Web Chat using the CueMesh
 token. For a remote host, tunnel the loopback port over SSH or terminate TLS
 at a trusted reverse proxy. Keep the token required and turn off buffering
 for event streams. Run one process per SQLite volume.
@@ -171,7 +174,8 @@ and wheel require a later release tag.
 For a source image with embedded Web Chat, check out the pinned shared UI
 sibling described below, run `vx just install-web build-web build-python-wheel`,
 then run `docker build -f Containerfile -t cuemesh:local .` or use Podman.
-A plain Cargo build serves the lightweight Console at `/`. Pass
+A plain Cargo build serves the lightweight Console at `/` when Web UI is enabled
+(`--web-enabled true` or `CUEMESH_WEB_ENABLED=true`). Pass
 `--features web-chat` to embed the built Web Chat in a local CLI build.
 
 Install [vx](https://github.com/vx-org/vx). The repository declares tool

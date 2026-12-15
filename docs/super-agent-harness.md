@@ -31,7 +31,7 @@ CueMesh combines four complementary architectural pillars into a single local-fi
 # Audit effective layered profile configuration
 cuemesh config dump --profile superagent --patch examples/profiles/superagent/cuemesh.patch.yaml
 
-# Start daemon with Super Agent profile and local skills directory
+# Start daemon with Super Agent profile and local skills directory (add --web-enabled true for Web UI)
 cuemesh serve --profile superagent --patch examples/profiles/superagent/cuemesh.patch.yaml --skills-dir ./skills
 
 # Delegate via CLI (honoring promoted Gear evolution strategies)

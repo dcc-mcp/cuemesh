@@ -29,11 +29,20 @@ pub(crate) struct PairedMobileSession {
     pub expires_at: i64,
 }
 
-pub(super) async fn console() -> Html<&'static str> {
-    Html(include_str!("../../../web/index.html"))
+pub(crate) fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
-fn resolve_runtime_web_dir(state: &AppState) -> Option<PathBuf> {
+pub(crate) fn parse_web_enabled_env() -> Option<bool> {
+    let raw = std::env::var("CUEMESH_WEB_ENABLED").ok()?;
+    parse_bool_str(&raw)
+}
+
+fn explicit_runtime_web_dir(state: &AppState) -> Option<PathBuf> {
     if let Some(ref dir) = state.web_dir {
         if dir.join("index.html").is_file() {
             return Some(dir.clone());
@@ -46,6 +55,51 @@ fn resolve_runtime_web_dir(state: &AppState) -> Option<PathBuf> {
     }
     let p = PathBuf::from(trimmed);
     p.join("index.html").is_file().then_some(p)
+}
+
+fn profile_runtime_web_dir(state: &AppState) -> Option<PathBuf> {
+    let plugin = state.harness.kernel.plugin("web-ui")?;
+    let raw = plugin.config.get("dir")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    p.join("index.html").is_file().then_some(p)
+}
+
+fn resolve_runtime_web_dir(state: &AppState) -> Option<PathBuf> {
+    explicit_runtime_web_dir(state).or_else(|| profile_runtime_web_dir(state))
+}
+
+pub(crate) fn is_web_enabled(state: &AppState) -> bool {
+    if let Some(explicit) = state.web_enabled_override {
+        return explicit;
+    }
+    if explicit_runtime_web_dir(state).is_some() {
+        return true;
+    }
+    state.harness.kernel.is_enabled("web-ui")
+}
+
+fn web_ui_disabled_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "error": {
+                "code": "web_ui_disabled",
+                "message": "CueMesh default web UI is disabled. Enable it via config (web-ui plugin), CUEMESH_WEB_ENABLED=true, or --web-enabled true."
+            }
+        })),
+    )
+        .into_response()
+}
+
+pub(super) async fn console(State(state): State<AppState>) -> Response {
+    if !is_web_enabled(&state) {
+        return web_ui_disabled_response();
+    }
+    Html(include_str!("../../../web/index.html")).into_response()
 }
 
 fn serve_runtime_web_file(root: &StdPath, rel: &str) -> Option<Response> {
@@ -103,13 +157,16 @@ fn serve_runtime_web_file(root: &StdPath, rel: &str) -> Option<Response> {
 }
 
 pub(super) async fn index(State(state): State<AppState>) -> Response {
+    if !is_web_enabled(&state) {
+        return web_ui_disabled_response();
+    }
     if let Some(dir) = resolve_runtime_web_dir(&state) {
         if let Some(resp) = serve_runtime_web_file(&dir, "index.html") {
             return resp;
         }
     }
     #[cfg(not(feature = "web-chat"))]
-    return console().await.into_response();
+    return Html(include_str!("../../../web/index.html")).into_response();
     #[cfg(feature = "web-chat")]
     asset("index.html")
 }
@@ -119,6 +176,16 @@ pub(super) async fn static_file(
     OriginalUri(uri): OriginalUri,
 ) -> Response {
     let req_path = uri.path().trim_start_matches('/');
+    if req_path == "api"
+        || req_path.starts_with("api/")
+        || req_path == ".well-known"
+        || req_path.starts_with(".well-known/")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !is_web_enabled(&state) {
+        return web_ui_disabled_response();
+    }
     if let Some(dir) = resolve_runtime_web_dir(&state) {
         if let Some(resp) = serve_runtime_web_file(&dir, req_path) {
             return resp;
@@ -417,6 +484,9 @@ pub(super) async fn network_status(
         .collect();
     let loopback_only = state.bind.starts_with("127.0.0.1:") || state.bind.starts_with("[::1]:");
     let relay_base = state.relay_active_public_base().await;
+    let web_enabled = is_web_enabled(&state);
+    let web_bundle_hosted =
+        web_enabled && (resolve_runtime_web_dir(&state).is_some() || cfg!(feature = "web-chat"));
 
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -426,7 +496,8 @@ pub(super) async fn network_status(
             "port": port,
             "loopback_only": loopback_only,
             "token_configured": state.token.is_some(),
-            "web_bundle_hosted": resolve_runtime_web_dir(&state).is_some() || cfg!(feature = "web-chat"),
+            "web_enabled": web_enabled,
+            "web_bundle_hosted": web_bundle_hosted,
             "mcp_http_url": format!("http://127.0.0.1:{port}/mcp"),
             "lan_hosts": lan_hosts,
             "workbench_urls": workbench_urls,
@@ -512,6 +583,115 @@ fn cookie_response(value: &str, max_age: i64) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Method;
+    use cuemesh_manifest::profile::{parse_patch_str, resolve_profile};
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::SqliteStore;
+    use tower::ServiceExt;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvGuard {
+        prev_enabled: Option<std::ffi::OsString>,
+        prev_dir: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(enabled: Option<&str>, dir: Option<&str>) -> Self {
+            let prev_enabled = std::env::var_os("CUEMESH_WEB_ENABLED");
+            let prev_dir = std::env::var_os("CUEMESH_WEB_DIR");
+            match enabled {
+                Some(v) => std::env::set_var("CUEMESH_WEB_ENABLED", v),
+                None => std::env::remove_var("CUEMESH_WEB_ENABLED"),
+            }
+            match dir {
+                Some(v) => std::env::set_var("CUEMESH_WEB_DIR", v),
+                None => std::env::remove_var("CUEMESH_WEB_DIR"),
+            }
+            Self {
+                prev_enabled,
+                prev_dir,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_enabled {
+                Some(v) => std::env::set_var("CUEMESH_WEB_ENABLED", v),
+                None => std::env::remove_var("CUEMESH_WEB_ENABLED"),
+            }
+            match &self.prev_dir {
+                Some(v) => std::env::set_var("CUEMESH_WEB_DIR", v),
+                None => std::env::remove_var("CUEMESH_WEB_DIR"),
+            }
+        }
+    }
+
+    async fn test_state() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest_dir = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: web-test }\nagents: []\n",
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(&manifest_dir).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+            .unwrap()
+            .with_manifest_directory(manifest_dir);
+        (state, dir)
+    }
+
+    async fn call_raw(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        let req = if let Some(b) = body {
+            builder = builder.header("content-type", "application/json");
+            builder.body(Body::from(b.to_string())).unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    fn assert_web_ui_disabled(status: StatusCode, bytes: &[u8]) {
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let payload: Value = serde_json::from_slice(bytes).expect("json error payload");
+        assert_eq!(payload["error"]["code"], "web_ui_disabled");
+        assert_eq!(
+            payload["error"]["message"],
+            "CueMesh default web UI is disabled. Enable it via config (web-ui plugin), CUEMESH_WEB_ENABLED=true, or --web-enabled true."
+        );
+    }
+
+    #[test]
+    fn parse_bool_str_accepts_expected_values() {
+        for raw in ["true", "TRUE", "1", "yes", "Yes", "on", " ON "] {
+            assert_eq!(parse_bool_str(raw), Some(true), "raw={raw:?}");
+        }
+        for raw in ["false", "FALSE", "0", "no", "No", "off", " OFF "] {
+            assert_eq!(parse_bool_str(raw), Some(false), "raw={raw:?}");
+        }
+        for raw in ["", "   ", "maybe", "2"] {
+            assert_eq!(parse_bool_str(raw), None, "raw={raw:?}");
+        }
+    }
 
     #[test]
     fn runtime_web_dir_serves_spa_routes_but_never_api_fallbacks() {
@@ -527,5 +707,256 @@ mod tests {
         assert!(serve_runtime_web_file(dir.path(), "api/plugins").is_none());
         assert!(serve_runtime_web_file(dir.path(), "/.well-known/custom").is_none());
         assert!(serve_runtime_web_file(dir.path(), "../index.html").is_none());
+    }
+
+    #[tokio::test]
+    async fn default_web_ui_is_disabled_while_api_routes_remain_operational() {
+        let _lock = ENV_LOCK.lock().await;
+        let _env = EnvGuard::set(None, None);
+        let (state, _dir) = test_state().await;
+        assert!(!state.is_web_enabled());
+        let app = crate::router(state);
+
+        for path in ["/", "/console", "/workbench", "/assets/index.js"] {
+            let (status, _, bytes) = call_raw(&app, Method::GET, path, None).await;
+            assert_web_ui_disabled(status, &bytes);
+        }
+
+        // Unknown API routes return standard 404 rather than web_ui_disabled.
+        let (status, _, bytes) = call_raw(&app, Method::GET, "/api/v1/missing", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(bytes.is_empty());
+
+        // Network status explicitly reports web_enabled: false and web_bundle_hosted: false.
+        let (status, _, bytes) =
+            call_raw(&app, Method::GET, "/api/v1/web-auth/network", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let net: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(net["web_enabled"], false);
+        assert_eq!(net["web_bundle_hosted"], false);
+
+        // Core API, MCP, well-known, and artifacts endpoints remain 200 OK.
+        let (status, _, bytes) = call_raw(&app, Method::GET, "/api/v1/runtime", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let runtime: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(runtime["api_version"], "v1");
+        assert_eq!(runtime["features"]["web_ui"], false);
+
+        let (status, _, _) = call_raw(&app, Method::GET, "/api/v1/agents", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) =
+            call_raw(&app, Method::GET, "/.well-known/agent-card.json", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = call_raw(&app, Method::GET, "/api/v1/artifacts", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = call_raw(
+            &app,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn with_web_enabled_true_serves_root_and_console() {
+        let _lock = ENV_LOCK.lock().await;
+        let _env = EnvGuard::set(None, None);
+        let (state, _dir) = test_state().await;
+        let state = state.with_web_enabled(true);
+        assert!(state.is_web_enabled());
+        let app = crate::router(state);
+
+        let (status, headers, _) = call_raw(&app, Method::GET, "/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/html"));
+
+        let (status, headers, _) = call_raw(&app, Method::GET, "/console", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/html"));
+
+        let (status, _, bytes) =
+            call_raw(&app, Method::GET, "/api/v1/web-auth/network", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let net: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(net["web_enabled"], true);
+        assert_eq!(net["web_bundle_hosted"], cfg!(feature = "web-chat"));
+    }
+
+    #[tokio::test]
+    async fn with_web_directory_hosts_custom_bundle_unless_explicitly_disabled() {
+        let custom_dir = tempfile::tempdir().expect("custom web dir");
+        std::fs::write(
+            custom_dir.path().join("index.html"),
+            "<!doctype html><title>Custom Embedded UI</title>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(custom_dir.path().join("assets")).unwrap();
+        std::fs::write(
+            custom_dir.path().join("assets").join("bundle.js"),
+            "console.log('custom');",
+        )
+        .unwrap();
+
+        let _lock = ENV_LOCK.lock().await;
+        let _env = EnvGuard::set(None, None);
+        let (base_state, _dir) = test_state().await;
+
+        // 1. Custom directory automatically enables serving without requiring with_web_enabled(true).
+        let hosted_state = base_state
+            .clone()
+            .with_web_directory(custom_dir.path().to_path_buf());
+        assert!(hosted_state.is_web_enabled());
+        let hosted_app = crate::router(hosted_state);
+
+        let (status, _, bytes) = call_raw(&hosted_app, Method::GET, "/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&bytes).contains("Custom Embedded UI"));
+
+        let (status, _, bytes) = call_raw(&hosted_app, Method::GET, "/workbench", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&bytes).contains("Custom Embedded UI"));
+
+        let (status, _, bytes) =
+            call_raw(&hosted_app, Method::GET, "/assets/bundle.js", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&bytes).contains("custom"));
+
+        let (status, _, bytes) =
+            call_raw(&hosted_app, Method::GET, "/api/v1/web-auth/network", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let net: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(net["web_enabled"], true);
+        assert_eq!(net["web_bundle_hosted"], true);
+
+        // 2. Explicit with_web_enabled(false) overrides custom directory!
+        let disabled_state = base_state
+            .with_web_directory(custom_dir.path().to_path_buf())
+            .with_web_enabled(false);
+        assert!(!disabled_state.is_web_enabled());
+        let disabled_app = crate::router(disabled_state);
+
+        let (status, _, bytes) = call_raw(&disabled_app, Method::GET, "/", None).await;
+        assert_web_ui_disabled(status, &bytes);
+        let (status, _, bytes) = call_raw(&disabled_app, Method::GET, "/workbench", None).await;
+        assert_web_ui_disabled(status, &bytes);
+        let (status, _, bytes) =
+            call_raw(&disabled_app, Method::GET, "/api/v1/web-auth/network", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let net: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(net["web_enabled"], false);
+        assert_eq!(net["web_bundle_hosted"], false);
+    }
+
+    #[tokio::test]
+    async fn profile_patch_enables_web_ui_and_optional_dir_and_respects_override() {
+        let custom_dir = tempfile::tempdir().expect("profile web dir");
+        std::fs::write(
+            custom_dir.path().join("index.html"),
+            "<!doctype html><title>Profile Web UI</title>",
+        )
+        .unwrap();
+
+        let _lock = ENV_LOCK.lock().await;
+        let _env = EnvGuard::set(None, None);
+        let (base_state, _dir) = test_state().await;
+
+        // 1. Patch enabling web-ui with default dir: null
+        let enable_directives =
+            parse_patch_str("- id: web-ui\n  disabled: false\n", "enable").unwrap();
+        let enabled_profile =
+            resolve_profile("default", &[], &[], &[("test".into(), enable_directives)]).unwrap();
+        let state = base_state.clone().with_resolved_profile(enabled_profile);
+        assert!(state.is_web_enabled());
+        let app = crate::router(state.clone());
+        let (status, _, _) = call_raw(&app, Method::GET, "/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call_raw(&app, Method::GET, "/console", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Explicit with_web_enabled(false) overrides profile patch.
+        let forced_off_app = crate::router(state.with_web_enabled(false));
+        let (status, _, bytes) = call_raw(&forced_off_app, Method::GET, "/", None).await;
+        assert_web_ui_disabled(status, &bytes);
+
+        // 2. Patch enabling web-ui with custom config.dir
+        let patch_yaml = format!(
+            "- id: web-ui\n  disabled: false\n  config:\n    dir: {}\n",
+            serde_json::to_string(&custom_dir.path().to_string_lossy()).unwrap()
+        );
+        let custom_directives = parse_patch_str(&patch_yaml, "custom-dir").unwrap();
+        let custom_profile =
+            resolve_profile("default", &[], &[], &[("test".into(), custom_directives)]).unwrap();
+        let custom_app = crate::router(base_state.clone().with_resolved_profile(custom_profile));
+        let (status, _, bytes) = call_raw(&custom_app, Method::GET, "/", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&bytes).contains("Profile Web UI"));
+
+        // 3. Patch with config.dir but disabled: true stays disabled!
+        let disabled_yaml = format!(
+            "- id: web-ui\n  disabled: true\n  config:\n    dir: {}\n",
+            serde_json::to_string(&custom_dir.path().to_string_lossy()).unwrap()
+        );
+        let disabled_directives = parse_patch_str(&disabled_yaml, "disabled-dir").unwrap();
+        let disabled_profile =
+            resolve_profile("default", &[], &[], &[("test".into(), disabled_directives)]).unwrap();
+        let disabled_app = crate::router(base_state.with_resolved_profile(disabled_profile));
+        let (status, _, bytes) = call_raw(&disabled_app, Method::GET, "/", None).await;
+        assert_web_ui_disabled(status, &bytes);
+    }
+
+    #[tokio::test]
+    async fn env_vars_control_web_enabled_and_custom_dir_precedence() {
+        let _lock = ENV_LOCK.lock().await;
+        let custom_dir = tempfile::tempdir().expect("env web dir");
+        std::fs::write(
+            custom_dir.path().join("index.html"),
+            "<!doctype html><title>Env Custom UI</title>",
+        )
+        .unwrap();
+        let dir_str = custom_dir.path().to_string_lossy().to_string();
+
+        // CUEMESH_WEB_ENABLED=true enables web UI via AppState::new.
+        {
+            let _env = EnvGuard::set(Some("true"), None);
+            let (state_enabled, _d1) = test_state().await;
+            assert!(state_enabled.is_web_enabled());
+        }
+
+        // CUEMESH_WEB_ENABLED=false overrides .with_web_directory(dir).
+        {
+            let _env = EnvGuard::set(Some("false"), Some(&dir_str));
+            let (s, _d2) = test_state().await;
+            let state_disabled = s.with_web_directory(custom_dir.path().to_path_buf());
+            assert!(!state_disabled.is_web_enabled());
+        }
+
+        // CUEMESH_WEB_DIR (with CUEMESH_WEB_ENABLED unset) enables and serves custom dir.
+        {
+            let _env = EnvGuard::set(None, Some(&dir_str));
+            let (state, _d3) = test_state().await;
+            assert!(state.is_web_enabled());
+            let app = crate::router(state);
+            let (status, _, bytes) = call_raw(&app, Method::GET, "/", None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&bytes).contains("Env Custom UI"));
+        }
     }
 }
