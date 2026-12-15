@@ -153,8 +153,7 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
     }
 
     let mut patterns = Vec::new();
-    let mut proposed_edits = Vec::new();
-    let mut seen_rule_ids = BTreeSet::new();
+    let mut by_trigger: BTreeMap<String, (u8, StrategyRule)> = BTreeMap::new();
 
     for ((intent_tag, failure_class), rows) in failure_groups {
         let affected_agents: Vec<String> = rows
@@ -218,10 +217,13 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
         };
 
         // Synthesize a typed, safe StrategyEdit whenever actionable and valid.
+        // Deduplicate & merge by normalized trigger so a single intent_tag with multiple
+        // failure classes never emits conflicting duplicate-trigger rules.
         let rule_id = stable_rule_id(&intent_tag, failure_class);
-        if seen_rule_ids.insert(rule_id.clone()) {
-            let candidate_rule = match &suggested_action {
-                SuggestedAction::SwitchAgent { agent_id } => Some(StrategyRule {
+        let (priority, candidate_rule) = match &suggested_action {
+            SuggestedAction::SwitchAgent { agent_id } => (
+                3u8,
+                Some(StrategyRule {
                     id: rule_id,
                     trigger: intent_tag.clone(),
                     preferred_agent: Some(agent_id.clone()),
@@ -234,7 +236,10 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
                     max_iterations: None,
                     verification_hint: Some("verified-route-contrast".into()),
                 }),
-                SuggestedAction::EnableSkill { skill_id } => Some(StrategyRule {
+            ),
+            SuggestedAction::EnableSkill { skill_id } => (
+                2u8,
+                Some(StrategyRule {
                     id: rule_id,
                     trigger: intent_tag.clone(),
                     preferred_agent: None,
@@ -243,10 +248,13 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
                     max_iterations: None,
                     verification_hint: Some("verified-skill-contrast".into()),
                 }),
-                SuggestedAction::SwitchMode {
-                    mode,
-                    max_iterations,
-                } => Some(StrategyRule {
+            ),
+            SuggestedAction::SwitchMode {
+                mode,
+                max_iterations,
+            } => (
+                1u8,
+                Some(StrategyRule {
                     id: rule_id,
                     trigger: intent_tag.clone(),
                     preferred_agent: None,
@@ -255,11 +263,52 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
                     max_iterations: Some(*max_iterations),
                     verification_hint: Some("verified-mode-escalation".into()),
                 }),
-                SuggestedAction::AddRegressionCase | SuggestedAction::ReviewPolicyOrBudget => None,
-            };
-            if let Some(rule) = candidate_rule {
-                if rule.validate().is_ok() {
-                    proposed_edits.push(StrategyEdit::Add(rule));
+            ),
+            SuggestedAction::AddRegressionCase | SuggestedAction::ReviewPolicyOrBudget => (0u8, None),
+        };
+        if let Some(rule) = candidate_rule {
+            if let Ok(normalized) = rule.validate() {
+                let key = normalized.trigger.clone();
+                match by_trigger.get_mut(&key) {
+                    None => {
+                        by_trigger.insert(key, (priority, normalized));
+                    }
+                    Some((existing_prio, existing_rule)) => {
+                        if priority > *existing_prio {
+                            let mut merged = normalized;
+                            if merged.preferred_mode.is_none() {
+                                merged.preferred_mode = existing_rule.preferred_mode;
+                            }
+                            if merged.max_iterations.is_none() && merged.preferred_mode == Some(ExecutionMode::Hyra) {
+                                merged.max_iterations = existing_rule.max_iterations;
+                            }
+                            for sk in &existing_rule.skill_ids {
+                                if !merged.skill_ids.contains(sk) {
+                                    merged.skill_ids.push(sk.clone());
+                                }
+                            }
+                            if let Ok(valid) = merged.validate() {
+                                *existing_prio = priority;
+                                *existing_rule = valid;
+                            }
+                        } else {
+                            let mut merged = existing_rule.clone();
+                            if merged.preferred_agent.is_none() {
+                                merged.preferred_agent = normalized.preferred_agent;
+                            }
+                            if merged.preferred_mode.is_none() {
+                                merged.preferred_mode = normalized.preferred_mode;
+                            }
+                            for sk in &normalized.skill_ids {
+                                if !merged.skill_ids.contains(sk) {
+                                    merged.skill_ids.push(sk.clone());
+                                }
+                            }
+                            if let Ok(valid) = merged.validate() {
+                                *existing_rule = valid;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -280,6 +329,10 @@ pub fn diagnose(evidence: &[ExecutionEvidence]) -> DiagnosisReport {
             .then_with(|| a.intent_tag.cmp(&b.intent_tag))
             .then_with(|| a.failure_class.cmp(&b.failure_class))
     });
+    let mut proposed_edits: Vec<StrategyEdit> = by_trigger
+        .into_values()
+        .map(|(_, rule)| StrategyEdit::Add(rule))
+        .collect();
     patterns.truncate(MAX_PATTERNS);
     proposed_edits.truncate(MAX_PATTERNS);
 
@@ -347,7 +400,7 @@ fn stable_rule_id(intent_tag: &str, class: FailureClass) -> String {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x100000001b3);
     }
-    let suffix = format!("{h:010x}");
+    let suffix = format!("{:010x}", h & 0x00ff_ffff_ffff);
     if slug.is_empty() {
         format!("strat-{prefix}-{suffix}")
     } else {

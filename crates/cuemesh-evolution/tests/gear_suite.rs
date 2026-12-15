@@ -582,7 +582,7 @@ fn curriculum_replay_is_idempotent_and_keeps_pass_streak() {
         RunOutcome::Failed,
         Some(FailureClass::ToolError),
     );
-    let touched = suite.ingest_evidence(&[fail.clone()]);
+    let touched = suite.ingest_evidence(std::slice::from_ref(&fail));
     assert_eq!(touched.len(), 1);
     let id = touched[0].clone();
     assert_eq!(suite.cases()[0].occurrences, 1);
@@ -616,7 +616,7 @@ fn curriculum_fills_expected_mode_from_late_verified_contrast() {
         RunOutcome::Failed,
         Some(FailureClass::ToolError),
     );
-    suite.ingest_evidence(&[fail.clone()]);
+    suite.ingest_evidence(std::slice::from_ref(&fail));
     assert!(suite.cases()[0].expected_mode.is_none());
 
     // A distinct repeat failure arrives with the verified contrast.
@@ -703,7 +703,7 @@ fn diagnosis_classifies_policy_stops_from_outcome_not_explicit_class() {
         cuemesh_evolution::classify_failure(&denied),
         FailureClass::ApprovalDenied
     );
-    let mut blocked = evidence(
+    let blocked = evidence(
         "d2",
         "loop",
         RunOutcome::RecursionBlocked,
@@ -881,4 +881,59 @@ fn strategy_matching_skips_identifiers_and_uses_char_boundaries() {
         .unwrap();
     assert!(book2.match_intent("un café").is_some());
     assert!(book2.match_intent("décafé").is_none());
+}
+
+#[test]
+fn diagnosis_merges_multiple_failure_classes_for_same_intent_without_duplicate_triggers() {
+    let evidence = vec![
+        ExecutionEvidence {
+            run_id: "r-tool-fail".into(),
+            agent_id: "codex".into(),
+            mode: ExecutionMode::Fast,
+            intent_tag: "asset pipeline export".into(),
+            skill_ids: vec![],
+            outcome: RunOutcome::Failed,
+            failure_class: Some(FailureClass::ToolError),
+            duration_ms: 800,
+            iterations: 1,
+            tool_calls: 1,
+            verified: true,
+        },
+        ExecutionEvidence {
+            run_id: "r-route-fail".into(),
+            agent_id: "codex".into(),
+            mode: ExecutionMode::Fast,
+            intent_tag: "asset pipeline export".into(),
+            skill_ids: vec![],
+            outcome: RunOutcome::Failed,
+            failure_class: Some(FailureClass::WrongRoute),
+            duration_ms: 400,
+            iterations: 1,
+            tool_calls: 0,
+            verified: true,
+        },
+        ExecutionEvidence {
+            run_id: "r-win".into(),
+            agent_id: "deepseek-coder".into(),
+            mode: ExecutionMode::Fast,
+            intent_tag: "asset pipeline export".into(),
+            skill_ids: vec![],
+            outcome: RunOutcome::Succeeded,
+            failure_class: None,
+            duration_ms: 600,
+            iterations: 1,
+            tool_calls: 1,
+            verified: true,
+        },
+    ];
+
+    let report = diagnose(&evidence);
+    assert_eq!(report.proposed_edits.len(), 1);
+    let applied = ExecutionPlaybook::default()
+        .apply(&report.proposed_edits)
+        .expect("diagnose output must never contain duplicate triggers");
+    let matched = applied
+        .match_intent("Audit shader asset pipeline export")
+        .expect("merged strategy rule must match intent");
+    assert_eq!(matched.preferred_agent.as_deref(), Some("deepseek-coder"));
 }
