@@ -273,6 +273,8 @@ struct ListHotspotsArgs {
     topic: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    sort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -606,6 +608,7 @@ async fn list_hotspots_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
         request.query.as_deref(),
         request.topic.as_deref(),
         request.limit.unwrap_or(15),
+        request.sort.as_deref(),
     )
     .await)
 }
@@ -743,7 +746,8 @@ fn tools(can_recall: bool) -> Value {
                 "properties": {
                     "query": {"type": "string", "description": "Optional keyword filter across hotspot title, summary, topic, and source"},
                     "topic": {"type": "string", "description": "Optional topic tag filter (e.g. Blender, Maya, AI, MCP)"},
-                    "limit": {"type": "integer", "description": "Maximum hotspot items to return (1-60, default 15)"}
+                    "limit": {"type": "integer", "description": "Maximum hotspot items to return (1-60, default 15)"},
+                    "sort": {"type": "string", "enum": ["latest", "liked_first"], "description": "Deterministic ordering: 'latest' (default) sorts by parsed UTC timestamp DESC; 'liked_first' pins liked/highlighted items first."}
                 },
                 "additionalProperties": false
             },

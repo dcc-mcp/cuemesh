@@ -202,11 +202,7 @@ pub(super) fn enqueue(
     idempotency: Option<(&str, &str)>,
     admission: Option<&crate::goals::Admission>,
 ) -> Result<(TaskRecord, bool), PersistError> {
-    let goal = admission.and_then(|a| a.goal.as_ref());
     let parent = admission.and_then(|a| a.parent.as_ref());
-    if let Some((objective, limits)) = goal {
-        crate::goals::check(objective, limits)?;
-    }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((key, fingerprint)) = idempotency {
         let existing = transaction.query_row(
@@ -230,23 +226,35 @@ pub(super) fn enqueue(
             transaction.commit()?;
             return Ok((existing, false));
         }
-        insert_task(&transaction, task)?;
+    }
+    admit_new(&transaction, task, admission)?;
+    if let Some((key, fingerprint)) = idempotency {
         transaction.execute(
             "INSERT INTO prompt_requests(session_id, key, fingerprint, task_id) VALUES (?1, ?2, ?3, ?4)",
             params![task.session_id, key, fingerprint, task.id],
         )?;
-    } else {
-        insert_task(&transaction, task)?;
     }
-    if let Some((parent, policy)) = parent {
-        crate::lineage::link_in(&transaction, &task.id, parent, policy, &task.created_at)?;
-    }
-    if let Some((objective, limits)) = goal {
-        crate::goals::insert(&transaction, &task.id, objective, limits, &task.created_at)?;
-    }
-    task_event(&transaction, task, "prompt.queued", &task.created_at)?;
     transaction.commit()?;
     Ok((task.clone(), true))
+}
+
+pub(super) fn admit_new(
+    transaction: &Connection,
+    task: &TaskRecord,
+    admission: Option<&Admission>,
+) -> Result<(), PersistError> {
+    let goal = admission.and_then(|a| a.goal.as_ref());
+    if let Some((objective, limits)) = goal {
+        crate::goals::check(objective, limits)?;
+    }
+    insert_task(transaction, task)?;
+    if let Some((parent, policy)) = admission.and_then(|a| a.parent.as_ref()) {
+        crate::lineage::link_in(transaction, &task.id, parent, policy, &task.created_at)?;
+    }
+    if let Some((objective, limits)) = goal {
+        crate::goals::insert(transaction, &task.id, objective, limits, &task.created_at)?;
+    }
+    task_event(transaction, task, "prompt.queued", &task.created_at)
 }
 
 fn session_fenced(connection: &Connection, session: &str) -> Result<bool, PersistError> {

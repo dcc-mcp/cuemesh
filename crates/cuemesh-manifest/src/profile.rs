@@ -242,7 +242,7 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                 "tools_list_changed": true,
                 "skills_extension": true,
                 "compact_meta_tools": true,
-                "tool_groups": ["superagent", "feeds", "memory", "mesh", "artifacts"]
+                "tool_groups": ["superagent", "feeds", "memory", "mesh", "dcc", "surface", "artifacts"]
             }),
         },
         PluginEntry {
@@ -285,6 +285,15 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                     "directory_read": true,
                     "include_live_dcc_skills": false,
                     "dirs": []
+                });
+            }
+            if let Some(mcp) = plugins.iter_mut().find(|p| p.id == "mcp-server") {
+                mcp.config = json!({
+                    "path": "/mcp",
+                    "tools_list_changed": true,
+                    "skills_extension": true,
+                    "compact_meta_tools": true,
+                    "tool_groups": ["superagent", "feeds", "memory", "mesh", "dcc", "surface"]
                 });
             }
             if let Some(orch) = plugins.iter_mut().find(|p| p.id == "subagent-orchestrator") {

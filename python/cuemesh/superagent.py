@@ -90,3 +90,38 @@ def run_team(
         results.append(TeamStepResult(step.agent_id, stage["id"], queued["id"], terminal["output"]))
 
     return results
+
+
+class SuperAgentClient:
+    """High-leverage facade combining CueMesh Super Agent orchestration, DSH Harness,
+    and reviewed Gear continuous evolution."""
+
+    def __init__(self, client: CueMeshClient) -> None:
+        self.client = client
+
+    def discover(self) -> dict:
+        return self.client.super_discover()
+
+    def delegate(self, goal: str, **kwargs) -> dict:
+        return self.client.delegate(goal, **kwargs)
+
+    def status(self, super_run_id: str) -> dict:
+        return self.client.super_run(super_run_id)
+
+    def cancel(self, super_run_id: str) -> dict:
+        return self.client.cancel_super_run(super_run_id)
+
+    def topology(self) -> dict:
+        return self.client.harness_topology()
+
+    def diagnose(self, evidence=None) -> dict:
+        return self.client.diagnose_evolution(evidence)
+
+    def strategies(self) -> dict:
+        return self.client.evolution_strategies()
+
+    def curriculum(self) -> dict:
+        return self.client.evolution_curriculum()
+
+    def opro(self, *, top_k: int = 8) -> dict:
+        return self.client.evolution_opro(top_k=top_k)

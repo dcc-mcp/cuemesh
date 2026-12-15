@@ -44,7 +44,9 @@ pub(crate) fn protected_routes() -> Router<AppState> {
     Router::new()
         .route(
             "/mcp",
-            get(mcp_provider::handle_mcp_get).post(mcp_provider::handle_mcp_post),
+            get(mcp_provider::handle_mcp_get)
+                .post(mcp_provider::handle_mcp_post)
+                .delete(mcp_provider::handle_mcp_delete),
         )
         .route(
             "/api/v1/artifacts",

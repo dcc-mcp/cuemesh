@@ -26,3 +26,44 @@ expects the application event callback to reach
 `/api/v1/channels/feishu/events`, verifies the callback signature, maps the
 message to the WorkBuddy ACP session, and replies through the Feishu Open API
 when app credentials are configured.
+
+## Driving the Entire CueMesh Ecosystem from WorkBuddy Desktop (MCP)
+
+Start CueMesh with the `superagent` profile so WorkBuddy receives compact
+ecosystem meta-tools (Agents, Hot Topics/Feeds, Gear Evolution, Memory,
+Multi-Machine Mesh, progressive DCC Gateway `cuemesh_dcc`, and Desktop UI
+`cuemesh_surface`) without loading hundreds of raw DCC tools or duplicating
+Magpie artifacts:
+
+```powershell
+cuemesh serve --mode local --profile superagent --bind 127.0.0.1:4318 --dir .\examples\workbuddy
+```
+
+Then add `cuemesh` to `~/.workbuddy/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "cuemesh": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:4318/mcp"
+    }
+  }
+}
+```
+
+Or use the stdio bridge (`cuemesh mcp --caller workbuddy`) to auto-discover the
+active local CueMesh instance and automatically propagate anti-recursion call
+lineage (`X-CueMesh-Caller: workbuddy`):
+
+```json
+{
+  "mcpServers": {
+    "cuemesh": {
+      "type": "stdio",
+      "command": "cuemesh",
+      "args": ["mcp", "--caller", "workbuddy"]
+    }
+  }
+}
+```

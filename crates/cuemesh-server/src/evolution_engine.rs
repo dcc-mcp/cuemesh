@@ -202,7 +202,6 @@ pub(crate) async fn active_strategy_playbook(
     Ok((rev, hist.current()))
 }
 
-#[allow(dead_code)]
 pub(crate) async fn match_active_strategy(
     state: &AppState,
     prompt: &str,
@@ -303,7 +302,6 @@ pub(crate) async fn ingest_curriculum_from_evidence(
     Err(PersistError::Conflict("curriculum updated concurrently; retry").into())
 }
 
-#[allow(dead_code)]
 pub(crate) async fn summary_snapshot(state: &AppState) -> Value {
     let (strat_rev, strat_book) = active_strategy_playbook(state)
         .await

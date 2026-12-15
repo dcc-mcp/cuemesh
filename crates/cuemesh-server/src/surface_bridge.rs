@@ -190,7 +190,7 @@ impl SurfaceBridgeRegistry {
             dcc.name = clamp_text(&dcc.name, 96);
             dcc.scene = sanitize_optional(dcc.scene.take(), 256);
         }
-        incoming.hotspots.truncate(MAX_HOTSPOTS);
+        incoming.hotspots.truncate(MAX_HOTSPOTS * 4);
         for item in &mut incoming.hotspots {
             item.id = clamp_text(&item.id, 128);
             item.title = clamp_text(&item.title, 240);
@@ -203,6 +203,8 @@ impl SurfaceBridgeRegistry {
                 .and_then(|u| sanitize_http_url(&u).ok());
             item.published_at = sanitize_optional(item.published_at.take(), 64);
         }
+        sort_and_dedup_hotspots(&mut incoming.hotspots);
+        incoming.hotspots.truncate(MAX_HOTSPOTS);
         incoming.supported_actions.truncate(24);
         for act in &mut incoming.supported_actions {
             *act = clamp_text(act, 48);
@@ -370,18 +372,98 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
     }
 }
 
+fn hotspot_dedup_key(item: &SurfaceHotspotItem) -> String {
+    if let Some(url) = item.link_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("url:{}", url.to_ascii_lowercase());
+    }
+    if !item.id.trim().is_empty() {
+        return format!("id:{}", item.id.trim().to_ascii_lowercase());
+    }
+    format!(
+        "title:{}|{}",
+        item.source.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        item.title.trim().to_ascii_lowercase()
+    )
+}
+
+/// Deduplicate and deterministically sort desktop hotspots newest-first using
+/// parsed UTC epoch milliseconds (supporting RFC 3339 offsets, fractional
+/// seconds, RFC 2822 RSS `pubDate`, naive dates, and Unix timestamps).
+/// Items with valid timestamps always precede undated items; equal keys keep
+/// stable incoming order.
+pub(crate) fn sort_and_dedup_hotspots(items: &mut Vec<SurfaceHotspotItem>) {
+    let mut index_by_key: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut deduped: Vec<SurfaceHotspotItem> = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        let key = hotspot_dedup_key(&item);
+        if let Some(&existing_idx) = index_by_key.get(&key) {
+            let existing = &mut deduped[existing_idx];
+            let existing_ts = existing
+                .published_at
+                .as_deref()
+                .and_then(superagent::parse_timestamp_ms);
+            let incoming_ts = item
+                .published_at
+                .as_deref()
+                .and_then(superagent::parse_timestamp_ms);
+            let liked = existing.liked || item.liked;
+            if (incoming_ts.is_some(), incoming_ts) > (existing_ts.is_some(), existing_ts) {
+                let mut newer = item;
+                newer.liked = liked;
+                *existing = newer;
+            } else {
+                existing.liked = liked;
+                if existing.summary.is_none() {
+                    existing.summary = item.summary;
+                }
+                if existing.topic_tag.is_none() {
+                    existing.topic_tag = item.topic_tag;
+                }
+            }
+        } else {
+            index_by_key.insert(key, deduped.len());
+            deduped.push(item);
+        }
+    }
+    deduped.sort_by(|a, b| {
+        let ta = a
+            .published_at
+            .as_deref()
+            .and_then(superagent::parse_timestamp_ms);
+        let tb = b
+            .published_at
+            .as_deref()
+            .and_then(superagent::parse_timestamp_ms);
+        tb.is_some()
+            .cmp(&ta.is_some())
+            .then_with(|| tb.cmp(&ta))
+            .then_with(|| {
+                b.published_at
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.published_at.as_deref().unwrap_or(""))
+            })
+    });
+    *items = deduped;
+}
+
 pub(crate) async fn query_hotspots_core(
     state: &AppState,
     query: Option<&str>,
     topic: Option<&str>,
     limit: usize,
+    sort_mode: Option<&str>,
 ) -> Value {
     let cap = limit.clamp(1, MAX_HOTSPOTS);
     let q_low = query.unwrap_or("").trim().to_lowercase();
     let topic_low = topic.unwrap_or("").trim().to_lowercase();
+    let sort = sort_mode.unwrap_or("latest");
 
     let snapshot = state.surface_bridge.snapshot().await;
-    let mut items: Vec<Value> = Vec::new();
+    let mut ranked: Vec<(Option<i64>, bool, String, Value)> = Vec::new();
+    let mut seen_titles: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
 
     if let Some(snap) = snapshot.as_ref() {
         for item in &snap.hotspots {
@@ -404,53 +486,115 @@ pub(crate) async fn query_hotspots_core(
                     continue;
                 }
             }
-            items.push(json!({
-                "id": item.id,
-                "title": item.title,
-                "summary": item.summary,
-                "topicTag": item.topic_tag,
-                "source": item.source,
-                "linkUrl": item.link_url,
-                "publishedAt": item.published_at,
-                "liked": item.liked,
-                "origin": "desktop_feed",
-            }));
-            if items.len() >= cap {
-                break;
-            }
+            let src_key = item
+                .source
+                .as_deref()
+                .unwrap_or("desktop_feed")
+                .trim()
+                .to_ascii_lowercase();
+            let title_key = item.title.trim().to_ascii_lowercase();
+            seen_titles.insert((src_key, title_key));
+            let ts_ms = item
+                .published_at
+                .as_deref()
+                .and_then(superagent::parse_timestamp_ms);
+            let raw_ts = item.published_at.clone().unwrap_or_default();
+            ranked.push((
+                ts_ms,
+                item.liked,
+                raw_ts,
+                json!({
+                    "id": item.id,
+                    "title": item.title,
+                    "summary": item.summary,
+                    "topicTag": item.topic_tag,
+                    "source": item.source,
+                    "linkUrl": item.link_url,
+                    "publishedAt": item.published_at,
+                    "publishedAtMs": ts_ms,
+                    "liked": item.liked,
+                    "origin": "desktop_feed",
+                }),
+            ));
         }
     }
 
-    // Supplement with CueMesh native feed entries if room remains.
-    if items.len() < cap {
-        if let Ok(page) = state.store.list_feed(None, None, cap - items.len()).await {
-            for entry in page.items {
-                let inner = &entry.entry;
-                if !q_low.is_empty()
-                    && !inner.title.to_lowercase().contains(&q_low)
-                    && !inner.body.to_lowercase().contains(&q_low)
-                {
+    // Supplement with CueMesh native feed entries (excluding internal
+    // `cuemesh.run` completion noise and sorted deterministically by timestamp).
+    let fetch_cap = cap.saturating_mul(3).clamp(cap, 100);
+    if let Ok(feed_items) =
+        superagent::list_sorted_feed(state, None, fetch_cap, false, "latest").await
+    {
+        for entry in feed_items {
+            let inner = &entry.entry;
+            if !topic_low.is_empty() {
+                let tag_hay = format!("{} {} {}", inner.kind, inner.source, inner.title)
+                    .to_lowercase();
+                if !tag_hay.contains(&topic_low) {
                     continue;
                 }
-                items.push(json!({
+            }
+            if !q_low.is_empty()
+                && !inner.title.to_lowercase().contains(&q_low)
+                && !inner.body.to_lowercase().contains(&q_low)
+                && !inner.kind.to_lowercase().contains(&q_low)
+                && !inner.source.to_lowercase().contains(&q_low)
+            {
+                continue;
+            }
+            let src_key = inner.source.trim().to_ascii_lowercase();
+            let title_key = inner.title.trim().to_ascii_lowercase();
+            if !seen_titles.insert((src_key, title_key)) {
+                continue;
+            }
+            let ts_ms = if entry.observed_at_ms > 0 {
+                Some(entry.observed_at_ms)
+            } else {
+                superagent::parse_timestamp_ms(&entry.created_at)
+            };
+            let highlighted = matches!(
+                inner.style.as_deref(),
+                Some("highlight" | "breaking" | "pinned" | "alert" | "featured")
+            );
+            ranked.push((
+                ts_ms,
+                highlighted,
+                entry.created_at.clone(),
+                json!({
                     "id": format!("feed_{}", entry.seq),
                     "title": inner.title,
                     "summary": inner.body.chars().take(360).collect::<String>(),
                     "topicTag": inner.kind,
-                    "source": inner.agent_id,
+                    "source": inner.agent_id.as_deref().unwrap_or(&inner.source),
                     "linkUrl": Value::Null,
                     "publishedAt": entry.created_at,
-                    "liked": false,
+                    "publishedAtMs": ts_ms,
+                    "liked": highlighted,
                     "origin": "cuemesh_feed",
-                }));
-                if items.len() >= cap {
-                    break;
-                }
-            }
+                }),
+            ));
         }
     }
 
+    match sort {
+        "liked_first" | "highlight_first" => ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.is_some().cmp(&a.0.is_some()))
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| superagent::compare_created_at_desc(&a.2, &b.2))
+        }),
+        _ => ranked.sort_by(|a, b| {
+            b.0.is_some()
+                .cmp(&a.0.is_some())
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| superagent::compare_created_at_desc(&a.2, &b.2))
+        }),
+    }
+    ranked.truncate(cap);
+    let items: Vec<Value> = ranked.into_iter().map(|(_, _, _, v)| v).collect();
+
     json!({
+        "sort": sort,
         "count": items.len(),
         "updatedAt": snapshot.as_ref().map(|s| s.updated_at.clone()),
         "clientConnected": state.surface_bridge.subscriber_count() > 0 || snapshot.is_some(),
@@ -662,5 +806,89 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn surface_bridge_sorts_dedups_and_truncates_hotspots_by_utc_timestamp() {
+        let bridge = SurfaceBridgeRegistry::default();
+        // Mix timezone offsets (+08:00 vs Z), fractional seconds, RFC 2822 RSS dates,
+        // undated items, duplicates, and > MAX_HOTSPOTS (60) items where the truly
+        // newest item arrives at the very tail of the array.
+        let mut hotspots = Vec::new();
+        for idx in 0..65 {
+            hotspots.push(SurfaceHotspotItem {
+                id: format!("old-{idx}"),
+                title: format!("Older Feed Item {idx}"),
+                published_at: Some(format!("2026-12-10T00:{:02}:00Z", idx % 60)),
+                ..Default::default()
+            });
+        }
+        // Undated item pushed early must sink behind all dated items.
+        hotspots.insert(
+            0,
+            SurfaceHotspotItem {
+                id: "undated".into(),
+                title: "Undated Item".into(),
+                published_at: Some("recently".into()),
+                ..Default::default()
+            },
+        );
+        // Add mixed-format newer items at the tail past MAX_HOTSPOTS.
+        hotspots.push(SurfaceHotspotItem {
+            id: "cn-tz".into(),
+            title: "CST +08:00 (02:00 UTC)".into(),
+            published_at: Some("2026-12-15T10:00:00+08:00".into()),
+            ..Default::default()
+        });
+        hotspots.push(SurfaceHotspotItem {
+            id: "utc-z".into(),
+            title: "UTC Z (05:00:00 UTC)".into(),
+            published_at: Some("2026-12-15T05:00:00Z".into()),
+            ..Default::default()
+        });
+        hotspots.push(SurfaceHotspotItem {
+            id: "utc-frac".into(),
+            title: "UTC Frac (05:00:00.500 UTC)".into(),
+            published_at: Some("2026-12-15T05:00:00.500Z".into()),
+            link_url: Some("https://example.com/frac".into()),
+            liked: false,
+            ..Default::default()
+        });
+        // Duplicate URL with liked=true should merge without duplicating.
+        hotspots.push(SurfaceHotspotItem {
+            id: "utc-frac-dup".into(),
+            title: "UTC Frac Duplicate".into(),
+            published_at: Some("2026-12-15T05:00:00.500Z".into()),
+            link_url: Some("https://example.com/frac".into()),
+            liked: true,
+            ..Default::default()
+        });
+        // RSS RFC 2822 newest item ("Fri, 18 Dec 2026 ...").
+        hotspots.push(SurfaceHotspotItem {
+            id: "rss-newest".into(),
+            title: "RSS Friday Newest".into(),
+            published_at: Some("Fri, 18 Dec 2026 09:00:00 GMT".into()),
+            ..Default::default()
+        });
+
+        let saved = bridge
+            .update_snapshot(SurfaceSnapshot {
+                client_id: "dcc-mcp-desktop".into(),
+                app_name: "DCC Buddy Desktop".into(),
+                hotspots,
+                ..Default::default()
+            })
+            .await;
+
+        assert_eq!(saved.hotspots.len(), MAX_HOTSPOTS);
+        assert_eq!(saved.hotspots[0].id, "rss-newest");
+        assert_eq!(saved.hotspots[1].id, "utc-frac");
+        assert!(saved.hotspots[1].liked, "dedup must preserve liked=true");
+        assert_eq!(saved.hotspots[2].id, "utc-z");
+        assert_eq!(saved.hotspots[3].id, "cn-tz");
+        assert!(
+            !saved.hotspots.iter().any(|h| h.id == "undated"),
+            "undated item must sink behind 60 dated items and be truncated last"
+        );
     }
 }

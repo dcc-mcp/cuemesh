@@ -27,6 +27,7 @@ pub mod live_call;
 mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
+mod mcp_skills;
 mod model_api;
 mod multica_feed;
 mod personal;
@@ -45,6 +46,7 @@ mod studio;
 mod studio_mcp;
 mod subagents;
 mod subscriptions;
+mod superagent;
 mod surface_bridge;
 mod sync;
 mod thread_recall;
@@ -132,7 +134,6 @@ pub struct AppState {
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) live_calls: live_call::LiveCallRegistry,
-    pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
     /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
     pub(crate) harness: Arc<harness_runtime::HarnessRuntime>,
@@ -418,7 +419,6 @@ impl AppState {
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             live_calls: live_call::LiveCallRegistry::default(),
-            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             harness,
             audit,
@@ -630,6 +630,7 @@ pub fn router(state: AppState) -> Router {
         .merge(context_recall::evolution::routes())
         .merge(evolution_engine::routes())
         .merge(harness_runtime::routes())
+        .merge(superagent::routes())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
             get(context_recall::read_handler),
@@ -1128,6 +1129,8 @@ pub enum ServerError {
     Unavailable(String),
     #[error("needs reconciliation: {0}")]
     ReconciliationRequired(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// A typed, non-retryable `model-api` provider failure. The `code` is the
     /// stable machine-readable identifier (`needs_token`, `auth_failed`,
     /// `model_not_found`, `rate_limited`, `upstream_unavailable`,
@@ -1166,7 +1169,7 @@ impl IntoResponse for ServerError {
             }
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ReconciliationRequired(_) => StatusCode::CONFLICT,
+            Self::ReconciliationRequired(_) | Self::Conflict(_) => StatusCode::CONFLICT,
             Self::ModelApi { code, .. } => match *code {
                 "needs_token" | "auth_failed" | "model_not_found" => StatusCode::BAD_REQUEST,
                 "rate_limited" | "upstream_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
@@ -2627,6 +2630,26 @@ struct DeltaSink<'a> {
 }
 
 impl DeltaSink<'_> {
+    /// Only a definitive provider result can clear dispatch uncertainty.
+    async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
+        let message = self.privacy.complete(message);
+        if let Some(session) = self.task.session_id.as_deref() {
+            let ev = event(
+                session,
+                "prompt.provider_failed",
+                json!({
+                    "run_id": self.task.id,
+                    "provider": provider,
+                    "status": "failed",
+                    "error": message,
+                }),
+            );
+            // A rejected write leaves the store's reconciliation fence intact.
+            let _ = self.store.append_prompt_delta(self.task, &ev).await;
+        }
+        ServerError::ProviderTurnFailed(message)
+    }
+
     /// Stage the user message and its `prompt.started` marker as the last durable
     /// write before a transport send, so failing to start a runtime is not
     /// mistaken for an outcome we can no longer confirm.
@@ -2874,24 +2897,11 @@ async fn prompt_acp_session(
         media.finish_acp(&response);
     }
     if let Some(error) = response.get("error") {
-        let msg = sink.privacy.complete(
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("ACP runtime rejected the prompt"),
-        );
-        let ev = event(
-            session_id,
-            "prompt.provider_failed",
-            json!({
-                "run_id": task.id,
-                "provider": "acp",
-                "status": "failed",
-                "error": msg,
-            }),
-        );
-        let _ = sink.store.append_prompt_delta(task, &ev).await;
-        return Err(ServerError::ProviderTurnFailed(msg));
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("ACP runtime rejected the prompt");
+        return Err(sink.provider_failure("acp", message).await);
     }
     runtime.prompt_succeeded();
     let output = response
@@ -3294,7 +3304,15 @@ async fn acp_request_inner(
         ));
     }
 
-    let process = spawn_agent_process(entrypoint, instructions.as_deref(), None, None).await?;
+    let call_lineage = extract_call_lineage(delta_sink);
+    let process = spawn_agent_process(
+        entrypoint,
+        instructions.as_deref(),
+        None,
+        None,
+        call_lineage.as_ref(),
+    )
+    .await?;
     let process = Arc::new(Mutex::new(process));
     let mut process_guard = process.lock().await;
     let response = if request.method == "session/new" {
@@ -3394,11 +3412,13 @@ async fn claude_cli_request(
         }))),
         "session/prompt" => {
             let prompt = claude_cli_blocks(&request.params)?;
+            let call_lineage = extract_call_lineage(delta_sink);
             let mut process = spawn_agent_process(
                 entrypoint,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
                 run_options,
+                call_lineage.as_ref(),
             )
             .await?;
             // The CLI is running now: stage the dispatch immediately before the
@@ -3558,14 +3578,38 @@ fn inject_agent_instructions(rpc: &mut Value, instructions: Option<&str>) {
     }
 }
 
+fn extract_call_lineage(delta_sink: Option<DeltaSink<'_>>) -> Option<(u32, Vec<String>)> {
+    let ctx = delta_sink?.task.context.as_ref()?;
+    let lineage = ctx
+        .pointer("/attrs/call_lineage")
+        .or_else(|| ctx.get("call_lineage"))?;
+    let depth = lineage.get("depth").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let chain: Vec<String> = lineage
+        .get("chain")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if depth == 0 && chain.is_empty() {
+        None
+    } else {
+        Some((depth, chain))
+    }
+}
+
 async fn spawn_agent_process(
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
     mcp_config: Option<(&str, bool)>,
     run_options: Option<&run_options::RunOptions>,
+    call_lineage: Option<&(u32, Vec<String>)>,
 ) -> Result<AcpProcess, ServerError> {
     let command = entrypoint.command.as_ref().ok_or_else(|| {
-        ServerError::InvalidRequest("ACP entrypoint needs command or endpoint".to_string())
+        ServerError::InvalidRequest("ACP command must not be empty".to_string())
     })?;
     let program = command
         .first()
@@ -3573,6 +3617,9 @@ async fn spawn_agent_process(
     let mut process = runtime_discovery::runtime_command(program);
     agent_env::withhold_service_environment(&mut process);
     agent_env::augment_dccmcp_path(&mut process);
+    if let Some((depth, chain)) = call_lineage {
+        agent_env::apply_call_lineage(&mut process, *depth, chain);
+    }
     process.args(&command[1..]);
     if let Some((config, strict)) = mcp_config {
         if strict {
@@ -3945,6 +3992,9 @@ async fn claude_cli_send_prompt(
                     .get("result")
                     .and_then(Value::as_str)
                     .unwrap_or("Claude CLI returned an error");
+                if let Some(sink) = delta_sink {
+                    return Err(sink.provider_failure("claude-cli", message).await);
+                }
                 return Err(ServerError::InvalidRequest(message.to_string()));
             }
             let text = response
@@ -4746,15 +4796,48 @@ async fn a2a_task(state: &AppState, task: &TaskRecord) -> Value {
 }
 
 async fn a2a_send(state: &AppState, params: &Value) -> Result<TaskRecord, ServerError> {
-    let agent_id = params
+    let text = extract_message_text(params)
+        .ok_or_else(|| ServerError::InvalidRequest("A2A message text is required".into()))?;
+    let requested_agent = params
         .get("agent_id")
         .or_else(|| params.get("agentId"))
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ServerError::InvalidRequest("A2A params.agent_id is required".to_string())
-        })?;
-    let text = extract_message_text(params)
-        .ok_or_else(|| ServerError::InvalidRequest("A2A message text is required".into()))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let auto_route = state
+        .harness
+        .kernel
+        .plugin_config("a2a-gateway")
+        .and_then(|c| c["allow_auto_route"].as_bool())
+        .unwrap_or(true);
+    let resolved_agent: String = match requested_agent {
+        Some(id) if id != "auto" => id.to_owned(),
+        _ if auto_route => {
+            let promoted = if state.harness.use_promoted_strategies() {
+                evolution_engine::match_active_strategy(state, &text)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            superagent::route_agent(
+                state,
+                &text,
+                &[],
+                None,
+                None,
+                promoted.as_ref().map(|(_, r)| r),
+            )
+            .await?
+        }
+        _ => {
+            return Err(ServerError::InvalidRequest(
+                "A2A params.agent_id is required".to_string(),
+            ));
+        }
+    };
+    let agent_id = resolved_agent.as_str();
     let context = params
         .get("contextId")
         .or_else(|| params.pointer("/message/contextId"))
@@ -6006,7 +6089,17 @@ async fn agent_card(State(state): State<AppState>) -> Result<Json<Value>, Server
         "description": state.directory.team().metadata.description,
         "protocolVersion": "1.0",
         "url": format!("http://{}/a2a", state.bind),
-        "capabilities": { "streaming": true, "pushNotifications": false },
+        "mcpEndpoint": format!("http://{}/mcp", state.bind),
+        "skillsExtension": mcp_skills::SKILLS_EXTENSION_ID,
+        "profile": state.harness.kernel.profile_name(),
+        "capabilities": {
+            "streaming": true,
+            "pushNotifications": false,
+            "superAgent": state.harness.kernel.is_enabled("super-router"),
+            "skillsOverMcp": state.harness.kernel.is_enabled("skills-provider"),
+            "gearEvolution": state.harness.kernel.is_enabled("evolution-engine"),
+        },
+        "evolutionAlgorithms": ["ace", "gepa", "rrsi", "opro", "darwinx", "curriculum"],
         "agents": settings::agent_views(&state).await?
     })))
 }

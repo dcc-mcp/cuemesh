@@ -1153,7 +1153,7 @@ async fn receive_with_approvals(
 }
 
 async fn initialize(entry: &cuemesh_manifest::Entrypoint) -> Result<AcpProcess, ServerError> {
-    let mut process = spawn_agent_process(entry, None, None, None).await?;
+    let mut process = spawn_agent_process(entry, None, None, None, None).await?;
     exchange(
         &mut process,
         1,

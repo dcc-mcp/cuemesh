@@ -61,6 +61,8 @@ enum Command {
         #[command(subcommand)]
         command: control::Runs,
     },
+    /// Delegate a goal to the CueMesh Super Agent (auto/fast/fanout/hyra + Gear evolution).
+    Delegate(control::DelegateArgs),
     /// Inspect or toggle live Harness plugins and seam topology.
     Plugins {
         #[command(subcommand)]
@@ -148,6 +150,9 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Runs { command } => {
             control::execute(command.operation(), cli.url, cli.output).await?;
         }
+        Command::Delegate(args) => {
+            control::execute(args.operation(), cli.url, cli.output).await?;
+        }
         Command::Plugins { command } => {
             control::execute(command.operation(), cli.url, cli.output).await?;
         }
@@ -176,7 +181,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             println!("Restored CueMesh home at {}", home.display());
         }
         Command::Paths => print_paths()?,
-        Command::Mcp(args) => mcp_stdio::run(args).await?,
+        Command::Mcp(args) => mcp_stdio::run(args, cli.url).await?,
         Command::Check { dir } => check(&dir)?,
         Command::Serve(args) => service::serve(args).await?,
         Command::Daemon { command } => daemon::run(command).await?,

@@ -1,45 +1,88 @@
-//! Stdio-to-HTTP JSON-RPC MCP bridge (`cuemesh mcp`) so local Agents that launch
-//! MCP servers over `stdio` (`command: "cuemesh", args: ["mcp"]`) connect
-//! transparently to the running CueMesh Artifact MCP endpoint (`/mcp`).
+//! Stdio-to-HTTP JSON-RPC MCP bridge (`cuemesh mcp` / `cuemesh mcp serve`) so local Agents
+//! (Codex, WorkBuddy, Claude Code) launching MCP servers over `stdio` connect transparently
+//! to CueMesh's unified `/mcp` endpoint (Magpie artifacts, Mesh, Memory, SEP-2640 skills,
+//! Super Agent meta-tools, and Gear Evolution) while forwarding anti-recursion call lineage.
 
 use crate::endpoint;
 use crate::failure::Failure;
 use crate::home::Home;
-use clap::Args;
+use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Args, Clone, Debug)]
 pub struct McpArgs {
+    #[command(subcommand)]
+    pub command: Option<McpSubcommand>,
     #[arg(
         long,
+        global = true,
         env = "CUEMESH_MCP_URL",
         help = "Explicit CueMesh /mcp HTTP endpoint (auto-discovered from CUEMESH_HOME when omitted)"
     )]
     pub endpoint: Option<String>,
-    #[arg(long, env = "CUEMESH_TOKEN", hide_env_values = true)]
+    #[arg(long, global = true, env = "CUEMESH_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "CUEMESH_CALLER",
+        help = "Calling agent identity (e.g. codex, workbuddy, claude) for anti-recursion lineage"
+    )]
+    pub caller: Option<String>,
 }
 
-pub async fn run(args: McpArgs) -> Result<(), Failure> {
-    let mcp_url = args.endpoint.unwrap_or_else(|| {
-        let home = Home::current();
-        if let Some(ep) = endpoint::read(&home.endpoint()).filter(endpoint::Endpoint::is_live) {
-            let bind = if ep.bind.ip().is_unspecified() {
-                format!("127.0.0.1:{}", ep.bind.port())
+#[derive(Subcommand, Clone, Debug)]
+pub enum McpSubcommand {
+    /// Serve MCP over stdio bridging to CueMesh's `/mcp` Streamable HTTP endpoint.
+    Serve,
+}
+
+pub async fn run(args: McpArgs, base_url: Option<String>) -> Result<(), Failure> {
+    let mcp_url = args
+        .endpoint
+        .or_else(|| {
+            base_url.map(|u| {
+                let trimmed = u.trim().trim_end_matches('/');
+                if trimmed.ends_with("/mcp") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/mcp")
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            let home = Home::current();
+            if let Some(ep) = endpoint::read(&home.endpoint()).filter(endpoint::Endpoint::is_live) {
+                let bind = if ep.bind.ip().is_unspecified() {
+                    format!("127.0.0.1:{}", ep.bind.port())
+                } else {
+                    ep.bind.to_string()
+                };
+                format!("http://{bind}/mcp")
             } else {
-                ep.bind.to_string()
-            };
-            format!("http://{bind}/mcp")
-        } else {
-            "http://127.0.0.1:7474/mcp".to_string()
-        }
-    });
+                "http://127.0.0.1:7474/mcp".to_string()
+            }
+        });
+
+    let call_depth = std::env::var("CUEMESH_CALL_DEPTH")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let call_chain = std::env::var("CUEMESH_CALL_CHAIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let caller = args
+        .caller
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let client = reqwest::Client::new();
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();
+    let mut session_id: Option<String> = None;
 
     while let Some(line) = lines
         .next_line()
@@ -73,9 +116,28 @@ pub async fn run(args: McpArgs) -> Result<(), Failure> {
                 req = req.bearer_auth(tok.trim());
             }
         }
+        if let Some(ref sid) = session_id {
+            req = req.header("mcp-session-id", sid);
+        }
+        if let Some(ref c) = caller {
+            req = req.header("x-cuemesh-caller", c);
+        }
+        if let Some(ref d) = call_depth {
+            req = req.header("x-cuemesh-call-depth", d);
+        }
+        if let Some(ref ch) = call_chain {
+            req = req.header("x-cuemesh-call-chain", ch);
+        }
 
         match req.send().await {
             Ok(resp) => {
+                if let Some(sid) = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    session_id = Some(sid.to_owned());
+                }
                 if is_notification || resp.status() == reqwest::StatusCode::ACCEPTED {
                     continue;
                 }

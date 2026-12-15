@@ -620,7 +620,7 @@ fn is_acp_auth_error(response: &Value) -> bool {
 }
 
 async fn probe_acp(entry: Entrypoint, workspace: &Path) -> Availability {
-    let Ok(mut process) = spawn_agent_process(&entry, None, None, None).await else {
+    let Ok(mut process) = spawn_agent_process(&entry, None, None, None, None).await else {
         return Availability::Unavailable;
     };
     let Ok(initialized) = acp_send_request(

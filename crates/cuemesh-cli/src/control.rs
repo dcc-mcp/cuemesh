@@ -111,6 +111,83 @@ pub enum Runs {
     },
 }
 
+#[derive(Args)]
+pub struct DelegateArgs {
+    /// Goal or task instruction to delegate to the CueMesh Super Agent.
+    pub goal: String,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "fast", "fanout", "hyra"])]
+    pub mode: String,
+    #[arg(long)]
+    pub agent: Option<String>,
+    #[arg(long = "capability")]
+    pub capabilities: Vec<String>,
+    #[arg(long = "skill")]
+    pub skill_ids: Vec<String>,
+    #[arg(long)]
+    pub dcc_app: Option<String>,
+    #[arg(long)]
+    pub dcc_instance: Option<String>,
+    #[arg(long)]
+    pub max_iterations: Option<u8>,
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+    #[arg(long)]
+    pub intent_tag: Option<String>,
+    #[arg(long)]
+    pub caller: Option<String>,
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
+    #[arg(long, default_value_t = true)]
+    pub wait: bool,
+}
+
+impl DelegateArgs {
+    pub fn operation(self) -> Operation {
+        let mut body = json!({
+            "goal": self.goal,
+            "mode": self.mode,
+            "capabilities": self.capabilities,
+            "skill_ids": self.skill_ids,
+            "wait": self.wait,
+            "source": "cli",
+            "budget": {
+                "max_iterations": self.max_iterations,
+                "timeout_secs": self.timeout_secs,
+            }
+        });
+        if let Some(agent) = self.agent {
+            body["agent_id"] = json!(agent);
+        }
+        if self.dcc_app.is_some() || self.dcc_instance.is_some() {
+            body["dcc_target"] = json!({
+                "app": self.dcc_app,
+                "instance_id": self.dcc_instance,
+            });
+        }
+        if let Some(tag) = self.intent_tag {
+            body["intent_tag"] = json!(tag);
+        }
+        let mut op = Operation::post(&["super", "runs"], body);
+        op.key = self.idempotency_key;
+        if let Some(caller) = self.caller {
+            op.extra_headers.push(("X-CueMesh-Caller".into(), caller));
+        }
+        if let Ok(depth) = std::env::var("CUEMESH_CALL_DEPTH") {
+            if !depth.trim().is_empty() {
+                op.extra_headers
+                    .push(("X-CueMesh-Call-Depth".into(), depth.trim().into()));
+            }
+        }
+        if let Ok(chain) = std::env::var("CUEMESH_CALL_CHAIN") {
+            if !chain.trim().is_empty() {
+                op.extra_headers
+                    .push(("X-CueMesh-Call-Chain".into(), chain.trim().into()));
+            }
+        }
+        op
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Plugins {
     /// List mounted harness plugins and their current status.

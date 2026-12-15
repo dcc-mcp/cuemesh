@@ -582,3 +582,33 @@ async fn goals_are_validated_idempotent_and_root_only() {
     assert!(store.goal_for_run("child").await.unwrap().is_some());
     let _ = AFTER_DEADLINE;
 }
+
+#[tokio::test]
+async fn batch_admission_rolls_back_children_and_receipt_together() {
+    let store = store(&["existing"]).await;
+    let mut first = task("first");
+    first.session_id = Some("ses_existing".into());
+    let mut second = first.clone();
+    second.id = "second".into();
+    let root = (first, bounded("objective", GoalLimits::default()));
+    let child = (second, Admission {
+        parent: Some(("missing".into(), REQUEST_CANCEL.into())),
+        goal: None,
+    });
+    let checkpoint = cuemesh_persist::RunCheckpoint {
+        key: "batch".into(),
+        revision: 0,
+        value: json!({"root": "first"}),
+    };
+    let checkpoints = std::slice::from_ref(&checkpoint);
+    assert!(store.commit_run_batch(&[root.clone(), child], checkpoints).await.is_err());
+    assert_eq!(store.settings("batch").await.unwrap().0, 0);
+    assert!(store.get_task("first").await.unwrap().is_none());
+    assert!(store.get_task("second").await.unwrap().is_none());
+    store.commit_run_batch(&[root], checkpoints).await.unwrap();
+    assert!(matches!(
+        store.commit_run_batch(&[], checkpoints).await,
+        Err(PersistError::StaleRevision)
+    ));
+    assert_eq!(store.settings("batch").await.unwrap(), (1, checkpoint.value));
+}

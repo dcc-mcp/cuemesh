@@ -708,6 +708,75 @@ class CueMeshClient:
         """List declarative DCC capability profiles registered on this service."""
         return self.request("GET", "/api/v1/harness/dcc-profiles")
 
+    def super_discover(self) -> Any:
+        """Discover live agents, DCC instances, profiles, SEP-2640 skills, seams, and evolution status."""
+        return self.request("GET", "/api/v1/super/discover")
+
+    def delegate(
+        self,
+        goal: str,
+        *,
+        mode: str = "auto",
+        agent_id: str | None = None,
+        capabilities: list[str] | None = None,
+        skill_ids: list[str] | None = None,
+        context_refs: list[str] | None = None,
+        dcc_target: Mapping[str, Any] | None = None,
+        workers: list[Mapping[str, Any]] | None = None,
+        session_id: str | None = None,
+        use_evolution: bool | None = None,
+        record_evidence: bool | None = None,
+        intent_tag: str | None = None,
+        budget: Mapping[str, Any] | None = None,
+        wait: bool = True,
+        caller: str | None = None,
+        call_depth: int | None = None,
+        call_chain: list[str] | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        """Delegate a goal to the CueMesh Super Agent (auto/fast/fanout/hyra + Gear evolution)."""
+        body: dict[str, Any] = {"goal": goal, "mode": mode, "wait": wait, "source": "python-sdk"}
+        if agent_id is not None:
+            body["agent_id"] = agent_id
+        if capabilities:
+            body["capabilities"] = list(capabilities)
+        if skill_ids:
+            body["skill_ids"] = list(skill_ids)
+        if context_refs:
+            body["context_refs"] = list(context_refs)
+        if dcc_target is not None:
+            body["dcc_target"] = dict(dcc_target)
+        if workers:
+            body["workers"] = [dict(w) for w in workers]
+        if session_id is not None:
+            body["session_id"] = session_id
+        if use_evolution is not None:
+            body["use_evolution"] = use_evolution
+        if record_evidence is not None:
+            body["record_evidence"] = record_evidence
+        if intent_tag is not None:
+            body["intent_tag"] = intent_tag
+        if budget is not None:
+            body["budget"] = dict(budget)
+        lineage: dict[str, Any] = {}
+        if caller is not None:
+            lineage["caller"] = caller
+        if call_depth is not None:
+            lineage["depth"] = call_depth
+        if call_chain is not None:
+            lineage["chain"] = list(call_chain)
+        if lineage:
+            body["call_lineage"] = lineage
+        return self.request("POST", "/api/v1/super/runs", body=body, idempotency_key=idempotency_key)
+
+    def super_run(self, super_run_id: str) -> Any:
+        """Fetch the latest reconciled receipt for a SuperRun."""
+        return self.request("GET", f"/api/v1/super/runs/{quote(super_run_id, safe='')}")
+
+    def cancel_super_run(self, super_run_id: str) -> Any:
+        """Cascade-cancel a SuperRun and its child runs."""
+        return self.request("POST", f"/api/v1/super/runs/{quote(super_run_id, safe='')}/cancel")
+
     def inbox(
         self, *, view: str | None = None, kind: str | None = None,
         agent_id: str | None = None, limit: int | None = None, cursor: str | None = None,
@@ -960,6 +1029,18 @@ class AsyncCueMeshClient:
 
     async def harness_topology(self) -> Any:
         return await asyncio.to_thread(self._sync.harness_topology)
+
+    async def super_discover(self) -> Any:
+        return await asyncio.to_thread(self._sync.super_discover)
+
+    async def delegate(self, goal: str, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(self._sync.delegate, goal, **kwargs)
+
+    async def super_run(self, super_run_id: str) -> Any:
+        return await asyncio.to_thread(self._sync.super_run, super_run_id)
+
+    async def cancel_super_run(self, super_run_id: str) -> Any:
+        return await asyncio.to_thread(self._sync.cancel_super_run, super_run_id)
 
     async def create_session(self, agent_id: str) -> Any:
         return await asyncio.to_thread(self._sync.create_session, agent_id)
