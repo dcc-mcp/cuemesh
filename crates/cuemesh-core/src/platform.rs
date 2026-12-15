@@ -318,11 +318,17 @@ impl MemoryAuditSink {
         }
     }
 
-    pub fn recent(&self, limit: usize) -> Vec<AuditEvent> {
+    pub fn recent_for_tenant(&self, tenant: &str, limit: usize) -> Vec<AuditEvent> {
         let Ok(guard) = self.events.read() else {
             return Vec::new();
         };
-        guard.iter().rev().take(limit.max(1)).cloned().collect()
+        guard
+            .iter()
+            .rev()
+            .filter(|event| event.tenant_id == tenant)
+            .take(limit)
+            .cloned()
+            .collect()
     }
 }
 

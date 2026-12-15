@@ -33,7 +33,7 @@ pub struct HarnessRuntime {
     pub audit_sink: MemoryAuditSink,
     pub policy_engine: Arc<RwLock<PolicyEngine>>,
     pub dcc_registry: Arc<RwLock<DccCapabilityRegistry>>,
-    pub extra_skill_dirs: Arc<RwLock<Vec<PathBuf>>>,
+    extra_skill_dirs: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 impl HarnessRuntime {
@@ -42,7 +42,7 @@ impl HarnessRuntime {
         let audit_sink = build_audit_sink(&kernel);
         let policy_engine = Arc::new(RwLock::new(build_policy_engine(&kernel)));
         let dcc_registry = Arc::new(RwLock::new(build_dcc_registry(&kernel)));
-        let extra_skill_dirs = Arc::new(RwLock::new(extract_skill_dirs(&kernel)));
+        let extra_skill_dirs = Arc::new(RwLock::new(Vec::new()));
         Self {
             kernel,
             audit_sink,
@@ -63,10 +63,16 @@ impl HarnessRuntime {
     }
 
     pub fn skill_dirs(&self) -> Vec<PathBuf> {
-        self.extra_skill_dirs
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        // Command-line roots persist across full replacement of the profile block.
+        let mut dirs = extract_skill_dirs(&self.kernel);
+        if let Ok(extra) = self.extra_skill_dirs.read() {
+            for dir in extra.iter() {
+                if !dirs.contains(dir) {
+                    dirs.push(dir.clone());
+                }
+            }
+        }
+        dirs
     }
 
     pub fn dcc_profiles(&self) -> Vec<DccCapabilityProfile> {
@@ -131,10 +137,6 @@ impl HarnessRuntime {
         }
         if let Ok(mut guard) = self.dcc_registry.write() {
             *guard = build_dcc_registry(&self.kernel);
-        }
-        let configured = extract_skill_dirs(&self.kernel);
-        if !configured.is_empty() {
-            self.add_skill_dirs(configured);
         }
     }
 }
@@ -224,18 +226,6 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/v1/harness/dcc-profiles", get(list_dcc_profiles))
 }
 
-fn require_write(principal: Option<&Principal>) -> Result<Principal, ServerError> {
-    let p = principal.cloned().ok_or(ServerError::Unauthorized)?;
-    if !p
-        .scopes
-        .iter()
-        .any(|s| matches!(s.as_str(), "*" | "account:write"))
-    {
-        return Err(ServerError::Forbidden);
-    }
-    Ok(p)
-}
-
 fn map_harness_error(err: HarnessError) -> ServerError {
     match err {
         HarnessError::PluginNotFound(id) => ServerError::NotFound(format!("harness plugin {id}")),
@@ -267,10 +257,10 @@ async fn list_plugins(ScopedState(state): ScopedState) -> Json<Value> {
 
 async fn mount_plugin(
     ScopedState(state): ScopedState,
-    principal: Option<Extension<Principal>>,
+    Extension(principal): Extension<Principal>,
     Json(entry): Json<PluginEntry>,
 ) -> Result<Json<HarnessPluginSpec>, ServerError> {
-    let principal = require_write(principal.as_deref())?;
+    accounts::require_owner(&principal)?;
     let spec = state
         .harness
         .kernel
@@ -300,11 +290,11 @@ struct UpdatePluginInput {
 
 async fn update_plugin(
     ScopedState(state): ScopedState,
-    principal: Option<Extension<Principal>>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(input): Json<UpdatePluginInput>,
 ) -> Result<Json<HarnessPluginSpec>, ServerError> {
-    let principal = require_write(principal.as_deref())?;
+    accounts::require_owner(&principal)?;
     let mut latest = None;
     if let Some(enabled) = input.enabled {
         latest = Some(
@@ -345,10 +335,10 @@ async fn update_plugin(
 
 async fn unmount_plugin(
     ScopedState(state): ScopedState,
-    principal: Option<Extension<Principal>>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
-    let principal = require_write(principal.as_deref())?;
+    accounts::require_owner(&principal)?;
     let removed = state
         .harness
         .kernel
@@ -384,7 +374,10 @@ async fn get_audit(
     Query(query): Query<AuditQuery>,
 ) -> Json<Value> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let events = state.harness.audit_sink.recent(limit);
+    let events = state
+        .harness
+        .audit_sink
+        .recent_for_tenant(&state.account_id, limit);
     Json(json!({
         "count": events.len(),
         "events": events

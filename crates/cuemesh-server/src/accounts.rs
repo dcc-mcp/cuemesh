@@ -1161,6 +1161,56 @@ agents:
     }
 
     #[tokio::test]
+    async fn harness_mutations_require_owner_and_audit_is_account_scoped() {
+        let (_dir, state, app) = build_multi_account_app().await;
+        let (_, alice) = req_json(
+            &app, "POST", "/api/v1/accounts", None, Some(json!({"id": "alice"})),
+        ).await;
+        let token = alice["token"].as_str().unwrap();
+        let plugins = "/api/v1/harness/plugins";
+        let skills = "/api/v1/harness/plugins/skills-provider";
+        for (method, path, body) in [
+            ("PATCH", skills, Some(json!({"enabled": false}))),
+            ("POST", plugins, Some(json!({"id": "test", "name": "test"}))),
+            ("DELETE", skills, None),
+        ] {
+            let (status, _) = req_json(&app, method, path, Some(token), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+        }
+        assert!(state.harness.kernel.is_enabled("skills-provider"));
+        let principal = state.accounts.authenticate_token(token).unwrap();
+        record_audit(&state, &principal, "test.alice", "fixture", AuditOutcome::Allowed,
+                     BTreeMap::new()).await;
+        let (status, _) = req_json(
+            &app, "PATCH", skills, None, Some(json!({"enabled": false})),
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, audit) = req_json(
+            &app, "GET", "/api/v1/harness/audit?limit=1", Some(token), None,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(audit["count"], 1);
+        assert_eq!(audit["events"][0]["action"], "test.alice");
+    }
+
+    #[tokio::test]
+    async fn harness_replaces_profile_skill_roots_and_preserves_cli_roots() {
+        let (_dir, state, app) = build_multi_account_app().await;
+        state.harness.add_skill_dirs(vec!["cli".into()]);
+        for (dirs, expected) in [
+            (json!(["profile", "cli"]), vec![PathBuf::from("profile"), PathBuf::from("cli")]),
+            (json!([]), vec![PathBuf::from("cli")]),
+        ] {
+            let (status, _) = req_json(
+                &app, "PATCH", "/api/v1/harness/plugins/skills-provider", None,
+                Some(json!({"config": {"dirs": dirs}})),
+            ).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(state.harness.skill_dirs(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn mesh_http_and_mcp_share_account_scope_and_relay_admin_is_owner_only() {
         let (_dir, state, app) = build_multi_account_app().await;
         let (status, created) = req_json(
