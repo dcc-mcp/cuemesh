@@ -245,6 +245,11 @@ async fn dispatch_rpc_item(
                     "tools/call requires params.name",
                 ));
             };
+            if !mcp_tool_enabled(state, name) {
+                return Some(json_rpc_ok_value(id, tool_error_payload(
+                    "tool disabled by the active harness profile",
+                )));
+            }
             let args = params
                 .get("arguments")
                 .cloned()
@@ -1144,9 +1149,7 @@ async fn check_ecosystem_policy(
                 .map(|s| format!("caller:{}", s.trim()))
         })
         .unwrap_or_else(|| "mcp-client".into());
-    let tenant_id = principal
-        .map(|p| p.tenant_id.clone())
-        .unwrap_or_else(|| "local".into());
+    let tenant_id = state.account_id.clone();
 
     let allow_readonly = state
         .harness
@@ -1274,9 +1277,7 @@ async fn record_mcp_audit(
                 .map(|s| format!("caller:{}", s.trim()))
         })
         .unwrap_or_else(|| "mcp-client".into());
-    let tenant_id = principal
-        .map(|p| p.tenant_id.clone())
-        .unwrap_or_else(|| "local".into());
+    let tenant_id = state.account_id.clone();
     state
         .harness
         .audit_sink
@@ -1802,7 +1803,7 @@ fn build_artifact_guide(filter: Option<&[String]>) -> Value {
 
 fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
     let Some(cfg) = state.harness.kernel.plugin_config("mcp-server") else {
-        return true;
+        return false;
     };
     let Some(groups) = cfg.get("tool_groups").and_then(Value::as_array) else {
         return true;
@@ -1813,35 +1814,24 @@ fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
         .any(|g| g.eq_ignore_ascii_case(group))
 }
 
+fn mcp_tool_enabled(state: &AppState, name: &str) -> bool {
+    let group = match name {
+        "cuemesh_feed" => "feeds",
+        "cuemesh_dcc" if !state.harness.kernel.is_enabled("dcc-capabilities") => return false,
+        "cuemesh_dcc" => "dcc",
+        "cuemesh_surface" => "surface",
+        _ if name.starts_with("cuemesh_") => "superagent",
+        _ if name.starts_with("memory_") => "memory",
+        _ if name.starts_with("mesh_") => "mesh",
+        _ => "artifacts",
+    };
+    mcp_group_enabled(state, group)
+}
+
 fn mcp_tool_descriptors_for(state: &AppState) -> Vec<Value> {
-    let artifacts = mcp_group_enabled(state, "artifacts");
-    let memory = mcp_group_enabled(state, "memory");
-    let superagent = mcp_group_enabled(state, "superagent");
-    let feeds = mcp_group_enabled(state, "feeds");
-    let mesh = mcp_group_enabled(state, "mesh");
-    let dcc =
-        mcp_group_enabled(state, "dcc") && state.harness.kernel.is_enabled("dcc-capabilities");
-    let surface = mcp_group_enabled(state, "surface");
     mcp_tool_descriptors()
         .into_iter()
-        .filter(|tool| {
-            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-            if name == "cuemesh_feed" {
-                feeds
-            } else if name == "cuemesh_dcc" {
-                dcc
-            } else if name == "cuemesh_surface" {
-                surface
-            } else if name.starts_with("cuemesh_") {
-                superagent
-            } else if name.starts_with("memory_") {
-                memory
-            } else if name.starts_with("mesh_") {
-                mesh
-            } else {
-                artifacts
-            }
-        })
+        .filter(|tool| tool["name"].as_str().is_some_and(|name| mcp_tool_enabled(state, name)))
         .collect()
 }
 

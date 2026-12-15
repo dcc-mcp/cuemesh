@@ -134,7 +134,6 @@ pub struct AppState {
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) live_calls: live_call::LiveCallRegistry,
-    pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
     /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
     pub(crate) harness: Arc<harness_runtime::HarnessRuntime>,
@@ -420,7 +419,6 @@ impl AppState {
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             live_calls: live_call::LiveCallRegistry::default(),
-            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             harness,
             audit,

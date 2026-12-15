@@ -1090,9 +1090,9 @@ pub(crate) async fn delegate_internal(
     let (super_id, request_digest) = if let Some(key) = idempotency_key {
         conversations::identifier(key, "idempotency key")?;
         let id = format!("super_{}", conversations::digest(&json!(key)));
-        let mut identity = serde_json::to_value(&req)?;
         // Waiting is a response preference. A retry may switch to polling.
-        identity.as_object_mut().unwrap().remove("wait");
+        let mut identity = req.clone();
+        identity.wait = false;
         let digest = Some(conversations::digest(&json!([identity, lineage])));
         if let Some(existing) = lifecycle::replay(state, &id, &digest).await? {
             return lifecycle::receipt(state, existing, req.wait, timeout_secs).await;
@@ -1294,7 +1294,7 @@ pub(crate) async fn delegate_internal(
     let ts = now();
     let mut record = SuperRunRecord {
         id: super_id.clone(),
-        goal: req.goal.clone(),
+        goal: crate::redact_secrets(&req.goal),
         intent_tag: intent_tag.clone(),
         requested_mode: req.mode.as_str().into(),
         effective_mode: effective_mode.as_str().into(),

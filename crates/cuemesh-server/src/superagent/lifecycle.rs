@@ -236,7 +236,11 @@ async fn reconcile(
             });
         record.updated_at = now();
         if should_retry {
-            prepare_retry(state, &mut record, last, &mut next).await?;
+            if let Err(err) = prepare_retry(state, &mut record, last, &mut next).await {
+                record.status = "failed".into();
+                record.error = Some(crate::redact_secrets(&err.to_string()));
+                record.completed_at = Some(record.updated_at.clone());
+            }
         } else {
             record.status = if cancelled || (cancel && failure.is_some()) {
                 "cancelled"
@@ -267,11 +271,11 @@ async fn prepare_retry(
     batch: &mut Batch,
 ) -> Result<(), ServerError> {
     let session = open_session_for_agent(state, &record.primary_agent_id).await?;
-    record.iterations += 1;
+    let iteration = record.iterations + 1;
     let error = last.last_error.as_deref().unwrap_or("failed");
     let prompt = format!(
         "{}\n\n[Hyra retry {}/{}] Previous attempt failed ({}). Diagnose root cause and resolve cleanly.",
-        record.goal, record.iterations, record.max_iterations, error
+        record.goal, iteration, record.max_iterations, error
     );
     let options = options_for_skills(&record.skill_ids);
     batch
@@ -291,7 +295,9 @@ async fn prepare_retry(
             },
             0,
         )
-        .await
+        .await?;
+    record.iterations = iteration;
+    Ok(())
 }
 
 async fn record_outcome(

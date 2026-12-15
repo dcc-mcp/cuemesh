@@ -866,6 +866,15 @@ async fn cloud_profile_decouples_dcc_orders_hot_topics_and_hydrates_context_refs
     assert!(tool_names.contains(&"cuemesh_feed"));
     assert!(tool_names.contains(&"cuemesh_delegate"));
 
+    // A group excluded by this profile must be unavailable on the call path too.
+    let (_, _, disabled) = send_json(
+        &app, Method::POST, "/mcp", &auth, Some(json!({
+            "jsonrpc":"2.0", "id":22, "method":"tools/call",
+            "params":{"name":"mesh_list_nodes","arguments":{}}
+        })),
+    ).await;
+    assert_eq!(disabled["result"]["isError"], true);
+
     // Local user skill must come first ahead of dynamic skills.
     let (st, _, skills_r) = send_json(
         &app,

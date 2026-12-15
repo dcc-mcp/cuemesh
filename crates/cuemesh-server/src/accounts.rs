@@ -105,6 +105,7 @@ pub struct AccountScope {
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
     pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
     pub(crate) runtime_sessions: session_runtime::Sessions,
+    pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
     pub identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -139,6 +140,7 @@ impl AccountScope {
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             runtime_sessions: session_runtime::Sessions::default(),
+            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -560,6 +562,7 @@ impl AccountRegistry {
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             runtime_sessions: session_runtime::Sessions::default(),
+            surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1191,6 +1194,25 @@ agents:
         assert_eq!(status, StatusCode::OK);
         assert_eq!(audit["count"], 1);
         assert_eq!(audit["events"][0]["action"], "test.alice");
+    }
+
+    #[tokio::test]
+    async fn desktop_snapshots_are_scoped_to_the_connected_account() {
+        let (_dir, _state, app) = build_multi_account_app().await;
+        let (_, account) = req_json(
+            &app, "POST", "/api/v1/accounts", None, Some(json!({"id":"alpha"})),
+        ).await;
+        let token = Some(account["token"].as_str().unwrap());
+        let path = "/api/v1/client/state";
+        let (status, _) = req_json(
+            &app, "POST", path, token, Some(json!({"appName":"studio-alpha"})),
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, own) = req_json(&app, "GET", path, token, None).await;
+        let (_, other) = req_json(&app, "GET", path, None, None).await;
+        assert_eq!(own["connected"], true);
+        assert_eq!(other["connected"], false);
+        assert!(other["state"].is_null());
     }
 
     #[tokio::test]
