@@ -267,8 +267,17 @@ def run_e2e(exe: Path) -> None:
             assert init_r["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"] is True
             tools_r = mcp_call(2, "tools/list")
             tool_names = [t["name"] for t in tools_r["result"]["tools"]]
-            for expected in ("publish_artifact", "mesh_list_nodes", "cuemesh_discover", "cuemesh_delegate", "cuemesh_evolution"):
+            for expected in (
+                "mesh_list_nodes",
+                "cuemesh_discover",
+                "cuemesh_delegate",
+                "cuemesh_evolution",
+                "cuemesh_feed",
+                "cuemesh_dcc",
+                "cuemesh_surface",
+            ):
                 assert expected in tool_names, tool_names
+            assert "publish_artifact" not in tool_names, tool_names
             skills_r = mcp_call(3, "skills/list")
             skill_uris = [s["uri"] for s in skills_r["result"]["skills"]]
             assert "skill://blender-fbx-audit/SKILL.md" in skill_uris

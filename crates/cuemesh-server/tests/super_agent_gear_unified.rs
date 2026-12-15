@@ -219,7 +219,7 @@ async fn unified_mcp_exposes_sep2640_skills_superagent_tools_and_magpie_artifact
 
     let (app, _tmp) = build_app(
         TEAM_YAML,
-        "superagent",
+        "desktop",
         None,
         vec![skills_root.path().to_path_buf()],
     )
@@ -1144,6 +1144,190 @@ async fn desktop_surface_hotspots_merge_and_sort_deterministically_with_cuemesh_
         titles.len() - 1,
         "undated item MUST sink to the end: {titles:?}"
     );
+}
+
+#[tokio::test]
+async fn superagent_profile_exposes_dcc_and_surface_ecosystem_tools_with_policy_guard() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, Vec::new()).await;
+
+    // 1. `superagent` profile exposes full ecosystem compact meta-tools (including
+    //    `cuemesh_dcc`, `cuemesh_surface`, `mesh_*`, `cuemesh_feed`, `cuemesh_*`, `memory_*`)
+    //    while omitting Magpie `publish_artifact` bloat (`serverInfo.name == "cuemesh"`).
+    let (st, _, init_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {} }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{init_r}");
+    assert_eq!(init_r["result"]["serverInfo"]["name"], "cuemesh");
+
+    let (st, _, list_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names: Vec<&str> = list_r["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"cuemesh_dcc"), "missing cuemesh_dcc: {names:?}");
+    assert!(
+        names.contains(&"cuemesh_surface"),
+        "missing cuemesh_surface: {names:?}"
+    );
+    assert!(names.contains(&"mesh_delegate"), "missing mesh_delegate: {names:?}");
+    assert!(names.contains(&"cuemesh_feed"), "missing cuemesh_feed: {names:?}");
+    assert!(
+        !names.contains(&"publish_artifact"),
+        "superagent profile should omit Magpie artifacts bloat: {names:?}"
+    );
+
+    // 2. `cuemesh_discover` reports desktop_surface, mcp_tool_groups, and dcc_profiles.
+    let (st, _, disc_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "cuemesh_discover", "arguments": {} }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{disc_r}");
+    let disc: Value =
+        serde_json::from_str(disc_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(disc["profile"], "superagent");
+    assert_eq!(disc["dcc_enabled"], true);
+    assert!(disc["dcc_profiles"].as_array().unwrap().len() >= 5);
+    assert!(disc["desktop_surface"].is_object());
+    assert!(disc["mcp_tool_groups"].is_array());
+
+    // 3. `cuemesh_dcc(action="instances")` returns gateway_url + declared profiles,
+    //    and mutating `cuemesh_dcc(action="call")` is gated by PolicyGuard (`requires_approval`).
+    let (st, _, dcc_inst) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "cuemesh_dcc", "arguments": { "action": "instances" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let inst_payload: Value =
+        serde_json::from_str(dcc_inst["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(inst_payload["profiles"].as_array().unwrap().len() >= 5);
+
+    let (st, _, dcc_gate) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "cuemesh_dcc",
+                "arguments": {
+                    "action": "call",
+                    "app": "maya",
+                    "capability": "maya_primitives__delete_all",
+                    "arguments": {}
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let gate_payload: Value =
+        serde_json::from_str(dcc_gate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(gate_payload["requires_approval"], true);
+    assert!(gate_payload["approval_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("apr_"));
+
+    // 4. `cuemesh_surface(action="dispatch")` validates and dispatches `open_report`
+    //    while rejecting unsafe `javascript:` URLs.
+    let (st, _, surf_ok) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[("x-cuemesh-caller", "workbuddy")],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "cuemesh_surface",
+                "arguments": {
+                    "action": "dispatch",
+                    "ui_action": "open_report",
+                    "params": {
+                        "title": "WorkBuddy Ecosystem Report",
+                        "markdown": "# Summary\nAll systems online."
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let surf_payload: Value =
+        serde_json::from_str(surf_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(surf_payload["dispatched"], true);
+    assert_eq!(surf_payload["event"]["action"], "open_report");
+    assert_eq!(surf_payload["event"]["agentId"], "workbuddy");
+
+    let (st, _, surf_bad) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &[],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "cuemesh_surface",
+                "arguments": {
+                    "action": "dispatch",
+                    "ui_action": "open_url",
+                    "params": { "url": "javascript:alert(1)" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(surf_bad["result"]["isError"], true);
 }
 
 #[tokio::test]
