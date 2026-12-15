@@ -35,7 +35,7 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
                 "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
                 "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
                 "cuemesh_discover", "cuemesh_delegate", "cuemesh_status",
-                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution"
+                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution", "cuemesh_feed"
             ]
         })),
     )
@@ -167,23 +167,34 @@ async fn dispatch_rpc_item(
                     }
                 });
             }
+            let include_artifacts = mcp_group_enabled(state, "artifacts");
+            let server_name = if include_artifacts {
+                "cuemesh-artifacts"
+            } else {
+                "cuemesh"
+            };
+            let instructions = if include_artifacts {
+                format!(
+                    "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, `cuemesh_feed` for subscribed hot topics/feeds/inbox/watchers/hot memory, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution."
+                )
+            } else {
+                "CueMesh Super Agent MCP: Use `skills/list`, `skills/get`, `resources/list`, and `resources/read` for progressive skill & feed disclosure; `cuemesh_discover` to inspect agents/skills/evolution; `cuemesh_feed` for subscribed feeds, hot topics, inbox, watchers, and hot memory; `memory_search`/`memory_read` for historical memory; and `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for multi-agent orchestration and Gear evolution.".to_string()
+            };
             json_rpc_ok_value(
                 id,
                 json!({
                     "protocolVersion": version,
                     "serverInfo": {
-                        "name": "cuemesh-artifacts",
+                        "name": server_name,
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": format!(
-                        "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution."
-                    ),
+                    "instructions": instructions,
                     "capabilities": capabilities
                 }),
             )
         }
         "ping" => json_rpc_ok_value(id, json!({})),
-        "tools/list" => json_rpc_ok_value(id, json!({ "tools": mcp_tool_descriptors() })),
+        "tools/list" => json_rpc_ok_value(id, json!({ "tools": mcp_tool_descriptors_for(state) })),
         "skills/list" => match mcp_skills::handle_skills_list(state, &params).await {
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
@@ -296,6 +307,9 @@ async fn dispatch_tool(
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_evolution" => call_super_evolution(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_feed" => call_super_feed(state, &args)
             .await
             .map_err(|e| e.to_string()),
         "mesh_list_nodes" => {
@@ -609,8 +623,15 @@ async fn call_super_delegate(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
+    let context_refs: Vec<String> = args
+        .get("context_refs")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
     let dcc_target: Option<superagent::DccTargetSpec> = args
         .get("dcc_target")
+        .or_else(|| args.get("target"))
         .cloned()
         .map(serde_json::from_value)
         .transpose()?;
@@ -648,6 +669,7 @@ async fn call_super_delegate(
         agent_id: args.get("agent_id").and_then(Value::as_str).map(str::to_owned),
         capabilities,
         skill_ids,
+        context_refs,
         dcc_target,
         workers,
         session_id: args.get("session_id").and_then(Value::as_str).map(str::to_owned),
@@ -839,6 +861,213 @@ async fn call_super_evolution(state: &AppState, args: &Value) -> Result<Value, S
     }
 }
 
+async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("overview");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 100) as usize;
+    let include_runs = args
+        .get("include_runs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sort_mode = args
+        .get("sort")
+        .and_then(Value::as_str)
+        .unwrap_or("latest");
+    let agent_id = args
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match action {
+        "overview" => {
+            let feed_items =
+                superagent::list_sorted_feed(state, agent_id, limit, include_runs, sort_mode)
+                    .await?;
+            let hot_topics =
+                superagent::collect_hot_topics(state, agent_id, limit, include_runs, sort_mode)
+                    .await?;
+            let subscriptions = state.store.subscriptions().await?;
+            let inbox = state
+                .store
+                .inbox_page(cuemesh_persist::InboxFilter {
+                    view: Some("unread".into()),
+                    kind: None,
+                    agent_id: agent_id.map(str::to_owned),
+                    limit: limit.min(30),
+                    before: None,
+                })
+                .await?;
+            let hot_memory = if let Some(aid) = agent_id {
+                state
+                    .hot_memory
+                    .load(state.store.as_ref(), aid, limit.min(16))
+                    .await
+                    .ok()
+                    .map(|p| {
+                        let mut items = p.items.clone();
+                        items.sort_by(|a, b| {
+                            b.memory
+                                .priority
+                                .cmp(&a.memory.priority)
+                                .then_with(|| b.created_at.cmp(&a.created_at))
+                                .then_with(|| b.id.cmp(&a.id))
+                        });
+                        json!({ "revision": p.revision, "items": items })
+                    })
+            } else {
+                None
+            };
+            Ok(json!({
+                "sort": sort_mode,
+                "include_runs": include_runs,
+                "hot_topics": hot_topics,
+                "feed": { "items": feed_items },
+                "subscriptions": subscriptions,
+                "inbox": inbox,
+                "hot_memory": hot_memory,
+            }))
+        }
+        "hot_topics" => {
+            let items =
+                superagent::collect_hot_topics(state, agent_id, limit, include_runs, sort_mode)
+                    .await?;
+            Ok(json!({
+                "sort": sort_mode,
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        "feed" => {
+            let before = args.get("before").and_then(Value::as_i64);
+            let mut page = if before.is_some() {
+                state.store.list_feed(agent_id, before, limit).await?
+            } else {
+                let items =
+                    superagent::list_sorted_feed(state, agent_id, limit, include_runs, sort_mode)
+                        .await?;
+                cuemesh_persist::FeedPage {
+                    next_before: items.last().map(|e| e.seq),
+                    items,
+                }
+            };
+            if before.is_some() {
+                if !include_runs {
+                    page.items.retain(|e| e.entry.source != "cuemesh.run");
+                }
+                superagent::sort_feed_entries(&mut page.items, sort_mode);
+            }
+            Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
+        }
+        "subscriptions" => {
+            let items = state.store.subscriptions().await?;
+            Ok(json!({ "count": items.len(), "items": items }))
+        }
+        "subscription_history" => {
+            let sub_id = args
+                .get("subscription_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "subscription_history requires 'subscription_id'".into(),
+                    )
+                })?;
+            let sub = state.store.subscription(sub_id).await?;
+            let before = args.get("before").and_then(Value::as_i64);
+            let mut page = state
+                .store
+                .subscription_history(sub_id, sub.revision, before, limit)
+                .await?;
+            if !include_runs {
+                page.items.retain(|e| e.entry.source != "cuemesh.run");
+            }
+            superagent::sort_feed_entries(&mut page.items, sort_mode);
+            Ok(json!({
+                "sort": sort_mode,
+                "subscription": sub,
+                "history": page,
+            }))
+        }
+        "inbox" => {
+            let view = args
+                .get("view")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| Some("all".into()));
+            let kind = args.get("kind").and_then(Value::as_str).map(str::to_owned);
+            let page = state
+                .store
+                .inbox_page(cuemesh_persist::InboxFilter {
+                    view,
+                    kind,
+                    agent_id: agent_id.map(str::to_owned),
+                    limit,
+                    before: None,
+                })
+                .await?;
+            Ok(page)
+        }
+        "hot_memory" => {
+            let aid = agent_id.unwrap_or("personal_default");
+            let page = state
+                .hot_memory
+                .load(state.store.as_ref(), aid, limit.min(32))
+                .await?;
+            let mut items = page.items.clone();
+            items.sort_by(|a, b| {
+                b.memory
+                    .priority
+                    .cmp(&a.memory.priority)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            Ok(json!({ "revision": page.revision, "items": items }))
+        }
+        "watchers" => {
+            let aid = agent_id.unwrap_or("personal_default");
+            let root = crate::personal::workspace::workspace_root(state, aid);
+            let watchers = crate::personal::script_watcher::load_watchers(&root);
+            let items: Vec<Value> = watchers
+                .into_iter()
+                .map(|w| {
+                    let mut indexed: Vec<(usize, Value)> =
+                        crate::personal::script_watcher::read_events(&root, &w.id)
+                            .into_iter()
+                            .enumerate()
+                            .collect();
+                    // Sort newest-first by (ts DESC, reverse append index).
+                    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                        let ts_a = a.get("ts").and_then(Value::as_str).unwrap_or("");
+                        let ts_b = b.get("ts").and_then(Value::as_str).unwrap_or("");
+                        ts_b.cmp(ts_a).then_with(|| idx_b.cmp(idx_a))
+                    });
+                    let recent_events: Vec<Value> = indexed
+                        .into_iter()
+                        .take(limit.min(20))
+                        .map(|(_, ev)| ev)
+                        .collect();
+                    json!({
+                        "watcher": w,
+                        "recent_events": recent_events,
+                    })
+                })
+                .collect();
+            Ok(json!({ "agent_id": aid, "count": items.len(), "watchers": items }))
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown feed action '{other}' (use overview, hot_topics, feed, subscriptions, subscription_history, inbox, hot_memory, or watchers)"
+        ))),
+    }
+}
+
 fn format_store_err(err: ArtifactStoreError) -> String {
     err.to_string()
 }
@@ -967,6 +1196,44 @@ fn build_artifact_guide(filter: Option<&[String]>) -> Value {
     })
 }
 
+fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
+    let Some(cfg) = state.harness.kernel.plugin_config("mcp-server") else {
+        return true;
+    };
+    let Some(groups) = cfg.get("tool_groups").and_then(Value::as_array) else {
+        return true;
+    };
+    groups
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|g| g.eq_ignore_ascii_case(group))
+}
+
+fn mcp_tool_descriptors_for(state: &AppState) -> Vec<Value> {
+    let artifacts = mcp_group_enabled(state, "artifacts");
+    let memory = mcp_group_enabled(state, "memory");
+    let superagent = mcp_group_enabled(state, "superagent");
+    let feeds = mcp_group_enabled(state, "feeds");
+    let mesh = mcp_group_enabled(state, "mesh");
+    mcp_tool_descriptors()
+        .into_iter()
+        .filter(|tool| {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+            if name == "cuemesh_feed" {
+                feeds
+            } else if name.starts_with("cuemesh_") {
+                superagent
+            } else if name.starts_with("memory_") {
+                memory
+            } else if name.starts_with("mesh_") {
+                mesh
+            } else {
+                artifacts
+            }
+        })
+        .collect()
+}
+
 fn mcp_tool_descriptors() -> Vec<Value> {
     vec![
         json!({
@@ -1001,7 +1268,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "version": { "type": "integer" },
                     "include_html": { "type": "boolean" }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "list_artifacts",
@@ -1013,7 +1281,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "project_id": { "type": "string" },
                     "limit": { "type": "integer" }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "open_artifact",
@@ -1076,7 +1345,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 "properties": {
                     "capabilities": { "type": "array", "items": { "type": "string" } }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "memory_search",
@@ -1089,7 +1359,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "session_id": { "type": "string", "description": "Optional session scope (omit to search across all sessions)" },
                     "limit": { "type": "integer", "description": "Max hits (1..100, default 20)" }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "memory_read",
@@ -1103,7 +1374,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "to_seq": { "type": "integer" },
                     "limit": { "type": "integer" }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "memory_query",
@@ -1115,7 +1387,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "sql": { "type": "string", "description": "Read-only SELECT or WITH SQL query" },
                     "limit": { "type": "integer", "description": "Max rows (1..200, default 50)" }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "cuemesh_discover",
@@ -1139,6 +1412,18 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "agent_id": { "type": "string", "description": "Target agent ID or 'auto'." },
                     "capabilities": { "type": "array", "items": { "type": "string" } },
                     "skill_ids": { "type": "array", "items": { "type": "string" } },
+                    "context_refs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional CueMesh context refs to hydrate automatically into the delegated prompt: 'hot_topics', 'subscription:<id>', 'feed:<seq>', or 'memory:<agent_id>'."
+                    },
+                    "target": {
+                        "type": "object",
+                        "properties": {
+                            "app": { "type": "string" },
+                            "instance_id": { "type": "string" }
+                        }
+                    },
                     "dcc_target": {
                         "type": "object",
                         "properties": {
@@ -1234,7 +1519,31 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 },
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": true }
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "cuemesh_feed",
+            "description": "Read-only access to CueMesh subscribed hot topics (deterministically sorted newest-first without run-completion noise), saved subscriptions, subscription history, inbox items, hot agent memory, and script watchers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["overview", "hot_topics", "feed", "subscriptions", "subscription_history", "inbox", "hot_memory", "watchers"],
+                        "default": "overview"
+                    },
+                    "subscription_id": { "type": "string", "description": "Required when action='subscription_history'." },
+                    "agent_id": { "type": "string", "description": "Optional agent scope for feed, inbox, hot_memory, or watchers." },
+                    "sort": { "type": "string", "enum": ["latest", "highlight_first", "seq"], "default": "latest", "description": "Deterministic ordering: 'latest' sorts by (observed_at_ms DESC, created_at DESC, seq DESC)." },
+                    "include_runs": { "type": "boolean", "default": false, "description": "Include internal cuemesh.run completion entries (excluded by default so hot topics stay on top)." },
+                    "view": { "type": "string", "enum": ["all", "unread", "archived"] },
+                    "kind": { "type": "string", "enum": ["conversation", "approval", "run_outcome", "delivery_issue"] },
+                    "before": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "mesh_list_nodes",
@@ -1244,7 +1553,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 "properties": {
                     "tenant_id": { "type": "string", "description": "Owner override. Account tokens always use their assigned tenant." }
                 }
-            }
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
             "name": "mesh_delegate",

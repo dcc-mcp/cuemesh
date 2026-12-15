@@ -720,6 +720,7 @@ class CueMeshClient:
         agent_id: str | None = None,
         capabilities: list[str] | None = None,
         skill_ids: list[str] | None = None,
+        context_refs: list[str] | None = None,
         dcc_target: Mapping[str, Any] | None = None,
         workers: list[Mapping[str, Any]] | None = None,
         session_id: str | None = None,
@@ -741,6 +742,8 @@ class CueMeshClient:
             body["capabilities"] = list(capabilities)
         if skill_ids:
             body["skill_ids"] = list(skill_ids)
+        if context_refs:
+            body["context_refs"] = list(context_refs)
         if dcc_target is not None:
             body["dcc_target"] = dict(dcc_target)
         if workers:

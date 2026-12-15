@@ -373,7 +373,7 @@ async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blo
                 "runId": "run_fail_1",
                 "agentId": "generalist",
                 "mode": "fast",
-                "intentTag": "batch fbx export",
+                "intentTag": "batch-fbx-export",
                 "outcome": "failed",
                 "failureClass": "wrongRoute",
                 "durationMs": 500,
@@ -396,7 +396,7 @@ async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blo
                 "runId": "run_win_1",
                 "agentId": "blender-specialist",
                 "mode": "hyra",
-                "intentTag": "batch fbx export",
+                "intentTag": "batch-fbx-export",
                 "outcome": "succeeded",
                 "durationMs": 700,
                 "iterations": 2,
@@ -425,15 +425,15 @@ async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blo
     // 2. Evaluate proposed strategy with training + holdout + DarwinX disjoint fresh split!
     let experiment = json!({
         "training": [
-            { "q": "run batch fbx export on prop", "expectedAgent": "blender-specialist" },
-            { "q": "start batch fbx export now", "expectedAgent": "blender-specialist" }
+            { "q": "run batch-fbx-export on prop", "expectedAgent": "blender-specialist" },
+            { "q": "start batch-fbx-export now", "expectedAgent": "blender-specialist" }
         ],
         "holdout": [
-            { "q": "verify batch fbx export pipeline", "expectedAgent": "blender-specialist" }
+            { "q": "verify batch-fbx-export pipeline", "expectedAgent": "blender-specialist" }
         ],
         "fresh": [
-            { "q": "today batch fbx export assets", "expectedAgent": "blender-specialist" },
-            { "q": "studio batch fbx export job", "expectedAgent": "blender-specialist" }
+            { "q": "today batch-fbx-export assets", "expectedAgent": "blender-specialist" },
+            { "q": "studio batch-fbx-export job", "expectedAgent": "blender-specialist" }
         ],
         "edits": proposed_edits
     });
@@ -457,7 +457,7 @@ async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blo
         Method::POST,
         "/api/v1/evolution/strategies/suggest",
         &[],
-        Some(json!({ "q": "please do batch fbx export" })),
+        Some(json!({ "q": "please do batch-fbx-export" })),
     )
     .await;
     assert!(before_suggest["rule"].is_null());
@@ -492,7 +492,7 @@ async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blo
         "/api/v1/super/runs",
         &[("X-CueMesh-Caller", "codex")],
         Some(json!({
-            "goal": "please do batch fbx export for hero mesh",
+            "goal": "please do batch-fbx-export for hero mesh",
             "mode": "auto",
             "wait": false
         })),
@@ -513,7 +513,7 @@ async fn complete_gear_evolution_loop_drives_reviewed_superagent_routing_and_blo
             ("X-CueMesh-Call-Chain", "codex,blender-specialist"),
         ],
         Some(json!({
-            "goal": "please do batch fbx export again",
+            "goal": "please do batch-fbx-export again",
             "wait": false
         })),
     )
@@ -719,4 +719,255 @@ async fn gear_evolution_strategies_and_super_runs_stay_isolated_per_account() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(beta_strat["revision"], 0);
     assert_eq!(beta_strat["playbook"], json!([]));
+}
+
+#[tokio::test]
+async fn cloud_profile_decouples_dcc_orders_hot_topics_and_hydrates_context_refs() {
+    let dir = tempdir().expect("tempdir");
+    let manifest_dir = dir.path().join("manifests");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    fs::write(manifest_dir.join("team.cuemesh.yaml"), TEAM_YAML).unwrap();
+
+    let skills_root = dir.path().join("skills");
+    let custom_skill = skills_root.join("z-custom-audit");
+    fs::create_dir_all(&custom_skill).unwrap();
+    fs::write(
+        custom_skill.join("SKILL.md"),
+        "---\nname: z-custom-audit\ndescription: General platform audit skill.\n---\n# Audit\n",
+    )
+    .unwrap();
+
+    let set = ManifestSet::load(&manifest_dir).expect("load manifests");
+    let resolved = resolve_profile("cloud", &set.team.plugins, &[], &[]).expect("resolve");
+    let db_path = dir.path().join("cuemesh.db");
+    let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
+    store.migrate().await.expect("migrate");
+
+    // Seed feed entries: first an older highlight, then a newer normal digest.
+    let e_older_highlight = store
+        .append_feed(cuemesh_persist::NewFeedEntry {
+            agent_id: Some("generalist".into()),
+            source: "hot-topics".into(),
+            event_key: "hot-older-highlight".into(),
+            kind: "digest".into(),
+            style: Some("highlight".into()),
+            title: "Older Highlight Digest".into(),
+            body: "Important highlighted body.".into(),
+        })
+        .await
+        .expect("append highlight");
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let e_newer_normal = store
+        .append_feed(cuemesh_persist::NewFeedEntry {
+            agent_id: Some("generalist".into()),
+            source: "hot-topics".into(),
+            event_key: "hot-newer-normal".into(),
+            kind: "digest".into(),
+            style: None,
+            title: "Newer Normal Digest".into(),
+            body: "Latest normal topic body.".into(),
+        })
+        .await
+        .expect("append newer normal");
+    assert!(e_newer_normal.observed_at_ms > e_older_highlight.observed_at_ms);
+
+    // Also add a non-matching general feed entry to confirm active-subscription filtering.
+    store
+        .append_feed(cuemesh_persist::NewFeedEntry {
+            agent_id: Some("generalist".into()),
+            source: "noise-source".into(),
+            event_key: "noise-1".into(),
+            kind: "status".into(),
+            style: None,
+            title: "Background status ping".into(),
+            body: "Should not displace subscribed hot topics.".into(),
+        })
+        .await
+        .expect("append noise");
+
+    store
+        .put_subscription(
+            "ai-hot-topics",
+            None,
+            cuemesh_persist::SubscriptionConfig {
+                filter: cuemesh_persist::SubscriptionFilter {
+                    sources: vec!["hot-topics".into()],
+                    kinds: vec!["digest".into()],
+                    ..Default::default()
+                },
+                view: Default::default(),
+                label: Some("AI Hot Topics".into()),
+                active: true,
+            },
+        )
+        .await
+        .expect("put subscription");
+
+    store
+        .add_memory(
+            "generalist",
+            cuemesh_persist::NewMemory {
+                source: "prefs".into(),
+                event_key: "pref-1".into(),
+                content: "Always cite the exact hot-topic title.".into(),
+                priority: 90,
+            },
+        )
+        .await
+        .expect("add memory");
+
+    let state = AppState::new(
+        Directory::new(set),
+        store.clone(),
+        "local",
+        "127.0.0.1:0",
+        Some("cloud-owner-token".into()),
+    )
+    .expect("state")
+    .with_resolved_profile(resolved)
+    .with_skills_dirs(vec![skills_root])
+    .with_manifest_directory(manifest_dir);
+    let app = router(state);
+    let auth = [("Authorization", "Bearer cloud-owner-token")];
+
+    // 1. Cloud profile decouples DCC & Magpie artifacts cleanly.
+    let (st, _, init_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &auth,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {} }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(init_r["result"]["serverInfo"]["name"], "cuemesh");
+
+    let (st, _, tools_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &auth,
+        Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tool_names: Vec<&str> = tools_r["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!tool_names.contains(&"publish_artifact"));
+    assert!(tool_names.contains(&"cuemesh_feed"));
+    assert!(tool_names.contains(&"cuemesh_delegate"));
+
+    // Local user skill must come first ahead of dynamic skills.
+    let (st, _, skills_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &auth,
+        Some(json!({ "jsonrpc": "2.0", "id": 3, "method": "skills/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        skills_r["result"]["skills"][0]["uri"],
+        "skill://z-custom-audit/SKILL.md"
+    );
+
+    // Discover must report zero DCC footprint.
+    let (st, _, disc) = send_json(&app, Method::GET, "/api/v1/super/discover", &auth, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disc["dcc_enabled"], false);
+    assert_eq!(disc["dcc_instances"], json!([]));
+    assert_eq!(disc["dcc_profiles"], json!([]));
+
+    // 2. Deterministic hot-topic ordering (latest vs highlight_first, excluding cuemesh.run).
+    let (st, _, latest_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &auth,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "cuemesh_feed",
+                "arguments": { "action": "hot_topics", "sort": "latest" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let latest_payload: Value =
+        serde_json::from_str(latest_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let latest_items = latest_payload["items"].as_array().unwrap();
+    assert_eq!(latest_items.len(), 2, "{latest_payload}");
+    // Newer observed_at_ms MUST come first even though it had a smaller local seq!
+    assert_eq!(latest_items[0]["event_key"], "hot-newer-normal");
+    assert_eq!(latest_items[1]["event_key"], "hot-older-highlight");
+    assert_eq!(
+        latest_items[0]["matched_subscriptions"],
+        json!(["ai-hot-topics"])
+    );
+
+    let (st, _, hi_r) = send_json(
+        &app,
+        Method::POST,
+        "/mcp",
+        &auth,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "cuemesh_feed",
+                "arguments": { "action": "hot_topics", "sort": "highlight_first" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hi_payload: Value =
+        serde_json::from_str(hi_r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(hi_payload["items"][0]["event_key"], "hot-older-highlight");
+
+    // 3. `context_refs` hydrates subscribed hot-topic body & hot memory into the delegated prompt!
+    let (st, _, del) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/super/runs",
+        &auth,
+        Some(json!({
+            "goal": "Summarize my subscribed hot topics",
+            "mode": "fast",
+            "agent_id": "generalist",
+            "context_refs": ["subscription:ai-hot-topics", "memory:generalist"],
+            "wait": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{del}");
+    assert_eq!(
+        del["hydrated_context_refs"],
+        json!(["subscription:ai-hot-topics", "memory:generalist"])
+    );
+    let root_run_id = del["root_run_id"].as_str().unwrap();
+    let task = store
+        .get_task(root_run_id)
+        .await
+        .unwrap()
+        .expect("queued prompt task");
+    assert!(task.prompt.contains("[CueMesh Referenced Context]"));
+    assert!(task.prompt.contains("Latest normal topic body."));
+    assert!(task
+        .prompt
+        .contains("Always cite the exact hot-topic title."));
 }

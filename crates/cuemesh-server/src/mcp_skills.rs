@@ -176,12 +176,14 @@ async fn discover_all_skills(state: &AppState) -> Vec<DiscoveredSkill> {
     }
 
     // 5. Optional live DCC-MCP skills from connected DCC instances.
-    let include_dcc = state
-        .harness
-        .kernel
-        .plugin_config("skills-provider")
-        .and_then(|c| c["include_live_dcc_skills"].as_bool())
-        .unwrap_or(true);
+    // Only queried when BOTH `dcc-capabilities` plugin is enabled AND `include_live_dcc_skills` is true.
+    let include_dcc = state.harness.kernel.is_enabled("dcc-capabilities")
+        && state
+            .harness
+            .kernel
+            .plugin_config("skills-provider")
+            .and_then(|c| c["include_live_dcc_skills"].as_bool())
+            .unwrap_or(false);
     if include_dcc {
         if let Ok(instances) = state.dcc_mcp_adapter.live_instances().await {
             for inst in instances.into_iter().take(8) {
@@ -223,7 +225,22 @@ async fn discover_all_skills(state: &AppState) -> Vec<DiscoveredSkill> {
         }
     }
 
-    skills.into_values().collect()
+    // Keep local, harness, evolution, and workflow skills ahead of optional live DCC skills
+    // so domain-specific skills never bury general platform or user-authored skills off page 1.
+    let mut ordered: Vec<DiscoveredSkill> = skills.into_values().collect();
+    ordered.sort_by(|a, b| {
+        let rank = |src: &str| match src {
+            "local" => 0u8,
+            "harness" => 1,
+            "evolution" => 2,
+            "workflow" => 3,
+            _ => 4,
+        };
+        rank(&a.source)
+            .cmp(&rank(&b.source))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ordered
 }
 
 pub(crate) async fn skill_summaries(state: &AppState) -> Vec<Value> {
@@ -313,6 +330,30 @@ pub(crate) async fn handle_resources_list(state: &AppState) -> Result<Value, (i6
             "description": "Active reviewed ExecutionPlaybook revision, Curriculum suite splits, and OPRO status.",
             "mimeType": "application/json"
         }),
+        json!({
+            "uri": "cuemesh://feed/hot-topics",
+            "name": "CueMesh Subscribed Hot Topics",
+            "description": "Deduplicated active-subscription hot topics sorted deterministically newest-first (excluding internal run noise).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "cuemesh://feed/recent",
+            "name": "CueMesh Recent Feed & Hot Topics",
+            "description": "Latest entries from the CueMesh activity and subscribed hot-topic feed (newest-first).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "cuemesh://subscriptions/list",
+            "name": "CueMesh Saved Subscriptions",
+            "description": "User-configured feed subscriptions and filters managed by CueMesh.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "cuemesh://inbox/unread",
+            "name": "CueMesh Unread Inbox",
+            "description": "Unread notifications, watcher alerts, and run outcomes in CueMesh inbox.",
+            "mimeType": "application/json"
+        }),
     ];
 
     for skill in discover_all_skills(state).await {
@@ -376,6 +417,62 @@ pub(crate) async fn handle_resources_read(
         "cuemesh://evolution/summary" => {
             let snap = evolution_engine::summary_snapshot(state).await;
             let text = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
+            return Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+            }));
+        }
+        "cuemesh://feed/hot-topics" => {
+            let items = superagent::collect_hot_topics(state, None, 20, false, "latest")
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&json!({
+                "sort": "latest",
+                "count": items.len(),
+                "items": items
+            }))
+            .unwrap_or_else(|_| "{}".into());
+            return Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+            }));
+        }
+        "cuemesh://feed/recent" => {
+            let items = superagent::list_sorted_feed(state, None, 30, false, "latest")
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&json!({
+                "sort": "latest",
+                "items": items
+            }))
+            .unwrap_or_else(|_| "{}".into());
+            return Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+            }));
+        }
+        "cuemesh://subscriptions/list" => {
+            let items = state
+                .store
+                .subscriptions()
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&json!({ "items": items }))
+                .unwrap_or_else(|_| "{}".into());
+            return Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+            }));
+        }
+        "cuemesh://inbox/unread" => {
+            let page = state
+                .store
+                .inbox_page(cuemesh_persist::InboxFilter {
+                    view: Some("unread".into()),
+                    kind: None,
+                    agent_id: None,
+                    limit: 30,
+                    before: None,
+                })
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&page).unwrap_or_else(|_| "{}".into());
             return Ok(json!({
                 "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
             }));

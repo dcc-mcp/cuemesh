@@ -181,7 +181,7 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             println!("Restored CueMesh home at {}", home.display());
         }
         Command::Paths => print_paths()?,
-        Command::Mcp(args) => mcp_stdio::run(args).await?,
+        Command::Mcp(args) => mcp_stdio::run(args, cli.url).await?,
         Command::Check { dir } => check(&dir)?,
         Command::Serve(args) => service::serve(args).await?,
         Command::Daemon { command } => daemon::run(command).await?,

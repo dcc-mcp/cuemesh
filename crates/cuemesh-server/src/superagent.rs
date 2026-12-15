@@ -226,6 +226,8 @@ pub(crate) struct SuperRunRequest {
     #[serde(default)]
     pub skill_ids: Vec<String>,
     #[serde(default)]
+    pub context_refs: Vec<String>,
+    #[serde(default, alias = "target")]
     pub dcc_target: Option<DccTargetSpec>,
     #[serde(default)]
     pub workers: Vec<SubagentTaskSpec>,
@@ -281,6 +283,8 @@ pub(crate) struct SuperRunRecord {
     pub evidence_recorded: bool,
     #[serde(default)]
     pub curriculum_case_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hydrated_context_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub created_at: String,
@@ -295,15 +299,34 @@ pub(crate) struct SuperRunRecord {
 
 pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerError> {
     let agents = settings::agent_views(state).await?;
-    let dcc_instances = state
-        .dcc_mcp_adapter
-        .live_instances()
-        .await
-        .unwrap_or_default();
-    let dcc_profiles = state.harness.dcc_profiles();
+    let dcc_enabled = state.harness.kernel.is_enabled("dcc-capabilities");
+    let dcc_instances = if dcc_enabled {
+        state
+            .dcc_mcp_adapter
+            .live_instances()
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dcc_profiles = if dcc_enabled {
+        state.harness.dcc_profiles()
+    } else {
+        Vec::new()
+    };
     let topology = state.harness.kernel.topology();
     let skills = mcp_skills::skill_summaries(state).await;
     let evolution = evolution_engine::summary_snapshot(state).await;
+    let subscriptions_count = state
+        .store
+        .subscriptions()
+        .await
+        .map(|items| items.len())
+        .unwrap_or(0);
+    let recent_feed_count = list_sorted_feed(state, None, 20, false, "latest")
+        .await
+        .map(|items| items.len())
+        .unwrap_or(0);
     let workflows: Vec<Value> = state
         .directory
         .team()
@@ -324,8 +347,11 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
         "profile": topology.profile,
         "harness_revision": topology.revision,
         "agents": agents,
+        "dcc_enabled": dcc_enabled,
         "dcc_instances": dcc_instances,
         "dcc_profiles": dcc_profiles,
+        "subscriptions_count": subscriptions_count,
+        "recent_feed_count": recent_feed_count,
         "workflows": workflows,
         "skills": skills,
         "evolution": evolution,
@@ -593,6 +619,7 @@ pub(crate) async fn super_run_receipt(state: &AppState, record: &SuperRunRecord)
         "evolution_applied": record.evolution_applied,
         "evidence_recorded": record.evidence_recorded,
         "curriculum_case_ids": record.curriculum_case_ids,
+        "hydrated_context_refs": record.hydrated_context_refs,
         "output": latest_output,
         "error": record.error,
         "runs": runs,
@@ -606,26 +633,286 @@ pub(crate) async fn super_run_receipt(state: &AppState, record: &SuperRunRecord)
 // Core delegation orchestrator (Fast / Fanout / Hyra + Gear Evolution loop)
 // ---------------------------------------------------------------------------
 
+fn sanitize_intent_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = true;
+    for b in raw.trim().bytes() {
+        let ch = b as char;
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if matches!(ch, '-' | '_' | '.' | '/') && !prev_sep {
+            out.push(ch);
+            prev_sep = true;
+        } else if !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| matches!(c, '-' | '_' | '.' | '/'));
+    if trimmed.len() >= 2 {
+        trimmed.to_owned()
+    } else {
+        "general-task".into()
+    }
+}
+
 fn derive_intent_tag(goal: &str, explicit: Option<&str>) -> String {
     if let Some(tag) = explicit.map(str::trim).filter(|s| s.len() >= 2 && s.len() <= 96) {
-        return tag.to_lowercase();
+        return sanitize_intent_slug(tag);
     }
-    let cleaned: String = goal
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let words: Vec<&str> = cleaned.split_whitespace().take(4).collect();
-    let candidate = words.join(" ").to_lowercase();
-    if candidate.len() >= 2 {
-        candidate.chars().take(64).collect()
+    let words: Vec<&str> = goal.split_whitespace().take(4).collect();
+    sanitize_intent_slug(&words.join("-"))
+}
+
+fn is_highlight_style(style: Option<&str>) -> bool {
+    matches!(
+        style,
+        Some("highlight" | "breaking" | "pinned" | "alert" | "featured")
+    )
+}
+
+/// Deterministically sort feed entries so multi-device sync `seq` inversions or
+/// delayed backfills never float older items above newer ones.
+pub(crate) fn sort_feed_entries(items: &mut [cuemesh_persist::FeedEntry], sort_mode: &str) {
+    match sort_mode {
+        "seq" => items.sort_by(|a, b| b.seq.cmp(&a.seq)),
+        "highlight_first" => items.sort_by(|a, b| {
+            is_highlight_style(b.entry.style.as_deref())
+                .cmp(&is_highlight_style(a.entry.style.as_deref()))
+                .then_with(|| b.observed_at_ms.cmp(&a.observed_at_ms))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.seq.cmp(&a.seq))
+        }),
+        _ => items.sort_by(|a, b| {
+            b.observed_at_ms
+                .cmp(&a.observed_at_ms)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.seq.cmp(&a.seq))
+        }),
+    }
+}
+
+/// Fetch feed entries with deterministic newest-first ordering and optional
+/// filtering of internal `cuemesh.run` completion noise.
+pub(crate) async fn list_sorted_feed(
+    state: &AppState,
+    agent_id: Option<&str>,
+    limit: usize,
+    include_runs: bool,
+    sort_mode: &str,
+) -> Result<Vec<cuemesh_persist::FeedEntry>, ServerError> {
+    let fetch_limit = if include_runs {
+        limit.clamp(1, 100)
     } else {
-        "general task".into()
+        limit.saturating_mul(4).clamp(limit, 100)
+    };
+    let page = state.store.list_feed(agent_id, None, fetch_limit).await?;
+    let mut items: Vec<_> = page
+        .items
+        .into_iter()
+        .filter(|e| include_runs || e.entry.source != "cuemesh.run")
+        .collect();
+    sort_feed_entries(&mut items, sort_mode);
+    items.truncate(limit.clamp(1, 100));
+    Ok(items)
+}
+
+/// Aggregate active saved subscriptions into a deduplicated, deterministically
+/// ordered hot-topic list (falling back to non-run feed entries when no
+/// subscriptions are configured).
+pub(crate) async fn collect_hot_topics(
+    state: &AppState,
+    agent_id: Option<&str>,
+    limit: usize,
+    include_runs: bool,
+    sort_mode: &str,
+) -> Result<Vec<Value>, ServerError> {
+    let subs = state.store.subscriptions().await?;
+    let active_subs: Vec<_> = subs.into_iter().filter(|s| s.config.active).collect();
+    let per_sub_limit = limit.saturating_mul(2).clamp(limit, 100);
+    let mut merged: BTreeMap<(String, String), (cuemesh_persist::FeedEntry, Vec<String>)> =
+        BTreeMap::new();
+
+    for sub in &active_subs {
+        if let Ok(page) = state
+            .store
+            .subscription_history(&sub.id, sub.revision, None, per_sub_limit)
+            .await
+        {
+            for item in page.items {
+                if !include_runs && item.entry.source == "cuemesh.run" {
+                    continue;
+                }
+                if let Some(aid) = agent_id {
+                    if item.entry.agent_id.as_deref() != Some(aid) {
+                        continue;
+                    }
+                }
+                let key = (item.entry.source.clone(), item.entry.event_key.clone());
+                let entry = merged
+                    .entry(key)
+                    .or_insert_with(|| (item.clone(), Vec::new()));
+                if !entry.1.contains(&sub.id) {
+                    entry.1.push(sub.id.clone());
+                }
+            }
+        }
+    }
+
+    // Fallback to general non-run feed entries if no active subscriptions matched.
+    if merged.is_empty() {
+        for item in list_sorted_feed(state, agent_id, limit, include_runs, sort_mode).await? {
+            let key = (item.entry.source.clone(), item.entry.event_key.clone());
+            merged.entry(key).or_insert_with(|| (item, Vec::new()));
+        }
+    }
+
+    let mut pairs: Vec<(cuemesh_persist::FeedEntry, Vec<String>)> = merged.into_values().collect();
+    match sort_mode {
+        "seq" => pairs.sort_by(|(a, _), (b, _)| b.seq.cmp(&a.seq)),
+        "highlight_first" => pairs.sort_by(|(a, _), (b, _)| {
+            is_highlight_style(b.entry.style.as_deref())
+                .cmp(&is_highlight_style(a.entry.style.as_deref()))
+                .then_with(|| b.observed_at_ms.cmp(&a.observed_at_ms))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.seq.cmp(&a.seq))
+        }),
+        _ => pairs.sort_by(|(a, _), (b, _)| {
+            b.observed_at_ms
+                .cmp(&a.observed_at_ms)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.seq.cmp(&a.seq))
+        }),
+    }
+    pairs.truncate(limit.clamp(1, 100));
+
+    Ok(pairs
+        .into_iter()
+        .map(|(item, matched_subscriptions)| {
+            let mut v = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "matched_subscriptions".into(),
+                    json!(matched_subscriptions),
+                );
+            }
+            v
+        })
+        .collect())
+}
+
+async fn hydrate_context_refs(state: &AppState, refs: &[String]) -> (Vec<String>, Option<String>) {
+    const MAX_REFS: usize = 8;
+    const MAX_CHARS: usize = 4096;
+    if refs.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut hydrated = Vec::new();
+    let mut sections = Vec::new();
+    let mut total_chars = 0usize;
+
+    for raw in refs.iter().take(MAX_REFS) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || total_chars >= MAX_CHARS {
+            continue;
+        }
+        let mut block = String::new();
+        if let Some(sub_id) = trimmed.strip_prefix("subscription:") {
+            if let Ok(sub) = state.store.subscription(sub_id.trim()).await {
+                if let Ok(mut page) = state
+                    .store
+                    .subscription_history(&sub.id, sub.revision, None, 12)
+                    .await
+                {
+                    page.items.retain(|e| e.entry.source != "cuemesh.run");
+                    sort_feed_entries(&mut page.items, "latest");
+                    page.items.truncate(5);
+                    if !page.items.is_empty() {
+                        block.push_str(&format!("### Subscription `{}`\n", sub.id));
+                        for item in page.items {
+                            block.push_str(&format!(
+                                "- [seq={} | {}] {}: {}\n",
+                                item.seq, item.created_at, item.entry.title, item.entry.body
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if trimmed == "hot_topics" || trimmed.starts_with("hot_topics:") {
+            let lim = trimmed
+                .strip_prefix("hot_topics:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(5)
+                .clamp(1, 10);
+            if let Ok(items) = collect_hot_topics(state, None, lim, false, "latest").await {
+                if !items.is_empty() {
+                    block.push_str("### Subscribed Hot Topics (newest first)\n");
+                    for item in items {
+                        let title = item["title"].as_str().unwrap_or("");
+                        let body = item["body"].as_str().unwrap_or("");
+                        let created = item["created_at"].as_str().unwrap_or("");
+                        block.push_str(&format!("- [{}] {}: {}\n", created, title, body));
+                    }
+                }
+            }
+        } else if let Some(seq_str) = trimmed.strip_prefix("feed:") {
+            if let Ok(seq) = seq_str.trim().parse::<i64>() {
+                if let Ok(page) = state.store.list_feed(None, None, 100).await {
+                    if let Some(item) = page.items.into_iter().find(|e| e.seq == seq) {
+                        block.push_str(&format!(
+                            "### Feed Entry seq={}\n- [{}] {}: {}\n",
+                            item.seq, item.created_at, item.entry.title, item.entry.body
+                        ));
+                    }
+                }
+            }
+        } else if let Some(aid) = trimmed.strip_prefix("memory:") {
+            let aid = aid.trim();
+            if !aid.is_empty() {
+                if let Ok(page) = state.hot_memory.load(state.store.as_ref(), aid, 8).await {
+                    let mut items = page.items.clone();
+                    items.sort_by(|a, b| {
+                        b.memory
+                            .priority
+                            .cmp(&a.memory.priority)
+                            .then_with(|| b.created_at.cmp(&a.created_at))
+                            .then_with(|| b.id.cmp(&a.id))
+                    });
+                    if !items.is_empty() {
+                        block.push_str(&format!("### Hot Memory (`{aid}`)\n"));
+                        for m in items {
+                            block.push_str(&format!(
+                                "- [priority={}] {}\n",
+                                m.memory.priority, m.memory.content
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !block.is_empty() {
+            let remaining = MAX_CHARS.saturating_sub(total_chars);
+            let clipped: String = block.chars().take(remaining).collect();
+            total_chars += clipped.chars().count();
+            sections.push(clipped);
+            hydrated.push(trimmed.to_owned());
+        }
+    }
+
+    if sections.is_empty() {
+        (Vec::new(), None)
+    } else {
+        (
+            hydrated,
+            Some(format!(
+                "[CueMesh Referenced Context]\n{}\n[Task Goal]\n",
+                sections.join("\n")
+            )),
+        )
     }
 }
 
@@ -708,21 +995,46 @@ pub(crate) async fn delegate_internal(
 
     // 1. Consult ONLY reviewed, explicitly promoted ExecutionPlaybook (never raw unreviewed data).
     let promoted = if use_evolution {
-        evolution_engine::match_active_strategy(state, &req.goal)
+        match evolution_engine::match_active_strategy(state, &req.goal)
             .await
             .ok()
             .flatten()
+        {
+            Some(found) => Some(found),
+            None if req
+                .intent_tag
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()) =>
+            {
+                evolution_engine::match_active_strategy(state, &intent_tag)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        }
     } else {
         None
     };
 
-    // 2. Route primary agent.
+    // 2. Route primary agent. For explicit fanout workers without a top-level agent_id,
+    // honor the first worker's explicit agent_id so unrelated preferred_order agents never
+    // hijack primary_agent_id or pollute call_lineage.
+    let explicit_or_worker_agent = req.agent_id.as_deref().or_else(|| {
+        if matches!(req.mode, SuperMode::Fanout | SuperMode::Auto) && !req.workers.is_empty() {
+            req.workers
+                .iter()
+                .find_map(|w| w.agent_id.as_deref().filter(|s| !s.trim().is_empty()))
+        } else {
+            None
+        }
+    });
     let primary_agent = route_agent(
         state,
         &req.goal,
         &req.capabilities,
         req.dcc_target.as_ref(),
-        req.agent_id.as_deref(),
+        explicit_or_worker_agent,
         promoted.as_ref().map(|(_, r)| r),
     )
     .await?;
@@ -834,6 +1146,13 @@ pub(crate) async fn delegate_internal(
         None => open_session_for_agent(state, &primary_agent).await?,
     };
 
+    let (hydrated_context_refs, hydrated_prefix) =
+        hydrate_context_refs(state, &req.context_refs).await;
+    let effective_goal = match &hydrated_prefix {
+        Some(prefix) => format!("{prefix}{}", req.goal),
+        None => req.goal.clone(),
+    };
+
     let super_id = format!("super_{}", Uuid::new_v4().simple());
     let started_at = Instant::now();
     let ts = now();
@@ -854,6 +1173,7 @@ pub(crate) async fn delegate_internal(
         evolution_applied,
         evidence_recorded: false,
         curriculum_case_ids: Vec::new(),
+        hydrated_context_refs,
         error: None,
         created_at: ts.clone(),
         updated_at: ts,
@@ -873,7 +1193,7 @@ pub(crate) async fn delegate_internal(
                 state,
                 &root_session,
                 TurnRequest {
-                    content: &req.goal,
+                    content: &effective_goal,
                     context: Some(turn_context),
                     options: base_options,
                     source,
@@ -958,11 +1278,15 @@ pub(crate) async fn delegate_internal(
                     }
                 };
                 let seed_key = idempotency_key.map(|k| format!("{k}-w{idx}"));
+                let worker_content = match &hydrated_prefix {
+                    Some(prefix) => format!("{prefix}{}", worker.instruction),
+                    None => worker.instruction.clone(),
+                };
                 let task = enqueue_admitted_turn(
                     state,
                     &child_session,
                     TurnRequest {
-                        content: &worker.instruction,
+                        content: &worker_content,
                         context: Some(turn_context.clone()),
                         options: base_options.clone(),
                         source,
@@ -1008,7 +1332,7 @@ pub(crate) async fn delegate_internal(
         SuperMode::Hyra => {
             // Iterative refinement loop: execute -> verify -> diagnose & ingest Curriculum on failure -> retry!
             let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-            let mut prompt_text = req.goal.clone();
+            let mut prompt_text = effective_goal.clone();
             let mut root_run_id: Option<String> = None;
 
             for iter_idx in 1..=max_iterations {
@@ -1350,4 +1674,53 @@ async fn super_run_events(
         },
     );
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuemesh_persist::{FeedEntry, NewFeedEntry};
+
+    fn sample_entry(seq: i64, key: &str, observed_at_ms: i64, created_at: &str, style: Option<&str>) -> FeedEntry {
+        FeedEntry {
+            seq,
+            entry: NewFeedEntry {
+                agent_id: Some("agent-a".into()),
+                source: "hot-topics".into(),
+                event_key: key.into(),
+                kind: "digest".into(),
+                style: style.map(str::to_owned),
+                title: key.into(),
+                body: String::new(),
+            },
+            created_at: created_at.into(),
+            observed_at_ms,
+        }
+    }
+
+    #[test]
+    fn sort_feed_entries_fixes_multi_device_sync_seq_inversion_and_highlight_mode() {
+        // Multi-device sync case: older entry arrived later and received higher local seq=10,
+        // while newer entry has smaller local seq=3.
+        let mut items = vec![
+            sample_entry(10, "synced-old-highlight", 1_000_000, "2026-12-15T08:00:00Z", Some("highlight")),
+            sample_entry(3, "local-newest", 3_000_000, "2026-12-15T12:00:00Z", None),
+            sample_entry(7, "local-mid", 2_000_000, "2026-12-15T10:00:00Z", None),
+        ];
+
+        // Default `latest` must sort strictly by (observed_at_ms DESC, created_at DESC, seq DESC).
+        sort_feed_entries(&mut items, "latest");
+        let keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
+        assert_eq!(keys, vec!["local-newest", "local-mid", "synced-old-highlight"]);
+
+        // `highlight_first` pins editorial highlights first, then strictly newest-first.
+        sort_feed_entries(&mut items, "highlight_first");
+        let hi_keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
+        assert_eq!(hi_keys, vec!["synced-old-highlight", "local-newest", "local-mid"]);
+
+        // `seq` preserves raw cursor ordering when explicitly requested.
+        sort_feed_entries(&mut items, "seq");
+        let seq_keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
+        assert_eq!(seq_keys, vec!["synced-old-highlight", "local-mid", "local-newest"]);
+    }
 }

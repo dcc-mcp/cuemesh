@@ -282,7 +282,7 @@ def run_e2e(exe: Path) -> None:
                 "HYRA_FAIL_ONCE export hero blender mesh",
                 mode="hyra",
                 agent_id="blender-specialist",
-                intent_tag="blender fbx export",
+                intent_tag="blender-fbx-export",
                 budget={"max_iterations": 3, "timeout_secs": 30},
                 wait=True,
                 caller="codex",
@@ -304,7 +304,7 @@ def run_e2e(exe: Path) -> None:
                     "runId": "e2e_fail_route",
                     "agentId": "generalist",
                     "mode": "fast",
-                    "intentTag": "batch fbx pipeline",
+                    "intentTag": "batch-fbx-pipeline",
                     "outcome": "failed",
                     "failureClass": "wrongRoute",
                     "durationMs": 400,
@@ -318,7 +318,7 @@ def run_e2e(exe: Path) -> None:
                     "runId": "e2e_win_route",
                     "agentId": "blender-specialist",
                     "mode": "fast",
-                    "intentTag": "batch fbx pipeline",
+                    "intentTag": "batch-fbx-pipeline",
                     "outcome": "succeeded",
                     "durationMs": 500,
                     "iterations": 1,
@@ -329,15 +329,15 @@ def run_e2e(exe: Path) -> None:
             assert len(diag["proposedEdits"]) >= 1, diag
             exp = {
                 "training": [
-                    {"q": "run batch fbx pipeline prop", "expectedAgent": "blender-specialist"},
-                    {"q": "execute batch fbx pipeline scene", "expectedAgent": "blender-specialist"},
+                    {"q": "run batch-fbx-pipeline prop", "expectedAgent": "blender-specialist"},
+                    {"q": "execute batch-fbx-pipeline scene", "expectedAgent": "blender-specialist"},
                 ],
                 "holdout": [
-                    {"q": "check batch fbx pipeline output", "expectedAgent": "blender-specialist"},
+                    {"q": "check batch-fbx-pipeline output", "expectedAgent": "blender-specialist"},
                 ],
                 "fresh": [
-                    {"q": "new batch fbx pipeline asset", "expectedAgent": "blender-specialist"},
-                    {"q": "studio batch fbx pipeline render", "expectedAgent": "blender-specialist"},
+                    {"q": "new batch-fbx-pipeline asset", "expectedAgent": "blender-specialist"},
+                    {"q": "studio batch-fbx-pipeline render", "expectedAgent": "blender-specialist"},
                 ],
                 "edits": diag["proposedEdits"],
             }
@@ -353,7 +353,7 @@ def run_e2e(exe: Path) -> None:
                 {
                     "name": "cuemesh_delegate",
                     "arguments": {
-                        "goal": "please run batch fbx pipeline on character",
+                        "goal": "please run batch-fbx-pipeline on character",
                         "mode": "auto",
                         "wait": True,
                     },
@@ -378,7 +378,7 @@ def run_e2e(exe: Path) -> None:
                         "blocking": True,
                         "message": {
                             "role": "user",
-                            "parts": [{"kind": "text", "text": "start batch fbx pipeline now"}],
+                            "parts": [{"kind": "text", "text": "start batch-fbx-pipeline now"}],
                         },
                     },
                 },

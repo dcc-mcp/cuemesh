@@ -38,20 +38,32 @@ pub enum McpSubcommand {
     Serve,
 }
 
-pub async fn run(args: McpArgs) -> Result<(), Failure> {
-    let mcp_url = args.endpoint.unwrap_or_else(|| {
-        let home = Home::current();
-        if let Some(ep) = endpoint::read(&home.endpoint()).filter(endpoint::Endpoint::is_live) {
-            let bind = if ep.bind.ip().is_unspecified() {
-                format!("127.0.0.1:{}", ep.bind.port())
+pub async fn run(args: McpArgs, base_url: Option<String>) -> Result<(), Failure> {
+    let mcp_url = args
+        .endpoint
+        .or_else(|| {
+            base_url.map(|u| {
+                let trimmed = u.trim().trim_end_matches('/');
+                if trimmed.ends_with("/mcp") {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/mcp")
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            let home = Home::current();
+            if let Some(ep) = endpoint::read(&home.endpoint()).filter(endpoint::Endpoint::is_live) {
+                let bind = if ep.bind.ip().is_unspecified() {
+                    format!("127.0.0.1:{}", ep.bind.port())
+                } else {
+                    ep.bind.to_string()
+                };
+                format!("http://{bind}/mcp")
             } else {
-                ep.bind.to_string()
-            };
-            format!("http://{bind}/mcp")
-        } else {
-            "http://127.0.0.1:7474/mcp".to_string()
-        }
-    });
+                "http://127.0.0.1:7474/mcp".to_string()
+            }
+        });
 
     let call_depth = std::env::var("CUEMESH_CALL_DEPTH")
         .ok()
