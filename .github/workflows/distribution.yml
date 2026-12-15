@@ -39,6 +39,8 @@ jobs:
           github-token: ''
           cache: 'false'
       - run: vx lock --check
+      - name: Check release selection with offline fixtures
+        run: bash tests/release_selection.sh
       - run: vx just install-web build-web build-python
       - run: vx python scripts/package_web.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -136,14 +138,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Find a matching draft at the current main commit
+      - name: Check main and find a matching release
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release_assets.sh find
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         id: release
-        if: steps.draft.outputs.tag == ''
+        if: steps.draft.outputs.current == 'true' && steps.draft.outputs.tag == ''
         with:
           token: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
           target-branch: main

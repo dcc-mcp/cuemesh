@@ -85,7 +85,16 @@ sync_assets() (
 
 case "$1" in
   find)
-    require_current_main
+    # An older build may finish after the next PR reaches main. Skip only
+    # confirmed superseded commits. API failures must still fail the job.
+    main_sha="$(gh api "$repo/commits/main" --jq .sha)"
+    [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid main SHA" >&2; exit 1; }
+    if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+      echo "::notice::Skipping release for superseded commit $GITHUB_SHA"
+      echo "current=false" >> "$GITHUB_OUTPUT"
+      exit 0
+    fi
+    echo "current=true" >> "$GITHUB_OUTPUT"
     found="$(draft_id)"
     if [[ -n "$found" && "$(tag_commit)" == "$GITHUB_SHA" ]]; then
       printf 'tag=%s\nsha=%s\n' "$version_tag" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
