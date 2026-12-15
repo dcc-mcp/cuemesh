@@ -5,7 +5,7 @@
 //! fixed failure permanently strengthens future GEPA / OPRO / DarwinX evaluations.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::diagnosis::{classify_failure, ExecutionEvidence, FailureClass, RunOutcome};
 use crate::strategy::ExecutionMode;
@@ -61,6 +61,11 @@ pub struct CurriculumSuite {
     /// same evidence must not increment occurrences or clear a pass streak.
     #[serde(default)]
     processed_runs: BTreeSet<String>,
+    /// Insertion order of `processed_runs`, oldest first. Eviction must follow
+    /// ingestion age rather than lexical ID order, otherwise a newly processed
+    /// run whose ID sorts low is instantly dropped from replay protection.
+    #[serde(default)]
+    processed_order: VecDeque<String>,
 }
 
 impl CurriculumSuite {
@@ -87,17 +92,22 @@ impl CurriculumSuite {
             if !is_ingestible(item) {
                 continue;
             }
-            // Replaying an already-ingested run must not count it again or reset
-            // a pass streak earned since the previous ingest.
-            if self.processed_runs.contains(&item.run_id) {
-                continue;
-            }
             let intent_tag = item.intent_tag.trim().to_lowercase();
             let failure_class = classify_failure(item);
             let id = case_id(&intent_tag, failure_class, &item.agent_id);
             let win = winning_by_intent.get(&intent_tag).copied();
+            // Replaying an already-ingested run must not count it again or reset
+            // a pass streak, but a verified contrast that arrives later can still
+            // fill missing expected targets on the matching case.
+            let replay = self.processed_runs.contains(&item.run_id);
 
             if let Some(existing) = self.cases.iter_mut().find(|c| c.id == id) {
+                if replay {
+                    if enrich_expected_targets(existing, win) {
+                        touched.push(id);
+                    }
+                    continue;
+                }
                 existing.occurrences = existing.occurrences.saturating_add(1);
                 existing.pass_streak = 0;
                 if existing.occurrences >= 3 || item.iterations >= 3 {
@@ -105,19 +115,9 @@ impl CurriculumSuite {
                 } else if existing.occurrences >= 2 || item.iterations >= 2 {
                     existing.difficulty = existing.difficulty.max(Difficulty::Medium);
                 }
-                if existing.expected_agent.is_none() {
-                    existing.expected_agent = win.map(|w| w.agent_id.clone());
-                }
-                if existing.expected_skill.is_none() {
-                    existing.expected_skill = win.and_then(|w| w.skill_ids.first().cloned());
-                }
-                // A verified contrast may become available only after the case
-                // was first created; fill the mode without overwriting one.
-                if existing.expected_mode.is_none() {
-                    existing.expected_mode = win.map(|w| w.mode);
-                }
+                enrich_expected_targets(existing, win);
                 touched.push(id);
-            } else {
+            } else if !replay {
                 let difficulty = if item.iterations >= 3
                     || matches!(
                         failure_class,
@@ -152,14 +152,26 @@ impl CurriculumSuite {
         }
 
         // Remember every successfully processed verified failure run so a replay
-        // of the full evidence log is idempotent.
+        // of the full evidence log is idempotent, tracking insertion order for
+        // age-based eviction.
         for item in evidence {
             if !self.processed_runs.contains(&item.run_id) && is_ingestible(item) {
                 self.processed_runs.insert(item.run_id.clone());
+                self.processed_order.push_back(item.run_id.clone());
             }
         }
         while self.processed_runs.len() > MAX_PROCESSED_RUNS {
-            let oldest = self.processed_runs.iter().next().cloned();
+            // Evict the oldest ingested run, not the lexically smallest ID; a
+            // newly processed run whose ID sorts low must stay replay-protected.
+            // Skip stale deque entries (e.g. IDs already evicted from an older
+            // serialized suite). The set fallback bootstraps suites with no order.
+            let oldest = loop {
+                match self.processed_order.pop_front() {
+                    Some(id) if self.processed_runs.contains(&id) => break Some(id),
+                    Some(_) => continue,
+                    None => break self.processed_runs.iter().next().cloned(),
+                }
+            };
             match oldest {
                 Some(id) => {
                     self.processed_runs.remove(&id);
@@ -216,6 +228,35 @@ impl CurriculumSuite {
         }
         splits
     }
+}
+
+/// Fill any missing expected targets on a case from a verified winning contrast.
+/// Returns `true` when at least one field changed, so the caller can mark the
+/// case as touched for persistence without counting a replayed failure again.
+fn enrich_expected_targets(
+    case: &mut CurriculumCase,
+    win: Option<&ExecutionEvidence>,
+) -> bool {
+    let win = match win {
+        Some(w) => w,
+        None => return false,
+    };
+    let mut changed = false;
+    if case.expected_agent.is_none() {
+        case.expected_agent = Some(win.agent_id.clone());
+        changed = true;
+    }
+    if case.expected_skill.is_none() {
+        if let Some(skill) = win.skill_ids.first() {
+            case.expected_skill = Some(skill.clone());
+            changed = true;
+        }
+    }
+    if case.expected_mode.is_none() {
+        case.expected_mode = Some(win.mode);
+        changed = true;
+    }
+    changed
 }
 
 fn is_ingestible(item: &ExecutionEvidence) -> bool {

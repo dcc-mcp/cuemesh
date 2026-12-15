@@ -937,3 +937,162 @@ fn diagnosis_merges_multiple_failure_classes_for_same_intent_without_duplicate_t
         .expect("merged strategy rule must match intent");
     assert_eq!(matched.preferred_agent.as_deref(), Some("deepseek-coder"));
 }
+
+// --- Regression coverage: 5 unresolved review threads ---------------------
+
+#[test]
+fn curriculum_replay_enriches_targets_without_recounting_or_reset() {
+    let mut suite = CurriculumSuite::default();
+    // First ingest has no verified contrast, so expected targets stay empty.
+    let fail = evidence(
+        "r1",
+        "maya rig",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    );
+    let id = suite.ingest_evidence(std::slice::from_ref(&fail))[0].clone();
+    assert!(suite.cases()[0].expected_agent.is_none());
+    assert!(suite.record_pass(&id));
+    assert_eq!(suite.cases()[0].pass_streak, 1);
+
+    // Replay of the same failure run together with a late verified success
+    // must enrich the case, but must NOT increment occurrences or clear the
+    // earned pass streak. The enriched case must be reported in `touched`.
+    let mut win = evidence("r2", "maya rig", RunOutcome::Succeeded, None);
+    win.agent_id = "specialist".into();
+    win.skill_ids = vec!["rig-tools".into()];
+    win.mode = ExecutionMode::Hyra;
+    let touched = suite.ingest_evidence(&[fail.clone(), win]);
+    assert_eq!(touched, vec![id.clone()]);
+    assert_eq!(suite.cases()[0].occurrences, 1);
+    assert_eq!(suite.cases()[0].pass_streak, 1);
+    assert_eq!(suite.cases()[0].expected_agent.as_deref(), Some("specialist"));
+    assert_eq!(suite.cases()[0].expected_skill.as_deref(), Some("rig-tools"));
+    assert_eq!(suite.cases()[0].expected_mode, Some(ExecutionMode::Hyra));
+
+    // A second replay with nothing new is a no-op.
+    assert!(suite.ingest_evidence(&[fail]).is_empty());
+}
+
+#[test]
+fn curriculum_evicts_processed_runs_by_age_not_lexical_order() {
+    let mut suite = CurriculumSuite::default();
+    // Fill replay protection with lexically large identities first. All failures
+    // share one intent so the resulting single case survives truncation.
+    for i in 0..2_048u32 {
+        suite.ingest_evidence(&[evidence(
+            &format!("z{i:06}"),
+            "shared intent",
+            RunOutcome::Failed,
+            Some(FailureClass::ToolError),
+        )]);
+    }
+    // A newly processed run whose ID sorts very low must stay protected: a
+    // replay of it must not recount the failure or clear the earned streak.
+    let fresh = evidence(
+        "a-new",
+        "shared intent",
+        RunOutcome::Failed,
+        Some(FailureClass::ToolError),
+    );
+    let touched = suite.ingest_evidence(std::slice::from_ref(&fresh));
+    assert_eq!(touched.len(), 1);
+    let id = touched[0].clone();
+    let occurrences = suite.cases().iter().find(|c| c.id == id).unwrap().occurrences;
+    assert!(suite.record_pass(&id));
+    assert_eq!(suite.cases().iter().find(|c| c.id == id).unwrap().pass_streak, 1);
+
+    suite.ingest_evidence(&[fresh]);
+    let case = suite.cases().iter().find(|c| c.id == id).unwrap();
+    assert_eq!(
+        case.occurrences, occurrences,
+        "fresh run was evicted by lexical order and recounted"
+    );
+    assert_eq!(case.pass_streak, 1, "replay cleared the pass streak");
+}
+
+#[test]
+fn diagnosis_keeps_iteration_cap_when_adopting_compatible_mode() {
+    let ev = vec![
+        // Timeout -> SwitchMode(Fast, max_iterations=1), priority 1.
+        evidence("t1", "asset export", RunOutcome::TimedOut, None),
+        // MissingSkill with a verified skill -> EnableSkill, priority 2 (wins),
+        // but carries no preferred_mode/max_iterations of its own.
+        ExecutionEvidence {
+            skill_ids: vec!["exporter".into()],
+            ..evidence("m1", "asset export", RunOutcome::Failed, Some(FailureClass::MissingSkill))
+        },
+        ExecutionEvidence {
+            skill_ids: vec!["exporter".into()],
+            ..evidence("w1", "asset export", RunOutcome::Succeeded, None)
+        },
+    ];
+    let report = diagnose(&ev);
+    let edits: Vec<&StrategyRule> = report
+        .proposed_edits
+        .iter()
+        .filter_map(|e| match e {
+            StrategyEdit::Add(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edits.len(), 1);
+    // The merged rule adopts Fast from the timeout recommendation and must
+    // retain its cap instead of dropping max_iterations.
+    assert_eq!(edits[0].preferred_mode, Some(ExecutionMode::Fast));
+    assert_eq!(edits[0].max_iterations, Some(1));
+}
+
+#[test]
+fn diagnosis_keeps_iteration_cap_when_higher_priority_rule_adopts_mode() {
+    let ev = vec![
+        // Timeout (FailureClass order 3) -> SwitchMode(Fast, max_iterations=1),
+        // priority 1, inserted first.
+        evidence("t1", "asset export", RunOutcome::TimedOut, None),
+        // OutputRegression (order 5) with a verified skill -> EnableSkill,
+        // priority 2 (wins) and adopts Fast from the timeout rule.
+        ExecutionEvidence {
+            skill_ids: vec!["exporter".into()],
+            ..evidence(
+                "o1",
+                "asset export",
+                RunOutcome::Failed,
+                Some(FailureClass::OutputRegression),
+            )
+        },
+        ExecutionEvidence {
+            skill_ids: vec!["exporter".into()],
+            ..evidence("w1", "asset export", RunOutcome::Succeeded, None)
+        },
+    ];
+    let report = diagnose(&ev);
+    let edits: Vec<&cuemesh_evolution::StrategyRule> = report
+        .proposed_edits
+        .iter()
+        .filter_map(|e| match e {
+            StrategyEdit::Add(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].preferred_mode, Some(ExecutionMode::Fast));
+    assert_eq!(edits[0].max_iterations, Some(1));
+}
+
+#[test]
+fn opro_first_rejected_trial_reports_empty_best_score() {
+    let mut traj = OproTrajectory::default();
+    let cfg = OproConfig::default();
+    let c = InstructionCandidate {
+        id: "bad".into(),
+        label: "Regressing first trial".into(),
+        guidance: "Export everything without verifying object transforms now.".into(),
+    };
+    // total=2, after top5=1 top1=1 => comparison_bps = 5000; a regression
+    // makes this first trial rejected with no accepted history.
+    let step = traj.record(c, cmp(2, 1, 1, 1), None, None, &cfg).unwrap();
+    assert_eq!(step.verdict, OproVerdict::RejectedRegression);
+    assert_eq!(step.score_bps, 5_000);
+    assert_eq!(step.best_score_bps, 0, "rejected candidate leaked into best score");
+    assert!(traj.best().is_none());
+}

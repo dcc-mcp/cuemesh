@@ -220,8 +220,40 @@ pub(crate) async fn record_evidence_internal(
         let (rev, mut store) = load_evidence_store(state).await?;
         // A retry after a curriculum-ingestion conflict must not append the
         // same event twice. Key idempotency on the verified run identity.
-        if store.items.iter().any(|e| e.run_id == item.run_id) {
-            return Ok(());
+        if let Some(existing) = store.items.iter_mut().find(|e| e.run_id == item.run_id) {
+            // A later verified submission for the same run must update the
+            // stored record, otherwise the audit entry and curriculum input
+            // disagree with evidence (the stored copy stays unverified and is
+            // skipped by diagnosis). Identical retries remain idempotent; any
+            // other conflicting payload is rejected.
+            if *existing == item {
+                return Ok(());
+            }
+            if existing.verified != item.verified
+                && existing.outcome == item.outcome
+                && existing.agent_id == item.agent_id
+            {
+                if item.verified {
+                    let mut updated = item.clone();
+                    std::mem::swap(existing, &mut updated);
+                    match state
+                        .store
+                        .merge_settings(EVIDENCE_KEY, rev, serde_json::to_value(&store)?)
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(PersistError::StaleRevision) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                // A downgrade from verified to unverified is not allowed.
+                return Err(ServerError::InvalidRequest(
+                    "cannot downgrade verified execution evidence".into(),
+                ));
+            }
+            return Err(ServerError::InvalidRequest(
+                "conflicting execution evidence for the same run".into(),
+            ));
         }
         store.items.push(item.clone());
         if store.items.len() > MAX_STORED_EVIDENCE {
@@ -1183,4 +1215,76 @@ async fn verify_darwinx(
         DarwinXError::Evaluation(e) => e,
     })?;
     Ok(Json(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_recall::tests::state;
+
+    fn sample(run_id: &str, verified: bool) -> ExecutionEvidence {
+        ExecutionEvidence {
+            run_id: run_id.into(),
+            agent_id: "worker-a".into(),
+            mode: ExecutionMode::Fast,
+            intent_tag: "maya-rig".into(),
+            skill_ids: vec![],
+            outcome: cuemesh_evolution::RunOutcome::Failed,
+            failure_class: Some(cuemesh_evolution::FailureClass::ToolError),
+            duration_ms: 100,
+            iterations: 1,
+            tool_calls: 1,
+            verified,
+        }
+    }
+
+    #[tokio::test]
+    async fn record_evidence_updates_verified_state_for_same_run() {
+        let state = state().await;
+        // First record is unverified.
+        record_evidence_internal(&state, sample("run-1", false))
+            .await
+            .unwrap();
+        let (_, store) = load_evidence_store(&state).await.unwrap();
+        assert_eq!(store.items.len(), 1);
+        assert!(!store.items[0].verified);
+
+        // A later verified submission for the same run must update the stored
+        // record rather than being silently dropped.
+        record_evidence_internal(&state, sample("run-1", true))
+            .await
+            .unwrap();
+        let (_, store) = load_evidence_store(&state).await.unwrap();
+        assert_eq!(store.items.len(), 1, "duplicate run must not be appended");
+        assert!(store.items[0].verified, "verified update was dropped");
+
+        // An identical retry remains idempotent.
+        record_evidence_internal(&state, sample("run-1", true))
+            .await
+            .unwrap();
+        let (_, store) = load_evidence_store(&state).await.unwrap();
+        assert_eq!(store.items.len(), 1);
+        assert!(store.items[0].verified);
+    }
+
+    #[tokio::test]
+    async fn record_evidence_rejects_conflicting_and_downgrade_updates() {
+        let state = state().await;
+        record_evidence_internal(&state, sample("run-1", true))
+            .await
+            .unwrap();
+        // Verified -> unverified downgrade is rejected.
+        assert!(record_evidence_internal(&state, sample("run-1", false))
+            .await
+            .is_err());
+        // A conflicting agent on the same run is rejected.
+        let mut conflicting = sample("run-1", true);
+        conflicting.agent_id = "other".into();
+        assert!(record_evidence_internal(&state, conflicting)
+            .await
+            .is_err());
+        let (_, store) = load_evidence_store(&state).await.unwrap();
+        assert_eq!(store.items.len(), 1);
+        assert!(store.items[0].verified);
+    }
 }
