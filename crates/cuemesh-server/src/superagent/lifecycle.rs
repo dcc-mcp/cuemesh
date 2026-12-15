@@ -230,9 +230,9 @@ async fn reconcile(
             && !cancel
             && failure.is_some()
             && record.iterations < record.max_iterations
+            && !last.needs_reconciliation()
             && last.last_error.as_deref().is_none_or(|err| {
-                err != cuemesh_core::RECONCILIATION_REQUIRED_ERROR
-                    && !err.starts_with(cuemesh_persist::GOAL_LIMIT_ERROR)
+                !err.starts_with(cuemesh_persist::GOAL_LIMIT_ERROR)
             });
         record.updated_at = now();
         if should_retry {
@@ -305,6 +305,9 @@ async fn record_outcome(
     record: &mut SuperRunRecord,
     task: &TaskRecord,
 ) -> Result<(), ServerError> {
+    if task.needs_reconciliation() {
+        return Ok(());
+    }
     let outcome = match task.status.as_str() {
         "completed" => RunOutcome::Succeeded,
         "failed" => RunOutcome::Failed,

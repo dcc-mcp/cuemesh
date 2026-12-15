@@ -2630,6 +2630,26 @@ struct DeltaSink<'a> {
 }
 
 impl DeltaSink<'_> {
+    /// Only a definitive provider result can clear dispatch uncertainty.
+    async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
+        let message = self.privacy.complete(message);
+        if let Some(session) = self.task.session_id.as_deref() {
+            let ev = event(
+                session,
+                "prompt.provider_failed",
+                json!({
+                    "run_id": self.task.id,
+                    "provider": provider,
+                    "status": "failed",
+                    "error": message,
+                }),
+            );
+            // A rejected write leaves the store's reconciliation fence intact.
+            let _ = self.store.append_prompt_delta(self.task, &ev).await;
+        }
+        ServerError::ProviderTurnFailed(message)
+    }
+
     /// Stage the user message and its `prompt.started` marker as the last durable
     /// write before a transport send, so failing to start a runtime is not
     /// mistaken for an outcome we can no longer confirm.
@@ -2877,24 +2897,11 @@ async fn prompt_acp_session(
         media.finish_acp(&response);
     }
     if let Some(error) = response.get("error") {
-        let msg = sink.privacy.complete(
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("ACP runtime rejected the prompt"),
-        );
-        let ev = event(
-            session_id,
-            "prompt.provider_failed",
-            json!({
-                "run_id": task.id,
-                "provider": "acp",
-                "status": "failed",
-                "error": msg,
-            }),
-        );
-        let _ = sink.store.append_prompt_delta(task, &ev).await;
-        return Err(ServerError::ProviderTurnFailed(msg));
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("ACP runtime rejected the prompt");
+        return Err(sink.provider_failure("acp", message).await);
     }
     runtime.prompt_succeeded();
     let output = response
@@ -3985,6 +3992,9 @@ async fn claude_cli_send_prompt(
                     .get("result")
                     .and_then(Value::as_str)
                     .unwrap_or("Claude CLI returned an error");
+                if let Some(sink) = delta_sink {
+                    return Err(sink.provider_failure("claude-cli", message).await);
+                }
                 return Err(ServerError::InvalidRequest(message.to_string()));
             }
             let text = response

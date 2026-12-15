@@ -62,6 +62,8 @@ def worker_main(journal: Path) -> None:
             + "\n"
         )
 
+    if "HYRA_UNCONFIRMED" in prompt:
+        sys.exit(1)  # No terminal result. Repeating this prompt would be unsafe.
     if "HYRA_FAIL_ONCE" in prompt and "[Hyra retry" not in prompt:
         reply = {
             "type": "result",
@@ -465,6 +467,14 @@ def run_e2e(exe: Path) -> None:
                 assert time.monotonic() < deadline, latest
                 time.sleep(0.1)
             assert latest["iterations"] == 2 and latest["evidence_recorded"], latest
+
+            unknown = sa.delegate(
+                "HYRA_UNCONFIRMED", mode="hyra", agent_id="generalist",
+                budget={"max_iterations": 2, "timeout_secs": 15}, wait=True,
+            )
+            assert unknown["status"] == "failed" and unknown["iterations"] == 1, unknown
+            assert unknown["runs"][0]["needs_reconciliation"], unknown
+            assert not unknown["evidence_recorded"] and not unknown["curriculum_case_ids"], unknown
 
             if mcp_proc.stdin:
                 mcp_proc.stdin.close()
