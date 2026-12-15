@@ -137,6 +137,11 @@ from the bot's card. Keep the key in the service environment or the isolated
 account's secrets. Leave **Acts as me** off for normal use. CueMesh never
 reads a desktop pairing token, changes bot access or follows redirects.
 
+For isolated accounts, prefer storing `CUEMESH_OPENMAUSBOT_KEY` in the
+account's secret store. The [account environment mapping](adr/0008-local-multi-account-isolation.md#account-environment-variables)
+also supports a separate key per account. Migrate any account ID containing
+`-` or `_` away from the ambiguous legacy variable name.
+
 The [Bot API](https://github.com/milind-soni/OpenMausBot/blob/main/docs/bot-api.md)
 has its own authorization. A detected installation without the URL or key
 reports `needs_configuration`. A rejected key reports `needs_login`. Discovery

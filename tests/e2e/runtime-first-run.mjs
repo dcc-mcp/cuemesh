@@ -13,9 +13,10 @@ const fixture = fileURLToPath(new URL("./fixtures/runtime-options.mjs", import.m
 const codexFixture = fileURLToPath(new URL("./fixtures/codex-catalog.mjs", import.meta.url));
 const acpProbeFixture = fileURLToPath(new URL("./fixtures/acp-probe.mjs", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "cuemesh-runtime-test-"));
-const env = { ...process.env, CUEMESH_HOME: root };
-for (const key of ["CUEMESH_DATABASE_URL", "CUEMESH_TOKEN", "CUEMESH_DIR", "WORKBUDDY_CODE_BIN",
-  "GROK_BOT_BIN", "CUEMESH_OPENMAUSBOT_URL", "CUEMESH_OPENMAUSBOT_KEY"]) delete env[key];
+// Never send inherited service or per-account credentials to a fixture.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+  !/^(CUEMESH_|WORKBUDDY_CODE_BIN$|GROK_BOT_BIN$)/i.test(name)));
+env.CUEMESH_HOME = root;
 
 const until = async (fn, label) => {
   for (let attempt = 0; attempt < 200; attempt++) {
@@ -220,6 +221,10 @@ const localEnv = {
   CUEMESH_OPENMAUSBOT_URL: "http://127.0.0.1:" + bot.address().port + botPath,
   CUEMESH_OPENMAUSBOT_KEY: botKey,
   CUEMESH_ACCOUNT_STUDIO_CUEMESH_OPENMAUSBOT_KEY: botKey,
+  // Only team-a has an unambiguous binding. The old lossy spelling must
+  // never authenticate team_a, even on a case-insensitive environment.
+  CUEMESH_ACCOUNT__7465616D2D61_CUEMESH_OPENMAUSBOT_KEY: botKey,
+  CUEMESH_ACCOUNT_TEAM_A_CUEMESH_OPENMAUSBOT_KEY: botKey,
 };
 service = await start([], localEnv);
 try {
@@ -239,18 +244,17 @@ try {
   assert.equal(catalog.runtimes.find(item => item.agent_id === "openmausbot").entrypoints.acp.protocol, "openmausbot");
   assert.ok(!JSON.stringify(catalog).includes(botKey));
   assert.equal(sends.length, 0);
-  const { data: isolated } = await service.request("/accounts", "POST", { id: "isolated" });
-  const headers = { Authorization: "Bearer " + isolated.token };
-  const { data: isolatedCatalog } = await service.request("/runtimes", "GET", undefined, { headers });
-  assert.equal(isolatedCatalog.local_discovery.runtimes.find(item => item.id === "openmausbot").availability,
-    "needs_configuration");
-  await service.request("/agents/openmausbot/acp", "POST", { id: 1, method: "session/new", params: {} },
-    { status: 503, headers });
-  const { data: scoped } = await service.request("/accounts", "POST", { id: "studio" });
-  const { data: scopedCatalog } = await service.request("/runtimes", "GET", undefined, {
-    headers: { Authorization: "Bearer " + scoped.token },
-  });
-  assert.equal(scopedCatalog.local_discovery.runtimes.find(item => item.id === "openmausbot").availability, "available");
+  for (const [id, configured] of [["isolated", false], ["studio", true], ["team-a", true], ["team_a", false]]) {
+    const { data: account } = await service.request("/accounts", "POST", { id });
+    const headers = { Authorization: "Bearer " + account.token };
+    const { data: scoped } = await service.request("/runtimes", "GET", undefined, { headers });
+    assert.equal(scoped.local_discovery.runtimes.find(item => item.id === "openmausbot").availability,
+      configured ? "available" : "needs_configuration", id);
+    assert.equal(scoped.runtimes.find(item => item.agent_id === "openmausbot").entrypoints.acp.configured,
+      configured, id);
+    await service.request("/agents/openmausbot/acp", "POST", { id: 1, method: "session/new", params: {} },
+      { status: configured ? 200 : 503, headers });
+  }
   const open = async agent_id => (await service.request("/sessions", "POST", { agent_id })).data.id;
   for (const id of ["grok-bot", "dsh", "workbuddy"]) {
     const session = await open(id);

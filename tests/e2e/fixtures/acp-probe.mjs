@@ -13,7 +13,7 @@ if (mode === "workbuddy") {
 }
 if (["native-grok", "grok-bridge", "workbuddy", "dsh"].includes(mode)) {
   assert.equal(process.env.CUEMESH_OPENMAUSBOT_KEY, undefined);
-  assert.equal(process.env.CUEMESH_ACCOUNT_STUDIO_CUEMESH_OPENMAUSBOT_KEY, undefined);
+  assert.ok(!Object.keys(process.env).some(name => /^CUEMESH_ACCOUNT_.*_CUEMESH_OPENMAUSBOT_KEY$/i.test(name)));
 }
 let model = "opencode/default-model";
 let sessionMode = "build";
