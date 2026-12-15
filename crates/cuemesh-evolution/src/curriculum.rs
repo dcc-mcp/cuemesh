@@ -69,6 +69,9 @@ pub struct CurriculumSuite {
 }
 
 impl CurriculumSuite {
+    /// The largest ingestion request whose run identities fit the replay window.
+    pub const MAX_BATCH_SIZE: usize = MAX_PROCESSED_RUNS;
+
     pub fn cases(&self) -> &[CurriculumCase] {
         &self.cases
     }
@@ -88,6 +91,13 @@ impl CurriculumSuite {
         }
 
         let mut touched = Vec::new();
+        // Successful contrasts may arrive separately after a failure was recorded.
+        for case in &mut self.cases {
+            let win = winning_by_intent.get(&case.intent_tag).copied();
+            if enrich_expected_targets(case, win) {
+                touched.push(case.id.clone());
+            }
+        }
         let mut batch_runs = BTreeSet::new();
         for item in evidence {
             if !is_ingestible(item) || !batch_runs.insert(&item.run_id) {
@@ -104,9 +114,6 @@ impl CurriculumSuite {
 
             if let Some(existing) = self.cases.iter_mut().find(|c| c.id == id) {
                 if replay {
-                    if enrich_expected_targets(existing, win) {
-                        touched.push(id);
-                    }
                     continue;
                 }
                 existing.occurrences = existing.occurrences.saturating_add(1);
@@ -116,7 +123,6 @@ impl CurriculumSuite {
                 } else if existing.occurrences >= 2 || item.iterations >= 2 {
                     existing.difficulty = existing.difficulty.max(Difficulty::Medium);
                 }
-                enrich_expected_targets(existing, win);
                 touched.push(id);
             } else if !replay {
                 let difficulty = if item.iterations >= 3
@@ -329,6 +335,21 @@ mod tests {
             tool_calls: 1,
             verified: true,
         }
+    }
+
+    #[test]
+    fn late_success_enriches_a_case_without_replaying_the_failure() {
+        let mut suite = CurriculumSuite::default();
+        let id = suite.ingest_evidence(&[failure("one")])[0].clone();
+        assert!(suite.record_pass(&id));
+        let mut win = failure("two");
+        win.outcome = RunOutcome::Succeeded;
+        win.failure_class = None;
+        win.agent_id = "specialist".into();
+        assert_eq!(suite.ingest_evidence(&[win]), vec![id]);
+        let case = &suite.cases()[0];
+        assert_eq!(case.expected_agent.as_deref(), Some("specialist"));
+        assert_eq!((case.occurrences, case.pass_streak), (1, 1));
     }
 
     #[test]

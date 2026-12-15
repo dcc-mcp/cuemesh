@@ -276,10 +276,18 @@ pub(crate) async fn ingest_curriculum_from_evidence(
     state: &AppState,
     items: &[ExecutionEvidence],
 ) -> Result<Vec<String>, ServerError> {
+    if items.len() > CurriculumSuite::MAX_BATCH_SIZE {
+        return Err(ServerError::InvalidRequest(format!(
+            "at most {} curriculum entries per batch",
+            CurriculumSuite::MAX_BATCH_SIZE
+        )));
+    }
     for _ in 0..5 {
         let (rev, mut suite) = load_curriculum_suite(state).await?;
+        let before = suite.clone();
         let touched = suite.ingest_evidence(items);
-        if touched.is_empty() {
+        // Pruned cases may still advance the durable replay window.
+        if suite == before {
             return Ok(Vec::new());
         }
         match state
@@ -1251,6 +1259,32 @@ mod tests {
             iterations: 1,
             tool_calls: 1,
             verified,
+        }
+    }
+
+    #[tokio::test]
+    async fn curriculum_rejects_oversized_batches_before_mutation() {
+        let state = state().await;
+        let items = vec![sample("one", true); CurriculumSuite::MAX_BATCH_SIZE + 1];
+        let err = ingest_curriculum_from_evidence(&state, &items).await.unwrap_err();
+        assert!(matches!(err, ServerError::InvalidRequest(_)));
+        assert_eq!(load_curriculum_suite(&state).await.unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn curriculum_remembers_pruned_runs_without_touching_retained_cases() {
+        let state = state().await;
+        let hard: Vec<_> = (0..64).map(|i| {
+            let mut item = sample(&format!("hard-{i}"), true);
+            item.intent_tag = item.run_id.clone();
+            item.iterations = 3;
+            item
+        }).collect();
+        ingest_curriculum_from_evidence(&state, &hard).await.unwrap();
+        let pruned = [sample("pruned", true)];
+        for _ in 0..2 {
+            assert!(ingest_curriculum_from_evidence(&state, &pruned).await.unwrap().is_empty());
+            assert_eq!(load_curriculum_suite(&state).await.unwrap().0, 2);
         }
     }
 
