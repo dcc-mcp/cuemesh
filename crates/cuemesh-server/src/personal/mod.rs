@@ -8,7 +8,7 @@
 //! - `script_watcher`: zero-token deterministic script polls with structured JSON events
 //! - `autonomy_api`: HTTP handlers for schedules, self-directed autonomy tasks, and proactive heartbeat
 //! - `wecom`: Multica-aligned Enterprise WeChat QR scan install & BYO / existing bot binding
-//! - `ecosystem`: Unified version & background auto-upgrade service (`dcc-mcp`, `dcc-cua`, `dcc-buddy`, `cuemesh`) + flexible user `dcc-mcp` coexistence
+//! - `ecosystem`: Unified version & background auto-upgrade service (`dcc-mcp`, `dcc-cua`, `agent-buddy`, `cuemesh`) + flexible user `dcc-mcp` coexistence
 
 pub mod autonomy_api;
 pub mod context;
@@ -18,8 +18,8 @@ pub mod memory_api;
 pub mod scheduler;
 pub mod script_watcher;
 pub mod types;
-pub mod wecom;
 pub mod watcher_api;
+pub mod wecom;
 pub mod workspace;
 
 #[cfg(test)]
