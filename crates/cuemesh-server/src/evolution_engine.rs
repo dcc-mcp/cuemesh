@@ -230,8 +230,7 @@ pub(crate) async fn record_evidence_internal(
                 return Ok(());
             }
             if existing.verified != item.verified
-                && existing.outcome == item.outcome
-                && existing.agent_id == item.agent_id
+                && same_evidence_payload(existing, &item)
             {
                 if item.verified {
                     let mut updated = item.clone();
@@ -339,6 +338,23 @@ fn valid_evidence_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+}
+
+/// Compare every evidence field except `verified`. A later submission may only
+/// flip `verified` for the same run; any change to the payload itself is a
+/// conflicting record and must be rejected rather than silently replacing the
+/// stored evidence.
+fn same_evidence_payload(a: &ExecutionEvidence, b: &ExecutionEvidence) -> bool {
+    a.run_id == b.run_id
+        && a.agent_id == b.agent_id
+        && a.mode == b.mode
+        && a.intent_tag == b.intent_tag
+        && a.skill_ids == b.skill_ids
+        && a.outcome == b.outcome
+        && a.failure_class == b.failure_class
+        && a.duration_ms == b.duration_ms
+        && a.iterations == b.iterations
+        && a.tool_calls == b.tool_calls
 }
 
 fn validate_evidence(item: &ExecutionEvidence) -> Result<(), ServerError> {
@@ -1265,6 +1281,45 @@ mod tests {
         let (_, store) = load_evidence_store(&state).await.unwrap();
         assert_eq!(store.items.len(), 1);
         assert!(store.items[0].verified);
+    }
+
+    #[tokio::test]
+    async fn record_evidence_rejects_payload_change_on_verification_upgrade() {
+        // Each of these changes a single evidence field while flipping verified.
+        // None may pass the upgrade guard, which must compare every field except
+        // `verified`.
+        let mutations: Vec<fn(&mut ExecutionEvidence)> = vec![
+            |e| e.intent_tag = "asset-export".into(),
+            |e| e.mode = ExecutionMode::Hyra,
+            |e| e.skill_ids = vec!["exporter".into()],
+            |e| {
+                e.failure_class = Some(cuemesh_evolution::FailureClass::Timeout);
+            },
+            |e| e.duration_ms = 999,
+            |e| e.iterations = 3,
+            |e| e.tool_calls = 7,
+            |e| e.outcome = cuemesh_evolution::RunOutcome::TimedOut,
+        ];
+        for (i, mutate) in mutations.iter().enumerate() {
+            let run_id = format!("run-{i}");
+            let state = state().await;
+            record_evidence_internal(&state, sample(&run_id, false))
+                .await
+                .unwrap();
+
+            let mut changed = sample(&run_id, true);
+            mutate(&mut changed);
+            let err = record_evidence_internal(&state, changed).await.unwrap_err();
+            assert!(
+                matches!(err, ServerError::InvalidRequest(_)),
+                "payload mutation {i} was accepted as a verification upgrade: {err:?}"
+            );
+
+            // The stored record must remain the original unverified evidence.
+            let (_, store) = load_evidence_store(&state).await.unwrap();
+            assert_eq!(store.items.len(), 1);
+            assert_eq!(store.items[0], sample(&run_id, false));
+        }
     }
 
     #[tokio::test]

@@ -151,6 +151,22 @@ impl CurriculumSuite {
             }
         }
 
+        // Suites serialized without `processed_order` load with an empty queue
+        // while `processed_runs` keeps its IDs. Queue those legacy IDs first (in
+        // lexical order) so eviction removes them before any newly appended run;
+        // otherwise the new run is the only eviction candidate and loses replay
+        // protection. Suites whose set and queue are already in sync are unchanged.
+        if self.processed_order.len() != self.processed_runs.len() {
+            let tracked: BTreeSet<String> = self.processed_order.iter().cloned().collect();
+            let untracked: Vec<String> = self
+                .processed_runs
+                .iter()
+                .filter(|id| !tracked.contains(*id))
+                .cloned()
+                .collect();
+            self.processed_order.extend(untracked);
+        }
+
         // Remember every successfully processed verified failure run so a replay
         // of the full evidence log is idempotent, tracking insertion order for
         // age-based eviction.
@@ -292,4 +308,64 @@ fn fnv1a(parts: &[&str]) -> u64 {
 /// stable across additions/evictions and shared by all cases of the same intent.
 fn intent_bucket(intent_tag: &str) -> u64 {
     fnv1a(&[&intent_tag.trim().to_lowercase()]) % 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(run_id: &str) -> ExecutionEvidence {
+        ExecutionEvidence {
+            run_id: run_id.into(),
+            agent_id: "worker".into(),
+            mode: ExecutionMode::Fast,
+            intent_tag: "shared intent".into(),
+            skill_ids: vec![],
+            outcome: RunOutcome::Failed,
+            failure_class: Some(FailureClass::ToolError),
+            duration_ms: 1,
+            iterations: 1,
+            tool_calls: 1,
+            verified: true,
+        }
+    }
+
+    /// A suite serialized before `processed_order` existed loads with a full
+    /// `processed_runs` set but an empty eviction queue. The next processed run
+    /// must stay replay-protected even though the set is already at the cap:
+    /// legacy IDs are queued first and evicted before any newly appended run.
+    #[test]
+    fn orderless_suite_evicts_legacy_ids_before_new_runs() {
+        let mut suite = CurriculumSuite::default();
+        for i in 0..MAX_PROCESSED_RUNS {
+            suite.processed_runs.insert(format!("z{i:06}"));
+        }
+        assert!(suite.processed_order.is_empty());
+        assert_eq!(suite.processed_runs.len(), MAX_PROCESSED_RUNS);
+
+        let fresh = failure("a-fresh");
+        let touched = suite.ingest_evidence(std::slice::from_ref(&fresh));
+        assert_eq!(touched.len(), 1, "new run must still be ingested");
+        let id = touched[0].clone();
+
+        // The new run was just processed; eviction must have removed a legacy
+        // ID instead, leaving the new run in the replay-protection set.
+        assert!(
+            suite.processed_runs.contains("a-fresh"),
+            "new run was evicted in the same call it was ingested"
+        );
+        assert!(
+            !suite.processed_runs.contains("z000000"),
+            "a legacy ID should be evicted first, not the new run"
+        );
+        assert_eq!(suite.processed_runs.len(), MAX_PROCESSED_RUNS);
+
+        // A replay is detected: occurrences do not increase and the earned pass
+        // streak is preserved.
+        assert!(suite.record_pass(&id));
+        suite.ingest_evidence(std::slice::from_ref(&fresh));
+        let case = suite.cases().iter().find(|c| c.id == id).unwrap();
+        assert_eq!(case.occurrences, 1, "replay recounted the new run");
+        assert_eq!(case.pass_streak, 1, "replay cleared the pass streak");
+    }
 }
