@@ -7,9 +7,10 @@ GitHub Copilot, Qwen Code, Kimi CLI, Goose, Kiro CLI, Hermes Agent, OpenClaw,
 Cline, Qoder, Auggie, Mistral Vibe, Pi ACP, DSH, OpenMausBot), and verify that CueMesh restores
 the same conversation after restart.
 
-- Run `.\cuemesh.exe serve` to use the local first-run defaults, then
-  open `http://127.0.0.1:7474/`. Web Chat runs from the
-  executable or image. The lightweight Console is at `/console`.
+- Run `.\cuemesh.exe serve` for the local API defaults, or add `--web-enabled true`
+  (or `CUEMESH_WEB_ENABLED=true`) and open `http://127.0.0.1:7474/`. Web Chat
+  runs from the executable or image when enabled, and the lightweight Console is
+  at `/console`.
 - Find the ACP runtime and `type: model-api` presets (`magpie`, `openai-responses`, `openai-api`, `anthropic-api`, `gemini-api`) in `examples/integrations/`.
 - Add WeCom, personal WeChat, or Feishu from `examples/channels/` using the
   [channel instructions](skills/cuemesh-quickstart/references/channels.md).

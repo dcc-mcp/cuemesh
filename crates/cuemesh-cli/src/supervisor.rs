@@ -267,6 +267,15 @@ fn start_worker(executable: &Path, service: &ServiceArgs) -> Result<ContainedChi
     for skills_dir in &service.skills_dirs {
         command.arg("--skills-dir").arg(skills_dir);
     }
+    command
+        .env_remove("CUEMESH_WEB_ENABLED")
+        .env_remove("CUEMESH_WEB_DIR");
+    if let Some(web_enabled) = service.web_enabled() {
+        command.args(["--web-enabled", if web_enabled { "true" } else { "false" }]);
+    }
+    if let Some(web_dir) = service.web_dir() {
+        command.arg("--web-dir").arg(web_dir);
+    }
     match service.token() {
         Some(token) => command.env("CUEMESH_TOKEN", token),
         None => command.env_remove("CUEMESH_TOKEN"),

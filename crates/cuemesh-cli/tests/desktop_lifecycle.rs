@@ -72,6 +72,8 @@ impl Home {
             .env_remove("CUEMESH_ALLOWED_HOSTS")
             .env_remove("CUEMESH_API_URL")
             .env_remove("CUEMESH_RECALL_HOME")
+            .env_remove("CUEMESH_WEB_ENABLED")
+            .env_remove("CUEMESH_WEB_DIR")
             .stdin(Stdio::null());
         command
     }
@@ -506,4 +508,121 @@ fn the_supervisor_restarts_a_crashed_worker_with_backoff() {
 
 fn kill(pid: u32) {
     cuemesh_lifecycle::force_exit(pid).unwrap();
+}
+
+#[test]
+fn web_ui_is_disabled_by_default_and_configurable_via_cli_env_patch_and_daemon() {
+    let custom_web = tempfile::tempdir().unwrap();
+    std::fs::write(
+        custom_web.path().join("index.html"),
+        "<!doctype html><title>Desktop Hosted Bundle</title>",
+    )
+    .unwrap();
+    let custom_web_str = custom_web.path().to_string_lossy().into_owned();
+
+    // 1. Default `cuemesh serve`: Web UI is disabled (404 JSON), API endpoints keep returning 200.
+    {
+        let home = Home::new();
+        let service = Running(home.serve(&[]));
+        let bind = bind_of(&home.endpoint_of(service.0.id()));
+
+        for path in ["/", "/console", "/workbench"] {
+            let (status, body) = get(&bind, path, &[]);
+            assert_eq!(status, 404, "GET {path} should be 404 by default");
+            let err: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(err["error"]["code"], "web_ui_disabled");
+        }
+
+        let (status, body) = authorized(&bind, "/api/v1/web-auth/network", &[]);
+        assert_eq!(status, 200);
+        let net: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(net["web_enabled"], false);
+        assert_eq!(net["web_bundle_hosted"], false);
+
+        let (status, body) = authorized(&bind, "/api/v1/runtime", &[]);
+        assert_eq!(status, 200);
+        let rt: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rt["api_version"], "v1");
+        assert_eq!(rt["features"]["web_ui"], false);
+    }
+
+    // 2. `CUEMESH_WEB_ENABLED=yes` enables `/` and `/console`.
+    {
+        let home = Home::new();
+        let service = Running(
+            home.command(&["serve", "--bind", "127.0.0.1:0"])
+                .env("CUEMESH_WEB_ENABLED", "yes")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let bind = bind_of(&home.endpoint_of(service.0.id()));
+        assert_eq!(get(&bind, "/", &[]).0, 200);
+        assert_eq!(get(&bind, "/console", &[]).0, 200);
+    }
+
+    // 3. `--web-dir <DIR>` serves the custom bundle automatically, and `--web-enabled false` overrides it.
+    {
+        let home = Home::new();
+        let service = Running(home.serve(&["--web-dir", &custom_web_str]));
+        let bind = bind_of(&home.endpoint_of(service.0.id()));
+        let (status, body) = get(&bind, "/", &[]);
+        assert_eq!(status, 200);
+        assert!(body.contains("Desktop Hosted Bundle"));
+        let (status, net_body) = authorized(&bind, "/api/v1/web-auth/network", &[]);
+        assert_eq!(status, 200);
+        let net: serde_json::Value = serde_json::from_str(&net_body).unwrap();
+        assert_eq!(net["web_enabled"], true);
+        assert_eq!(net["web_bundle_hosted"], true);
+    }
+    {
+        let home = Home::new();
+        let service =
+            Running(home.serve(&["--web-dir", &custom_web_str, "--web-enabled", "false"]));
+        let bind = bind_of(&home.endpoint_of(service.0.id()));
+        let (status, body) = get(&bind, "/", &[]);
+        assert_eq!(status, 404);
+        let err: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err["error"]["code"], "web_ui_disabled");
+    }
+
+    // 4. Profile patch (`--patch`) enabling `web-ui` serves `/` and `/console`.
+    {
+        let home = Home::new();
+        let patch_path = home.path().join("enable-web.patch.yaml");
+        std::fs::write(&patch_path, "- id: web-ui\n  disabled: false\n").unwrap();
+        let patch_str = patch_path.to_string_lossy().into_owned();
+        let service = Running(home.serve(&["--patch", &patch_str]));
+        let bind = bind_of(&home.endpoint_of(service.0.id()));
+        assert_eq!(get(&bind, "/", &[]).0, 200);
+        assert_eq!(get(&bind, "/console", &[]).0, 200);
+    }
+
+    // 5. `daemon start` forwards `--web-enabled` and `--web-dir` cleanly through `supervise` -> `serve`.
+    {
+        let home = Home::new();
+        let start = home.output(&[
+            "daemon",
+            "start",
+            "--bind",
+            "127.0.0.1:0",
+            "--web-enabled",
+            "true",
+            "--web-dir",
+            &custom_web_str,
+        ]);
+        assert!(
+            start.status.success(),
+            "{}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let running = wait_for("running daemon endpoint", || home.endpoint());
+        let bind = bind_of(&running);
+        let (status, body) = get(&bind, "/", &[]);
+        assert_eq!(status, 200);
+        assert!(body.contains("Desktop Hosted Bundle"));
+        let stop = home.output(&["daemon", "stop"]);
+        assert!(stop.status.success());
+    }
 }

@@ -119,6 +119,7 @@ pub struct AppState {
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
     pub(crate) web_dir: Option<std::path::PathBuf>,
+    pub(crate) web_enabled_override: Option<bool>,
     registry_client: reqwest::Client,
     mcp_apps: Arc<mcp_apps::Apps>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
@@ -237,6 +238,18 @@ impl AppState {
             self.web_dir = Some(directory);
         }
         self
+    }
+
+    /// Explicitly enable or disable the built-in Web UI (`/`, `/console`, static SPA).
+    /// Takes precedence over custom web directories and the profile's `web-ui` plugin state.
+    pub fn with_web_enabled(mut self, enabled: bool) -> Self {
+        self.web_enabled_override = Some(enabled);
+        self
+    }
+
+    /// Returns whether the built-in or custom static Web UI is currently enabled.
+    pub fn is_web_enabled(&self) -> bool {
+        web_chat::is_web_enabled(self)
     }
 
     pub fn with_dcc_mcp_url(mut self, base_url: impl Into<String>) -> Result<Self, AdapterError> {
@@ -404,6 +417,7 @@ impl AppState {
             backup_dir: None,
             manifest_dir: None,
             web_dir: None,
+            web_enabled_override: web_chat::parse_web_enabled_env(),
             registry_client: reqwest::Client::new(),
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             local_discovery: None,
@@ -1294,6 +1308,7 @@ fn default_usage_source() -> String {
 
 async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     let database = state.store.database_backend();
+    let web_ui = state.is_web_enabled();
     Json(RuntimeResponse {
         product: "CueMesh",
         instance_id: state.instance_id,
@@ -1315,6 +1330,7 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
             "skills_over_mcp": state.harness.kernel.is_enabled("skills-provider"),
             "gear_evolution": state.harness.kernel.is_enabled("evolution-engine"),
             "super_agent": state.harness.kernel.is_enabled("super-router"),
+            "web_ui": web_ui,
         }),
     })
 }

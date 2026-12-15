@@ -17,7 +17,7 @@ import time
 import tomllib
 import zipfile
 
-from verify_distribution_web import browser_sign_in, request, verify_web
+from verify_distribution_web import browser_sign_in, expect_status, request, verify_web
 
 
 def digest(path):
@@ -67,12 +67,12 @@ def verify_windows_crt(binary):
 
 
 @contextmanager
-def run_service(exe, unpacked, env, directory, token=None):
+def run_service(exe, unpacked, env, directory, token=None, extra_args=()):
     endpoint = Path(env["CUEMESH_HOME"]) / "run" / "cuemesh.endpoint.json"
     endpoint.unlink(missing_ok=True)
     config = env | ({"CUEMESH_TOKEN": token} if token else {})
     with subprocess.Popen(
-        [exe, "serve", "--mode", "local", "--dir", directory, "--bind", "127.0.0.1:0"],
+        [exe, "serve", "--mode", "local", "--dir", directory, "--bind", "127.0.0.1:0", *extra_args],
         cwd=unpacked, env=config, stdin=subprocess.DEVNULL,
     ) as service:
         try:
@@ -240,6 +240,11 @@ def main():
             assert {"cuemesh/wechat.py", "cuemesh/_ilink.py"} <= set(wheel.namelist())
         with run_service(exe, unpacked, env, "examples") as base:
             assert json.loads(cli("agents", "list"))["agents"]
+            expect_status(base, "/", 404)
+            expect_status(base, "/console", 404)
+        with run_service(
+            exe, unpacked, env, "examples", extra_args=("--web-enabled", "true")
+        ) as base:
             verify_web(base, Path("web/chat/dist"))
         check_conversation(exe, unpacked, env, cli)
     write_checksum(archive)

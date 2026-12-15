@@ -635,6 +635,22 @@ fn builtin_metadata(
                 config_keys: vec!["wecom".into(), "feishu".into(), "bridge".into()],
             }],
         ),
+        "web-ui" => (
+            PluginRole::Transport,
+            vec!["web-ui".into()],
+            vec![],
+            vec![],
+            vec![BehaviorSpec {
+                id: "transport.web_ui".into(),
+                summary: "Serve built-in Web Chat (/), lightweight Console (/console), and optional custom static SPA bundle".into(),
+                surfaces: vec![
+                    "GET /".into(),
+                    "GET /console".into(),
+                    "GET /api/v1/web-auth/network".into(),
+                ],
+                config_keys: vec!["dir".into()],
+            }],
+        ),
         _ => {
             let role = if name.contains("worker") || name.contains("preset") {
                 PluginRole::WorkerPreset
@@ -703,5 +719,30 @@ mod tests {
         assert!(kernel.is_enabled("houdini-worker"));
         assert!(kernel.unmount_plugin("houdini-worker").unwrap());
         assert!(!kernel.is_enabled("houdini-worker"));
+    }
+
+    #[test]
+    fn web_ui_plugin_is_disabled_by_default_without_topology_warnings() {
+        let kernel = HarnessKernel::default_local();
+        assert!(!kernel.is_enabled("web-ui"));
+        let spec = kernel.plugin("web-ui").expect("web-ui plugin");
+        assert_eq!(spec.role, PluginRole::Transport);
+        assert!(!spec.enabled);
+
+        let topo = kernel.topology();
+        assert!(topo.warnings.is_empty());
+        assert!(topo
+            .behaviors
+            .iter()
+            .any(|b| b.id == "transport.web_ui" && !b.active));
+
+        kernel.toggle_plugin("web-ui", true).unwrap();
+        assert!(kernel.is_enabled("web-ui"));
+        let active_topo = kernel.topology();
+        assert!(active_topo.warnings.is_empty());
+        assert!(active_topo
+            .behaviors
+            .iter()
+            .any(|b| b.id == "transport.web_ui" && b.active));
     }
 }

@@ -31,6 +31,26 @@ impl RunMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionalBoolArg(Option<bool>);
+
+impl OptionalBoolArg {
+    pub fn into_option(self) -> Option<bool> {
+        self.0
+    }
+}
+
+fn parse_bool_flag(raw: &str) -> Result<OptionalBoolArg, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(OptionalBoolArg(None)),
+        "true" | "1" | "yes" | "on" => Ok(OptionalBoolArg(Some(true))),
+        "false" | "0" | "no" | "off" => Ok(OptionalBoolArg(Some(false))),
+        _ => Err(format!(
+            "invalid boolean value '{raw}': expected true/false, 1/0, yes/no, or on/off"
+        )),
+    }
+}
+
 /// Options shared by `serve`, `supervise` and `daemon start`.
 #[derive(Args, Clone)]
 pub struct ServiceArgs {
@@ -78,6 +98,23 @@ pub struct ServiceArgs {
         help = "Additional directory scanned for SEP-2640 SKILL.md bundles (may be repeated)"
     )]
     pub skills_dirs: Vec<PathBuf>,
+    #[arg(
+        long,
+        env = "CUEMESH_WEB_ENABLED",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = parse_bool_flag,
+        help = "Enable or disable the built-in Web UI (/, /console, static SPA); disabled by default"
+    )]
+    pub web_enabled: Option<OptionalBoolArg>,
+    #[arg(
+        long,
+        env = "CUEMESH_WEB_DIR",
+        value_name = "DIR",
+        help = "Serve a custom web UI directory (containing index.html) at /"
+    )]
+    pub web_dir: Option<String>,
 }
 
 impl ServiceArgs {
@@ -85,6 +122,18 @@ impl ServiceArgs {
         self.token
             .as_deref()
             .filter(|token| !token.trim().is_empty())
+    }
+
+    pub fn web_enabled(&self) -> Option<bool> {
+        self.web_enabled.and_then(OptionalBoolArg::into_option)
+    }
+
+    pub fn web_dir(&self) -> Option<&Path> {
+        self.web_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
     }
 
     /// Check everything that can be checked before taking any resource.
@@ -132,6 +181,12 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     .with_backup_directory(home.backups())
     .with_manifest_directory(std::fs::canonicalize(&args.dir)?)
     .with_owner_pid(owner_pid);
+    if let Some(web_enabled) = args.web_enabled() {
+        state = state.with_web_enabled(web_enabled);
+    }
+    if let Some(web_dir) = args.web_dir() {
+        state = state.with_web_directory(web_dir.to_path_buf());
+    }
     if automatic {
         let workspace = home.workspace();
         std::fs::create_dir_all(&workspace)?;
@@ -270,5 +325,82 @@ mod tests {
         std::fs::write(dir.path().join("cuemesh.yaml"), "::: not valid yaml :::").unwrap();
         let error = load_manifests(RunMode::Local, dir.path(), default_dir.path()).unwrap_err();
         assert!(matches!(error, Failure::Configuration(_)));
+    }
+
+    #[test]
+    fn service_args_parses_web_enabled_and_web_dir_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            service: ServiceArgs,
+        }
+
+        // Default: omitted flags remain None (so profile/custom-dir rules decide).
+        // Explicitly clear env in case the host shell exports CUEMESH_WEB_*.
+        let prev_enabled = std::env::var_os("CUEMESH_WEB_ENABLED");
+        let prev_dir = std::env::var_os("CUEMESH_WEB_DIR");
+        std::env::remove_var("CUEMESH_WEB_ENABLED");
+        std::env::remove_var("CUEMESH_WEB_DIR");
+
+        let parsed = Wrapper::try_parse_from(["cuemesh"]).unwrap();
+        assert_eq!(parsed.service.web_enabled(), None);
+        assert_eq!(parsed.service.web_dir(), None);
+
+        for raw in ["true", "1", "yes", "on", "YES"] {
+            let parsed = Wrapper::try_parse_from(["cuemesh", "--web-enabled", raw]).unwrap();
+            assert_eq!(parsed.service.web_enabled(), Some(true), "raw={raw}");
+        }
+        for raw in ["false", "0", "no", "off", "OFF"] {
+            let parsed = Wrapper::try_parse_from(["cuemesh", "--web-enabled", raw]).unwrap();
+            assert_eq!(parsed.service.web_enabled(), Some(false), "raw={raw}");
+        }
+
+        // Bare `--web-enabled` followed by another flag defaults to true.
+        let bare =
+            Wrapper::try_parse_from(["cuemesh", "--web-enabled", "--bind", "127.0.0.1:0"]).unwrap();
+        assert_eq!(bare.service.web_enabled(), Some(true));
+        assert_eq!(bare.service.bind, "127.0.0.1:0");
+
+        // Invalid boolean value is rejected cleanly by clap.
+        assert!(Wrapper::try_parse_from(["cuemesh", "--web-enabled", "maybe"]).is_err());
+
+        // Custom web directory flag.
+        let with_dir =
+            Wrapper::try_parse_from(["cuemesh", "--web-dir", "/tmp/custom-web"]).unwrap();
+        assert_eq!(
+            with_dir.service.web_dir(),
+            Some(Path::new("/tmp/custom-web"))
+        );
+
+        // Empty `--web-dir ""` is treated as unset.
+        let empty_dir = Wrapper::try_parse_from(["cuemesh", "--web-dir", ""]).unwrap();
+        assert_eq!(empty_dir.service.web_dir(), None);
+
+        // Environment variable parsing (including empty env var treated as unset).
+        std::env::set_var("CUEMESH_WEB_ENABLED", "on");
+        std::env::set_var("CUEMESH_WEB_DIR", "/srv/env-web");
+        let from_env = Wrapper::try_parse_from(["cuemesh"]).unwrap();
+        assert_eq!(from_env.service.web_enabled(), Some(true));
+        assert_eq!(from_env.service.web_dir(), Some(Path::new("/srv/env-web")));
+
+        // Explicit CLI flag overrides CUEMESH_WEB_ENABLED env var.
+        let cli_override =
+            Wrapper::try_parse_from(["cuemesh", "--web-enabled", "false"]).unwrap();
+        assert_eq!(cli_override.service.web_enabled(), Some(false));
+
+        std::env::set_var("CUEMESH_WEB_ENABLED", "");
+        std::env::set_var("CUEMESH_WEB_DIR", "");
+        let empty_env = Wrapper::try_parse_from(["cuemesh"]).unwrap();
+        assert_eq!(empty_env.service.web_enabled(), None);
+        assert_eq!(empty_env.service.web_dir(), None);
+
+        if let Some(v) = prev_enabled {
+            std::env::set_var("CUEMESH_WEB_ENABLED", v);
+        }
+        if let Some(v) = prev_dir {
+            std::env::set_var("CUEMESH_WEB_DIR", v);
+        }
     }
 }

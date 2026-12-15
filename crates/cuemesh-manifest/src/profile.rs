@@ -266,6 +266,15 @@ pub fn builtin_bundle(profile_name: &str) -> (&'static str, Vec<PluginEntry>) {
                 "bridge": true
             }),
         },
+        PluginEntry {
+            id: "web-ui".into(),
+            name: "@cuemesh/web-ui".into(),
+            disabled: true,
+            order: 75,
+            config: json!({
+                "dir": null
+            }),
+        },
     ];
 
     let bundle = match profile_name {
@@ -642,5 +651,50 @@ mod tests {
         let directives = parse_patch_str("- id: nonexistent\n  disabled: true\n", "bad").unwrap();
         let err = resolve_profile("default", &directives, &[], &[]).unwrap_err();
         assert!(matches!(err, ProfileError::InvalidPatch(_)));
+    }
+
+    #[test]
+    fn web_ui_plugin_is_disabled_by_default_and_configurable_via_patch() {
+        for profile in [
+            "default",
+            "local",
+            "desktop",
+            "superagent",
+            "headless",
+            "cloud",
+        ] {
+            let resolved = resolve_profile(profile, &[], &[], &[]).unwrap();
+            let entry = resolved
+                .plugin("web-ui")
+                .expect("builtin bundle includes web-ui plugin");
+            assert!(
+                entry.disabled,
+                "web-ui must be disabled by default in {profile}"
+            );
+            assert!(!resolved.is_enabled("web-ui"));
+            assert_eq!(entry.config, json!({ "dir": null }));
+        }
+
+        let enable_patch = parse_patch_str("- id: web-ui\n  disabled: false\n", "enable").unwrap();
+        let enabled =
+            resolve_profile("default", &[], &[], &[("cli".into(), enable_patch)]).unwrap();
+        assert!(enabled.is_enabled("web-ui"));
+        assert_eq!(
+            enabled.plugin("web-ui").unwrap().config,
+            json!({ "dir": null })
+        );
+
+        let custom_dir_patch = parse_patch_str(
+            "- id: web-ui\n  disabled: false\n  config:\n    dir: /srv/custom-web\n",
+            "custom-dir",
+        )
+        .unwrap();
+        let custom =
+            resolve_profile("default", &[], &[], &[("cli".into(), custom_dir_patch)]).unwrap();
+        assert!(custom.is_enabled("web-ui"));
+        assert_eq!(
+            custom.plugin("web-ui").unwrap().config,
+            json!({ "dir": "/srv/custom-web" })
+        );
     }
 }
