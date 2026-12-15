@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Rank {
     Miss,
@@ -44,6 +44,14 @@ impl<'a> Sample<'a> {
             query,
             holdout: true,
         }
+    }
+
+    pub fn query(&self) -> &'a str {
+        self.query
+    }
+
+    pub fn is_holdout(&self) -> bool {
+        self.holdout
     }
 }
 
@@ -97,6 +105,16 @@ impl Comparison {
     fn improves(&self) -> bool {
         self.regressions == 0 && self.after > self.before
     }
+
+    /// Reject logically impossible count combinations supplied by a client:
+    /// `top1 <= top5 <= total` for both scores and `regressions <= total`.
+    pub fn validate(&self) -> bool {
+        self.before.top1 <= self.before.top5
+            && self.before.top5 <= self.total
+            && self.after.top1 <= self.after.top5
+            && self.after.top5 <= self.total
+            && self.regressions <= self.total
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,7 +162,7 @@ pub struct Report {
 
 /// Indexed by the input position, training first. Never includes queries,
 /// expected records or document text.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outcome {
     pub before: Rank,
     pub after: Rank,

@@ -26,6 +26,22 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 JsonObject = dict[str, Any]
 
 
+def _jsonable(value: Any) -> Any:
+    """Recursively convert arbitrary mappings to plain JSON objects.
+
+    The declared SDK signatures accept ``Mapping``, which includes read-only
+    implementations such as ``MappingProxyType`` that ``json.dumps`` cannot
+    encode. Normalising at the encoding boundary keeps the sync and async entry
+    points consistent for evidence, diagnosis, strategies, curriculum, OPRO,
+    RRSI and DarwinX payloads.
+    """
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -193,7 +209,7 @@ class CueMeshClient:
             headers["Authorization"] = f"Bearer {self.token}"
             headers["x-cuemesh-token"] = self.token
         if body is not None:
-            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            payload = json.dumps(_jsonable(body), ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = Request(url, data=payload, headers=headers, method=method.upper())
         try:
@@ -544,6 +560,127 @@ class CueMeshClient:
         return self.request("POST", f"/api/v1/contexts/{quote(client_id, safe='')}/evolution/suggest",
                             query={"scope": "skills"}, body={"q": prompt})
 
+    def evolution_evidence(
+        self,
+        *,
+        agent_id: str | None = None,
+        intent_tag: str | None = None,
+        verified_only: bool | None = None,
+    ) -> Any:
+        """List stored secret-free execution evidence for this account."""
+        return self.request(
+            "GET",
+            "/api/v1/evolution/evidence",
+            query={
+                "agentId": agent_id,
+                "intentTag": intent_tag,
+                "verifiedOnly": None if verified_only is None else str(verified_only).lower(),
+            },
+        )
+
+    def record_evolution_evidence(
+        self, evidence: Mapping[str, Any], *, ingest_curriculum: bool = False
+    ) -> Any:
+        """Record structured execution evidence (optionally ingesting failures into Curriculum)."""
+        return self.request(
+            "POST",
+            "/api/v1/evolution/evidence",
+            body={"evidence": evidence, "ingestCurriculum": ingest_curriculum},
+        )
+
+    def diagnose_evolution(self, evidence: list[Mapping[str, Any]] | None = None) -> Any:
+        """Run Gear failure attribution and synthesize candidate StrategyEdits."""
+        body: dict[str, Any] = {} if evidence is None else {"evidence": evidence}
+        return self.request("POST", "/api/v1/evolution/diagnose", body=body)
+
+    def evolution_strategies(self) -> Any:
+        """Read the active promoted ExecutionPlaybook and its revision history."""
+        return self.request("GET", "/api/v1/evolution/strategies")
+
+    def evaluate_evolution_strategies(self, experiment: Mapping[str, Any]) -> Any:
+        """Evaluate a strategy playbook experiment (GEPA + optional DarwinX fresh check)."""
+        return self.request("POST", "/api/v1/evolution/strategies/evaluate", body=experiment)
+
+    def promote_evolution_strategies(
+        self, experiment: Mapping[str, Any], *, revision: int, digest: str
+    ) -> Any:
+        """Re-evaluate and atomically promote a reviewed ExecutionPlaybook revision."""
+        return self.request(
+            "POST",
+            "/api/v1/evolution/strategies/promote",
+            body={"experiment": experiment, "digest": digest},
+            if_match=revision,
+        )
+
+    def rollback_evolution_strategies(self, *, revision: int, to: int) -> Any:
+        """Roll back the active ExecutionPlaybook to a retained revision (0 = empty)."""
+        return self.request(
+            "POST",
+            "/api/v1/evolution/strategies/rollback",
+            body={"revision": to},
+            if_match=revision,
+        )
+
+    def suggest_strategy(self, prompt: str) -> Any:
+        """Match a prompt against the promoted ExecutionPlaybook without starting a run."""
+        return self.request("POST", "/api/v1/evolution/strategies/suggest", body={"q": prompt})
+
+    def evolution_curriculum(self) -> Any:
+        """Inspect the failure-driven Curriculum regression suite and disjoint splits."""
+        return self.request("GET", "/api/v1/evolution/curriculum")
+
+    def ingest_evolution_curriculum(self, evidence: list[Mapping[str, Any]] | None = None) -> Any:
+        """Ingest verified execution failures into the Curriculum suite."""
+        body: dict[str, Any] = {} if evidence is None else {"evidence": evidence}
+        return self.request("POST", "/api/v1/evolution/curriculum/ingest", body=body)
+
+    def pass_evolution_curriculum(self, case_id: str) -> Any:
+        """Record a verified regression pass for a Curriculum case."""
+        return self.request("POST", f"/api/v1/evolution/curriculum/{quote(case_id, safe='')}/pass")
+
+    def evolution_opro(self, *, top_k: int = 8) -> Any:
+        """Read the score-ordered OPRO instruction optimization trajectory."""
+        return self.request("GET", "/api/v1/evolution/opro", query={"topK": top_k})
+
+    def record_evolution_opro(
+        self,
+        candidate: Mapping[str, Any],
+        training: Mapping[str, Any],
+        *,
+        holdout: Mapping[str, Any] | None = None,
+        failure_summary: str | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Record an evaluated instruction candidate into the OPRO trajectory."""
+        body: dict[str, Any] = {"candidate": candidate, "training": training}
+        if holdout is not None:
+            body["holdout"] = holdout
+        if failure_summary is not None:
+            body["failureSummary"] = failure_summary
+        if config is not None:
+            body["config"] = config
+        return self.request("POST", "/api/v1/evolution/opro/record", body=body)
+
+    def screen_evolution_rrsi(
+        self,
+        baseline_ranks: list[str],
+        candidate_ranks: Mapping[str, list[str]],
+        *,
+        config: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Screen candidate rank matrices via Gear RRSI (exact fallback for small suites)."""
+        body: dict[str, Any] = {
+            "baselineRanks": baseline_ranks,
+            "candidateRanks": dict(candidate_ranks),
+        }
+        if config is not None:
+            body["config"] = config
+        return self.request("POST", "/api/v1/evolution/rrsi/screen", body=body)
+
+    def verify_evolution_darwinx(self, payload: Mapping[str, Any]) -> Any:
+        """Verify a candidate playbook on a disjoint fresh split via Gear DarwinX."""
+        return self.request("POST", "/api/v1/evolution/darwinx/verify", body=payload)
+
     def inbox(
         self, *, view: str | None = None, kind: str | None = None,
         agent_id: str | None = None, limit: int | None = None, cursor: str | None = None,
@@ -663,7 +800,7 @@ class CueMeshClient:
             headers["x-cuemesh-token"] = self.token
         data = None
         if body is not None:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(_jsonable(body), ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
             with self._opener.open(Request(url, data=data, headers=headers, method=method), timeout=self.timeout) as response:
@@ -753,6 +890,46 @@ class AsyncCueMeshClient:
 
     async def suggest_skill(self, client_id: str, prompt: str) -> Any:
         return await asyncio.to_thread(self._sync.suggest_skill, client_id, prompt)
+
+    async def evolution_strategies(self) -> Any:
+        return await asyncio.to_thread(self._sync.evolution_strategies)
+
+    async def evaluate_evolution_strategies(self, experiment: Mapping[str, Any]) -> Any:
+        return await asyncio.to_thread(self._sync.evaluate_evolution_strategies, experiment)
+
+    async def promote_evolution_strategies(
+        self, experiment: Mapping[str, Any], *, revision: int, digest: str
+    ) -> Any:
+        return await asyncio.to_thread(
+            self._sync.promote_evolution_strategies, experiment, revision=revision, digest=digest
+        )
+
+    async def rollback_evolution_strategies(self, *, revision: int, to: int) -> Any:
+        return await asyncio.to_thread(
+            self._sync.rollback_evolution_strategies, revision=revision, to=to
+        )
+
+    async def suggest_strategy(self, prompt: str) -> Any:
+        return await asyncio.to_thread(self._sync.suggest_strategy, prompt)
+
+    async def diagnose_evolution(self, evidence: list[Mapping[str, Any]] | None = None) -> Any:
+        return await asyncio.to_thread(self._sync.diagnose_evolution, evidence)
+
+    async def evolution_curriculum(self) -> Any:
+        return await asyncio.to_thread(self._sync.evolution_curriculum)
+
+    async def evolution_opro(self, *, top_k: int = 8) -> Any:
+        return await asyncio.to_thread(self._sync.evolution_opro, top_k=top_k)
+
+    async def screen_evolution_rrsi(
+        self, baseline_ranks: list[str], candidate_ranks: Mapping[str, list[str]], **kwargs: Any
+    ) -> Any:
+        return await asyncio.to_thread(
+            self._sync.screen_evolution_rrsi, baseline_ranks, candidate_ranks, **kwargs
+        )
+
+    async def verify_evolution_darwinx(self, payload: Mapping[str, Any]) -> Any:
+        return await asyncio.to_thread(self._sync.verify_evolution_darwinx, payload)
 
     async def create_session(self, agent_id: str) -> Any:
         return await asyncio.to_thread(self._sync.create_session, agent_id)

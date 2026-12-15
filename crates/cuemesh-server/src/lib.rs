@@ -14,6 +14,7 @@ mod context_recall;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod evolution_engine;
 mod external_import;
 mod federation;
 mod feishu;
@@ -591,6 +592,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route("/api/v1/contexts/search", get(context_recall::search_handler))
         .merge(context_recall::evolution::routes())
+        .merge(evolution_engine::routes())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
             get(context_recall::read_handler),
