@@ -199,7 +199,10 @@ impl OproTrajectory {
             }
         }
 
-        let best_score_bps = self.best().map_or(score_bps, |b| b.score_bps);
+        // A rejected candidate never enters the trajectory. If no accepted
+        // history exists, report the empty-history baseline of 0 rather than
+        // the rejected candidate's score (which would sit beside "best": null).
+        let best_score_bps = self.best().map_or(0, |b| b.score_bps);
         Ok(OproStepResult {
             verdict,
             candidate_id,

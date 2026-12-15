@@ -5,7 +5,7 @@
 //! fixed failure permanently strengthens future GEPA / OPRO / DarwinX evaluations.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::diagnosis::{classify_failure, ExecutionEvidence, FailureClass, RunOutcome};
 use crate::strategy::ExecutionMode;
@@ -61,6 +61,11 @@ pub struct CurriculumSuite {
     /// same evidence must not increment occurrences or clear a pass streak.
     #[serde(default)]
     processed_runs: BTreeSet<String>,
+    /// Insertion order of `processed_runs`, oldest first. Eviction must follow
+    /// ingestion age rather than lexical ID order, otherwise a newly processed
+    /// run whose ID sorts low is instantly dropped from replay protection.
+    #[serde(default)]
+    processed_order: VecDeque<String>,
 }
 
 impl CurriculumSuite {
@@ -83,21 +88,27 @@ impl CurriculumSuite {
         }
 
         let mut touched = Vec::new();
+        let mut batch_runs = BTreeSet::new();
         for item in evidence {
-            if !is_ingestible(item) {
-                continue;
-            }
-            // Replaying an already-ingested run must not count it again or reset
-            // a pass streak earned since the previous ingest.
-            if self.processed_runs.contains(&item.run_id) {
+            if !is_ingestible(item) || !batch_runs.insert(&item.run_id) {
                 continue;
             }
             let intent_tag = item.intent_tag.trim().to_lowercase();
             let failure_class = classify_failure(item);
             let id = case_id(&intent_tag, failure_class, &item.agent_id);
             let win = winning_by_intent.get(&intent_tag).copied();
+            // Replaying an already-ingested run must not count it again or reset
+            // a pass streak, but a verified contrast that arrives later can still
+            // fill missing expected targets on the matching case.
+            let replay = self.processed_runs.contains(&item.run_id);
 
             if let Some(existing) = self.cases.iter_mut().find(|c| c.id == id) {
+                if replay {
+                    if enrich_expected_targets(existing, win) {
+                        touched.push(id);
+                    }
+                    continue;
+                }
                 existing.occurrences = existing.occurrences.saturating_add(1);
                 existing.pass_streak = 0;
                 if existing.occurrences >= 3 || item.iterations >= 3 {
@@ -105,19 +116,9 @@ impl CurriculumSuite {
                 } else if existing.occurrences >= 2 || item.iterations >= 2 {
                     existing.difficulty = existing.difficulty.max(Difficulty::Medium);
                 }
-                if existing.expected_agent.is_none() {
-                    existing.expected_agent = win.map(|w| w.agent_id.clone());
-                }
-                if existing.expected_skill.is_none() {
-                    existing.expected_skill = win.and_then(|w| w.skill_ids.first().cloned());
-                }
-                // A verified contrast may become available only after the case
-                // was first created; fill the mode without overwriting one.
-                if existing.expected_mode.is_none() {
-                    existing.expected_mode = win.map(|w| w.mode);
-                }
+                enrich_expected_targets(existing, win);
                 touched.push(id);
-            } else {
+            } else if !replay {
                 let difficulty = if item.iterations >= 3
                     || matches!(
                         failure_class,
@@ -151,15 +152,43 @@ impl CurriculumSuite {
             }
         }
 
+        // Suites serialized without `processed_order` load with an empty queue
+        // while `processed_runs` keeps its IDs. Queue those legacy IDs first (in
+        // lexical order) so eviction removes them before any newly appended run;
+        // otherwise the new run is the only eviction candidate and loses replay
+        // protection. Suites whose set and queue are already in sync are unchanged.
+        if self.processed_order.len() != self.processed_runs.len() {
+            let tracked: BTreeSet<String> = self.processed_order.iter().cloned().collect();
+            let untracked: Vec<String> = self
+                .processed_runs
+                .iter()
+                .filter(|id| !tracked.contains(*id))
+                .cloned()
+                .collect();
+            self.processed_order.extend(untracked);
+        }
+
         // Remember every successfully processed verified failure run so a replay
-        // of the full evidence log is idempotent.
+        // of the full evidence log is idempotent, tracking insertion order for
+        // age-based eviction.
         for item in evidence {
             if !self.processed_runs.contains(&item.run_id) && is_ingestible(item) {
                 self.processed_runs.insert(item.run_id.clone());
+                self.processed_order.push_back(item.run_id.clone());
             }
         }
         while self.processed_runs.len() > MAX_PROCESSED_RUNS {
-            let oldest = self.processed_runs.iter().next().cloned();
+            // Evict the oldest ingested run, not the lexically smallest ID; a
+            // newly processed run whose ID sorts low must stay replay-protected.
+            // Skip stale deque entries (e.g. IDs already evicted from an older
+            // serialized suite). The set fallback bootstraps suites with no order.
+            let oldest = loop {
+                match self.processed_order.pop_front() {
+                    Some(id) if self.processed_runs.contains(&id) => break Some(id),
+                    Some(_) => continue,
+                    None => break self.processed_runs.iter().next().cloned(),
+                }
+            };
             match oldest {
                 Some(id) => {
                     self.processed_runs.remove(&id);
@@ -218,6 +247,35 @@ impl CurriculumSuite {
     }
 }
 
+/// Fill any missing expected targets on a case from a verified winning contrast.
+/// Returns `true` when at least one field changed, so the caller can mark the
+/// case as touched for persistence without counting a replayed failure again.
+fn enrich_expected_targets(
+    case: &mut CurriculumCase,
+    win: Option<&ExecutionEvidence>,
+) -> bool {
+    let win = match win {
+        Some(w) => w,
+        None => return false,
+    };
+    let mut changed = false;
+    if case.expected_agent.is_none() {
+        case.expected_agent = Some(win.agent_id.clone());
+        changed = true;
+    }
+    if case.expected_skill.is_none() {
+        if let Some(skill) = win.skill_ids.first() {
+            case.expected_skill = Some(skill.clone());
+            changed = true;
+        }
+    }
+    if case.expected_mode.is_none() {
+        case.expected_mode = Some(win.mode);
+        changed = true;
+    }
+    changed
+}
+
 fn is_ingestible(item: &ExecutionEvidence) -> bool {
     if !item.verified || item.outcome == RunOutcome::Succeeded {
         return false;
@@ -251,4 +309,76 @@ fn fnv1a(parts: &[&str]) -> u64 {
 /// stable across additions/evictions and shared by all cases of the same intent.
 fn intent_bucket(intent_tag: &str) -> u64 {
     fnv1a(&[&intent_tag.trim().to_lowercase()]) % 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(run_id: &str) -> ExecutionEvidence {
+        ExecutionEvidence {
+            run_id: run_id.into(),
+            agent_id: "worker".into(),
+            mode: ExecutionMode::Fast,
+            intent_tag: "shared intent".into(),
+            skill_ids: vec![],
+            outcome: RunOutcome::Failed,
+            failure_class: Some(FailureClass::ToolError),
+            duration_ms: 1,
+            iterations: 1,
+            tool_calls: 1,
+            verified: true,
+        }
+    }
+
+    #[test]
+    fn duplicate_failures_in_one_batch_count_once_per_run() {
+        let mut suite = CurriculumSuite::default();
+        let first = failure("first");
+        let mut pending = first.clone();
+        pending.verified = false;
+        let touched = suite.ingest_evidence(&[pending, first.clone(), first, failure("second")]);
+        assert_eq!(touched.len(), 1);
+        assert_eq!(suite.cases()[0].occurrences, 2);
+        assert_eq!(suite.processed_order.len(), 2);
+    }
+
+    /// A suite serialized before `processed_order` existed loads with a full
+    /// `processed_runs` set but an empty eviction queue. The next processed run
+    /// must stay replay-protected even though the set is already at the cap:
+    /// legacy IDs are queued first and evicted before any newly appended run.
+    #[test]
+    fn orderless_suite_evicts_legacy_ids_before_new_runs() {
+        let mut suite = CurriculumSuite::default();
+        for i in 0..MAX_PROCESSED_RUNS {
+            suite.processed_runs.insert(format!("z{i:06}"));
+        }
+        assert!(suite.processed_order.is_empty());
+        assert_eq!(suite.processed_runs.len(), MAX_PROCESSED_RUNS);
+
+        let fresh = failure("a-fresh");
+        let touched = suite.ingest_evidence(std::slice::from_ref(&fresh));
+        assert_eq!(touched.len(), 1, "new run must still be ingested");
+        let id = touched[0].clone();
+
+        // The new run was just processed; eviction must have removed a legacy
+        // ID instead, leaving the new run in the replay-protection set.
+        assert!(
+            suite.processed_runs.contains("a-fresh"),
+            "new run was evicted in the same call it was ingested"
+        );
+        assert!(
+            !suite.processed_runs.contains("z000000"),
+            "a legacy ID should be evicted first, not the new run"
+        );
+        assert_eq!(suite.processed_runs.len(), MAX_PROCESSED_RUNS);
+
+        // A replay is detected: occurrences do not increase and the earned pass
+        // streak is preserved.
+        assert!(suite.record_pass(&id));
+        suite.ingest_evidence(std::slice::from_ref(&fresh));
+        let case = suite.cases().iter().find(|c| c.id == id).unwrap();
+        assert_eq!(case.occurrences, 1, "replay recounted the new run");
+        assert_eq!(case.pass_streak, 1, "replay cleared the pass streak");
+    }
 }
