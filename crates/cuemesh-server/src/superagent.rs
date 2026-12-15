@@ -327,6 +327,44 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
         .await
         .map(|items| items.len())
         .unwrap_or(0);
+    let surface_snap = state.surface_bridge.snapshot().await;
+    let surface_subscribers = state.surface_bridge.subscriber_count();
+    let desktop_hotspots_count = surface_snap.as_ref().map(|s| s.hotspots.len()).unwrap_or(0);
+    let desktop_surface = json!({
+        "connected": surface_subscribers > 0 || surface_snap.is_some(),
+        "subscribers": surface_subscribers,
+        "app_name": surface_snap.as_ref().map(|s| s.app_name.as_str()),
+        "workspace_mode": surface_snap.as_ref().and_then(|s| s.workspace_mode.as_deref()),
+        "active_view": surface_snap.as_ref().and_then(|s| s.active_view.as_deref()),
+        "open_tabs_count": surface_snap.as_ref().map(|s| s.open_tabs.len()).unwrap_or(0),
+        "online_dccs_count": surface_snap.as_ref().map(|s| s.online_dccs.len()).unwrap_or(0),
+        "hotspot_count": desktop_hotspots_count,
+        "supported_actions": surface_snap
+            .as_ref()
+            .map(|s| s.supported_actions.clone())
+            .unwrap_or_default(),
+    });
+    let mcp_tool_groups: Vec<String> = state
+        .harness
+        .kernel
+        .plugin_config("mcp-server")
+        .and_then(|cfg| cfg.get("tool_groups").and_then(Value::as_array).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                "superagent".into(),
+                "feeds".into(),
+                "memory".into(),
+                "mesh".into(),
+                "dcc".into(),
+                "surface".into(),
+                "artifacts".into(),
+            ]
+        });
     let workflows: Vec<Value> = state
         .directory
         .team()
@@ -346,12 +384,15 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
         "version": env!("CARGO_PKG_VERSION"),
         "profile": topology.profile,
         "harness_revision": topology.revision,
+        "mcp_tool_groups": mcp_tool_groups,
         "agents": agents,
         "dcc_enabled": dcc_enabled,
         "dcc_instances": dcc_instances,
         "dcc_profiles": dcc_profiles,
+        "desktop_surface": desktop_surface,
         "subscriptions_count": subscriptions_count,
         "recent_feed_count": recent_feed_count,
+        "desktop_hotspots_count": desktop_hotspots_count,
         "workflows": workflows,
         "skills": skills,
         "evolution": evolution,

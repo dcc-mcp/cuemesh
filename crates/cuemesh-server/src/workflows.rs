@@ -6,10 +6,10 @@ const MAX_STEPS: usize = 32;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct StartRequest {
-    pub(super) instance_id: String,
+pub(crate) struct StartRequest {
+    pub(crate) instance_id: String,
     #[serde(default)]
-    pub(super) input: BTreeMap<String, Value>,
+    pub(crate) input: BTreeMap<String, Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -246,7 +246,7 @@ pub(super) async fn start(
     submit(&state, &workflow_id, request, request_key(&headers)?, None).await
 }
 
-pub(super) async fn submit(
+pub(crate) async fn submit(
     state: &AppState,
     workflow_id: &str,
     request: StartRequest,

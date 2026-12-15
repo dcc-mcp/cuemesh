@@ -7,13 +7,17 @@ use super::store::{ArtifactStore, ArtifactStoreError};
 use super::types::*;
 use crate::accounts::ScopedState;
 use crate::{
-    context_recall, conversations, evolution_engine, mcp_skills, superagent, AppState, ServerError,
+    context_recall, conversations, evolution_engine, mcp_skills, superagent, surface_bridge,
+    workflows, AppState, ServerError,
 };
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use cuemesh_core::platform::Principal;
+use cuemesh_core::platform::{
+    AuditEvent, AuditOutcome, AuditSink, PolicyDecision, PolicyRequest, Principal,
+};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -35,7 +39,8 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
                 "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
                 "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
                 "cuemesh_discover", "cuemesh_delegate", "cuemesh_status",
-                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution", "cuemesh_feed"
+                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution", "cuemesh_feed",
+                "cuemesh_dcc", "cuemesh_surface"
             ]
         })),
     )
@@ -168,17 +173,34 @@ async fn dispatch_rpc_item(
                 });
             }
             let include_artifacts = mcp_group_enabled(state, "artifacts");
+            let include_dcc = mcp_group_enabled(state, "dcc")
+                && state.harness.kernel.is_enabled("dcc-capabilities");
+            let include_surface = mcp_group_enabled(state, "surface");
             let server_name = if include_artifacts {
                 "cuemesh-artifacts"
             } else {
                 "cuemesh"
             };
+            let mut extra_tools = Vec::new();
+            if include_dcc {
+                extra_tools.push("`cuemesh_dcc` for progressive live DCC discovery/search/invocation & workflows");
+            }
+            if include_surface {
+                extra_tools.push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
+            }
+            let extra_suffix = if extra_tools.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", extra_tools.join("; "))
+            };
             let instructions = if include_artifacts {
                 format!(
-                    "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, `cuemesh_feed` for subscribed hot topics/feeds/inbox/watchers/hot memory, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution."
+                    "{ARTIFACT_SERVER_INSTRUCTIONS}\n\nSuper Agent & SEP-2640 Skills: Use `skills/list`, `skills/get`, `resources/read`, and `resources/directory/read` for progressive disclosure, `cuemesh_feed` for subscribed hot topics/feeds/inbox/watchers/hot memory, and `cuemesh_discover` / `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for Super Agent orchestration and reviewed Gear evolution{extra_suffix}."
                 )
             } else {
-                "CueMesh Super Agent MCP: Use `skills/list`, `skills/get`, `resources/list`, and `resources/read` for progressive skill & feed disclosure; `cuemesh_discover` to inspect agents/skills/evolution; `cuemesh_feed` for subscribed feeds, hot topics, inbox, watchers, and hot memory; `memory_search`/`memory_read` for historical memory; and `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for multi-agent orchestration and Gear evolution.".to_string()
+                format!(
+                    "CueMesh Super Agent MCP: Use `skills/list`, `skills/get`, `resources/list`, and `resources/read` for progressive skill & feed disclosure; `cuemesh_discover` to inspect the full ecosystem (agents, DCCs, Desktop surface, skills, evolution); `cuemesh_feed` for subscribed hot topics, feeds, inbox, watchers, and hot memory; `memory_search`/`memory_read` for historical memory; `cuemesh_delegate` / `cuemesh_status` / `cuemesh_cancel` / `cuemesh_approve` / `cuemesh_evolution` for multi-agent orchestration and Gear evolution{extra_suffix}."
+                )
             };
             json_rpc_ok_value(
                 id,
@@ -310,6 +332,12 @@ async fn dispatch_tool(
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_feed" => call_super_feed(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_dcc" => call_super_dcc(state, principal, headers, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_surface" => call_super_surface(state, principal, headers, &args)
             .await
             .map_err(|e| e.to_string()),
         "mesh_list_nodes" => {
@@ -1074,6 +1102,576 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
     }
 }
 
+fn is_readonly_dcc_capability(capability: &str) -> bool {
+    let tool = capability
+        .rsplit('.')
+        .next()
+        .unwrap_or(capability)
+        .rsplit("__")
+        .next()
+        .unwrap_or(capability)
+        .to_ascii_lowercase();
+    tool.starts_with("get_")
+        || tool.starts_with("list_")
+        || tool.starts_with("inspect_")
+        || tool.starts_with("read_")
+        || tool.starts_with("describe_")
+        || tool.starts_with("query_")
+        || tool.starts_with("search_")
+        || tool.starts_with("find_")
+        || tool.contains("scene_info")
+        || tool.contains("instance_info")
+        || matches!(tool.as_str(), "status" | "health" | "info" | "ping")
+}
+
+async fn check_ecosystem_policy(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    app: Option<&str>,
+    category: &str,
+    action: &str,
+    resource: &str,
+    readonly: bool,
+    approval_id: Option<&str>,
+) -> Result<Option<Value>, ServerError> {
+    let principal_id = principal
+        .map(|p| p.subject_id.clone())
+        .or_else(|| {
+            headers
+                .get("x-cuemesh-caller")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| format!("caller:{}", s.trim()))
+        })
+        .unwrap_or_else(|| "mcp-client".into());
+    let tenant_id = principal
+        .map(|p| p.tenant_id.clone())
+        .unwrap_or_else(|| "local".into());
+
+    let allow_readonly = state
+        .harness
+        .kernel
+        .plugin_config("policy-guard")
+        .and_then(|cfg| {
+            cfg.get("allow_readonly_dcc")
+                .or_else(|| cfg.get("allow_readonly_tools"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    if readonly && allow_readonly {
+        return Ok(None);
+    }
+
+    let eval = {
+        let engine = state
+            .harness
+            .policy_engine
+            .read()
+            .map_err(|_| ServerError::Unavailable("policy engine lock poisoned".into()))?;
+        engine.evaluate(
+            &PolicyRequest {
+                app: app.map(str::to_owned),
+                origin: Some("mcp".into()),
+                title: Some(resource.to_owned()),
+                category: category.to_owned(),
+                action: action.to_owned(),
+            },
+            chrono::Utc::now(),
+        )
+    };
+
+    match eval.decision {
+        PolicyDecision::Allow => Ok(None),
+        PolicyDecision::Deny => {
+            state
+                .harness
+                .audit_sink
+                .record(AuditEvent {
+                    timestamp: chrono::Utc::now(),
+                    request_id: None,
+                    principal_id,
+                    tenant_id,
+                    workspace_id: "default".into(),
+                    action: format!("{category}.{action}"),
+                    resource: resource.to_owned(),
+                    outcome: AuditOutcome::Denied,
+                    metadata: BTreeMap::from([
+                        ("matched_rule_id".into(), json!(eval.matched_rule_id)),
+                        ("decision".into(), json!("deny")),
+                    ]),
+                })
+                .await;
+            Err(ServerError::Forbidden)
+        }
+        PolicyDecision::Ask => {
+            let expected_summary = format!("{category}:{action}:{resource}");
+            if let Some(aid) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(record) = state.store.get_approval(aid).await? {
+                    if record.status == "approved" && record.summary == expected_summary {
+                        return Ok(None);
+                    }
+                    return Err(ServerError::InvalidRequest(format!(
+                        "approval '{aid}' is not approved for '{expected_summary}' (status: {})",
+                        record.status
+                    )));
+                }
+                return Err(ServerError::NotFound(format!("approval {aid}")));
+            }
+            let record = cuemesh_core::ApprovalRecord {
+                id: format!("apr_{}", Uuid::new_v4().simple()),
+                session_id: None,
+                run_id: None,
+                status: "pending".into(),
+                summary: expected_summary.clone(),
+                created_at: crate::now(),
+                decided_at: None,
+                decided_by: None,
+            };
+            state.store.upsert_approval(&record).await?;
+            state
+                .harness
+                .audit_sink
+                .record(AuditEvent {
+                    timestamp: chrono::Utc::now(),
+                    request_id: None,
+                    principal_id,
+                    tenant_id,
+                    workspace_id: "default".into(),
+                    action: format!("{category}.{action}"),
+                    resource: resource.to_owned(),
+                    outcome: AuditOutcome::Denied,
+                    metadata: BTreeMap::from([
+                        ("approval_id".into(), json!(record.id)),
+                        ("decision".into(), json!("ask")),
+                    ]),
+                })
+                .await;
+            Ok(Some(json!({
+                "requires_approval": true,
+                "approval_id": record.id,
+                "summary": expected_summary,
+                "message": "Action requires policy approval. Approve via `cuemesh_approve` (or CueMesh Inbox) and retry with `approval_id`."
+            })))
+        }
+    }
+}
+
+async fn record_mcp_audit(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    action: &str,
+    resource: &str,
+    outcome: AuditOutcome,
+    metadata: BTreeMap<String, Value>,
+) {
+    let principal_id = principal
+        .map(|p| p.subject_id.clone())
+        .or_else(|| {
+            headers
+                .get("x-cuemesh-caller")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| format!("caller:{}", s.trim()))
+        })
+        .unwrap_or_else(|| "mcp-client".into());
+    let tenant_id = principal
+        .map(|p| p.tenant_id.clone())
+        .unwrap_or_else(|| "local".into());
+    state
+        .harness
+        .audit_sink
+        .record(AuditEvent {
+            timestamp: chrono::Utc::now(),
+            request_id: None,
+            principal_id,
+            tenant_id,
+            workspace_id: "default".into(),
+            action: action.to_owned(),
+            resource: resource.to_owned(),
+            outcome,
+            metadata,
+        })
+        .await;
+}
+
+async fn call_super_dcc(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    args: &Value,
+) -> Result<Value, ServerError> {
+    if !state.harness.kernel.is_enabled("dcc-capabilities")
+        || !mcp_group_enabled(state, "dcc")
+    {
+        return Err(ServerError::InvalidRequest(
+            "cuemesh_dcc is disabled in the active harness profile (use --profile superagent or desktop)".into(),
+        ));
+    }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("instances");
+    let approval_id = args.get("approval_id").and_then(Value::as_str);
+
+    match action {
+        "instances" => {
+            let instances = state
+                .dcc_mcp_adapter
+                .live_instances()
+                .await
+                .unwrap_or_default();
+            let profiles = state.harness.dcc_profiles();
+            Ok(json!({
+                "gateway_url": state.dcc_mcp_adapter.base_url(),
+                "count": instances.len(),
+                "instances": instances,
+                "profiles": profiles,
+            }))
+        }
+        "inspect" => {
+            let app = args
+                .get("app")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ServerError::InvalidRequest("inspect requires 'app'".into()))?;
+            let instance_id = args
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("inspect requires 'instance_id'".into())
+                })?;
+            let info = state
+                .dcc_mcp_adapter
+                .inspect_instance(app, instance_id)
+                .await?;
+            let instances = state
+                .dcc_mcp_adapter
+                .live_instances()
+                .await
+                .unwrap_or_default();
+            let scene = state
+                .dcc_mcp_adapter
+                .capture_scene_context(&instances, app, instance_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|ctx| {
+                    json!({
+                        "file": ctx.file,
+                        "unsaved": ctx.unsaved,
+                        "scene": ctx.scene,
+                        "version": ctx.version,
+                    })
+                });
+            Ok(json!({
+                "instance": info,
+                "scene_context": scene,
+            }))
+        }
+        "skills" => {
+            let instance_id = args
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("skills requires 'instance_id'".into())
+                })?;
+            let skills = state.dcc_mcp_adapter.instance_skills(instance_id).await?;
+            Ok(json!({
+                "instance_id": instance_id,
+                "count": skills.len(),
+                "skills": skills,
+            }))
+        }
+        "search" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ServerError::InvalidRequest("search requires 'query'".into()))?;
+            let dcc_type = args
+                .get("dcc_type")
+                .or_else(|| args.get("app"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(15)
+                .clamp(1, 50) as usize;
+            let res = state
+                .dcc_mcp_adapter
+                .search_capabilities(query, dcc_type, limit)
+                .await?;
+            Ok(res)
+        }
+        "canvas" => {
+            let instance_id = args
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("canvas requires 'instance_id'".into())
+                })?;
+            Ok(state.dcc_mcp_adapter.instance_canvas(instance_id).await?)
+        }
+        "activate_skill" => {
+            let instance_id = args
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("activate_skill requires 'instance_id'".into())
+                })?;
+            let skill = args
+                .get("skill")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("activate_skill requires 'skill'".into())
+                })?;
+            state
+                .dcc_mcp_adapter
+                .activate_instance_skill(instance_id, skill)
+                .await?;
+            record_mcp_audit(
+                state,
+                principal,
+                headers,
+                "dcc.activate_skill",
+                &format!("{instance_id}:{skill}"),
+                AuditOutcome::Allowed,
+                BTreeMap::new(),
+            )
+            .await;
+            Ok(json!({ "activated": true, "instance_id": instance_id, "skill": skill }))
+        }
+        "call" => {
+            let capability = args
+                .get("capability")
+                .or_else(|| args.get("tool"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("call requires 'capability'".into())
+                })?;
+            let dcc_type = args
+                .get("dcc_type")
+                .or_else(|| args.get("app"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let readonly = is_readonly_dcc_capability(capability);
+            if let Some(gate) = check_ecosystem_policy(
+                state,
+                principal,
+                headers,
+                dcc_type,
+                "dcc",
+                "call",
+                capability,
+                readonly,
+                approval_id,
+            )
+            .await?
+            {
+                return Ok(gate);
+            }
+            let call_args = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let res = state
+                .dcc_mcp_adapter
+                .call_discovered_capability(dcc_type, capability, &call_args)
+                .await;
+            record_mcp_audit(
+                state,
+                principal,
+                headers,
+                "dcc.call",
+                capability,
+                if res.is_ok() {
+                    AuditOutcome::Allowed
+                } else {
+                    AuditOutcome::Failed
+                },
+                BTreeMap::from([
+                    ("dcc_type".into(), json!(dcc_type)),
+                    ("readonly".into(), json!(readonly)),
+                ]),
+            )
+            .await;
+            Ok(res?)
+        }
+        "workflows" => {
+            let items: Vec<Value> = state
+                .directory
+                .team()
+                .workflows
+                .iter()
+                .map(|wf| {
+                    json!({
+                        "id": wf.id,
+                        "name": wf.name,
+                        "app": wf.app,
+                        "steps": wf.steps.len(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "count": items.len(), "workflows": items }))
+        }
+        "run_workflow" => {
+            let workflow_id = args
+                .get("workflow_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("run_workflow requires 'workflow_id'".into())
+                })?;
+            let instance_id = args
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("run_workflow requires 'instance_id'".into())
+                })?;
+            if let Some(gate) = check_ecosystem_policy(
+                state,
+                principal,
+                headers,
+                None,
+                "dcc",
+                "run_workflow",
+                workflow_id,
+                false,
+                approval_id,
+            )
+            .await?
+            {
+                return Ok(gate);
+            }
+            let input: BTreeMap<String, Value> = args
+                .get("input")
+                .and_then(Value::as_object)
+                .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let idem = args.get("idempotency_key").and_then(Value::as_str);
+            let (_, Json(view)) = workflows::submit(
+                state,
+                workflow_id,
+                workflows::StartRequest {
+                    instance_id: instance_id.to_owned(),
+                    input,
+                },
+                idem,
+                None,
+            )
+            .await?;
+            record_mcp_audit(
+                state,
+                principal,
+                headers,
+                "dcc.run_workflow",
+                workflow_id,
+                AuditOutcome::Allowed,
+                BTreeMap::from([("instance_id".into(), json!(instance_id))]),
+            )
+            .await;
+            Ok(view)
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown dcc action '{other}' (use instances, inspect, skills, search, canvas, activate_skill, call, workflows, or run_workflow)"
+        ))),
+    }
+}
+
+async fn call_super_surface(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    args: &Value,
+) -> Result<Value, ServerError> {
+    if !mcp_group_enabled(state, "surface") {
+        return Err(ServerError::InvalidRequest(
+            "cuemesh_surface is disabled in the active harness profile".into(),
+        ));
+    }
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("state");
+    match action {
+        "state" => {
+            let snap = state.surface_bridge.snapshot().await;
+            let subscribers = state.surface_bridge.subscriber_count();
+            Ok(json!({
+                "connected": subscribers > 0 || snap.is_some(),
+                "subscribers": subscribers,
+                "state": snap,
+            }))
+        }
+        "hotspots" => {
+            let query = args.get("query").and_then(Value::as_str);
+            let topic = args.get("topic").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(15)
+                .clamp(1, 60) as usize;
+            let sort = args.get("sort").and_then(Value::as_str);
+            Ok(surface_bridge::query_hotspots_core(state, query, topic, limit, sort).await)
+        }
+        "dispatch" => {
+            let ui_action = args
+                .get("ui_action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("dispatch requires 'ui_action'".into())
+                })?;
+            let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+            let caller = headers
+                .get("x-cuemesh-caller")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let (ev, delivered) = state
+                .surface_bridge
+                .dispatch(ui_action, params, caller, None, None)
+                .await?;
+            record_mcp_audit(
+                state,
+                principal,
+                headers,
+                "surface.dispatch",
+                ui_action,
+                AuditOutcome::Allowed,
+                BTreeMap::from([("delivered_subscribers".into(), json!(delivered))]),
+            )
+            .await;
+            Ok(json!({
+                "dispatched": true,
+                "delivered_subscribers": delivered,
+                "event": ev,
+            }))
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown surface action '{other}' (use state, hotspots, or dispatch)"
+        ))),
+    }
+}
+
 fn format_store_err(err: ArtifactStoreError) -> String {
     err.to_string()
 }
@@ -1221,12 +1819,19 @@ fn mcp_tool_descriptors_for(state: &AppState) -> Vec<Value> {
     let superagent = mcp_group_enabled(state, "superagent");
     let feeds = mcp_group_enabled(state, "feeds");
     let mesh = mcp_group_enabled(state, "mesh");
+    let dcc =
+        mcp_group_enabled(state, "dcc") && state.harness.kernel.is_enabled("dcc-capabilities");
+    let surface = mcp_group_enabled(state, "surface");
     mcp_tool_descriptors()
         .into_iter()
         .filter(|tool| {
             let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
             if name == "cuemesh_feed" {
                 feeds
+            } else if name == "cuemesh_dcc" {
+                dcc
+            } else if name == "cuemesh_surface" {
+                surface
             } else if name.starts_with("cuemesh_") {
                 superagent
             } else if name.starts_with("memory_") {
@@ -1550,6 +2155,58 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "cuemesh_dcc",
+            "description": "Progressive gateway into the live DCC-MCP ecosystem (Unreal, SpeedTree, Maya, Blender, Houdini, 3ds Max, Godot, Photoshop, Nuke, ComfyUI) and team workflows. Discover instances/skills/tools on demand without loading hundreds of raw DCC schemas; mutating calls enforce PolicyGuard and durable approvals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["instances", "inspect", "skills", "search", "canvas", "activate_skill", "call", "workflows", "run_workflow"],
+                        "default": "instances"
+                    },
+                    "app": { "type": "string", "description": "DCC app name (e.g. unreal, speedtree, blender, maya, houdini, 3dsmax, godot, photoshop)." },
+                    "dcc_type": { "type": "string", "description": "Optional DCC filter for search/call (alias for app)." },
+                    "instance_id": { "type": "string", "description": "Live DCC gateway instance_id from action='instances'." },
+                    "query": { "type": "string", "description": "Search query for action='search' (progressive DCC tool discovery)." },
+                    "skill": { "type": "string", "description": "DCC skill name for action='activate_skill'." },
+                    "capability": { "type": "string", "description": "Discovered capability/tool name or full slug for action='call'." },
+                    "arguments": { "type": "object", "description": "JSON arguments for action='call'." },
+                    "workflow_id": { "type": "string", "description": "Team workflow ID for action='run_workflow'." },
+                    "input": { "type": "object", "description": "Workflow input parameters for action='run_workflow'." },
+                    "approval_id": { "type": "string", "description": "Approved CueMesh approval_id when retrying a policy-gated call." },
+                    "idempotency_key": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cuemesh_surface",
+            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["state", "hotspots", "dispatch"],
+                        "default": "state"
+                    },
+                    "query": { "type": "string", "description": "Keyword filter for action='hotspots'." },
+                    "topic": { "type": "string", "description": "Topic filter for action='hotspots'." },
+                    "sort": { "type": "string", "enum": ["latest", "liked_first"], "default": "latest" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
+                    "ui_action": {
+                        "type": "string",
+                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
+                        "description": "Allowlisted Desktop UI command for action='dispatch'."
+                    },
+                    "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report)." }
+                },
+                "additionalProperties": false
+            }
         }),
         json!({
             "name": "mesh_list_nodes",

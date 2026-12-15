@@ -524,6 +524,30 @@ impl DccMcpAdapter {
         &self.base_url
     }
 
+    /// Progressively search Gateway-owned or DCC-owned capabilities via `/v1/search`
+    /// so external Super Agents discover exact DCC tools on demand without loading
+    /// hundreds of raw tool schemas into their context window.
+    pub async fn search_capabilities(
+        &self,
+        query: &str,
+        dcc_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, AdapterError> {
+        self.gateway_json(
+            &self.base_url,
+            reqwest::Method::POST,
+            "/v1/search",
+            Some(json!({
+                "query": query,
+                "dcc_type": dcc_type,
+                "limit": limit.clamp(1, 50),
+                "loaded_only": false,
+                "response_format": "json"
+            })),
+        )
+        .await
+    }
+
     /// Discover and invoke a Gateway-owned or DCC-owned capability by name
     /// (for example `artefact_publication__list` or `artefact_publication__read`
     /// under `dcc_type = Some("gateway")`).
@@ -537,18 +561,7 @@ impl DccMcpAdapter {
             capability.to_string()
         } else {
             let search = self
-                .gateway_json(
-                    &self.base_url,
-                    reqwest::Method::POST,
-                    "/v1/search",
-                    Some(json!({
-                        "query": capability,
-                        "dcc_type": dcc_type,
-                        "limit": 10,
-                        "loaded_only": false,
-                        "response_format": "json"
-                    })),
-                )
+                .search_capabilities(capability, dcc_type, 10)
                 .await?;
             search
                 .get("hits")
