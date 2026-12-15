@@ -107,6 +107,19 @@ impl HarnessRuntime {
             .unwrap_or_else(|| "auto".into())
     }
 
+    pub fn max_parallel_subagents(&self) -> usize {
+        self.kernel.plugin_config("subagent-orchestrator")
+            .and_then(|cfg| cfg.get("max_parallel_subagents").and_then(Value::as_u64))
+            .map(|v| v.clamp(1, 12) as usize)
+            .unwrap_or(6)
+    }
+
+    pub fn default_timeout_secs(&self) -> u64 {
+        self.kernel.plugin_config("subagent-orchestrator")
+            .and_then(|cfg| cfg.get("default_timeout_secs").and_then(Value::as_u64))
+            .unwrap_or(120)
+    }
+
     pub fn max_hyra_iterations(&self) -> u8 {
         self.kernel
             .plugin_config("subagent-orchestrator")

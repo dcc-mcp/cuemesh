@@ -597,6 +597,16 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn commit_run_batch(
+        &self,
+        runs: &[(TaskRecord, Admission)],
+        checkpoints: &[super::RunCheckpoint],
+    ) -> Result<(), PersistError> {
+        let runs = runs.to_vec();
+        let checkpoints = checkpoints.to_vec();
+        dispatch!(self, Store::commit_run_batch, &runs, &checkpoints)
+    }
+
     async fn prepare_prompt_attempt(
         &self,
         task: &TaskRecord,

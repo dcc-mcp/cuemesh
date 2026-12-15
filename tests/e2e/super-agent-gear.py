@@ -10,6 +10,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -437,6 +438,24 @@ def run_e2e(exe: Path) -> None:
                 caller="codex",
             )
             assert fanout["status"] == "completed" and len(fanout["runs"]) == 2, fanout
+
+            # A detached Hyra run must retry without a status request driving it.
+            before = len(journal.read_text(encoding="utf-8").splitlines())
+            detached = sa.delegate(
+                "HYRA_FAIL_ONCE detached", mode="hyra", agent_id="generalist",
+                budget={"max_iterations": 2}, wait=False,
+            )
+            deadline = time.monotonic() + 30
+            while len(journal.read_text(encoding="utf-8").splitlines()) < before + 2:
+                assert time.monotonic() < deadline, "detached Hyra retry never started"
+                time.sleep(0.1)
+            while True:
+                latest = sa.status(detached["id"])
+                if latest["status"] == "completed":
+                    break
+                assert time.monotonic() < deadline, latest
+                time.sleep(0.1)
+            assert latest["iterations"] == 2 and latest["evidence_recorded"], latest
 
             if mcp_proc.stdin:
                 mcp_proc.stdin.close()

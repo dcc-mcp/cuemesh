@@ -78,6 +78,15 @@ pub enum PersistError {
     LockPoisoned,
 }
 
+/// An exact replacement guarded by the current revision. Revision zero creates
+/// a new record, so simultaneous admissions cannot claim the same request.
+#[derive(Debug, Clone)]
+pub struct RunCheckpoint {
+    pub key: String,
+    pub revision: i64,
+    pub value: Value,
+}
+
 #[async_trait]
 pub trait Store: work::WorkStore + Send + Sync {
     /// Optional local derived index. Remote stores keep their native text path.
@@ -224,6 +233,13 @@ pub trait Store: work::WorkStore + Send + Sync {
         idempotency: Option<(&str, &str)>,
         admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// Commit all queued tasks, lineage, goals and orchestration state together.
+    async fn commit_run_batch(
+        &self,
+        runs: &[(TaskRecord, Admission)],
+        checkpoints: &[RunCheckpoint],
+    ) -> Result<(), PersistError>;
+
     /// Stage the transcript before local preflight. This is not a dispatch receipt.
     async fn prepare_prompt_attempt(
         &self,
@@ -1176,6 +1192,39 @@ impl Store for RelationalStore {
         admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError> {
         turns::enqueue(&mut *self.connection()?, task, idempotency, Some(admission))
+    }
+
+    async fn commit_run_batch(
+        &self,
+        runs: &[(TaskRecord, Admission)],
+        checkpoints: &[RunCheckpoint],
+    ) -> Result<(), PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for checkpoint in checkpoints {
+            let value = checkpoint.value.to_string();
+            let changed = if checkpoint.revision == 0 {
+                transaction.execute(
+                    "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+                     ON CONFLICT(key) DO NOTHING",
+                    params![checkpoint.key, value],
+                )?
+            } else {
+                transaction.execute(
+                    "UPDATE workspace_settings SET revision = revision + 1, value = ?2
+                     WHERE key = ?1 AND revision = ?3",
+                    params![checkpoint.key, value, checkpoint.revision],
+                )?
+            };
+            if changed != 1 {
+                return Err(PersistError::StaleRevision);
+            }
+        }
+        for (task, admission) in runs {
+            turns::admit_new(&transaction, task, Some(admission))?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     async fn prepare_prompt_attempt(

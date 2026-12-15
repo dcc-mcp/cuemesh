@@ -1,6 +1,6 @@
 //! Unified Super Agent Orchestration Layer built natively on CueMesh v0.9.0:
 //! - Account-scoped via `accounts::ScopedState` (ADR 0008)
-//! - Native durable runs via `conversations::enqueue_admitted_turn` with ADR 0006
+//! - Native durable runs via `conversations::prepare_turn` and atomic batch admission with ADR 0006
 //!   (`parent_run_id` cascade cancel) and ADR 0007 (`goal` limits)
 //! - Closed-loop integration with `evolution_engine` (Gear ACE/GEPA/RRSI/OPRO/DarwinX/Curriculum):
 //!   - Reads **ONLY reviewed, explicitly promoted** `ExecutionPlaybook` strategies & `skills` suggestions
@@ -11,7 +11,7 @@
 
 use crate::accounts::{self, ScopedState};
 use crate::conversations::{
-    self, enqueue_admitted_turn, prompt_run, request_cancel, run_output, terminal, TurnRequest,
+    self, prompt_run, request_cancel, run_output, terminal, TurnRequest,
 };
 use crate::{
     context_recall, custom_agents, evolution_engine, mcp_skills, now, open_session_for_agent,
@@ -35,6 +35,9 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod lifecycle;
+pub(crate) use lifecycle::{cancel_super_run_internal, load_super_run, on_task_finished};
 
 const SUPER_RUN_INDEX_KEY: &str = "super-runs:v1:index";
 const MAX_SUPER_RUN_INDEX: usize = 200;
@@ -282,6 +285,12 @@ pub(crate) struct SuperRunRecord {
     #[serde(default)]
     pub evidence_recorded: bool,
     #[serde(default)]
+    request_digest: Option<String>,
+    #[serde(default)]
+    record_evidence: bool,
+    #[serde(default)]
+    skill_ids: Vec<String>,
+    #[serde(default)]
     pub curriculum_case_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hydrated_context_refs: Vec<String>,
@@ -479,113 +488,6 @@ pub(crate) async fn route_agent(
 
 fn super_run_key(id: &str) -> String {
     format!("super-run:v1:{id}")
-}
-
-async fn save_super_run(state: &AppState, record: &SuperRunRecord) -> Result<(), ServerError> {
-    let key = super_run_key(&record.id);
-    for _ in 0..5 {
-        let (rev, _) = state.store.settings(&key).await?;
-        match state
-            .store
-            .merge_settings(&key, rev, serde_json::to_value(record)?)
-            .await
-        {
-            Ok(_) => break,
-            Err(PersistError::StaleRevision) => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    for _ in 0..5 {
-        let (rev, data) = state.store.settings(SUPER_RUN_INDEX_KEY).await?;
-        let mut ids: Vec<String> = data
-            .get("ids")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        if !ids.iter().any(|existing| existing == &record.id) {
-            ids.insert(0, record.id.clone());
-            ids.truncate(MAX_SUPER_RUN_INDEX);
-            match state
-                .store
-                .merge_settings(SUPER_RUN_INDEX_KEY, rev, json!({ "ids": ids }))
-                .await
-            {
-                Ok(_) => break,
-                Err(PersistError::StaleRevision) => continue,
-                Err(err) => return Err(err.into()),
-            }
-        } else {
-            break;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn load_super_run(
-    state: &AppState,
-    id: &str,
-) -> Result<SuperRunRecord, ServerError> {
-    let (rev, data) = state.store.settings(&super_run_key(id)).await?;
-    if rev == 0 || data.is_null() {
-        return Err(ServerError::NotFound(format!("super run '{id}'")));
-    }
-    let mut record: SuperRunRecord = serde_json::from_value(data)?;
-    reconcile_super_run(state, &mut record).await?;
-    Ok(record)
-}
-
-async fn reconcile_super_run(
-    state: &AppState,
-    record: &mut SuperRunRecord,
-) -> Result<(), ServerError> {
-    if terminal(&record.status) || record.child_run_ids.is_empty() {
-        return Ok(());
-    }
-    // For `hyra` iterative refinement, terminal success/failure is determined by the
-    // latest iteration while retaining prior attempts in `child_run_ids` for full provenance.
-    let ids_to_check: Vec<&str> = if record.effective_mode == "hyra" {
-        record.child_run_ids.last().map(String::as_str).into_iter().collect()
-    } else {
-        record.child_run_ids.iter().map(String::as_str).collect()
-    };
-
-    let mut all_terminal = true;
-    let mut any_failed = false;
-    let mut any_cancelled = false;
-    let mut last_error = None;
-
-    for run_id in ids_to_check {
-        if let Some(task) = state.store.get_task(run_id).await? {
-            if !terminal(&task.status) {
-                all_terminal = false;
-            } else if task.status == "failed" {
-                any_failed = true;
-                if last_error.is_none() {
-                    last_error = task.last_error.clone();
-                }
-            } else if task.status == "cancelled" {
-                any_cancelled = true;
-            }
-        }
-    }
-
-    if all_terminal {
-        let next_status = if any_failed {
-            "failed"
-        } else if any_cancelled {
-            "cancelled"
-        } else {
-            "completed"
-        };
-        if record.status != next_status {
-            record.status = next_status.into();
-            record.error = last_error;
-            let ts = now();
-            record.updated_at = ts.clone();
-            record.completed_at = Some(ts);
-            let _ = save_super_run(state, record).await;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) async fn super_run_receipt(state: &AppState, record: &SuperRunRecord) -> Value {
@@ -1119,22 +1021,10 @@ fn build_dcc_context(dcc: Option<&DccTargetSpec>, lineage: &CallLineage) -> Valu
     })
 }
 
-async fn wait_for_task(
-    state: &AppState,
-    task_id: &str,
-    timeout: Duration,
-) -> Result<cuemesh_core::TaskRecord, ServerError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let task = state
-            .store
-            .get_task(task_id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(task_id.into()))?;
-        if terminal(&task.status) || Instant::now() >= deadline {
-            return Ok(task);
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+fn options_for_skills(ids: &[String]) -> run_options::RunOptions {
+    run_options::RunOptions {
+        skill_ids: (!ids.is_empty()).then(|| ids.to_vec()),
+        ..Default::default()
     }
 }
 
@@ -1154,9 +1044,27 @@ pub(crate) async fn delegate_internal(
         return Err(ServerError::InvalidRequest("goal cannot be empty".into()));
     }
 
-    let use_evolution = req
-        .use_evolution
-        .unwrap_or_else(|| state.harness.use_promoted_strategies());
+    let timeout_secs = req.budget.timeout_secs
+        .unwrap_or_else(|| state.harness.default_timeout_secs()).clamp(5, 600);
+    let (super_id, request_digest) = if let Some(key) = idempotency_key {
+        conversations::identifier(key, "idempotency key")?;
+        let id = format!("super_{}", conversations::digest(&json!(key)));
+        let mut identity = serde_json::to_value(&req)?;
+        // Waiting is a response preference. A retry may switch to polling.
+        identity.as_object_mut().unwrap().remove("wait");
+        let digest = Some(conversations::digest(&json!([identity, lineage])));
+        if let Some(existing) = lifecycle::replay(state, &id, &digest).await? {
+            return lifecycle::receipt(state, existing, req.wait, timeout_secs).await;
+        }
+        (id, digest)
+    } else {
+        (format!("super_{}", Uuid::new_v4().simple()), None)
+    };
+    if req.budget.max_runs.is_some_and(|n| n < 1) {
+        return Err(ServerError::InvalidRequest("max_runs must be positive".into()));
+    }
+    let use_evolution = state.harness.kernel.is_enabled("evolution-engine")
+        && req.use_evolution.unwrap_or_else(|| state.harness.use_promoted_strategies());
     let record_evidence = req.record_evidence.unwrap_or(true);
     let intent_tag = derive_intent_tag(&req.goal, req.intent_tag.as_deref());
 
@@ -1184,18 +1092,18 @@ pub(crate) async fn delegate_internal(
         None
     };
 
-    // 2. Route primary agent. For explicit fanout workers without a top-level agent_id,
-    // honor the first worker's explicit agent_id so unrelated preferred_order agents never
-    // hijack primary_agent_id or pollute call_lineage.
-    let explicit_or_worker_agent = req.agent_id.as_deref().or_else(|| {
-        if matches!(req.mode, SuperMode::Fanout | SuperMode::Auto) && !req.workers.is_empty() {
-            req.workers
-                .iter()
-                .find_map(|w| w.agent_id.as_deref().filter(|s| !s.trim().is_empty()))
-        } else {
-            None
-        }
-    });
+    // Bind routing to the session owner, including calls that did not specify an agent.
+    let existing_session = match &req.session_id {
+        Some(sid) => Some(state.store.get_session(sid).await?
+            .ok_or_else(|| ServerError::NotFound(format!("session '{sid}'")))?),
+        None => None,
+    };
+    let first_worker = req.workers.first()
+        .filter(|_| matches!(req.mode, SuperMode::Fanout | SuperMode::Auto));
+    let specific = |id: &&str| !id.trim().is_empty() && *id != "auto";
+    let explicit_or_worker_agent = req.agent_id.as_deref().filter(specific)
+        .or_else(|| first_worker.and_then(|w| w.agent_id.as_deref()).filter(specific))
+        .or_else(|| existing_session.as_ref().map(|s| s.agent_id.as_str()));
     let primary_agent = route_agent(
         state,
         &req.goal,
@@ -1205,6 +1113,13 @@ pub(crate) async fn delegate_internal(
         promoted.as_ref().map(|(_, r)| r),
     )
     .await?;
+
+    if existing_session.as_ref().is_some_and(|s| s.agent_id != primary_agent)
+        || first_worker.and_then(|w| w.agent_id.as_deref()).filter(specific)
+            .is_some_and(|id| id != primary_agent)
+    {
+        return Err(ServerError::InvalidRequest("session, primary agent and first worker must agree".into()));
+    }
 
     // 3. Anti-recursion CallLineage enforcement -> HTTP 409 on depth/cycle breach.
     let next_lineage = match lineage.check_and_advance(state, &primary_agent) {
@@ -1293,35 +1208,48 @@ pub(crate) async fn delegate_internal(
         None
     };
 
+    if matches!(effective_mode, SuperMode::Fanout | SuperMode::Hyra)
+        && !state.harness.kernel.is_enabled("subagent-orchestrator")
+    {
+        return Err(ServerError::Unavailable("subagent-orchestrator is disabled".into()));
+    }
     let max_iterations = if effective_mode == SuperMode::Hyra {
-        req.budget
-            .max_iterations
+        let cap = state.harness.max_hyra_iterations();
+        req.budget.max_iterations
             .or_else(|| promoted.as_ref().and_then(|(_, r)| r.max_iterations))
-            .unwrap_or_else(|| state.harness.max_hyra_iterations())
-            .clamp(1, 5)
+            .unwrap_or(cap)
+            .clamp(1, cap)
+            .min(req.budget.max_runs.unwrap_or(5).min(5) as u8)
     } else {
         1
     };
-
-    let timeout_secs = req.budget.timeout_secs.unwrap_or(120).clamp(5, 600);
-    let root_session = match &req.session_id {
-        Some(sid) => state
-            .store
-            .get_session(sid)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(format!("session '{sid}'")))?,
+    let mut workers = vec![(primary_agent.clone(), next_lineage.clone(),
+        first_worker.map_or(req.goal.as_str(), |w| w.instruction.as_str()))];
+    if effective_mode == SuperMode::Fanout {
+        let cap = state.harness.max_parallel_subagents();
+        let limit = req.budget.max_subagents.unwrap_or(cap).min(cap);
+        if req.workers.len().max(1) > limit
+            || req.budget.max_runs.is_some_and(|n| n < req.workers.len() as i64)
+        {
+            return Err(ServerError::InvalidRequest("fanout exceeds the worker or run budget".into()));
+        }
+        for worker in req.workers.iter().skip(1) {
+            let target = route_agent(state, &worker.instruction, &worker.capabilities,
+                req.dcc_target.as_ref(), worker.agent_id.as_deref(), None).await?;
+            let child_lineage = lineage.check_and_advance(state, &target)?;
+            workers.push((target, child_lineage, worker.instruction.as_str()));
+        }
+    }
+    for (_, _, instruction) in &workers {
+        conversations::validate_prompt(instruction)?;
+    }
+    let root_session = match existing_session {
+        Some(session) => session,
         None => open_session_for_agent(state, &primary_agent).await?,
     };
 
     let (hydrated_context_refs, hydrated_prefix) =
         hydrate_context_refs(state, &req.context_refs).await;
-    let effective_goal = match &hydrated_prefix {
-        Some(prefix) => format!("{prefix}{}", req.goal),
-        None => req.goal.clone(),
-    };
-
-    let super_id = format!("super_{}", Uuid::new_v4().simple());
-    let started_at = Instant::now();
     let ts = now();
     let mut record = SuperRunRecord {
         id: super_id.clone(),
@@ -1334,11 +1262,14 @@ pub(crate) async fn delegate_internal(
         root_session_id: root_session.id.clone(),
         root_run_id: None,
         child_run_ids: Vec::new(),
-        iterations: 0,
+        iterations: 1,
         max_iterations,
         call_lineage: next_lineage.clone(),
         evolution_applied,
         evidence_recorded: false,
+        record_evidence,
+        request_digest,
+        skill_ids: effective_skills.clone(),
         curriculum_case_ids: Vec::new(),
         hydrated_context_refs,
         error: None,
@@ -1348,297 +1279,33 @@ pub(crate) async fn delegate_internal(
     };
 
     let source = req.source.as_deref().unwrap_or("superagent");
-    let turn_context = build_dcc_context(req.dcc_target.as_ref(), &next_lineage);
-    let base_options = run_options::RunOptions {
-        skill_ids: (!effective_skills.is_empty()).then_some(effective_skills.clone()),
-        ..Default::default()
+    let default_runs = match effective_mode {
+        SuperMode::Hyra => i64::from(max_iterations) + 1,
+        SuperMode::Fanout => workers.len() as i64 + 2,
+        _ => 4,
     };
-
-    match effective_mode {
-        SuperMode::Fast | SuperMode::Auto => {
-            let task = enqueue_admitted_turn(
-                state,
-                &root_session,
-                TurnRequest {
-                    content: &effective_goal,
-                    context: Some(turn_context),
-                    options: base_options,
-                    source,
-                    key: idempotency_key,
-                    thread_id: None,
-                    max_attempts: 1,
-                    run_after: None,
-                },
-                &Admission {
-                    goal: Some((
-                        req.goal.clone(),
-                        GoalLimits {
-                            max_runs: req.budget.max_runs.or(Some(4)),
-                            ..Default::default()
-                        },
-                    )),
-                    parent: None,
-                },
-            )
-            .await?;
-            record.root_run_id = Some(task.id.clone());
-            record.child_run_ids.push(task.id.clone());
-            record.iterations = 1;
-            save_super_run(state, &record).await?;
-
-            if req.wait {
-                let done = wait_for_task(state, &task.id, Duration::from_secs(timeout_secs)).await?;
-                reconcile_super_run(state, &mut record).await?;
-                record_super_outcome_evidence(
-                    state,
-                    &mut record,
-                    &done.status,
-                    started_at.elapsed().as_millis() as u64,
-                    &effective_skills,
-                    record_evidence,
-                )
-                .await;
-            }
-        }
-        SuperMode::Fanout => {
-            let max_sub = req.budget.max_subagents.unwrap_or(6).clamp(1, 12);
-            let specs: Vec<SubagentTaskSpec> = if req.workers.is_empty() {
-                vec![SubagentTaskSpec {
-                    role: Some("primary".into()),
-                    instruction: req.goal.clone(),
-                    agent_id: Some(primary_agent.clone()),
-                    capabilities: req.capabilities.clone(),
-                }]
-            } else {
-                req.workers.iter().take(max_sub).cloned().collect()
-            };
-
-            let mut root_run_id: Option<String> = None;
-            for (idx, worker) in specs.iter().enumerate() {
-                let target_agent = route_agent(
-                    state,
-                    &worker.instruction,
-                    &worker.capabilities,
-                    req.dcc_target.as_ref(),
-                    worker.agent_id.as_deref(),
-                    None,
-                )
-                .await?;
-                let child_session = open_session_for_agent(state, &target_agent).await?;
-                let admission = if idx == 0 {
-                    Admission {
-                        goal: Some((
-                            req.goal.clone(),
-                            GoalLimits {
-                                max_runs: Some((specs.len() as i64) + 2),
-                                ..Default::default()
-                            },
-                        )),
-                        parent: None,
-                    }
-                } else {
-                    Admission {
-                        goal: None,
-                        parent: root_run_id
-                            .clone()
-                            .map(|rid| (rid, cuemesh_persist::REQUEST_CANCEL.to_owned())),
-                    }
-                };
-                let seed_key = idempotency_key.map(|k| format!("{k}-w{idx}"));
-                let worker_content = match &hydrated_prefix {
-                    Some(prefix) => format!("{prefix}{}", worker.instruction),
-                    None => worker.instruction.clone(),
-                };
-                let task = enqueue_admitted_turn(
-                    state,
-                    &child_session,
-                    TurnRequest {
-                        content: &worker_content,
-                        context: Some(turn_context.clone()),
-                        options: base_options.clone(),
-                        source,
-                        key: seed_key.as_deref(),
-                        thread_id: None,
-                        max_attempts: 1,
-                        run_after: None,
-                    },
-                    &admission,
-                )
-                .await?;
-                if root_run_id.is_none() {
-                    root_run_id = Some(task.id.clone());
-                }
-                record.child_run_ids.push(task.id);
-            }
-            record.root_run_id = root_run_id;
-            record.iterations = 1;
-            save_super_run(state, &record).await?;
-
-            if req.wait {
-                let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-                for cid in &record.child_run_ids {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let _ = wait_for_task(state, cid, rem).await;
-                }
-                reconcile_super_run(state, &mut record).await?;
-                let status_clone = record.status.clone();
-                record_super_outcome_evidence(
-                    state,
-                    &mut record,
-                    &status_clone,
-                    started_at.elapsed().as_millis() as u64,
-                    &effective_skills,
-                    record_evidence,
-                )
-                .await;
-            }
-        }
-        SuperMode::Hyra => {
-            // Iterative refinement loop: execute -> verify -> diagnose & ingest Curriculum on failure -> retry!
-            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-            let mut prompt_text = effective_goal.clone();
-            let mut root_run_id: Option<String> = None;
-
-            for iter_idx in 1..=max_iterations {
-                let iter_session = if iter_idx == 1 {
-                    root_session.clone()
-                } else {
-                    open_session_for_agent(state, &primary_agent).await?
-                };
-                let admission = if iter_idx == 1 {
-                    Admission {
-                        goal: Some((
-                            req.goal.clone(),
-                            GoalLimits {
-                                max_runs: Some(i64::from(max_iterations) + 1),
-                                ..Default::default()
-                            },
-                        )),
-                        parent: None,
-                    }
-                } else {
-                    Admission {
-                        goal: None,
-                        parent: root_run_id
-                            .clone()
-                            .map(|rid| (rid, cuemesh_persist::REQUEST_CANCEL.to_owned())),
-                    }
-                };
-                let seed_key = idempotency_key.map(|k| format!("{k}-iter{iter_idx}"));
-                let task = enqueue_admitted_turn(
-                    state,
-                    &iter_session,
-                    TurnRequest {
-                        content: &prompt_text,
-                        context: Some(turn_context.clone()),
-                        options: base_options.clone(),
-                        source,
-                        key: seed_key.as_deref(),
-                        thread_id: None,
-                        max_attempts: 1,
-                        run_after: None,
-                    },
-                    &admission,
-                )
-                .await?;
-                if root_run_id.is_none() {
-                    root_run_id = Some(task.id.clone());
-                    record.root_run_id = root_run_id.clone();
-                }
-                record.child_run_ids.push(task.id.clone());
-                record.iterations = iter_idx;
-                save_super_run(state, &record).await?;
-
-                if !req.wait {
-                    break;
-                }
-
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let finished = wait_for_task(state, &task.id, rem).await?;
-                if finished.status == "completed" {
-                    record.status = "completed".into();
-                    record.error = None;
-                    let done_ts = now();
-                    record.updated_at = done_ts.clone();
-                    record.completed_at = Some(done_ts);
-                    record_super_outcome_evidence(
-                        state,
-                        &mut record,
-                        "completed",
-                        started_at.elapsed().as_millis() as u64,
-                        &effective_skills,
-                        record_evidence,
-                    )
-                    .await;
-                    break;
-                }
-
-                // Iteration failed/cancelled/timed out -> record failure evidence & feed Gear Curriculum!
-                let err_msg = finished
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| format!("iteration {iter_idx} ended with status {}", finished.status));
-                if record_evidence && state.harness.kernel.is_enabled("evolution-engine") {
-                    let fail_ev = ExecutionEvidence {
-                        run_id: finished.id.clone(),
-                        agent_id: primary_agent.clone(),
-                        mode: ExecutionMode::Hyra,
-                        intent_tag: intent_tag.clone(),
-                        skill_ids: effective_skills.clone(),
-                        outcome: if finished.status == "cancelled" {
-                            RunOutcome::Cancelled
-                        } else {
-                            RunOutcome::Failed
-                        },
-                        failure_class: Some(FailureClass::ToolError),
-                        duration_ms: started_at.elapsed().as_millis() as u64,
-                        iterations: iter_idx,
-                        tool_calls: 0,
-                        verified: true,
-                    };
-                    let _ = evolution_engine::record_evidence_internal(state, fail_ev.clone()).await;
-                    record.evidence_recorded = true;
-                    if state.harness.auto_ingest_curriculum() {
-                        if let Ok(touched) =
-                            evolution_engine::ingest_curriculum_from_evidence(state, &[fail_ev])
-                                .await
-                        {
-                            for cid in touched {
-                                if !record.curriculum_case_ids.contains(&cid) {
-                                    record.curriculum_case_ids.push(cid);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if finished.status == "cancelled" || iter_idx == max_iterations || Instant::now() >= deadline {
-                    record.status = if finished.status == "cancelled" {
-                        "cancelled".into()
-                    } else {
-                        "failed".into()
-                    };
-                    record.error = Some(err_msg);
-                    let done_ts = now();
-                    record.updated_at = done_ts.clone();
-                    record.completed_at = Some(done_ts);
-                    save_super_run(state, &record).await?;
-                    break;
-                }
-
-                prompt_text = format!(
-                    "{}\n\n[Hyra retry {}/{}] Previous attempt failed ({}). Diagnose root cause and resolve cleanly.",
-                    req.goal,
-                    iter_idx + 1,
-                    max_iterations,
-                    err_msg
-                );
-            }
-        }
+    let mut batch = lifecycle::Batch::default();
+    for (index, (agent, lineage, instruction)) in workers.into_iter().enumerate() {
+        let session = if index == 0 {
+            root_session.clone()
+        } else {
+            open_session_for_agent(state, &agent).await?
+        };
+        let mut context = build_dcc_context(req.dcc_target.as_ref(), &lineage);
+        context["attrs"]["super_run_id"] = json!(record.id);
+        let content = format!("{}{instruction}", hydrated_prefix.as_deref().unwrap_or(""));
+        batch.push(state, &mut record, &session, TurnRequest {
+            content: &content,
+            context: Some(context),
+            options: options_for_skills(&effective_skills),
+            source,
+            key: None,
+            thread_id: None,
+            max_attempts: 1,
+            run_after: None,
+        }, req.budget.max_runs.unwrap_or(default_runs)).await?;
     }
+    let record = batch.start(state, record).await?;
 
     if let Some(p) = principal {
         accounts::record_audit(
@@ -1656,89 +1323,7 @@ pub(crate) async fn delegate_internal(
         .await;
     }
 
-    let status_code = if terminal(&record.status) {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    let receipt = super_run_receipt(state, &record).await;
-    Ok((status_code, receipt))
-}
-
-async fn record_super_outcome_evidence(
-    state: &AppState,
-    record: &mut SuperRunRecord,
-    final_status: &str,
-    duration_ms: u64,
-    skills: &[String],
-    enabled: bool,
-) {
-    if !enabled || !state.harness.kernel.is_enabled("evolution-engine") {
-        let _ = save_super_run(state, record).await;
-        return;
-    }
-    let outcome = match final_status {
-        "completed" => RunOutcome::Succeeded,
-        "cancelled" => RunOutcome::Cancelled,
-        _ => RunOutcome::Failed,
-    };
-    let failure_class = (outcome == RunOutcome::Failed).then_some(FailureClass::ToolError);
-    let ev = ExecutionEvidence {
-        run_id: record
-            .child_run_ids
-            .last()
-            .cloned()
-            .unwrap_or_else(|| record.id.clone()),
-        agent_id: record.primary_agent_id.clone(),
-        mode: match record.effective_mode.as_str() {
-            "hyra" => ExecutionMode::Hyra,
-            "fanout" => ExecutionMode::Fanout,
-            "fast" => ExecutionMode::Fast,
-            _ => ExecutionMode::Auto,
-        },
-        intent_tag: record.intent_tag.clone(),
-        skill_ids: skills.to_vec(),
-        outcome,
-        failure_class,
-        duration_ms,
-        iterations: record.iterations.max(1),
-        tool_calls: 0,
-        verified: true,
-    };
-    if evolution_engine::record_evidence_internal(state, ev.clone())
-        .await
-        .is_ok()
-    {
-        record.evidence_recorded = true;
-    }
-    if outcome == RunOutcome::Failed && state.harness.auto_ingest_curriculum() {
-        if let Ok(touched) =
-            evolution_engine::ingest_curriculum_from_evidence(state, &[ev]).await
-        {
-            for cid in touched {
-                if !record.curriculum_case_ids.contains(&cid) {
-                    record.curriculum_case_ids.push(cid);
-                }
-            }
-        }
-    }
-    let _ = save_super_run(state, record).await;
-}
-
-pub(crate) async fn cancel_super_run_internal(
-    state: &AppState,
-    id: &str,
-) -> Result<Value, ServerError> {
-    let mut record = load_super_run(state, id).await?;
-    for cid in &record.child_run_ids {
-        let _ = request_cancel(state, cid).await;
-    }
-    record.status = "cancelled".into();
-    let ts = now();
-    record.updated_at = ts.clone();
-    record.completed_at = Some(ts);
-    save_super_run(state, &record).await?;
-    Ok(super_run_receipt(state, &record).await)
+    lifecycle::receipt(state, record, req.wait, timeout_secs).await
 }
 
 // ---------------------------------------------------------------------------

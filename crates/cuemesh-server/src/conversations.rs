@@ -315,6 +315,38 @@ pub(super) async fn enqueue_admitted_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
+    let key = request.key;
+    let PreparedTurn { task, fingerprint, mut provenance } =
+        prepare_turn(state, session, request, admission).await?;
+    let idempotency = key.map(|key| (key, fingerprint.as_str()));
+    let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
+        state
+            .store
+            .admit_task(&task, idempotency, admission)
+            .await?
+    } else {
+        state.store.enqueue_task(&task, idempotency).await?
+    };
+    provenance.bound_at = task.created_at.clone();
+    provenance.project_dir = task.execution_dir.clone();
+    super::session_provenance::record_provenance_if_absent(state, provenance).await?;
+    state.scheduler_notify.notify_one();
+    Ok(task)
+}
+
+pub(super) struct PreparedTurn {
+    pub task: TaskRecord,
+    pub provenance: super::session_provenance::SessionProvenance,
+    fingerprint: String,
+}
+
+/// Validate and encode the turn before any worker in a batch becomes runnable.
+pub(super) async fn prepare_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+) -> Result<PreparedTurn, ServerError> {
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
@@ -444,17 +476,7 @@ pub(super) async fn enqueue_admitted_turn(
         updated_at: timestamp,
         completed_at: None,
     };
-    let idempotency = request.key.map(|key| (key, fingerprint.as_str()));
-    let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
-        state
-            .store
-            .admit_task(&task, idempotency, admission)
-            .await?
-    } else {
-        state.store.enqueue_task(&task, idempotency).await?
-    };
-    // Bind immutable write-once provenance ONLY after durable admission/enqueue succeeds.
-    let provenance_candidate = super::session_provenance::SessionProvenance {
+    let provenance = super::session_provenance::SessionProvenance {
         schema_version: super::session_provenance::PROVENANCE_SCHEMA_VERSION,
         session_id: session.id.clone(),
         agent_id: session.agent_id.clone(),
@@ -465,9 +487,7 @@ pub(super) async fn enqueue_admitted_turn(
         project_dir: task.execution_dir.clone(),
         bound_at: task.created_at.clone(),
     };
-    super::session_provenance::record_provenance_if_absent(state, provenance_candidate).await?;
-    state.scheduler_notify.notify_one();
-    Ok(task)
+    Ok(PreparedTurn { task, fingerprint, provenance })
 }
 
 pub(crate) fn digest(value: &Value) -> String {
@@ -740,6 +760,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .ok()
             .flatten()
             .is_some_and(|current| current.status == "completed");
+    if matches!(committed, Ok(true)) && terminal(&task.status) {
+        super::superagent::on_task_finished(state, &task).await;
+    }
     if completed {
         subagents::on_task_completed(state, &task, output.as_ref()).await;
     }

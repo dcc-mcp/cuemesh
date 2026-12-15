@@ -1145,3 +1145,138 @@ async fn desktop_surface_hotspots_merge_and_sort_deterministically_with_cuemesh_
         "undated item MUST sink to the end: {titles:?}"
     );
 }
+
+#[tokio::test]
+async fn pending_run_is_not_verified_failure() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    let (st,_,r)=send_json(&app,Method::POST,"/api/v1/super/runs",&[],Some(json!({"goal":"run pending sample","agent_id":"generalist","mode":"fast","wait":true,"budget":{"timeout_secs":5}}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{r}");
+    let (_, _, ev) = send_json(&app, Method::GET, "/api/v1/evolution/evidence", &[], None).await;
+    assert_eq!(
+        ev["count"], 0,
+        "status={} evidence={} cases={}",
+        r["status"], ev, r["curriculum_case_ids"]
+    );
+}
+
+#[tokio::test]
+async fn fanout_validates_workers_before_enqueue() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    let (st,_,body)=send_json(&app,Method::POST,"/api/v1/super/runs",&[],Some(json!({"goal":"fanout sample","mode":"fanout","workers":[{"instruction":"work 1","agent_id":"generalist"},{"instruction":"work 2","agent_id":"missing"}]}))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    let (st, _, tasks) = send_json(&app, Method::GET, "/api/v1/tasks", &[], None).await;
+    assert_eq!(st, StatusCode::OK, "{tasks}");
+    assert_eq!(tasks["tasks"], json!([]));
+}
+
+#[tokio::test]
+async fn same_request_reuses_run() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    let path = "/api/v1/super/runs";
+    let hdrs = [("Idempotency-Key", "example-retry")];
+    let body = json!({"goal":"assemble sample","mode":"fast","agent_id":"generalist","wait":false});
+    let (st, _, first) = send_json(&app, Method::POST, path, &hdrs, Some(body.clone())).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{first}");
+    let (st, _, second) = send_json(&app, Method::POST, path, &hdrs, Some(body)).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let (conflict, _, _) = send_json(&app, Method::POST, path, &hdrs,
+        Some(json!({"goal":"other work","agent_id":"generalist"}))).await;
+    assert_eq!(conflict, StatusCode::CONFLICT);
+    let (_, _, tasks) = send_json(&app, Method::GET, "/api/v1/tasks", &[], None).await;
+    assert!(
+        first["id"] == second["id"] && first["root_run_id"] == second["root_run_id"],
+        "retry {st}, tasks={}, same root={}",
+        tasks["tasks"].as_array().unwrap().len(),
+        first["root_run_id"] == second["root_run_id"]
+    );
+}
+#[tokio::test]
+async fn existing_session_and_route_must_match() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    let path = "/api/v1/super/runs";
+    let (st, _, first) = send_json(
+        &app,
+        Method::POST,
+        path,
+        &[],
+        Some(json!({"goal":"first task","agent_id":"generalist","mode":"fast"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let (st,_,second)=send_json(&app,Method::POST,path,&[],Some(json!({"goal":"next task","agent_id":"blender-specialist","session_id":first["root_session_id"],"mode":"fast"}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{second}");
+    let (_, _, tasks) = send_json(&app, Method::GET, "/api/v1/tasks", &[], None).await;
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn removing_profile_dirs_removes_skills() {
+    let tmp = tempdir().unwrap();
+    let leaf = tmp.path().join("sample-audit");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(
+        leaf.join("SKILL.md"),
+        "---\nname: sample-audit\ndescription: Fixture\n---\n# Sample\n",
+    )
+    .unwrap();
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    for (entries, expected) in [(json!([tmp.path()]), true), (json!([]), false)] {
+        let (st, _, _) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/harness/plugins/skills-provider",
+            &[],
+            Some(json!({"config":{"dirs":entries,"include_live_dcc_skills":false}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, _, r) = send_json(
+            &app,
+            Method::POST,
+            "/mcp",
+            &[],
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"skills/list"})),
+        )
+        .await;
+        assert_eq!(
+            r["result"]["skills"].to_string().contains("sample-audit"),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn fanout_honors_worker_lineage_and_profile_limits() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    let path = "/api/v1/super/runs";
+    let body = json!({"goal":"verify", "mode":"fanout", "workers":[
+        {"agent_id":"generalist","instruction":"one"},
+        {"agent_id":"blender-specialist","instruction":"two"}
+    ]});
+    let (status, _, _) = send_json(&app, Method::POST, path,
+        &[("X-CueMesh-Call-Chain", "blender-specialist")], Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = send_json(&app, Method::PATCH,
+        "/api/v1/harness/plugins/subagent-orchestrator", &[],
+        Some(json!({"config":{"max_parallel_subagents":1,"max_hyra_iterations":2}}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_json(&app, Method::POST, path, &[], Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, run) = send_json(&app, Method::POST, path, &[],
+        Some(json!({"goal":"retry","mode":"hyra","budget":{"max_iterations":5}}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(run["max_iterations"], 2);
+}
+
+#[tokio::test]
+async fn simultaneous_delegations_share_one_durable_receipt() {
+    let (app, _dir) = build_app(TEAM_YAML, "superagent", None, vec![]).await;
+    let submit = || send_json(&app, Method::POST, "/api/v1/super/runs",
+        &[("Idempotency-Key","shared")], Some(json!({"goal":"one job","mode":"fast"})));
+    let ((a, _, first), (b, _, second)) = tokio::join!(submit(), submit());
+    assert_eq!((a, b), (StatusCode::ACCEPTED, StatusCode::ACCEPTED));
+    assert_eq!(first["id"], second["id"]);
+    assert_eq!(first["root_run_id"], second["root_run_id"]);
+    let (_, _, tasks) = send_json(&app, Method::GET, "/api/v1/tasks", &[], None).await;
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
+}
