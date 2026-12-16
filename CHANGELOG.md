@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0](https://github.com/dcc-mcp/cuemesh/compare/v0.10.0...v0.11.0) (2026-12-16)
+
+
+### Features
+
+* **server:** add ExternalSessionProvider federation standard, 8 providers, REST/MCP APIs, and Codex resume ([#106](https://github.com/dcc-mcp/cuemesh/issues/106)) ([ae6b0b9](https://github.com/dcc-mcp/cuemesh/commit/ae6b0b96e3508a291f3529e7ec7cca4d7f30e552))
+* **super-agent:** unified Issue/Task spine (Jira v3), custom runtimes, subagents, Deliverable Library, voice modality & lean super-agent MCP ([#107](https://github.com/dcc-mcp/cuemesh/issues/107)) ([e491fd3](https://github.com/dcc-mcp/cuemesh/commit/e491fd308a31717f3f9e087645e253b777a03925))
+
 ## [0.10.0](https://github.com/dcc-mcp/cuemesh/compare/v0.9.0...v0.10.0) (2026-12-15)
 
 
