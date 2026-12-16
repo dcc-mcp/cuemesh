@@ -16,6 +16,7 @@ mod custom_agents;
 mod dcc_context;
 mod evolution_engine;
 mod external_import;
+mod external_sessions;
 mod federation;
 mod feishu;
 mod harness_runtime;
@@ -539,6 +540,7 @@ pub fn router(state: AppState) -> Router {
                 .merge(multica_feed::routes())
                 .merge(sync::owner_routes())
                 .merge(relay::owner_routes())
+                .merge(external_sessions::routes())
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     collaboration::require_instance_owner,
@@ -2232,6 +2234,12 @@ fn project_session_with_meta(
             value[key] = json!(val);
         }
     }
+    if let Some(forked_from) = meta
+        .and_then(|m| m.get("forked_from"))
+        .filter(|v| !v.is_null())
+    {
+        value["forked_from"] = forked_from.clone();
+    }
     value
 }
 
@@ -2331,6 +2339,7 @@ async fn create_session(
                 external_id: None,
                 thread_kind: request.thread_kind,
                 has_voice: request.has_voice,
+                ..Default::default()
             },
         )
         .await?;
@@ -2392,6 +2401,8 @@ pub(crate) struct UpdateSessionRequest {
     pub(crate) thread_kind: Option<String>,
     #[serde(default)]
     pub(crate) has_voice: Option<bool>,
+    #[serde(skip_deserializing)]
+    pub(crate) forked_from: Option<Value>,
 }
 
 pub(crate) async fn apply_session_meta_patch(
@@ -2451,6 +2462,9 @@ pub(crate) async fn apply_session_meta_patch(
                 entry.insert(key.into(), json!(trimmed));
             }
         }
+    }
+    if let Some(forked_from) = request.forked_from {
+        entry.insert("forked_from".into(), forked_from);
     }
     let mut patch = serde_json::Map::new();
     if let Some(is_default) = request.is_default_inbox {
@@ -2930,7 +2944,10 @@ async fn prompt_acp_session(
         let _automation = automation_mcp::Connection::open(state, task, entrypoint).await?;
         if let Some(conn) = &_automation {
             codex_mcp_args.extend(conn.codex_args()?);
-            instructions = Some(automation_mcp::append_instructions(instructions.as_deref()));
+            instructions = Some(automation_mcp::append_instructions(
+                instructions.as_deref(),
+                automation_mcp::allows_external_sessions(state),
+            ));
         }
         let output = codex_app_server::prompt(
             selection.as_ref(),
@@ -3237,7 +3254,10 @@ async fn acp_request_inner(
             )
             .await?;
             if let Some(conn) = &_automation {
-                instructions = Some(automation_mcp::append_instructions(instructions.as_deref()));
+                instructions = Some(automation_mcp::append_instructions(
+                    instructions.as_deref(),
+                    automation_mcp::allows_external_sessions(state),
+                ));
                 let overrides = state.store.plugin_overrides(id).await?;
                 let base = plugins::claude_config(&directory, agent, &overrides)?.or_else(|| {
                     runtime_discovery::is_automatic(entrypoint)

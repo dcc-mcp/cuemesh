@@ -351,8 +351,11 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let PreparedTurn { task, fingerprint, mut provenance } =
-        prepare_turn(state, session, request, admission).await?;
+    let PreparedTurn {
+        task,
+        fingerprint,
+        mut provenance,
+    } = prepare_turn(state, session, request, admission).await?;
     let idempotency = key.map(|key| (key, fingerprint.as_str()));
     let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
         state
@@ -372,7 +375,7 @@ pub(super) async fn enqueue_admitted_turn(
 pub(super) struct PreparedTurn {
     pub task: TaskRecord,
     pub provenance: super::session_provenance::SessionProvenance,
-    fingerprint: String,
+    pub(super) fingerprint: String,
 }
 
 /// Validate and encode the turn before any worker in a batch becomes runnable.
@@ -385,6 +388,14 @@ pub(super) async fn prepare_turn(
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
+    if context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume"))
+        .is_some_and(|v| !v.is_null())
+        && state.account_id != accounts::DEFAULT_ACCOUNT_ID
+    {
+        return Err(ServerError::Forbidden);
+    }
     sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, context.as_ref()).await?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
@@ -522,7 +533,11 @@ pub(super) async fn prepare_turn(
         project_dir: task.execution_dir.clone(),
         bound_at: task.created_at.clone(),
     };
-    Ok(PreparedTurn { task, fingerprint, provenance })
+    Ok(PreparedTurn {
+        task,
+        fingerprint,
+        provenance,
+    })
 }
 
 pub(crate) fn digest(value: &Value) -> String {
