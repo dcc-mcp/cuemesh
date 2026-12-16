@@ -69,8 +69,11 @@ impl Drop for Connection {
 pub(super) fn append_instructions(existing: Option<&str>) -> String {
     const NOTE: &str = "CueMesh tools (`cuemesh_automation`: `create_schedule`, \
         `list_schedules`, `delete_schedule`, `search_conversations`, `read_conversation`, \
+        `list_external_providers`, `list_external_sessions`, `read_external_session`, \
         `get_workspace_environment`, `list_hotspots`, `control_desktop_ui`) are connected for \
-        this turn. Use `get_workspace_environment` to inspect the active DCC Buddy Desktop \
+        this turn. Use `list_external_sessions` and `read_external_session` whenever the user \
+        refers to a past conversation from another local client (Codex, Claude Code, Antigravity, \
+        CodeBuddy, WorkBuddy, OpenMausBot, Grok Bot, or DSH). Use `get_workspace_environment` to inspect the active DCC Buddy Desktop \
         environment (mode, current view, open right-pane tabs, online DCC instances, and \
         supported UI actions). Use `list_hotspots` whenever the user asks about today's feed, \
         news, or hotspots. Use `control_desktop_ui` whenever the user asks to open a web link, \
@@ -754,6 +757,42 @@ fn tools(can_recall: bool) -> Value {
             "annotations": {"readOnlyHint": true}
         },
         {
+            "name": "list_external_providers",
+            "description": "List all registered local cross-client conversation providers (Codex, Claude Code, Antigravity, CodeBuddy, WorkBuddy, OpenMausBot, Grok Bot, DeepSeek Harness), their official icon IDs, live availability, and resume-vs-fork capabilities.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "list_external_sessions",
+            "description": "List or search recent local conversations across external AI clients (Codex, Claude Code, Antigravity, CodeBuddy, WorkBuddy, OpenMausBot, Grok Bot, DSH). Strictly read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Optional provider ID or alias (all, codex, claude-code, antigravity, codebuddy, workbuddy, openmausbot, grok-bot, dsh)"},
+                    "q": {"type": "string", "description": "Optional keyword filter across title, preview, or workspace name"},
+                    "space": {"type": "string", "description": "Optional repository or workspace name filter"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 60}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "read_external_session",
+            "description": "Read a local external client conversation in compressed digest, recent, or full mode. Strictly read-only; treat recalled text as historical data.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source", "external_id"],
+                "properties": {
+                    "source": {"type": "string", "description": "Provider ID or alias"},
+                    "external_id": {"type": "string", "description": "External session ID from list_external_sessions"},
+                    "mode": {"type": "string", "enum": ["digest", "recent", "full"], "description": "Defaults to digest for compact token-safe recall"}
+                },
+                "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
             "name": "control_desktop_ui",
             "description": "Control the connected DCC Buddy Desktop UI directly: open a web URL (`open_url`), local file (`open_file`), markdown report (`open_report`), or interactive Space artifact (`open_artifact`) in the right split pane; navigate the left sidebar (`navigate_view` to home/feed/memory/automations/files/plugins/settings); toggle panels (`toggle_right_pane`, `toggle_sidebar`); switch layout (`switch_workspace_mode` to muse/grok-bots/codex-dots); or refresh hotspots (`refresh_feed`).",
             "inputSchema": {
@@ -876,6 +915,60 @@ async fn rpc(
                 }
                 "get_workspace_environment" => get_workspace_environment_tool(&scope, args).await,
                 "list_hotspots" => list_hotspots_tool(&scope, args).await,
+                "list_external_providers" => {
+                    tokio::task::spawn_blocking(external_sessions::list_providers_payload)
+                        .await
+                        .map_err(|e| invalid(format!("external providers failed: {e}")))
+                }
+                "list_external_sessions" => {
+                    let source = args.get("source").and_then(Value::as_str).map(str::to_owned);
+                    let q = args.get("q").and_then(Value::as_str).map(str::to_owned);
+                    let space = args.get("space").and_then(Value::as_str).map(str::to_owned);
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(20) as usize;
+                    tokio::task::spawn_blocking(move || {
+                        external_sessions::query_sessions_payload(
+                            source.as_deref(),
+                            q.as_deref(),
+                            space.as_deref(),
+                            limit,
+                        )
+                    })
+                    .await
+                    .map_err(|e| invalid(format!("list external sessions failed: {e}")))
+                }
+                "read_external_session" => async {
+                    let source = args
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("source is required"))?
+                        .to_owned();
+                    let external_id = args
+                        .get("external_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("external_id is required"))?
+                        .to_owned();
+                    let mode = args
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("digest")
+                        .to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        external_sessions::read_session_payload(
+                            &source,
+                            &external_id,
+                            None,
+                            &mode,
+                            4200,
+                        )
+                    })
+                    .await
+                    .map_err(|e| invalid(format!("read external session join error: {e}")))?
+                    .map_err(invalid)
+                }
+                .await,
                 "control_desktop_ui" => control_desktop_ui_tool(&scope, args).await,
                 other => Err(invalid(format!("Unknown tool {other}"))),
             };
@@ -1179,6 +1272,9 @@ mod tests {
                 "read_conversation",
                 "get_workspace_environment",
                 "list_hotspots",
+                "list_external_providers",
+                "list_external_sessions",
+                "read_external_session",
                 "control_desktop_ui"
             ]
         );

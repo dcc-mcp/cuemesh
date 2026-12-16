@@ -351,18 +351,43 @@ pub(super) async fn prompt(
                 reused.next_rpc_id,
             )
         } else {
+            let resume_thread_id = sink
+                .task
+                .context
+                .as_ref()
+                .and_then(|ctx| ctx.pointer("/external_resume"))
+                .filter(|r| r.get("source").and_then(Value::as_str) == Some("codex"))
+                .and_then(|r| r.get("external_id").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
             let mut proc = initialize(&effective_entry).await?;
-            let mut thread_params = json!({
-                "cwd": effective_cwd, "ephemeral": true, "sandbox": sandbox_mode,
-                "approvalPolicy": approval_policy, "developerInstructions": instructions
-            });
-            if let Some(model) = effective_model {
-                thread_params["model"] = json!(model);
-            }
-            if let Some(effort) = effective_effort {
-                thread_params["config"] = json!({"model_reasoning_effort": effort});
-            }
-            let thread = exchange(&mut proc, 2, "thread/start", thread_params).await?;
+            let thread = if let Some(resume_id) = resume_thread_id {
+                let mut resume_params = json!({
+                    "threadId": resume_id,
+                    "cwd": effective_cwd,
+                    "sandbox": sandbox_mode,
+                    "approvalPolicy": approval_policy
+                });
+                if let Some(model) = effective_model {
+                    resume_params["model"] = json!(model);
+                }
+                if let Some(effort) = effective_effort {
+                    resume_params["config"] = json!({"model_reasoning_effort": effort});
+                }
+                exchange(&mut proc, 2, "thread/resume", resume_params).await?
+            } else {
+                let mut thread_params = json!({
+                    "cwd": effective_cwd, "ephemeral": true, "sandbox": sandbox_mode,
+                    "approvalPolicy": approval_policy, "developerInstructions": instructions
+                });
+                if let Some(model) = effective_model {
+                    thread_params["model"] = json!(model);
+                }
+                if let Some(effort) = effective_effort {
+                    thread_params["config"] = json!({"model_reasoning_effort": effort});
+                }
+                exchange(&mut proc, 2, "thread/start", thread_params).await?
+            };
             let tid = thread["thread"]["id"]
                 .as_str()
                 .ok_or_else(invalid_response)?

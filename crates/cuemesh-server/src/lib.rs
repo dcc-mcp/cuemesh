@@ -16,6 +16,7 @@ mod custom_agents;
 mod dcc_context;
 mod evolution_engine;
 mod external_import;
+mod external_sessions;
 mod federation;
 mod feishu;
 mod harness_runtime;
@@ -661,6 +662,26 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions/import", post(import_session))
         .route("/api/v1/import/scan", post(external_import::scan))
         .route("/api/v1/import/execute", post(external_import::execute))
+        .route(
+            "/api/v1/external-sessions/providers",
+            get(external_sessions::providers_handler),
+        )
+        .route(
+            "/api/v1/external-sessions",
+            get(external_sessions::list_handler),
+        )
+        .route(
+            "/api/v1/external-sessions/{source}/{external_id}",
+            get(external_sessions::read_handler),
+        )
+        .route(
+            "/api/v1/external-sessions/{source}/{external_id}/digest",
+            post(external_sessions::digest_handler),
+        )
+        .route(
+            "/api/v1/external-sessions/{source}/{external_id}/continue",
+            post(external_sessions::continue_handler),
+        )
         .route("/api/v1/dcc/instances", get(dcc_context::instances))
         .route("/api/v1/dcc/context", get(dcc_context::capture))
         .route(

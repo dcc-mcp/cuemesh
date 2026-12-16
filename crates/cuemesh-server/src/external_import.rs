@@ -200,7 +200,7 @@ fn sqlite_file_uri(path: &Path, query: &str) -> String {
 /// Open a SQLite database with zero footprint (custom read-only VFS that never
 /// creates `-wal` or `-shm` sidecar files next to live external tool databases).
 /// Falls back to an isolated temporary snapshot if the live DB is locked.
-fn open_sqlite_readonly(path: &Path) -> Option<(Connection, Option<tempfile::TempDir>)> {
+pub(crate) fn open_sqlite_readonly(path: &Path) -> Option<(Connection, Option<tempfile::TempDir>)> {
     if !path.is_file() {
         return None;
     }
