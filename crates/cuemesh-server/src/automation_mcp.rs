@@ -38,6 +38,32 @@ impl Scope {
         self.active.load(Ordering::SeqCst) && allows_external_sessions(&self.state)
     }
 
+    async fn verify_live_external_session_claim(&self) -> Result<(), ServerError> {
+        if !self.can_read_external_sessions() || self.lease_generation <= 0 {
+            return Err(ServerError::Forbidden);
+        }
+        let task = self
+            .state
+            .store
+            .get_task(&self.run)
+            .await?
+            .ok_or(ServerError::Forbidden)?;
+        let lease_live = task
+            .lease_until
+            .as_deref()
+            .and_then(|until| chrono::DateTime::parse_from_rfc3339(until).ok())
+            .is_some_and(|until| until > Utc::now());
+        if task.status != "running"
+            || task.agent_id != self.agent
+            || task.session_id != self.session_id
+            || task.lease_generation != self.lease_generation
+            || !lease_live
+        {
+            return Err(ServerError::Forbidden);
+        }
+        Ok(())
+    }
+
     async fn recall(&self) -> Result<context_recall::Recall<'_>, ServerError> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(ServerError::Forbidden);
@@ -726,9 +752,7 @@ async fn control_desktop_ui_tool(scope: &Scope, args: Value) -> Result<Value, Se
 }
 
 async fn list_external_providers_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
-    if !scope.can_read_external_sessions() {
-        return Err(ServerError::Forbidden);
-    }
+    scope.verify_live_external_session_claim().await?;
     let _: EmptyArgs = serde_json::from_value(args).map_err(|error| {
         invalid(format!(
             "list_external_providers accepts no arguments: {error}"
@@ -737,16 +761,12 @@ async fn list_external_providers_tool(scope: &Scope, args: Value) -> Result<Valu
     let payload = tokio::task::spawn_blocking(external_sessions::list_providers_payload)
         .await
         .map_err(|e| invalid(format!("external providers failed: {e}")))?;
-    if !scope.can_read_external_sessions() {
-        return Err(ServerError::Forbidden);
-    }
+    scope.verify_live_external_session_claim().await?;
     Ok(payload)
 }
 
 async fn list_external_sessions_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
-    if !scope.can_read_external_sessions() {
-        return Err(ServerError::Forbidden);
-    }
+    scope.verify_live_external_session_claim().await?;
     let request: ListExternalSessionsArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid list_external_sessions arguments: {error}")))?;
     let limit = request.limit.unwrap_or(20).clamp(1, 60);
@@ -760,16 +780,12 @@ async fn list_external_sessions_tool(scope: &Scope, args: Value) -> Result<Value
     })
     .await
     .map_err(|e| invalid(format!("list external sessions failed: {e}")))?;
-    if !scope.can_read_external_sessions() {
-        return Err(ServerError::Forbidden);
-    }
+    scope.verify_live_external_session_claim().await?;
     Ok(payload)
 }
 
 async fn read_external_session_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
-    if !scope.can_read_external_sessions() {
-        return Err(ServerError::Forbidden);
-    }
+    scope.verify_live_external_session_claim().await?;
     let request: ReadExternalSessionArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid read_external_session arguments: {error}")))?;
     let mode = request.mode.unwrap_or_else(|| "digest".to_string());
@@ -788,9 +804,7 @@ async fn read_external_session_tool(scope: &Scope, args: Value) -> Result<Value,
     .await
     .map_err(|e| invalid(format!("read external session join error: {e}")))?
     .map_err(invalid)?;
-    if !scope.can_read_external_sessions() {
-        return Err(ServerError::Forbidden);
-    }
+    scope.verify_live_external_session_claim().await?;
     Ok(payload)
 }
 
@@ -1609,5 +1623,89 @@ mod tests {
                 "isolated account must be denied calling {call}: {res}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn external_session_tools_require_live_owner_claim() {
+        use crate::context_recall::tests::{session, state, task};
+
+        async fn invoke(scope: &Scope, params: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":params});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let state = state().await;
+        session(&state, "ses_live", "buddy").await;
+        let mut turn = task("run_live_ext", "ses_live", "buddy");
+        turn.status = "queued".into();
+        state.store.upsert_task(&turn).await.unwrap();
+        let until = (Utc::now() + ChronoDuration::minutes(2)).to_rfc3339();
+        let claimed = state
+            .store
+            .claim_next_task(&now(), &until, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = Scope {
+            state: state.clone(),
+            agent: claimed.agent_id.clone(),
+            run: claimed.id.clone(),
+            session_id: claimed.session_id.clone(),
+            lease_generation: claimed.lease_generation,
+            active: Arc::new(AtomicBool::new(true)),
+        };
+
+        // Live claimed owner turn succeeds.
+        let ok = invoke(
+            &scope,
+            json!({"name": "list_external_providers", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(ok["isError"], false, "{ok}");
+
+        // Stale lease generation is rejected.
+        let mut stale = scope.clone();
+        stale.lease_generation += 1;
+        let err = invoke(
+            &stale,
+            json!({"name": "list_external_providers", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(err["isError"], true, "stale lease must be rejected: {err}");
+
+        // Expired lease is rejected.
+        let mut expired = claimed.clone();
+        expired.lease_until = Some("2001-01-01T00:00:00Z".into());
+        state.store.upsert_task(&expired).await.unwrap();
+        let err = invoke(
+            &scope,
+            json!({"name": "list_external_sessions", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(
+            err["isError"], true,
+            "expired lease must be rejected: {err}"
+        );
+
+        // Completed/cancelled task is rejected even with valid lease timestamp.
+        let mut completed = claimed;
+        completed.status = "completed".into();
+        state.store.upsert_task(&completed).await.unwrap();
+        let err = invoke(
+            &scope,
+            json!({"name": "read_external_session", "arguments": {"source": "codex", "external_id": "thr-1"}}),
+        )
+        .await;
+        assert_eq!(
+            err["isError"], true,
+            "completed run must be rejected: {err}"
+        );
     }
 }

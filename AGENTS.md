@@ -47,7 +47,7 @@ Any contributor or coding agent adding support for a new external AI client
 4. **Pass the Conformance Test Suite**:
    - Run `cargo test -p cuemesh-server external_sessions::tests` — the registry contract
      tests automatically verify unique canonical IDs, non-empty `icon_id`, safe missing-dir
-     handling, digest size bounds, and dual-semantic `resolve_continue_mode` behavior for
+     handling, digest size bounds, and dual-semantic `resolve_continue_plan` behavior for
      every registered provider.
 
 ### 2. Shipping Skills

@@ -66,9 +66,9 @@ automatically powers:
    - Unique canonical `id` and non-overlapping `aliases`
    - Non-empty `display_name` and `icon_id`
    - Zero panics and empty results when scanning an empty temporary home directory
-   - Bounded digest output within `max_chars`
-   - Accurate `resolve_continue_mode` routing (`resume` only when target backend matches
-     source and `can_native_resume` is true; `fork` otherwise)
+   - Bounded digest output within `max_chars` across every registered provider
+   - Accurate `resolve_continue_plan` routing across every registered provider (`resume`
+     only when target backend matches source and `can_native_resume` is true; `fork` otherwise)
 
 ## Example Provider Registration Skeleton
 
@@ -88,9 +88,9 @@ impl ExternalSessionProvider for ExampleProvider {
                 can_read: true,
                 can_search: true,
                 can_digest: true,
-                can_native_resume: true,
+                can_native_resume: false,
                 can_fork: true,
-                native_resume_mode: NativeResumeMode::CliResume,
+                native_resume_mode: NativeResumeMode::ForkOnly,
             },
         }
     }
@@ -111,13 +111,7 @@ impl ExternalSessionProvider for ExampleProvider {
         None
     }
 
-    fn native_resume_spec(&self, summary: &FederatedSessionSummary) -> Option<NativeResumeSpec> {
-        Some(NativeResumeSpec {
-            mode: NativeResumeMode::CliResume,
-            command: format!("example --resume {}", summary.external_id),
-            protocol: "cli-resume",
-            bidirectional: true,
-        })
-    }
+    // Keep the default `native_resume_spec` (`None`) until CueMesh wires upstream
+    // resume execution for this provider.
 }
 ```

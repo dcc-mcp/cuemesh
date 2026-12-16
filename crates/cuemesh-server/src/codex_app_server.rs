@@ -314,36 +314,70 @@ pub(super) fn matches(entry: &cuemesh_manifest::Entrypoint) -> bool {
     entry.extra.get("protocol").and_then(Value::as_str) == Some("codex-app-server")
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ExternalThreadBindingState {
+    pub(super) thread_id: Option<String>,
+    pub(super) reset_at: Option<String>,
+    pub(super) generation: u64,
+}
+
 fn external_binding_key(session_id: &str) -> String {
     format!("session:{session_id}:codex_external_binding")
 }
 
+pub(super) async fn load_external_thread_binding_state(
+    store: &dyn cuemesh_persist::Store,
+    session_id: &str,
+) -> Result<ExternalThreadBindingState, ServerError> {
+    if session_id.is_empty() {
+        return Ok(ExternalThreadBindingState::default());
+    }
+    let (_, stored) = store.settings(&external_binding_key(session_id)).await?;
+    Ok(ExternalThreadBindingState {
+        thread_id: stored
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        reset_at: stored
+            .get("reset_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        generation: stored
+            .get("generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
 pub(super) async fn load_external_thread_binding(
     store: &dyn cuemesh_persist::Store,
     session_id: &str,
 ) -> Result<Option<String>, ServerError> {
-    if session_id.is_empty() {
-        return Ok(None);
-    }
-    let (_, stored) = store.settings(&external_binding_key(session_id)).await?;
-    Ok(stored
-        .get("thread_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned))
+    Ok(load_external_thread_binding_state(store, session_id)
+        .await?
+        .thread_id)
 }
 
 pub(super) async fn save_external_thread_binding(
     store: &dyn cuemesh_persist::Store,
     session_id: &str,
     thread_id: &str,
-) -> Result<(), ServerError> {
+) -> Result<u64, ServerError> {
     if session_id.is_empty() || thread_id.trim().is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let key = external_binding_key(session_id);
-    let (revision, _) = store.settings(&key).await?;
+    let (revision, stored) = store.settings(&key).await?;
+    let next_gen = stored
+        .get("generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(1);
     store
         .merge_settings(
             &key,
@@ -351,36 +385,73 @@ pub(super) async fn save_external_thread_binding(
             json!({
                 "source": "codex",
                 "thread_id": thread_id.trim(),
+                "generation": next_gen,
+                "reset_at": Value::Null,
                 "updated_at": now(),
             }),
         )
         .await?;
-    Ok(())
+    Ok(next_gen)
 }
 
 pub(super) async fn clear_external_thread_binding(
     store: &dyn cuemesh_persist::Store,
     session_id: &str,
-) -> Result<(), ServerError> {
+) -> Result<u64, ServerError> {
     if session_id.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let key = external_binding_key(session_id);
     let (revision, stored) = store.settings(&key).await?;
-    if stored.get("thread_id").is_some_and(|v| !v.is_null()) {
-        store
-            .merge_settings(
-                &key,
-                revision,
-                json!({
-                    "source": Value::Null,
-                    "thread_id": Value::Null,
-                    "updated_at": now(),
-                }),
-            )
-            .await?;
+    let next_gen = stored
+        .get("generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let reset_at = now();
+    store
+        .merge_settings(
+            &key,
+            revision,
+            json!({
+                "source": Value::Null,
+                "thread_id": Value::Null,
+                "generation": next_gen,
+                "reset_at": reset_at,
+                "updated_at": reset_at,
+            }),
+        )
+        .await?;
+    Ok(next_gen)
+}
+
+fn resolve_authorized_target_resume_id(
+    explicit_resume_id: Option<String>,
+    explicit_binding_generation: Option<u64>,
+    task_created_at: &str,
+    binding: &ExternalThreadBindingState,
+) -> Option<String> {
+    if let Some(explicit) = explicit_resume_id {
+        if let Some(expected_gen) = explicit_binding_generation {
+            if expected_gen < binding.generation && binding.thread_id.is_none() {
+                return None;
+            }
+        }
+        if let Some(reset_at) = binding.reset_at.as_deref() {
+            let task_is_pre_reset = match (
+                chrono::DateTime::parse_from_rfc3339(task_created_at),
+                chrono::DateTime::parse_from_rfc3339(reset_at),
+            ) {
+                (Ok(task_ts), Ok(reset_ts)) => task_ts <= reset_ts,
+                _ => task_created_at <= reset_at,
+            };
+            if task_is_pre_reset {
+                return None;
+            }
+        }
+        return Some(explicit);
     }
-    Ok(())
+    binding.thread_id.clone()
 }
 
 fn requested_codex_resume_id(context: Option<&Value>) -> Result<Option<String>, ServerError> {
@@ -497,12 +568,23 @@ pub(super) async fn prompt(
         return Err(ServerError::Forbidden);
     }
     let explicit_resume_id = requested_codex_resume_id(sink.task.context.as_ref())?;
-    let persisted_resume_id = if is_owner_account && !session_id_owned.is_empty() {
-        load_external_thread_binding(sink.store, &session_id_owned).await?
+    let explicit_binding_gen = sink
+        .task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume/binding_generation"))
+        .and_then(Value::as_u64);
+    let binding_state = if is_owner_account && !session_id_owned.is_empty() {
+        load_external_thread_binding_state(sink.store, &session_id_owned).await?
     } else {
-        None
+        ExternalThreadBindingState::default()
     };
-    let target_resume_id = explicit_resume_id.or(persisted_resume_id);
+    let target_resume_id = resolve_authorized_target_resume_id(
+        explicit_resume_id,
+        explicit_binding_gen,
+        &sink.task.created_at,
+        &binding_state,
+    );
 
     let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
     let contract_hash = compute_contract_hash(
@@ -610,7 +692,13 @@ pub(super) async fn prompt(
                 }
             }
             if resumed && is_owner_account && !session_id_owned.is_empty() {
-                save_external_thread_binding(sink.store, &session_id_owned, &tid).await?;
+                let latest =
+                    load_external_thread_binding_state(sink.store, &session_id_owned).await?;
+                // Only persist the binding if no Start Fresh / reset advanced the generation
+                // while `thread/resume` was in flight.
+                if latest.generation == binding_state.generation {
+                    save_external_thread_binding(sink.store, &session_id_owned, &tid).await?;
+                }
             }
             (
                 proc,
@@ -2111,9 +2199,10 @@ mod image_tests {
         );
 
         // Authorized resume binding persists across warm eviction and clears on reset.
-        save_external_thread_binding(&store, &session.id, "thr-native-99")
+        let saved_gen = save_external_thread_binding(&store, &session.id, "thr-native-99")
             .await
             .unwrap();
+        assert_eq!(saved_gen, 1);
         assert_eq!(
             load_external_thread_binding(&store, &session.id)
                 .await
@@ -2121,14 +2210,46 @@ mod image_tests {
                 .as_deref(),
             Some("thr-native-99")
         );
-        clear_external_thread_binding(&store, &session.id)
+        let reset_gen = clear_external_thread_binding(&store, &session.id)
             .await
             .unwrap();
+        assert_eq!(reset_gen, 2);
+        let cleared_state = load_external_thread_binding_state(&store, &session.id)
+            .await
+            .unwrap();
+        assert_eq!(cleared_state.thread_id, None);
+        assert!(cleared_state.reset_at.is_some());
+
+        // A queued continuation carrying the pre-reset binding_generation or pre-reset timestamp
+        // must be fenced so it starts fresh instead of restoring the cleared external thread.
         assert_eq!(
-            load_external_thread_binding(&store, &session.id)
-                .await
-                .unwrap(),
+            resolve_authorized_target_resume_id(
+                Some("thr-native-99".into()),
+                Some(saved_gen),
+                "2026-01-01T00:00:00Z",
+                &cleared_state,
+            ),
             None
+        );
+        assert_eq!(
+            resolve_authorized_target_resume_id(
+                Some("thr-native-99".into()),
+                None,
+                "2020-01-01T00:00:00Z",
+                &cleared_state,
+            ),
+            None
+        );
+        // A brand-new explicit resume submitted AFTER reset is still allowed.
+        assert_eq!(
+            resolve_authorized_target_resume_id(
+                Some("thr-native-new".into()),
+                None,
+                "2099-01-01T00:00:00Z",
+                &cleared_state,
+            )
+            .as_deref(),
+            Some("thr-native-new")
         );
 
         // An isolated account attempting to resume an external Codex thread is forbidden.

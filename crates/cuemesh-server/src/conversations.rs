@@ -375,7 +375,7 @@ pub(super) async fn enqueue_admitted_turn(
 pub(super) struct PreparedTurn {
     pub task: TaskRecord,
     pub provenance: super::session_provenance::SessionProvenance,
-    fingerprint: String,
+    pub(super) fingerprint: String,
 }
 
 /// Validate and encode the turn before any worker in a batch becomes runnable.
