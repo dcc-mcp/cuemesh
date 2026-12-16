@@ -11,6 +11,8 @@ pub(super) struct SubagentRecipient {
     pub(super) label: String,
     pub(super) task: String,
     #[serde(default)]
+    pub(super) role: Option<String>,
+    #[serde(default)]
     pub(super) instructions: String,
     #[serde(default)]
     pub(super) skill_ids: Vec<String>,
@@ -21,6 +23,8 @@ pub(super) struct SubagentRecipient {
 pub(super) struct SubagentAssignmentOptions {
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
+    pub(super) strict_model: Option<bool>,
+    pub(super) open_in_pane: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +66,14 @@ struct StoredChildRecord {
     session_id: String,
     run_id: String,
     label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_effort: Option<String>,
+    #[serde(default)]
+    strict_model: bool,
     #[serde(default)]
     effective_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +91,14 @@ struct StoredChildMetadata {
     parent_session_id: String,
     proposal_id: String,
     label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_effort: Option<String>,
+    #[serde(default)]
+    strict_model: bool,
     #[serde(default)]
     instructions: String,
     #[serde(default)]
@@ -140,10 +160,17 @@ pub(super) fn runtime_capabilities(agent: &cuemesh_manifest::AgentManifest) -> V
             == Some(true)
             || ep.extra.contains_key("studio_dcc_agent")
     });
-    let assignment_options = target && agent.entrypoints.get("acp").is_some_and(is_claude_cli);
+    let is_promptable = agent.enabled != Some(false)
+        && (agent.agent_type == AgentType::ModelApi || agent.entrypoints.contains_key("acp"));
+    let assignment_options = is_promptable
+        && (agent.agent_type == AgentType::ModelApi
+            || agent
+                .entrypoints
+                .get("acp")
+                .is_some_and(|ep| is_claude_cli(ep) || codex_app_server::matches(ep)));
     json!({
         "parent": parent,
-        "target": target,
+        "target": target || is_promptable,
         "dcc_read_target": dcc_read_target,
         "assignment_options": assignment_options,
     })
@@ -285,47 +312,115 @@ async fn save_settings_with_retry(
     Err(PersistError::Conflict("Subagent state changed concurrently. Retry request.").into())
 }
 
+fn models_match(requested: &str, actual: &str) -> bool {
+    let req = requested.trim();
+    let act = actual.trim();
+    if req.eq_ignore_ascii_case(act) {
+        return true;
+    }
+    let req_tail = req.rsplit('/').next().unwrap_or(req);
+    let act_tail = act.rsplit('/').next().unwrap_or(act);
+    !req_tail.is_empty() && req_tail.eq_ignore_ascii_case(act_tail)
+}
+
+struct SpawnChildParams<'a> {
+    parent_session_id: &'a str,
+    proposal_id: &'a str,
+    assign_key: Option<String>,
+    recipient: &'a SubagentRecipient,
+    options: Option<&'a SubagentAssignmentOptions>,
+    dcc_read_scope: Option<Value>,
+    idempotency_seed: &'a str,
+    parent_run: Option<&'a str>,
+    allow_any_promptable: bool,
+}
+
 async fn spawn_managed_child(
     state: &AppState,
     directory: &Directory,
-    parent_session_id: &str,
-    proposal_id: &str,
-    assign_key: Option<String>,
-    recipient: &SubagentRecipient,
-    options: Option<&SubagentAssignmentOptions>,
-    dcc_read_scope: Option<Value>,
-    idempotency_seed: &str,
-    parent_run: Option<&str>,
+    params: SpawnChildParams<'_>,
 ) -> Result<StoredChildRecord, ServerError> {
+    let SpawnChildParams {
+        parent_session_id,
+        proposal_id,
+        assign_key,
+        recipient,
+        options,
+        dcc_read_scope,
+        idempotency_seed,
+        parent_run,
+        allow_any_promptable,
+    } = params;
     conversations::identifier(&recipient.agent_id, "recipient.agent_id")?;
     conversations::identifier(&recipient.label, "recipient.label")?;
     conversations::validate_prompt(&recipient.task)?;
     let target = directory.agent(&recipient.agent_id)?;
-    if !is_delegation_target(target) {
+    let is_promptable = target.enabled != Some(false)
+        && (target.agent_type == AgentType::ModelApi || target.entrypoints.contains_key("acp"));
+    if allow_any_promptable {
+        if !is_promptable {
+            return Err(ServerError::InvalidRequest(format!(
+                "agent '{}' is disabled or not promptable as a subagent",
+                recipient.agent_id
+            )));
+        }
+    } else if !is_delegation_target(target) {
         return Err(ServerError::InvalidRequest(format!(
             "agent '{}' is not configured as a subagent target",
             recipient.agent_id
         )));
     }
+
     let allowed_skills = prompt_guidance_ids(directory, &recipient.agent_id)?;
+    let requested_model = options
+        .and_then(|o| o.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requested_effort = options
+        .and_then(|o| o.effort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let strict_model = options.and_then(|o| o.strict_model).unwrap_or(false);
+    let open_in_pane = options.and_then(|o| o.open_in_pane).unwrap_or(false);
+    let role = recipient
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let run_opts = run_options::RunOptions {
-        model: options.and_then(|o| o.model.clone()),
-        effort: options.and_then(|o| o.effort.clone()),
+        model: requested_model.clone(),
+        effort: requested_effort.clone(),
         tier: None,
         permission_mode: None,
         skill_ids: (!recipient.skill_ids.is_empty()).then(|| recipient.skill_ids.clone()),
     };
-    let entrypoint = target
-        .entrypoints
-        .get("acp")
-        .ok_or_else(|| ServerError::InvalidRequest("target agent has no ACP entrypoint".into()))?;
-    let _ = run_opts.encode_with_skills(entrypoint, &allowed_skills)?;
+    if target.agent_type == AgentType::ModelApi {
+        let resolved = directory
+            .team()
+            .resolve_model_api(target)
+            .map_err(ServerError::InvalidRequest)?;
+        let _ = run_opts.encode_for_model_api(&resolved, &allowed_skills)?;
+    } else if let Some(entrypoint) = target.entrypoints.get("acp") {
+        let _ = run_opts.encode_with_skills(entrypoint, &allowed_skills)?;
+    } else {
+        return Err(ServerError::InvalidRequest(
+            "target agent has no ACP or model-api entrypoint".into(),
+        ));
+    }
 
     let child_session = open_session_for_agent(state, &recipient.agent_id).await?;
     let meta = StoredChildMetadata {
         parent_session_id: parent_session_id.to_owned(),
         proposal_id: proposal_id.to_owned(),
         label: recipient.label.clone(),
+        role: role.clone(),
+        requested_model: requested_model.clone(),
+        requested_effort: requested_effort.clone(),
+        strict_model,
         instructions: recipient.instructions.clone(),
         effective_skill_ids: recipient.skill_ids.clone(),
         dcc_read_scope: dcc_read_scope.clone(),
@@ -380,10 +475,36 @@ async fn spawn_managed_child(
                 "run_id": child_task.id,
                 "agent_id": recipient.agent_id,
                 "label": recipient.label,
+                "role": role,
+                "requested_model": requested_model,
+                "requested_effort": requested_effort,
+                "strict_model": strict_model,
                 "mode": MODE_MANAGED,
             }),
         ))
         .await?;
+
+    if open_in_pane {
+        let _ = state
+            .surface_bridge
+            .dispatch(
+                "open_session_tab",
+                json!({
+                    "session_id": child_session.id,
+                    "parent_session_id": parent_session_id,
+                    "label": recipient.label,
+                    "agent_id": recipient.agent_id,
+                    "model": requested_model,
+                    "effort": requested_effort,
+                    "role": role,
+                    "pane": "right",
+                }),
+                Some(recipient.agent_id.clone()),
+                Some(child_task.id.clone()),
+                Some(child_session.id.clone()),
+            )
+            .await;
+    }
 
     Ok(StoredChildRecord {
         proposal_id: proposal_id.to_owned(),
@@ -392,6 +513,10 @@ async fn spawn_managed_child(
         session_id: child_session.id,
         run_id: child_task.id,
         label: recipient.label.clone(),
+        role,
+        requested_model,
+        requested_effort,
+        strict_model,
         effective_skill_ids: recipient.skill_ids.clone(),
         dcc_read_scope,
     })
@@ -463,14 +588,17 @@ pub(super) async fn on_task_completed(
         match spawn_managed_child(
             state,
             &directory,
-            session_id,
-            &proposal_id,
-            None,
-            recipient,
-            None,
-            None,
-            &seed,
-            None,
+            SpawnChildParams {
+                parent_session_id: session_id,
+                proposal_id: &proposal_id,
+                assign_key: None,
+                recipient,
+                options: None,
+                dcc_read_scope: None,
+                idempotency_seed: &seed,
+                parent_run: None,
+                allow_any_promptable: false,
+            },
         )
         .await
         {
@@ -493,6 +621,56 @@ pub(super) async fn on_task_completed(
     }
 }
 
+async fn read_accepted_model_receipt(
+    state: &AppState,
+    session_id: &str,
+    run_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(events) = state
+        .store
+        .event_page(session_id, Some(run_id), -1)
+        .await
+    else {
+        return (None, None);
+    };
+    for ev in events.iter().rev() {
+        if ev.event_type == "prompt.options.accepted" {
+            let model = ev
+                .data
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let effort = ev
+                .data
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if model.is_some() || effort.is_some() {
+                return (model, effort);
+            }
+        }
+    }
+    for ev in events.iter().rev() {
+        if ev.event_type == "session.usage.updated" {
+            if let Some(model) = ev
+                .data
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                return (Some(model), None);
+            }
+        }
+    }
+    (None, None)
+}
+
 async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Value, ServerError> {
     let status = state.store.get_task(&child.run_id).await?.map(|task| {
         if task.status == "cancel_requested" {
@@ -505,12 +683,25 @@ async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Va
         .pending_run_approvals
         .for_session(&child.session_id)
         .await;
+    let (actual_model, actual_effort) =
+        read_accepted_model_receipt(state, &child.session_id, &child.run_id).await;
+    let model_verified = match (child.requested_model.as_deref(), actual_model.as_deref()) {
+        (Some(req), Some(act)) => Some(models_match(req, act)),
+        _ => None,
+    };
     Ok(json!({
         "proposal_id": child.proposal_id,
         "agent_id": child.agent_id,
         "session_id": child.session_id,
         "run_id": child.run_id,
         "label": child.label,
+        "role": child.role,
+        "requested_model": child.requested_model,
+        "requested_effort": child.requested_effort,
+        "actual_model": actual_model,
+        "actual_effort": actual_effort,
+        "model_verified": model_verified,
+        "strict_model": child.strict_model,
         "status": status,
         "mode": MODE_MANAGED,
         "can_continue": true,
@@ -665,14 +856,17 @@ pub(super) async fn assign(
     let record = spawn_managed_child(
         &state,
         &directory,
-        &id,
-        &proposal_id,
-        Some(input.key),
-        &input.recipient,
-        input.options.as_ref(),
-        dcc_read_scope,
-        &seed,
-        parent_run.as_deref(),
+        SpawnChildParams {
+            parent_session_id: &id,
+            proposal_id: &proposal_id,
+            assign_key: Some(input.key),
+            recipient: &input.recipient,
+            options: input.options.as_ref(),
+            dcc_read_scope,
+            idempotency_seed: &seed,
+            parent_run: parent_run.as_deref(),
+            allow_any_promptable: true,
+        },
     )
     .await?;
     let hydrated = hydrate_child(&state, &record).await?;
@@ -680,6 +874,360 @@ pub(super) async fn assign(
     let serialized = serde_json::to_value(&stored)?;
     save_settings_with_retry(&state, &key, |_| Ok(serialized.clone())).await?;
     Ok(Json(json!({ "children": [hydrated] })))
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct SpawnNamedSubagentRequest {
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    pub agent_id: String,
+    pub label: String,
+    pub task: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub strict_model: bool,
+    #[serde(default)]
+    pub open_in_pane: bool,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+}
+
+/// Programmatic entry point shared by `cuemesh_subagent` MCP tool and Codex-style
+/// split-pane orchestration: spawns a named worker subagent with independent
+/// `model`/`effort` overrides, verifies model receipts, and optionally opens a
+/// right split-pane tab on the connected desktop surface.
+pub(crate) async fn spawn_named_subagent(
+    state: &AppState,
+    req: SpawnNamedSubagentRequest,
+) -> Result<Value, ServerError> {
+    let directory = custom_agents::directory(state).await?;
+    let resolved_agent_id = if req.agent_id.trim().is_empty() || req.agent_id == "auto" {
+        superagent::route_agent(state, &req.task, &[], None, None, None).await?
+    } else {
+        req.agent_id.trim().to_owned()
+    };
+
+    let parent_session_id = match req
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sid) => {
+            ensure_session(state, sid).await?;
+            sid.to_owned()
+        }
+        None => open_session_for_agent(state, &resolved_agent_id).await?.id,
+    };
+
+    let assign_key = req
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("sub_{}", Uuid::new_v4().simple()));
+
+    let _guard = state.subagent_lock.lock().await;
+    let key = parent_settings_key(&parent_session_id);
+    let (_, raw_parent) = state.store.settings(&key).await?;
+    let mut stored =
+        serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    if let Some(existing) = stored
+        .children
+        .iter()
+        .find(|item| item.assign_key.as_deref() == Some(assign_key.as_str()))
+    {
+        return Ok(json!({
+            "parent_session_id": parent_session_id,
+            "reused": true,
+            "subagent": hydrate_child(state, existing).await?,
+        }));
+    }
+
+    let recipient = SubagentRecipient {
+        agent_id: resolved_agent_id,
+        label: req.label,
+        task: req.task,
+        role: req.role,
+        instructions: req.instructions.unwrap_or_default(),
+        skill_ids: req.skill_ids,
+    };
+    let options = SubagentAssignmentOptions {
+        model: req.model,
+        effort: req.effort,
+        strict_model: Some(req.strict_model),
+        open_in_pane: Some(req.open_in_pane),
+    };
+    let proposal_id = format!("prop_assign_{}", Uuid::new_v4().simple());
+    let seed = format!("assign:{assign_key}");
+    let record = spawn_managed_child(
+        state,
+        &directory,
+        SpawnChildParams {
+            parent_session_id: &parent_session_id,
+            proposal_id: &proposal_id,
+            assign_key: Some(assign_key),
+            recipient: &recipient,
+            options: Some(&options),
+            dcc_read_scope: None,
+            idempotency_seed: &seed,
+            parent_run: req.parent_run_id.as_deref(),
+            allow_any_promptable: true,
+        },
+    )
+    .await?;
+    let hydrated = hydrate_child(state, &record).await?;
+    stored.children.push(record);
+    let serialized = serde_json::to_value(&stored)?;
+    save_settings_with_retry(state, &key, |_| Ok(serialized.clone())).await?;
+    Ok(json!({
+        "parent_session_id": parent_session_id,
+        "reused": false,
+        "subagent": hydrated,
+    }))
+}
+
+pub(crate) async fn list_subagents(
+    state: &AppState,
+    parent_session_id: &str,
+) -> Result<Value, ServerError> {
+    build_state_payload(state, parent_session_id).await
+}
+
+pub(crate) async fn inspect_subagent(
+    state: &AppState,
+    child_session_id: &str,
+) -> Result<Value, ServerError> {
+    let meta = load_child_metadata(state, child_session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("subagent session '{child_session_id}'")))?;
+    let (_, raw_parent) = state
+        .store
+        .settings(&parent_settings_key(&meta.parent_session_id))
+        .await?;
+    let stored = serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    let child_record = stored
+        .children
+        .iter()
+        .find(|c| c.session_id == child_session_id)
+        .cloned()
+        .ok_or_else(|| ServerError::NotFound(format!("subagent '{child_session_id}'")))?;
+    let hydrated = hydrate_child(state, &child_record).await?;
+    let messages = state.store.list_messages(child_session_id).await?;
+    let recent: Vec<Value> = messages
+        .into_iter()
+        .rev()
+        .take(10)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "seq": m.seq,
+                "role": m.role,
+                "content": m.content,
+                "created_at": m.created_at,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "parent_session_id": meta.parent_session_id,
+        "subagent": hydrated,
+        "messages": recent,
+    }))
+}
+
+pub(crate) async fn send_subagent_followup(
+    state: &AppState,
+    child_session_id: &str,
+    message: &str,
+    model_override: Option<String>,
+    effort_override: Option<String>,
+) -> Result<Value, ServerError> {
+    conversations::validate_prompt(message)?;
+    let meta = load_child_metadata(state, child_session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("subagent session '{child_session_id}'")))?;
+    let child_session = state
+        .store
+        .get_session(child_session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("session '{child_session_id}'")))?;
+
+    let effective_model = model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| meta.requested_model.clone());
+    let effective_effort = effort_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| meta.requested_effort.clone());
+
+    let run_opts = run_options::RunOptions {
+        model: effective_model.clone(),
+        effort: effective_effort.clone(),
+        tier: None,
+        permission_mode: None,
+        skill_ids: (!meta.effective_skill_ids.is_empty())
+            .then(|| meta.effective_skill_ids.clone()),
+    };
+
+    let task = conversations::enqueue_admitted_turn(
+        state,
+        &child_session,
+        conversations::TurnRequest {
+            content: message,
+            context: None,
+            options: run_opts,
+            source: "subagent_followup",
+            key: None,
+            thread_id: None,
+            max_attempts: 1,
+            run_after: None,
+        },
+        &cuemesh_persist::Admission {
+            goal: None,
+            parent: None,
+        },
+    )
+    .await?;
+
+    let _guard = state.subagent_lock.lock().await;
+    let pkey = parent_settings_key(&meta.parent_session_id);
+    let (_, raw_parent) = state.store.settings(&pkey).await?;
+    let mut stored =
+        serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    let mut updated_child = None;
+    for child in &mut stored.children {
+        if child.session_id == child_session_id {
+            child.run_id = task.id.clone();
+            if effective_model.is_some() {
+                child.requested_model = effective_model.clone();
+            }
+            if effective_effort.is_some() {
+                child.requested_effort = effective_effort.clone();
+            }
+            updated_child = Some(child.clone());
+            break;
+        }
+    }
+    if let Some(child) = updated_child {
+        let serialized = serde_json::to_value(&stored)?;
+        save_settings_with_retry(state, &pkey, |_| Ok(serialized.clone())).await?;
+        let hydrated = hydrate_child(state, &child).await?;
+        return Ok(json!({
+            "parent_session_id": meta.parent_session_id,
+            "run_id": task.id,
+            "subagent": hydrated,
+        }));
+    }
+    Ok(json!({
+        "parent_session_id": meta.parent_session_id,
+        "session_id": child_session_id,
+        "run_id": task.id,
+    }))
+}
+
+pub(crate) async fn cancel_subagent(
+    state: &AppState,
+    child_session_id: &str,
+) -> Result<Value, ServerError> {
+    let meta = load_child_metadata(state, child_session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("subagent session '{child_session_id}'")))?;
+    let (_, raw_parent) = state
+        .store
+        .settings(&parent_settings_key(&meta.parent_session_id))
+        .await?;
+    let stored = serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    let child = stored
+        .children
+        .iter()
+        .find(|c| c.session_id == child_session_id)
+        .ok_or_else(|| ServerError::NotFound(format!("subagent '{child_session_id}'")))?;
+    let task = conversations::request_cancel(state, &child.run_id).await?;
+    Ok(json!({
+        "parent_session_id": meta.parent_session_id,
+        "session_id": child.session_id,
+        "run_id": child.run_id,
+        "label": child.label,
+        "cancelled": true,
+        "status": task.status,
+    }))
+}
+
+pub(super) async fn inspect_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path((parent_id, child_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    ensure_session(&state, &parent_id).await?;
+    let data = inspect_subagent(&state, &child_id).await?;
+    if data["parent_session_id"].as_str() != Some(parent_id.as_str()) {
+        return Err(ServerError::NotFound(format!(
+            "subagent '{child_id}' under session '{parent_id}'"
+        )));
+    }
+    Ok(Json(data))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubagentFollowupInput {
+    message: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+pub(super) async fn send_message_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path((parent_id, child_id)): Path<(String, String)>,
+    Json(input): Json<SubagentFollowupInput>,
+) -> Result<Json<Value>, ServerError> {
+    ensure_session(&state, &parent_id).await?;
+    let meta = load_child_metadata(&state, &child_id)
+        .await?
+        .filter(|m| m.parent_session_id == parent_id)
+        .ok_or_else(|| {
+            ServerError::NotFound(format!("subagent '{child_id}' under session '{parent_id}'"))
+        })?;
+    let _ = meta;
+    Ok(Json(
+        send_subagent_followup(&state, &child_id, &input.message, input.model, input.effort)
+            .await?,
+    ))
+}
+
+pub(super) async fn cancel_handler(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path((parent_id, child_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ServerError> {
+    ensure_session(&state, &parent_id).await?;
+    let _ = load_child_metadata(&state, &child_id)
+        .await?
+        .filter(|m| m.parent_session_id == parent_id)
+        .ok_or_else(|| {
+            ServerError::NotFound(format!("subagent '{child_id}' under session '{parent_id}'"))
+        })?;
+    Ok(Json(cancel_subagent(&state, &child_id).await?))
 }
 
 pub(super) async fn fork_session(

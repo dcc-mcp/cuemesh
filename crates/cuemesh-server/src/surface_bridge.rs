@@ -324,6 +324,66 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 .filter(|t| !t.is_empty());
             Ok(json!({ "artifactId": artifact_id, "title": title }))
         }
+        "open_session_tab" => {
+            let session_id = obj
+                .get("session_id")
+                .or_else(|| obj.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("open_session_tab requires `session_id`".into())
+                })?;
+            let label = obj
+                .get("label")
+                .or_else(|| obj.get("title"))
+                .and_then(Value::as_str)
+                .map(|t| clamp_text(t, 120))
+                .filter(|t| !t.is_empty());
+            let agent_id = obj
+                .get("agent_id")
+                .or_else(|| obj.get("agentId"))
+                .and_then(Value::as_str)
+                .map(|t| clamp_text(t, 120))
+                .filter(|t| !t.is_empty());
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .map(|t| clamp_text(t, 128))
+                .filter(|t| !t.is_empty());
+            let effort = obj
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(|t| clamp_text(t, 32))
+                .filter(|t| !t.is_empty());
+            let role = obj
+                .get("role")
+                .and_then(Value::as_str)
+                .map(|t| clamp_text(t, 64))
+                .filter(|t| !t.is_empty());
+            let parent_session_id = obj
+                .get("parent_session_id")
+                .or_else(|| obj.get("parentSessionId"))
+                .and_then(Value::as_str)
+                .map(|t| clamp_text(t, 128))
+                .filter(|t| !t.is_empty());
+            let pane = obj
+                .get("pane")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| matches!(*p, "right" | "main"))
+                .unwrap_or("right");
+            Ok(json!({
+                "sessionId": session_id,
+                "label": label,
+                "agentId": agent_id,
+                "model": model,
+                "effort": effort,
+                "role": role,
+                "parentSessionId": parent_session_id,
+                "pane": pane,
+            }))
+        }
         "navigate_view" => {
             let view = obj
                 .get("view")
@@ -332,10 +392,19 @@ pub(crate) fn validate_surface_action(action: &str, params: Value) -> Result<Val
                 .unwrap_or("");
             if !matches!(
                 view,
-                "home" | "feed" | "memory" | "automations" | "files" | "plugins" | "settings"
+                "home"
+                    | "feed"
+                    | "memory"
+                    | "automations"
+                    | "files"
+                    | "plugins"
+                    | "runtimes"
+                    | "trackers"
+                    | "inbox"
+                    | "settings"
             ) {
                 return Err(ServerError::InvalidRequest(
-                    "navigate_view requires `view` in: home, feed, memory, automations, files, plugins, settings".into(),
+                    "navigate_view requires `view` in: home, feed, memory, automations, files, plugins, runtimes, trackers, inbox, settings".into(),
                 ));
             }
             Ok(json!({ "view": view }))

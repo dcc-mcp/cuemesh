@@ -38,7 +38,7 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
             "capabilities": [
                 "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
                 "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
-                "cuemesh_discover", "cuemesh_delegate", "cuemesh_status",
+                "cuemesh_discover", "cuemesh_delegate", "cuemesh_subagent", "cuemesh_status",
                 "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution", "cuemesh_feed",
                 "cuemesh_dcc", "cuemesh_surface"
             ]
@@ -322,6 +322,9 @@ async fn dispatch_tool(
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_delegate" => call_super_delegate(state, principal, headers, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_subagent" => call_super_subagent(state, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_status" => call_super_status(state, &args)
@@ -717,6 +720,144 @@ async fn call_super_delegate(
     let idem = args.get("idempotency_key").and_then(Value::as_str);
     let (_, receipt) = superagent::delegate_internal(state, req, lineage, idem, principal).await?;
     Ok(receipt)
+}
+
+async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    match action {
+        "spawn" => {
+            let task = args
+                .get("task")
+                .or_else(|| args.get("instruction"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_subagent spawn requires 'task'".into())
+                })?
+                .to_owned();
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Worker")
+                .to_owned();
+            let agent_id = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned();
+            let skill_ids: Vec<String> = args
+                .get("skill_ids")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let req = crate::subagents::SpawnNamedSubagentRequest {
+                parent_session_id: args
+                    .get("parent_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                agent_id,
+                label,
+                task,
+                role: args.get("role").and_then(Value::as_str).map(str::to_owned),
+                instructions: args
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                skill_ids,
+                model: args.get("model").and_then(Value::as_str).map(str::to_owned),
+                effort: args.get("effort").and_then(Value::as_str).map(str::to_owned),
+                strict_model: args
+                    .get("strict_model")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                open_in_pane: args
+                    .get("open_in_pane")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                key: args
+                    .get("idempotency_key")
+                    .or_else(|| args.get("key"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                parent_run_id: args
+                    .get("parent_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            crate::subagents::spawn_named_subagent(state, req).await
+        }
+        "list" => {
+            let parent_session_id = args
+                .get("parent_session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent list requires 'parent_session_id'".into(),
+                    )
+                })?;
+            crate::subagents::list_subagents(state, parent_session_id).await
+        }
+        "inspect" => {
+            let child_session_id = args
+                .get("child_session_id")
+                .or_else(|| args.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent inspect requires 'child_session_id'".into(),
+                    )
+                })?;
+            crate::subagents::inspect_subagent(state, child_session_id).await
+        }
+        "send" => {
+            let child_session_id = args
+                .get("child_session_id")
+                .or_else(|| args.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent send requires 'child_session_id'".into(),
+                    )
+                })?;
+            let message = args
+                .get("message")
+                .or_else(|| args.get("task"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_subagent send requires 'message'".into())
+                })?;
+            crate::subagents::send_subagent_followup(
+                state,
+                child_session_id,
+                message,
+                args.get("model").and_then(Value::as_str).map(str::to_owned),
+                args.get("effort").and_then(Value::as_str).map(str::to_owned),
+            )
+            .await
+        }
+        "cancel" => {
+            let child_session_id = args
+                .get("child_session_id")
+                .or_else(|| args.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent cancel requires 'child_session_id'".into(),
+                    )
+                })?;
+            crate::subagents::cancel_subagent(state, child_session_id).await
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown subagent action '{other}' (use spawn, list, inspect, send, or cancel)"
+        ))),
+    }
 }
 
 async fn call_super_status(state: &AppState, args: &Value) -> Result<Value, ServerError> {
@@ -2174,8 +2315,38 @@ fn mcp_tool_descriptors() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "cuemesh_subagent",
+            "description": "Codex-style named subagent orchestration with independent per-subagent model/effort overrides, live model verification receipts (`model_verified`), interactive follow-ups, and optional right split-pane opening (`open_in_pane`). Works across Claude, Codex, custom local runtimes, and Model API agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["spawn", "list", "inspect", "send", "cancel"],
+                        "default": "list"
+                    },
+                    "parent_session_id": { "type": "string", "description": "Parent coordinator session ID (auto-created on spawn if omitted)." },
+                    "child_session_id": { "type": "string", "description": "Subagent session ID for inspect, send, or cancel." },
+                    "label": { "type": "string", "description": "Human-readable worker name (e.g. 'Laplace', 'Reviewer')." },
+                    "role": { "type": "string", "description": "Optional role label (e.g. 'vision-tester', 'worker')." },
+                    "agent_id": { "type": "string", "description": "Target agent or custom runtime ID, or 'auto'." },
+                    "task": { "type": "string", "description": "Subagent task instruction for action='spawn'." },
+                    "message": { "type": "string", "description": "Follow-up prompt for action='send'." },
+                    "instructions": { "type": "string", "description": "Optional scoped system instructions for the subagent." },
+                    "model": { "type": "string", "description": "Explicit per-subagent model override (e.g. 'gpt-6.1-terra')." },
+                    "effort": { "type": "string", "description": "Explicit reasoning effort override (low, medium, high, xhigh, max)." },
+                    "strict_model": { "type": "boolean", "default": false, "description": "Record strict model-verification intent on this subagent." },
+                    "open_in_pane": { "type": "boolean", "default": false, "description": "Dispatch open_session_tab to open the subagent interactively in the right split pane." },
+                    "skill_ids": { "type": "array", "items": { "type": "string" } },
+                    "parent_run_id": { "type": "string", "description": "Optional parent run ID for ADR 0006 cascade cancellation." },
+                    "idempotency_key": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "cuemesh_surface",
-            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
+            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2190,10 +2361,10 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
                     "ui_action": {
                         "type": "string",
-                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
+                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
                         "description": "Allowlisted Desktop UI command for action='dispatch'."
                     },
-                    "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report)." }
+                    "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report or {session_id, label, model, pane} for open_session_tab)." }
                 },
                 "additionalProperties": false
             }

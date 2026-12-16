@@ -694,6 +694,18 @@ pub fn router(state: AppState) -> Router {
             post(subagents::assign),
         )
         .route(
+            "/api/v1/sessions/{id}/subagents/{child_id}",
+            get(subagents::inspect_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/subagents/{child_id}/messages",
+            post(subagents::send_message_handler),
+        )
+        .route(
+            "/api/v1/sessions/{id}/subagents/{child_id}/cancel",
+            post(subagents::cancel_handler),
+        )
+        .route(
             "/api/v1/sessions/{id}/acp-options",
             get(session_runtime::get_options).put(session_runtime::set_option),
         )
