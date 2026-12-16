@@ -72,10 +72,37 @@ pub struct CuaFallbackHint {
     pub title_hint: Option<String>,
 }
 
+/// Authentication / token reuse strategy for a custom runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeAuthMode {
+    /// Inherit the local CLI/desktop app's existing logged-in subscription or OAuth session.
+    #[default]
+    InheritSession,
+    /// Reuse a local OAuth profile managed by the runtime binary.
+    OauthLocal,
+    /// Resolve an indirect credential reference (`env:VAR`, `secret:NAME`, `keychain:NAME`).
+    SecretRef,
+    /// Unauthenticated local endpoint (e.g. local Ollama / self-hosted LAN engine).
+    None,
+}
+
+impl RuntimeAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InheritSession => "inherit_session",
+            Self::OauthLocal => "oauth_local",
+            Self::SecretRef => "secret_ref",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Known WorkTracker driver identifiers (extensible via `Generic` / `McpBridge`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkTrackerDriver {
+    Local,
     Multica,
     Kitsu,
     Ayon,
@@ -84,6 +111,7 @@ pub enum WorkTrackerDriver {
     Ftrack,
     Linear,
     Jira,
+    Tapd,
     Github,
     McpBridge,
     Generic,
@@ -116,6 +144,18 @@ pub struct CustomRuntimeSpec {
     pub enabled: bool,
     #[serde(default)]
     pub direction: RuntimeDirection,
+    /// How this runtime authenticates (defaults to inheriting the local CLI/app login subscription).
+    #[serde(default)]
+    pub auth_mode: RuntimeAuthMode,
+    /// Human-readable subscription or token pool label shown in the main chat switcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_label: Option<String>,
+    /// Allow selecting this runtime directly in the main chat switcher (like Claude Code / Codex).
+    #[serde(default = "default_true")]
+    pub chat_enabled: bool,
+    /// Allow the Super Agent to dispatch subagent/delegate tasks to this runtime.
+    #[serde(default = "default_true")]
+    pub delegate_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,7 +389,10 @@ impl CustomRuntimeSpec {
     /// [`AgentManifest`] so CueMesh discovery, chat, and `cuemesh_delegate` can
     /// route to it automatically without restarting the server.
     pub fn to_agent_manifest(&self) -> Option<AgentManifest> {
-        if !self.enabled || self.direction == RuntimeDirection::Inbound {
+        if !self.enabled
+            || self.direction == RuntimeDirection::Inbound
+            || (!self.chat_enabled && !self.delegate_enabled)
+        {
             return None;
         }
         let cfg = self.config.as_object()?;
@@ -511,8 +554,23 @@ impl CustomRuntimeSpec {
         };
 
         let mut tags = self.capability_tags.clone();
-        if !tags.iter().any(|t| t == "custom-runtime") {
-            tags.push("custom-runtime".into());
+        for tag in [
+            Some("custom-runtime".to_owned()),
+            Some(format!("auth:{}", self.auth_mode.as_str())),
+            self.chat_enabled.then(|| "chat-enabled".to_owned()),
+            self.delegate_enabled.then(|| "delegate-enabled".to_owned()),
+            self.subscription_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("sub:{s}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !tags.iter().any(|t| t == &tag) {
+                tags.push(tag);
+            }
         }
         Some(AgentManifest {
             id: self.id.clone(),
@@ -577,6 +635,10 @@ mod tests {
             kind: CustomRuntimeKind::ModelApi,
             enabled: true,
             direction: RuntimeDirection::Outbound,
+            auth_mode: RuntimeAuthMode::SecretRef,
+            subscription_label: Some("Internal Token Pool".into()),
+            chat_enabled: true,
+            delegate_enabled: true,
             description: None,
             role: None,
             capability_tags: vec![],
@@ -618,6 +680,10 @@ mod tests {
             kind: CustomRuntimeKind::CodexAppServer,
             enabled: true,
             direction: RuntimeDirection::Bidirectional,
+            auth_mode: RuntimeAuthMode::InheritSession,
+            subscription_label: Some("Local Codex Subscription".into()),
+            chat_enabled: true,
+            delegate_enabled: true,
             description: Some("Private desktop Codex engine".into()),
             role: Some("vision-and-code".into()),
             capability_tags: vec!["coding".into(), "vision".into()],
@@ -649,6 +715,14 @@ mod tests {
             manifest.entrypoints["acp"].extra["codex_home"],
             json!(r"C:\Users\alice\.custom-engine\engine")
         );
+
+        assert!(manifest.tags.iter().any(|t| t == "auth:inherit_session"));
+        assert!(manifest.tags.iter().any(|t| t == "chat-enabled"));
+        assert!(manifest.tags.iter().any(|t| t == "delegate-enabled"));
+        assert!(manifest
+            .tags
+            .iter()
+            .any(|t| t == "sub:Local Codex Subscription"));
 
         let exported = spec.export_redacted();
         assert_eq!(

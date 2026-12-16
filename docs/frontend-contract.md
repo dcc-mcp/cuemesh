@@ -7,7 +7,7 @@ Web, desktop, and other clients.
 See [Inbox, settings and backups](inbox-and-settings.md) for inbox SSE,
 provider checks, connections, devices, history migration, and backup restore.
 
-For reopening the last committed session, opt-in leader recall, and durable activity pages, see [activity and recall](activity-and-recall.md). For instance discovery and supported operations, see the [integration API](integration-api.md). For shared saved views, subscription history, SSE replay, scoped bot access and offline SDK caches, see [subscriptions](subscriptions.md).
+For reopening the last committed session, opt-in leader recall, and durable activity pages, see [activity and recall](activity-and-recall.md). For instance discovery and supported operations, see the [integration API](integration-api.md). For shared saved views, subscription history, SSE replay, scoped bot access and offline SDK caches, see [subscriptions](subscriptions.md). For the lean headless `super-agent` MCP surface (`/mcp/super-agent`), see [Super Agent MCP contract](super-agent-mcp-contract.md). For the Unified Issue Spine (`/api/v1/issues`), Deliverable Library (`/api/v1/library/outputs`), and private local Custom Runtimes (`/api/v1/custom-runtimes`), see [Issues, Library & Custom Runtimes contract](issues-and-library-contract.md).
 
 ## Connect
 
@@ -95,7 +95,10 @@ The feature panels map to these routes.
 | Tool call | `POST /api/v1/agents/{id}/mcp/{server}/tools/{tool}/call` |
 | Computers | `/api/v1/agents/{id}/computers` |
 | Routines | `/api/v1/agents/{id}/routines` |
-| Protocol card | `/.well-known/agent-card.json` |
+| Protocol card | `/.well-known/agent-card.json` (advertises `mcpEndpoint` & `superAgentMcpEndpoint`) |
+| Unified Issues & PR Index | `/api/v1/issues`, `/api/v1/issues/prs`, `/api/v1/trackers` |
+| Deliverable Library | `/api/v1/library/outputs`, `/api/v1/sessions/{id}/outputs` |
+| Custom Runtimes | `/api/v1/custom-runtimes` |
 
 ## Chat and history
 
@@ -115,11 +118,47 @@ POST /api/v1/sessions/import
 
 Messages, prompt runs, and individual imported messages accept an optional
 `context` object. Its required fields are `kind` and `app`. Supported kinds
-are `dcc`, `channel`, `runtime`, `browser`, `shell`, and `other`. Optional
+are `dcc`, `channel`, `runtime`, `browser`, `shell`, `voice`, and `other`. Optional
 fields include `host`, RFC3339 `captured_at`, and an `attrs` object. A context
 is limited to 16 KiB. Message history, run details, and lifecycle events
 preserve its original JSON values. Text deltas keep their compact payload.
 Reusing a run idempotency key with a different context returns a conflict.
+
+### Voice dictation & Live Call input modality metadata
+
+Any client performing speech-to-text dictation (Desktop, Web, Mobile, or DCC
+sidebar) or Live Voice Calls may attach typed input-modality metadata on
+`context.attrs` (either with `kind: "voice"` or alongside another source kind
+such as `kind: "dcc"`):
+
+```json
+{
+  "kind": "voice",
+  "app": "desktop_dictation",
+  "attrs": {
+    "input_modality": "voice_dictation",
+    "speech": {
+      "source": "stt",
+      "provider": "whisper",
+      "locale": "zh-CN",
+      "confidence": 0.87,
+      "possible_homophones": true,
+      "utterance_id": "utt_01"
+    }
+  }
+}
+```
+
+- `attrs.input_modality` accepts `"text"`, `"voice_dictation"`, or
+  `"voice_live_call"` (invalid values return `400`).
+- `attrs.speech.confidence`, when present, must be a finite number in `0.0..=1.0`.
+- CueMesh preserves `input_modality`, `speech`, `call_id`, and `voice_directive`
+  inside the turn's prompt metadata and appends a server-owned, injection-safe
+  voice-transcription notice across both ACP/CLI runtimes and `model-api`
+  backends so agents charitably resolve phonetic/accent homophones using
+  conversation context while still confirming destructive or ambiguous actions.
+- Live Voice Calls (`/api/v1/live-calls/*`) automatically populate
+  `kind: "voice"`, `input_modality: "voice_live_call"`, and `attrs.speech`.
 
 For an embedded local DCC client, request
 `GET /api/v1/dcc/context?app=blender&pid=<host-pid>` when sending a message.

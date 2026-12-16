@@ -25,6 +25,8 @@ pub(super) struct SubagentAssignmentOptions {
     pub(super) effort: Option<String>,
     pub(super) strict_model: Option<bool>,
     pub(super) open_in_pane: Option<bool>,
+    pub(super) issue_id: Option<String>,
+    pub(super) auto_create_issue: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -870,10 +872,29 @@ pub(super) async fn assign(
     )
     .await?;
     let hydrated = hydrate_child(&state, &record).await?;
+    let bound_issue = crate::issues::bind_or_create_for_subagent(
+        &state,
+        input.options.as_ref().and_then(|o| o.issue_id.as_deref()),
+        input
+            .options
+            .as_ref()
+            .and_then(|o| o.auto_create_issue)
+            .unwrap_or(false),
+        &id,
+        &record.session_id,
+        &record.agent_id,
+        &record.label,
+        record.role.as_deref(),
+        &input.recipient.task,
+    )
+    .await;
     stored.children.push(record);
     let serialized = serde_json::to_value(&stored)?;
     save_settings_with_retry(&state, &key, |_| Ok(serialized.clone())).await?;
-    Ok(Json(json!({ "children": [hydrated] })))
+    Ok(Json(json!({
+        "children": [hydrated],
+        "issue": bound_issue.map(|(issue_id, issue_key)| json!({ "id": issue_id, "key": issue_key })),
+    })))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -901,6 +922,10 @@ pub(crate) struct SpawnNamedSubagentRequest {
     pub key: Option<String>,
     #[serde(default)]
     pub parent_run_id: Option<String>,
+    #[serde(default)]
+    pub issue_id: Option<String>,
+    #[serde(default)]
+    pub auto_create_issue: bool,
 }
 
 /// Programmatic entry point shared by `cuemesh_subagent` MCP tool and Codex-style
@@ -969,6 +994,8 @@ pub(crate) async fn spawn_named_subagent(
         effort: req.effort,
         strict_model: Some(req.strict_model),
         open_in_pane: Some(req.open_in_pane),
+        issue_id: req.issue_id.clone(),
+        auto_create_issue: Some(req.auto_create_issue),
     };
     let proposal_id = format!("prop_assign_{}", Uuid::new_v4().simple());
     let seed = format!("assign:{assign_key}");
@@ -989,6 +1016,18 @@ pub(crate) async fn spawn_named_subagent(
     )
     .await?;
     let hydrated = hydrate_child(state, &record).await?;
+    let bound_issue = crate::issues::bind_or_create_for_subagent(
+        state,
+        req.issue_id.as_deref(),
+        req.auto_create_issue,
+        &parent_session_id,
+        &record.session_id,
+        &record.agent_id,
+        &record.label,
+        record.role.as_deref(),
+        &recipient.task,
+    )
+    .await;
     stored.children.push(record);
     let serialized = serde_json::to_value(&stored)?;
     save_settings_with_retry(state, &key, |_| Ok(serialized.clone())).await?;
@@ -996,6 +1035,7 @@ pub(crate) async fn spawn_named_subagent(
         "parent_session_id": parent_session_id,
         "reused": false,
         "subagent": hydrated,
+        "issue": bound_issue.map(|(issue_id, issue_key)| json!({ "id": issue_id, "key": issue_key })),
     }))
 }
 

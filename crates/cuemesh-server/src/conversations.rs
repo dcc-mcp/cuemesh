@@ -181,7 +181,7 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
         .ok_or_else(|| invalid("must be an object"))?;
     if !matches!(
         object.get("kind").and_then(Value::as_str),
-        Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "other")
+        Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "voice" | "other")
     ) {
         return Err(invalid(
             "kind is required and must be a supported source type",
@@ -211,6 +211,41 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
         let attrs = attrs
             .as_object()
             .ok_or_else(|| invalid("attrs must be an object"))?;
+        if let Some(modality) = attrs.get("input_modality") {
+            if !matches!(
+                modality.as_str(),
+                Some("text" | "voice_dictation" | "voice_live_call")
+            ) {
+                return Err(invalid(
+                    "attrs.input_modality must be 'text', 'voice_dictation', or 'voice_live_call'",
+                ));
+            }
+        }
+        if let Some(speech) = attrs.get("speech") {
+            let speech_obj = speech
+                .as_object()
+                .ok_or_else(|| invalid("attrs.speech must be an object"))?;
+            for field in ["source", "provider", "locale", "utterance_id"] {
+                if let Some(v) = speech_obj.get(field) {
+                    if !v.is_string() {
+                        return Err(invalid(&format!("attrs.speech.{field} must be a string")));
+                    }
+                }
+            }
+            if let Some(conf) = speech_obj.get("confidence") {
+                let valid = conf
+                    .as_f64()
+                    .is_some_and(|n| (0.0..=1.0).contains(&n) && n.is_finite());
+                if !valid {
+                    return Err(invalid("attrs.speech.confidence must be a number in 0.0..=1.0"));
+                }
+            }
+            if let Some(homo) = speech_obj.get("possible_homophones") {
+                if !homo.is_boolean() {
+                    return Err(invalid("attrs.speech.possible_homophones must be a boolean"));
+                }
+            }
+        }
         if object["kind"] == "dcc" {
             if let Some(target) = attrs.get("gateway_session") {
                 identifier(

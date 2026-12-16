@@ -49,6 +49,12 @@ pub(crate) fn protected_routes() -> Router<AppState> {
                 .delete(mcp_provider::handle_mcp_delete),
         )
         .route(
+            "/mcp/super-agent",
+            get(crate::super_agent_mcp::handle_get)
+                .post(crate::super_agent_mcp::handle_post)
+                .delete(crate::super_agent_mcp::handle_delete),
+        )
+        .route(
             "/api/v1/artifacts",
             get(list_artifacts).post(publish_artifact),
         )

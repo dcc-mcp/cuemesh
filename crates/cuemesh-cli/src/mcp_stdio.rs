@@ -1,14 +1,34 @@
-//! Stdio-to-HTTP JSON-RPC MCP bridge (`cuemesh mcp` / `cuemesh mcp serve`) so local Agents
-//! (Codex, WorkBuddy, Claude Code) launching MCP servers over `stdio` connect transparently
-//! to CueMesh's unified `/mcp` endpoint (Magpie artifacts, Mesh, Memory, SEP-2640 skills,
-//! Super Agent meta-tools, and Gear Evolution) while forwarding anti-recursion call lineage.
+//! Stdio-to-HTTP JSON-RPC MCP bridge (`cuemesh mcp` / `cuemesh mcp --mode super-agent`) so
+//! local Agents (Codex, WorkBuddy, Claude Code, Cursor) launching MCP servers over `stdio`
+//! connect transparently to CueMesh's `/mcp/super-agent` (lean 7-tool Super Agent surface)
+//! or legacy `/mcp` endpoint while forwarding anti-recursion call lineage.
 
 use crate::endpoint;
 use crate::failure::Failure;
 use crate::home::Home;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpMode {
+    /// Lean `super-agent` MCP surface (`/mcp/super-agent`, <= 7 meta-tools + SEP-2640 skills).
+    #[value(name = "super-agent", alias = "superagent", alias = "super_agent")]
+    SuperAgent,
+    /// Full backward-compatible legacy `/mcp` surface.
+    #[default]
+    #[value(name = "legacy", alias = "full")]
+    Legacy,
+}
+
+impl McpMode {
+    fn path_suffix(self) -> &'static str {
+        match self {
+            Self::SuperAgent => "/mcp/super-agent",
+            Self::Legacy => "/mcp",
+        }
+    }
+}
 
 #[derive(Args, Clone, Debug)]
 pub struct McpArgs {
@@ -17,8 +37,17 @@ pub struct McpArgs {
     #[arg(
         long,
         global = true,
+        value_enum,
+        default_value_t = McpMode::Legacy,
+        env = "CUEMESH_MCP_MODE",
+        help = "MCP surface mode: 'super-agent' (lean <=7 meta-tools at /mcp/super-agent) or 'legacy' (/mcp)"
+    )]
+    pub mode: McpMode,
+    #[arg(
+        long,
+        global = true,
         env = "CUEMESH_MCP_URL",
-        help = "Explicit CueMesh /mcp HTTP endpoint (auto-discovered from CUEMESH_HOME when omitted)"
+        help = "Explicit CueMesh MCP HTTP endpoint (overrides --mode and CUEMESH_HOME auto-discovery)"
     )]
     pub endpoint: Option<String>,
     #[arg(long, global = true, env = "CUEMESH_TOKEN", hide_env_values = true)]
@@ -34,20 +63,21 @@ pub struct McpArgs {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum McpSubcommand {
-    /// Serve MCP over stdio bridging to CueMesh's `/mcp` Streamable HTTP endpoint.
+    /// Serve MCP over stdio bridging to CueMesh's Streamable HTTP MCP endpoint.
     Serve,
 }
 
 pub async fn run(args: McpArgs, base_url: Option<String>) -> Result<(), Failure> {
+    let suffix = args.mode.path_suffix();
     let mcp_url = args
         .endpoint
         .or_else(|| {
             base_url.map(|u| {
                 let trimmed = u.trim().trim_end_matches('/');
-                if trimmed.ends_with("/mcp") {
+                if trimmed.ends_with("/mcp/super-agent") || trimmed.ends_with("/mcp") {
                     trimmed.to_string()
                 } else {
-                    format!("{trimmed}/mcp")
+                    format!("{trimmed}{suffix}")
                 }
             })
         })
@@ -59,9 +89,9 @@ pub async fn run(args: McpArgs, base_url: Option<String>) -> Result<(), Failure>
                 } else {
                     ep.bind.to_string()
                 };
-                format!("http://{bind}/mcp")
+                format!("http://{bind}{suffix}")
             } else {
-                "http://127.0.0.1:7474/mcp".to_string()
+                format!("http://127.0.0.1:7474{suffix}")
             }
         });
 

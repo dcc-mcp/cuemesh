@@ -13,8 +13,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use cuemesh_core::platform::{AuditOutcome, Principal};
 use cuemesh_core::runtime_registry::{
-    is_valid_runtime_id, CuaFallbackHint, CustomRuntimeKind, CustomRuntimeSpec, RuntimeDirection,
-    RuntimeHealthSnapshot, RuntimeHealthStatus,
+    is_valid_runtime_id, CuaFallbackHint, CustomRuntimeKind, CustomRuntimeSpec, RuntimeAuthMode,
+    RuntimeDirection, RuntimeHealthSnapshot, RuntimeHealthStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -211,6 +211,10 @@ pub(crate) fn summary_snapshot(state: &AppState) -> Value {
                 "kind": spec.kind,
                 "enabled": spec.enabled,
                 "direction": spec.direction,
+                "auth_mode": spec.auth_mode,
+                "subscription_label": spec.subscription_label,
+                "chat_enabled": spec.chat_enabled,
+                "delegate_enabled": spec.delegate_enabled,
                 "role": spec.role,
                 "capability_tags": spec.capability_tags,
                 "projected_agent": projected_agent,
@@ -267,16 +271,20 @@ fn runtime_envelope(state: &AppState, spec: CustomRuntimeSpec) -> Value {
 }
 
 async fn list_runtimes(ScopedState(state): ScopedState) -> Json<Value> {
+    Json(list_runtimes_value(&state))
+}
+
+pub(crate) fn list_runtimes_value(state: &AppState) -> Value {
     let specs = state.custom_runtimes.list();
     let runtimes: Vec<Value> = specs
         .into_iter()
-        .map(|spec| runtime_envelope(&state, spec))
+        .map(|spec| runtime_envelope(state, spec))
         .collect();
-    Json(json!({
+    json!({
         "count": runtimes.len(),
         "runtimes_dir": state.custom_runtimes.directory(),
         "runtimes": runtimes,
-    }))
+    })
 }
 
 async fn get_runtime(
@@ -322,6 +330,14 @@ struct PatchRuntimeInput {
     #[serde(default)]
     direction: Option<RuntimeDirection>,
     #[serde(default)]
+    auth_mode: Option<RuntimeAuthMode>,
+    #[serde(default)]
+    subscription_label: Option<String>,
+    #[serde(default)]
+    chat_enabled: Option<bool>,
+    #[serde(default)]
+    delegate_enabled: Option<bool>,
+    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     role: Option<String>,
@@ -352,6 +368,18 @@ async fn patch_runtime(
     }
     if let Some(direction) = input.direction {
         spec.direction = direction;
+    }
+    if let Some(auth_mode) = input.auth_mode {
+        spec.auth_mode = auth_mode;
+    }
+    if let Some(sub) = input.subscription_label {
+        spec.subscription_label = (!sub.trim().is_empty()).then_some(sub);
+    }
+    if let Some(chat_enabled) = input.chat_enabled {
+        spec.chat_enabled = chat_enabled;
+    }
+    if let Some(delegate_enabled) = input.delegate_enabled {
+        spec.delegate_enabled = delegate_enabled;
     }
     if let Some(description) = input.description {
         spec.description = (!description.trim().is_empty()).then_some(description);
@@ -442,9 +470,16 @@ async fn probe_runtime(
     ScopedState(state): ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
+    Ok(Json(probe_runtime_by_id(&state, &id).await?))
+}
+
+pub(crate) async fn probe_runtime_by_id(
+    state: &AppState,
+    id: &str,
+) -> Result<Value, ServerError> {
     let spec = state
         .custom_runtimes
-        .get(&id)
+        .get(id)
         .ok_or_else(|| ServerError::NotFound(format!("custom runtime '{id}'")))?;
     let started = Instant::now();
     let mut snapshot = match spec.kind {
@@ -458,10 +493,10 @@ async fn probe_runtime(
     snapshot.latency_ms = Some(started.elapsed().as_millis() as u64);
     snapshot.checked_at = now();
     state.custom_runtimes.set_health(&spec.id, snapshot.clone());
-    Ok(Json(json!({
+    Ok(json!({
         "id": spec.id,
         "health": snapshot,
-    })))
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -1000,8 +1035,8 @@ async fn probe_work_tracker(
                 }
             }
         }
-        "kitsu" | "ayon" | "multica" | "ftrack" | "linear" | "jira" | "github" | "generic"
-        | "mcp-bridge" => {
+        "kitsu" | "ayon" | "multica" | "ftrack" | "tapd" | "linear" | "jira" | "github"
+        | "generic" | "mcp-bridge" => {
             if let Some(base_url) = cfg
                 .and_then(|c| c.get("base_url").or_else(|| c.get("url")))
                 .and_then(Value::as_str)
@@ -1147,26 +1182,30 @@ async fn probe_a2a_peer(
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct HandshakeRequest {
+pub(crate) struct HandshakeRequest {
     #[serde(default)]
-    format: Option<String>,
+    pub(crate) format: Option<String>,
     #[serde(default)]
-    cuemesh_url: Option<String>,
+    pub(crate) mode: Option<String>,
     #[serde(default)]
-    apply: bool,
+    pub(crate) cuemesh_url: Option<String>,
     #[serde(default)]
-    target_path: Option<String>,
+    pub(crate) apply: bool,
+    #[serde(default)]
+    pub(crate) target_path: Option<String>,
 }
 
 #[derive(Serialize)]
-struct HandshakeResponse {
-    runtime_id: String,
-    format: String,
-    cuemesh_mcp_url: String,
-    target_path_hint: Option<String>,
-    snippet: String,
-    applied: bool,
-    backup_path: Option<String>,
+pub(crate) struct HandshakeResponse {
+    pub(crate) runtime_id: String,
+    pub(crate) format: String,
+    pub(crate) mode: String,
+    pub(crate) server_name: String,
+    pub(crate) cuemesh_mcp_url: String,
+    pub(crate) target_path_hint: Option<String>,
+    pub(crate) snippet: String,
+    pub(crate) applied: bool,
+    pub(crate) backup_path: Option<String>,
 }
 
 fn default_cuemesh_base_url(bind: &str) -> String {
@@ -1186,6 +1225,8 @@ fn default_cuemesh_base_url(bind: &str) -> String {
 
 fn build_handshake_snippet(
     format: &str,
+    mode: &str,
+    server_name: &str,
     runtime_id: &str,
     mcp_url: &str,
     base_url: &str,
@@ -1194,7 +1235,7 @@ fn build_handshake_snippet(
     match format {
         "codex_toml" => {
             let mut out = String::new();
-            out.push_str("[mcp_servers.cuemesh]\n");
+            out.push_str(&format!("[mcp_servers.{server_name}]\n"));
             out.push_str("enabled = true\n");
             out.push_str(&format!("url = \"{mcp_url}\"\n"));
             if requires_token {
@@ -1216,7 +1257,7 @@ fn build_handshake_snippet(
             }
             let obj = json!({
                 "mcpServers": {
-                    "cuemesh": {
+                    server_name: {
                         "url": mcp_url,
                         "headers": headers,
                     }
@@ -1230,12 +1271,12 @@ fn build_handshake_snippet(
                 "command": "cuemesh",
                 "args": [
                     "mcp",
+                    "--mode",
+                    mode,
                     "--url",
                     base_url,
                     "--caller",
-                    runtime_id,
-                    "--profile",
-                    "superagent"
+                    runtime_id
                 ]
             });
             serde_json::to_string_pretty(&obj)
@@ -1244,6 +1285,7 @@ fn build_handshake_snippet(
         "a2a_card" => {
             let obj = json!({
                 "cuemesh_a2a_endpoint": format!("{base_url}/a2a"),
+                "cuemesh_super_agent_mcp": format!("{base_url}/mcp/super-agent"),
                 "cuemesh_super_runs": format!("{base_url}/api/v1/super/runs"),
                 "required_headers": {
                     "X-CueMesh-Caller": runtime_id,
@@ -1307,6 +1349,7 @@ fn infer_target_path_hint(spec: &CustomRuntimeSpec, format: &str) -> Option<Stri
 
 fn apply_handshake_to_file(
     format: &str,
+    server_name: &str,
     target_path: &FsPath,
     runtime_id: &str,
     mcp_url: &str,
@@ -1382,7 +1425,7 @@ fn apply_handshake_to_file(
             headers.insert("Authorization".into(), json!("Bearer <CUEMESH_TOKEN>"));
         }
         servers.insert(
-            "cuemesh".into(),
+            server_name.to_owned(),
             json!({
                 "url": mcp_url,
                 "headers": headers,
@@ -1397,7 +1440,8 @@ fn apply_handshake_to_file(
         } else {
             String::new()
         };
-        upsert_toml_section(&existing, "[mcp_servers.cuemesh]", snippet)
+        let header = format!("[mcp_servers.{server_name}]");
+        upsert_toml_section(&existing, &header, snippet)
     };
 
     std::fs::write(target_path, next_content)
@@ -1449,15 +1493,46 @@ async fn handshake_runtime(
     Path(id): Path<String>,
     Json(req): Json<HandshakeRequest>,
 ) -> Result<Json<HandshakeResponse>, ServerError> {
+    Ok(Json(
+        handshake_runtime_by_id(&state, principal.as_deref(), &id, req).await?,
+    ))
+}
+
+pub(crate) async fn handshake_runtime_by_id(
+    state: &AppState,
+    principal: Option<&Principal>,
+    id: &str,
+    req: HandshakeRequest,
+) -> Result<HandshakeResponse, ServerError> {
     let spec = state
         .custom_runtimes
-        .get(&id)
+        .get(id)
         .ok_or_else(|| ServerError::NotFound(format!("custom runtime '{id}'")))?;
     let format = req.format.unwrap_or_else(|| match spec.kind {
         CustomRuntimeKind::CodexAppServer => "codex_toml".into(),
         CustomRuntimeKind::A2aPeer => "a2a_card".into(),
         _ => "mcp_json".into(),
     });
+    let mode = match req
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("legacy")
+    {
+        "super-agent" | "super_agent" | "superagent" => "super-agent".to_owned(),
+        "legacy" | "full" => "legacy".to_owned(),
+        other => {
+            return Err(ServerError::InvalidRequest(format!(
+                "unsupported handshake mode '{other}'; expected 'super-agent' or 'legacy'"
+            )));
+        }
+    };
+    let server_name = if mode == "super-agent" {
+        "super-agent".to_owned()
+    } else {
+        "cuemesh".to_owned()
+    };
     let base_url = req
         .cuemesh_url
         .as_deref()
@@ -1465,9 +1540,21 @@ async fn handshake_runtime(
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| default_cuemesh_base_url(&state.bind));
-    let mcp_url = format!("{base_url}/mcp");
+    let mcp_url = if mode == "super-agent" {
+        format!("{base_url}/mcp/super-agent")
+    } else {
+        format!("{base_url}/mcp")
+    };
     let requires_token = state.token.is_some();
-    let snippet = build_handshake_snippet(&format, &spec.id, &mcp_url, &base_url, requires_token)?;
+    let snippet = build_handshake_snippet(
+        &format,
+        &mode,
+        &server_name,
+        &spec.id,
+        &mcp_url,
+        &base_url,
+        requires_token,
+    )?;
     let target_path_hint = req
         .target_path
         .clone()
@@ -1476,12 +1563,13 @@ async fn handshake_runtime(
     let mut applied = false;
     let mut backup_path = None;
     if req.apply {
-        let principal = require_write(principal.as_deref())?;
+        let principal = require_write(principal)?;
         let target = req.target_path.as_deref().ok_or_else(|| {
             ServerError::InvalidRequest("apply=true requires explicit target_path".into())
         })?;
         backup_path = apply_handshake_to_file(
             &format,
+            &server_name,
             FsPath::new(target),
             &spec.id,
             &mcp_url,
@@ -1490,13 +1578,14 @@ async fn handshake_runtime(
         )?;
         applied = true;
         accounts::record_audit(
-            &state,
+            state,
             &principal,
             "runtime.handshake.apply",
             &spec.id,
             AuditOutcome::Allowed,
             BTreeMap::from([
                 ("format".into(), json!(format)),
+                ("mode".into(), json!(mode)),
                 ("target_path".into(), json!(target)),
                 ("backup_path".into(), json!(backup_path)),
             ]),
@@ -1504,15 +1593,17 @@ async fn handshake_runtime(
         .await;
     }
 
-    Ok(Json(HandshakeResponse {
+    Ok(HandshakeResponse {
         runtime_id: spec.id,
         format,
+        mode,
+        server_name,
         cuemesh_mcp_url: mcp_url,
         target_path_hint,
         snippet,
         applied,
         backup_path,
-    }))
+    })
 }
 
 #[cfg(test)]

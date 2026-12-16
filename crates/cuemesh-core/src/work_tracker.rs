@@ -73,14 +73,57 @@ impl WorkStatusState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkItemKind {
-    Issue,
-    Bug,
+    Epic,
     Story,
+    Task,
+    Bug,
+    Subtask,
     DccTask,
     ReviewNote,
+    #[default]
+    Issue,
+}
+
+impl WorkItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Epic => "epic",
+            Self::Story => "story",
+            Self::Task => "task",
+            Self::Bug => "bug",
+            Self::Subtask => "subtask",
+            Self::DccTask => "dcc_task",
+            Self::ReviewNote => "review_note",
+            Self::Issue => "issue",
+        }
+    }
+
+    /// Normalize a platform-specific issue/task type (Jira `issuetype.name` + `subtask`,
+    /// TAPD `需求`/`任务`/`缺陷`, Linear `Sub-issue`, ShotGrid/AYON/Kitsu `Task`/`Note`)
+    /// into CueMesh's canonical `WorkItemKind`.
+    pub fn normalize(raw: &str, is_subtask: bool) -> Self {
+        if is_subtask {
+            return Self::Subtask;
+        }
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "epic" | "initiative" | "theme" | "史诗" => Self::Epic,
+            "story" | "user story" | "user_story" | "feature" | "requirement" | "需求"
+            | "用户故事" => Self::Story,
+            "subtask" | "sub-task" | "sub_task" | "sub-issue" | "sub_issue" | "子任务"
+            | "子议题" => Self::Subtask,
+            "bug" | "defect" | "incident" | "缺陷" | "故障" => Self::Bug,
+            "dcc_task" | "dcc-task" | "dcctask" | "shot" | "asset" | "rig" | "rigging"
+            | "lighting" | "animation" | "modeling" | "comp" | "fx" => Self::DccTask,
+            "review_note" | "review-note" | "note" | "review" | "审阅" | "反馈" => {
+                Self::ReviewNote
+            }
+            "task" | "chore" | "todo" | "action" | "任务" => Self::Task,
+            _ => Self::Issue,
+        }
+    }
 }
 
 /// AYON-style recursive container replacing separate Asset / Sequence / Shot / Epic schemas.
@@ -159,6 +202,15 @@ pub struct WorkItem {
     pub tracker_id: String,
     pub external_id: String,
     pub kind: WorkItemKind,
+    /// Original platform type label (e.g. Jira `"Sub-task"` / `"Task"` / `"Epic"`, TAPD `"需求"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_type: Option<String>,
+    /// Parent issue/epic ID for hierarchical trackers (Jira `fields.parent.id`, Linear `parentId`, TAPD `story_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Parent human-readable key (e.g. Jira `"ENG-10"`, CueMesh `"CM-101"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key: Option<String>,
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -197,6 +249,235 @@ pub struct TrackerWritePlan {
     pub changes: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Unified Bidirectional Issue Bridge Protocol (Jira / TAPD / Multica / ftrack
+// / ShotGrid (FPT) / Kitsu / AYON + CueMesh Native Issues)
+// ---------------------------------------------------------------------------
+
+/// Capability contract declared by every WorkTracker bridge so frontend and
+/// orchestrators adapt cleanly across all mainstream platforms and future plugins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueBridgeCapabilities {
+    pub read: bool,
+    pub create: bool,
+    pub transition: bool,
+    pub comment: bool,
+    pub pr_link: bool,
+    pub artifact_attach: bool,
+    pub bidirectional_sync: bool,
+    pub custom_metadata: bool,
+    pub dry_run_gate: bool,
+}
+
+impl IssueBridgeCapabilities {
+    pub fn for_driver(driver: &str) -> Self {
+        match driver.trim().to_ascii_lowercase().as_str() {
+            "local" | "native" => Self {
+                read: true,
+                create: true,
+                transition: true,
+                comment: true,
+                pr_link: true,
+                artifact_attach: true,
+                bidirectional_sync: false,
+                custom_metadata: true,
+                dry_run_gate: false,
+            },
+            "jira" | "tapd" | "multica" | "linear" | "github" => Self {
+                read: true,
+                create: true,
+                transition: true,
+                comment: true,
+                pr_link: true,
+                artifact_attach: true,
+                bidirectional_sync: true,
+                custom_metadata: true,
+                dry_run_gate: true,
+            },
+            "dcc-mcp-fpt" | "fpt-cli" | "shotgrid" | "ftrack" | "kitsu" | "ayon" => Self {
+                read: true,
+                create: true,
+                transition: true,
+                comment: true,
+                pr_link: false,
+                artifact_attach: true,
+                bidirectional_sync: true,
+                custom_metadata: true,
+                dry_run_gate: true,
+            },
+            _ => Self {
+                read: true,
+                create: false,
+                transition: true,
+                comment: true,
+                pr_link: false,
+                artifact_attach: false,
+                bidirectional_sync: true,
+                custom_metadata: true,
+                dry_run_gate: true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDirection {
+    Pull,
+    Push,
+    #[default]
+    Bidirectional,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    #[default]
+    LocalOnly,
+    Synced,
+    PendingPush,
+    PendingPull,
+    Conflict,
+}
+
+/// Mapping between a CueMesh Issue (`CM-xxx`) and an external tracker ticket/task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalIssueBinding {
+    pub tracker_id: String,
+    pub driver: String,
+    pub external_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sync_direction: SyncDirection,
+    #[serde(default)]
+    pub sync_state: SyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_status: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_metadata: BTreeMap<String, Value>,
+}
+
+/// Live binding between an Issue and a main Agent thread or named Subagent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueSessionBinding {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// `"primary"` | `"subagent"` | `"dispatched"`
+    pub relation: String,
+    pub state: AgentSessionState,
+    pub bound_at: String,
+}
+
+fn default_ci_unknown() -> String {
+    "unknown".into()
+}
+
+/// Git Pull Request / Merge Request bound to an internal CueMesh Issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuePrLink {
+    pub id: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// `"draft"` | `"open"` | `"merged"` | `"closed"`
+    pub status: String,
+    /// `"passing"` | `"failing"` | `"pending"` | `"unknown"`
+    #[serde(default = "default_ci_unknown")]
+    pub ci_status: String,
+    pub linked_at: String,
+}
+
+/// Deliverable / artifact output linked to an Issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueArtifactLink {
+    pub output_id: String,
+    pub kind: String,
+    pub title: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_to_tracker: Option<String>,
+}
+
+/// Canonical CueMesh Issue spine uniting local tickets, bidirectional external
+/// tracker bridges, bound main/subagent sessions, PR links, deliverable artifacts,
+/// and arbitrary extensible metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IssueRecord {
+    pub id: String,
+    pub key: String,
+    pub kind: WorkItemKind,
+    /// Original type label preserved across Jira/TAPD/Linear/ShotGrid bridges (e.g. `"Task"`, `"Sub-task"`, `"需求"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_type: Option<String>,
+    /// Optional parent CueMesh issue ID (`iss_...`) for `Epic -> Story/Task -> Subtask` hierarchy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Optional parent human-readable key (`CM-101` or external key like `ENG-10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub status_state: WorkStatusState,
+    pub raw_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dcc_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<WorkFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_bindings: Vec<ExternalIssueBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_sessions: Vec<IssueSessionBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_prs: Vec<IssuePrLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_artifacts: Vec<IssueArtifactLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<IssueComment>,
+    /// Arbitrary extensible key/value metadata (sprint, story_points, shot cut_in/out, custom fields).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[cfg(test)]
@@ -262,6 +543,9 @@ mod tests {
             tracker_id: "studio-fpt".into(),
             external_id: "Task:4821".into(),
             kind: WorkItemKind::DccTask,
+            raw_type: Some("Task".into()),
+            parent_id: None,
+            parent_key: None,
             title: "sh010 lighting retake".into(),
             description: "Adjust rim light on hero character.".into(),
             raw_status: "rtk".into(),
@@ -312,5 +596,32 @@ mod tests {
         assert_eq!(v["folder"]["path"], "/episodes/ep01/sh010");
         assert_eq!(v["products"][0]["latest_version"]["version"], 3);
         assert_eq!(v["agent_session"]["state"], "working");
+    }
+
+    #[test]
+    fn normalizes_jira_tapd_linear_and_cg_work_item_kinds() {
+        assert_eq!(WorkItemKind::normalize("Epic", false), WorkItemKind::Epic);
+        assert_eq!(WorkItemKind::normalize("Story", false), WorkItemKind::Story);
+        assert_eq!(WorkItemKind::normalize("Task", false), WorkItemKind::Task);
+        assert_eq!(WorkItemKind::normalize("Bug", false), WorkItemKind::Bug);
+        assert_eq!(
+            WorkItemKind::normalize("Sub-task", false),
+            WorkItemKind::Subtask
+        );
+        assert_eq!(
+            WorkItemKind::normalize("CustomChild", true),
+            WorkItemKind::Subtask
+        );
+        assert_eq!(WorkItemKind::normalize("需求", false), WorkItemKind::Story);
+        assert_eq!(WorkItemKind::normalize("任务", false), WorkItemKind::Task);
+        assert_eq!(WorkItemKind::normalize("缺陷", false), WorkItemKind::Bug);
+        assert_eq!(
+            WorkItemKind::normalize("Note", false),
+            WorkItemKind::ReviewNote
+        );
+        assert_eq!(
+            WorkItemKind::normalize("Lighting", false),
+            WorkItemKind::DccTask
+        );
     }
 }

@@ -203,6 +203,8 @@ pub enum Runtimes {
         id: String,
         #[arg(long)]
         format: Option<String>,
+        #[arg(long, help = "MCP surface mode: 'super-agent' (/mcp/super-agent) or 'legacy' (/mcp)")]
+        mode: Option<String>,
         #[arg(long)]
         apply: bool,
         #[arg(long)]
@@ -222,12 +224,16 @@ impl Runtimes {
             Self::Handshake {
                 id,
                 format,
+                mode,
                 apply,
                 target_path,
             } => {
                 let mut body = json!({ "apply": apply });
                 if let Some(f) = format {
                     body["format"] = json!(f);
+                }
+                if let Some(m) = mode {
+                    body["mode"] = json!(m);
                 }
                 if let Some(t) = target_path {
                     body["target_path"] = json!(t);

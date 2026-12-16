@@ -269,7 +269,7 @@ async fn dispatch_rpc_item(
     })
 }
 
-fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
+pub(crate) fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
@@ -277,7 +277,7 @@ fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
     })
 }
 
-fn json_rpc_error_value(id: Option<Value>, code: i64, message: &str) -> Value {
+pub(crate) fn json_rpc_error_value(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
@@ -308,7 +308,7 @@ fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
     crate::relay::mesh::tenant_for(state, requested).map_err(|error| error.to_string())
 }
 
-async fn dispatch_tool(
+pub(crate) async fn dispatch_tool(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
@@ -793,6 +793,14 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                     .get("parent_run_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                issue_id: args
+                    .get("issue_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                auto_create_issue: args
+                    .get("auto_create_issue")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             };
             crate::subagents::spawn_named_subagent(state, req).await
         }
@@ -2029,7 +2037,7 @@ pub fn resolve_external_origin(state: &AppState, headers: &HeaderMap) -> String 
     format!("http://{bind}")
 }
 
-fn tool_success_payload(payload: Value) -> Value {
+pub(crate) fn tool_success_payload(payload: Value) -> Value {
     let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": pretty }],
@@ -2038,7 +2046,7 @@ fn tool_success_payload(payload: Value) -> Value {
     })
 }
 
-fn tool_error_payload(message: &str) -> Value {
+pub(crate) fn tool_error_payload(message: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": message }],
         "isError": true
@@ -2126,7 +2134,7 @@ fn build_artifact_guide(filter: Option<&[String]>) -> Value {
     })
 }
 
-fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
+pub(crate) fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
     let Some(cfg) = state.harness.kernel.plugin_config("mcp-server") else {
         return false;
     };
@@ -2523,6 +2531,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "open_in_pane": { "type": "boolean", "default": false, "description": "Dispatch open_session_tab to open the subagent interactively in the right split pane." },
                     "skill_ids": { "type": "array", "items": { "type": "string" } },
                     "parent_run_id": { "type": "string", "description": "Optional parent run ID for ADR 0006 cascade cancellation." },
+                    "issue_id": { "type": "string", "description": "Optional CueMesh Issue ID or key (e.g. 'CM-101') to bind to this subagent." },
+                    "auto_create_issue": { "type": "boolean", "default": false, "description": "Auto-create a CueMesh Issue bound to this subagent when no issue_id is supplied." },
                     "idempotency_key": { "type": "string" }
                 },
                 "additionalProperties": false

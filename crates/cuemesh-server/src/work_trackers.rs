@@ -23,8 +23,8 @@ use cuemesh_core::platform::{
 };
 use cuemesh_core::runtime_registry::{CustomRuntimeKind, CustomRuntimeSpec};
 use cuemesh_core::work_tracker::{
-    AgentSessionState, TrackerAgentSession, TrackerWritePlan, WorkFolder, WorkItem, WorkItemKind,
-    WorkProduct, WorkRepresentation, WorkStatusState, WorkVersion,
+    AgentSessionState, IssueBridgeCapabilities, TrackerAgentSession, TrackerWritePlan, WorkFolder,
+    WorkItem, WorkItemKind, WorkProduct, WorkRepresentation, WorkStatusState, WorkVersion,
 };
 use cuemesh_persist::PersistError;
 use reqwest::redirect::Policy;
@@ -568,6 +568,9 @@ fn normalize_shotgrid_task(
         tracker_id: tracker_id.to_owned(),
         external_id,
         kind: WorkItemKind::DccTask,
+        raw_type: Some("Task".into()),
+        parent_id: None,
+        parent_key: None,
         title,
         description: row
             .get("description")
@@ -679,6 +682,9 @@ fn normalize_kitsu_task(
         tracker_id: tracker_id.to_owned(),
         external_id,
         kind: WorkItemKind::DccTask,
+        raw_type: task_type.clone().or_else(|| Some("Task".into())),
+        parent_id: None,
+        parent_key: None,
         title,
         description: row
             .get("entity_description")
@@ -766,6 +772,9 @@ fn normalize_ayon_task(
         tracker_id: tracker_id.to_owned(),
         external_id,
         kind: WorkItemKind::DccTask,
+        raw_type: task_type.clone().or_else(|| Some("Task".into())),
+        parent_id: None,
+        parent_key: None,
         title: name,
         description: row
             .pointer("/attrib/description")
@@ -818,6 +827,158 @@ fn normalize_ayon_task(
     }
 }
 
+/// Extract plain text from either a plain string or an Atlassian Document Format (ADF) JSON object.
+fn extract_jira_text(value: Option<&Value>) -> String {
+    let Some(v) = value else {
+        return String::new();
+    };
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    let mut parts = Vec::new();
+    fn walk(node: &Value, out: &mut Vec<String>) {
+        if let Some(txt) = node.get("text").and_then(Value::as_str) {
+            if !txt.trim().is_empty() {
+                out.push(txt.to_owned());
+            }
+        }
+        if let Some(arr) = node.get("content").and_then(Value::as_array) {
+            for child in arr {
+                walk(child, out);
+            }
+        }
+    }
+    walk(v, &mut parts);
+    parts.join(" ")
+}
+
+/// Normalize a Jira issue row — supports both official Atlassian REST API v3 nested
+/// `{ key, fields: { summary, issuetype, parent, status, priority, assignee, project, labels } }`
+/// payloads and simplified flat proxy rows.
+fn normalize_jira_issue(
+    tracker_id: &str,
+    row: &Value,
+    custom_map: Option<&BTreeMap<String, WorkStatusState>>,
+) -> WorkItem {
+    let Some(fields) = row.get("fields").and_then(Value::as_object) else {
+        return normalize_generic_issue(tracker_id, row, custom_map);
+    };
+    let external_id = row
+        .get("key")
+        .or_else(|| row.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let title = fields
+        .get("summary")
+        .or_else(|| fields.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled Jira Issue")
+        .to_owned();
+    let description = extract_jira_text(fields.get("description"));
+    let issue_type_obj = fields.get("issuetype");
+    let raw_type = issue_type_obj
+        .and_then(|t| t.get("name").and_then(Value::as_str).or_else(|| t.as_str()))
+        .map(str::to_owned);
+    let is_subtask = issue_type_obj
+        .and_then(|t| t.get("subtask").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let kind = raw_type
+        .as_deref()
+        .map(|rt| WorkItemKind::normalize(rt, is_subtask))
+        .unwrap_or(if is_subtask {
+            WorkItemKind::Subtask
+        } else {
+            WorkItemKind::Issue
+        });
+    let parent_id = fields
+        .get("parent")
+        .and_then(|p| p.get("id").and_then(Value::as_str))
+        .map(str::to_owned);
+    let parent_key = fields
+        .get("parent")
+        .and_then(|p| p.get("key").and_then(Value::as_str))
+        .map(str::to_owned);
+    let raw_status = fields
+        .get("status")
+        .and_then(|s| {
+            s.get("name")
+                .and_then(Value::as_str)
+                .or_else(|| s.as_str())
+        })
+        .unwrap_or("To Do")
+        .to_owned();
+    let priority = fields
+        .get("priority")
+        .and_then(|p| p.get("name").and_then(Value::as_str).or_else(|| p.as_str()))
+        .map(str::to_owned);
+    let assignee = fields
+        .get("assignee")
+        .and_then(|a| {
+            a.get("displayName")
+                .or_else(|| a.get("name"))
+                .or_else(|| a.get("emailAddress"))
+                .and_then(Value::as_str)
+                .or_else(|| a.as_str())
+        })
+        .map(str::to_owned);
+    let labels = fields
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let project_key = fields
+        .get("project")
+        .and_then(|p| p.get("key").or_else(|| p.get("name")).and_then(Value::as_str))
+        .map(str::to_owned);
+    let folder = project_key.as_ref().map(|pk| WorkFolder {
+        project: pk.clone(),
+        folder_type: "Project".into(),
+        path: format!("/{pk}"),
+        external_id: fields
+            .get("project")
+            .and_then(|p| p.get("id").and_then(Value::as_str))
+            .map(str::to_owned),
+        parent_id: None,
+    });
+    let mut metadata = BTreeMap::new();
+    if let Some(pk) = &project_key {
+        metadata.insert("project".into(), json!(pk));
+    }
+    if let Some(level) = issue_type_obj.and_then(|t| t.get("hierarchyLevel")) {
+        metadata.insert("jira_hierarchy_level".into(), level.clone());
+    }
+    let dcc_app = infer_dcc_app(raw_type.as_deref(), &title);
+
+    WorkItem {
+        tracker_id: tracker_id.to_owned(),
+        external_id,
+        kind,
+        raw_type,
+        parent_id,
+        parent_key,
+        title,
+        description,
+        status_state: WorkStatusState::normalize(&raw_status, custom_map),
+        raw_status,
+        task_type: None,
+        dcc_app,
+        assignee,
+        priority,
+        labels,
+        url: row.get("self").and_then(Value::as_str).map(str::to_owned),
+        folder,
+        products: Vec::new(),
+        agent_session: None,
+        updated_at_ms: parse_ts_ms(fields.get("updated").and_then(Value::as_str)),
+        metadata,
+    }
+}
+
 fn normalize_generic_issue(
     tracker_id: &str,
     row: &Value,
@@ -847,6 +1008,37 @@ fn normalize_generic_issue(
         .and_then(Value::as_str)
         .unwrap_or("todo")
         .to_owned();
+    let raw_type = row
+        .get("raw_type")
+        .or_else(|| row.get("issue_type"))
+        .or_else(|| row.get("issuetype"))
+        .or_else(|| row.get("type"))
+        .or_else(|| row.get("kind"))
+        .and_then(|v| v.as_str().or_else(|| v.get("name").and_then(Value::as_str)))
+        .map(str::to_owned);
+    let is_subtask = row
+        .get("subtask")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kind = raw_type
+        .as_deref()
+        .map(|rt| WorkItemKind::normalize(rt, is_subtask))
+        .unwrap_or(if is_subtask {
+            WorkItemKind::Subtask
+        } else {
+            WorkItemKind::Issue
+        });
+    let parent_id = row
+        .get("parent_id")
+        .or_else(|| row.get("story_id"))
+        .or_else(|| row.pointer("/parent/id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let parent_key = row
+        .get("parent_key")
+        .or_else(|| row.pointer("/parent/key"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let labels = row
         .get("labels")
         .and_then(Value::as_array)
@@ -864,7 +1056,10 @@ fn normalize_generic_issue(
     WorkItem {
         tracker_id: tracker_id.to_owned(),
         external_id,
-        kind: WorkItemKind::Issue,
+        kind,
+        raw_type,
+        parent_id,
+        parent_key,
         title,
         description: row
             .get("description")
@@ -944,6 +1139,7 @@ pub(crate) fn list_trackers(state: &AppState) -> Value {
                 "enabled": spec.enabled,
                 "direction": spec.direction,
                 "capabilities": ["list_items", "get_item", "transition", "comment", "dispatch"],
+                "bridge_capabilities": IssueBridgeCapabilities::for_driver(&driver),
                 "health": health,
             })
         })
@@ -1090,6 +1286,98 @@ pub(crate) async fn list_items(
             extract_rows(&body)
                 .iter()
                 .map(|row| normalize_ayon_task(&spec.id, project, row, custom_map.as_ref()))
+                .collect()
+        }
+        "jira" => {
+            let base = cfg_str(&spec, &["base_url", "url"])
+                .ok_or_else(|| ServerError::InvalidRequest("jira tracker requires config.base_url".into()))?
+                .trim_end_matches('/');
+            let client = build_tracker_http_client(base)?;
+            let url = match filter
+                .project
+                .as_deref()
+                .or_else(|| cfg_str(&spec, &["default_project"]))
+            {
+                Some(proj) => format!("{base}/rest/api/3/search?jql=project={proj}&maxResults={limit}"),
+                None => format!("{base}/rest/api/3/search?maxResults={limit}"),
+            };
+            let mut req = client.get(&url);
+            if let Some(tok) = &token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ServerError::BadGateway(format!("jira request failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(ServerError::BadGateway(format!(
+                    "jira returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+            extract_rows(&body)
+                .iter()
+                .map(|row| normalize_jira_issue(&spec.id, row, custom_map.as_ref()))
+                .collect()
+        }
+        "tapd" => {
+            let base = cfg_str(&spec, &["base_url", "url"])
+                .ok_or_else(|| ServerError::InvalidRequest("tapd tracker requires config.base_url".into()))?
+                .trim_end_matches('/');
+            let client = build_tracker_http_client(base)?;
+            let url = match filter
+                .project
+                .as_deref()
+                .or_else(|| cfg_str(&spec, &["workspace_id", "default_project"]))
+            {
+                Some(wid) => format!("{base}/stories?workspace_id={wid}&limit={limit}"),
+                None => format!("{base}/stories?limit={limit}"),
+            };
+            let mut req = client.get(&url);
+            if let Some(tok) = &token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ServerError::BadGateway(format!("tapd request failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(ServerError::BadGateway(format!(
+                    "tapd returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+            extract_rows(&body)
+                .iter()
+                .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
+                .collect()
+        }
+        "ftrack" => {
+            let base = cfg_str(&spec, &["base_url", "url"])
+                .ok_or_else(|| ServerError::InvalidRequest("ftrack tracker requires config.base_url".into()))?
+                .trim_end_matches('/');
+            let client = build_tracker_http_client(base)?;
+            let url = format!("{base}/tasks?limit={limit}");
+            let mut req = client.get(&url);
+            if let Some(tok) = &token {
+                req = req.header("ftrack-api-key", tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ServerError::BadGateway(format!("ftrack request failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(ServerError::BadGateway(format!(
+                    "ftrack returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+            extract_rows(&body)
+                .iter()
+                .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()
         }
         "multica" => {
@@ -1397,6 +1685,82 @@ pub(crate) async fn transition_item(
             }
             resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
         }
+        "jira" => {
+            let base = cfg_str(&spec, &["base_url", "url"])
+                .ok_or_else(|| ServerError::InvalidRequest("jira requires config.base_url".into()))?
+                .trim_end_matches('/');
+            let client = build_tracker_http_client(base)?;
+            // Standard Atlassian Jira REST API v3 transition workflow:
+            // GET /rest/api/3/issue/{key}/transitions -> POST matching transition ID.
+            // Falls back to flat PATCH /items/{key} when talking to simplified proxies.
+            let trans_url = format!("{base}/rest/api/3/issue/{external_id}/transitions");
+            let mut list_req = client.get(&trans_url);
+            if let Some(tok) = &token {
+                list_req = list_req.bearer_auth(tok);
+            }
+            let v3_matched = match list_req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                    body.get("transitions")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find_map(|t| {
+                                let id = t.get("id").and_then(Value::as_str)?;
+                                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                                let to_name = t
+                                    .pointer("/to/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if name.eq_ignore_ascii_case(target_status)
+                                    || to_name.eq_ignore_ascii_case(target_status)
+                                {
+                                    Some(id.to_owned())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                }
+                _ => None,
+            };
+            if let Some(tid) = v3_matched {
+                let mut post_req = client
+                    .post(&trans_url)
+                    .json(&json!({ "transition": { "id": tid } }));
+                if let Some(tok) = &token {
+                    post_req = post_req.bearer_auth(tok);
+                }
+                let resp = post_req
+                    .send()
+                    .await
+                    .map_err(|e| ServerError::BadGateway(format!("jira transition failed: {e}")))?;
+                if !resp.status().is_success() {
+                    return Err(ServerError::BadGateway(format!(
+                        "jira transition returned HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                json!({ "ok": true, "jira_transition_id": tid, "api": "jira-v3" })
+            } else {
+                let mut req = client
+                    .patch(format!("{base}/items/{external_id}"))
+                    .json(&json!({ "status": target_status }));
+                if let Some(tok) = &token {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| ServerError::BadGateway(format!("jira transition failed: {e}")))?;
+                if !resp.status().is_success() {
+                    return Err(ServerError::BadGateway(format!(
+                        "jira transition returned HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            }
+        }
         "multica" => {
             let base = cfg_str(&spec, &["base_url", "url"])
                 .ok_or_else(|| ServerError::InvalidRequest("multica requires config.base_url".into()))?
@@ -1594,6 +1958,66 @@ pub(crate) async fn comment_item(
                 )));
             }
             resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+        }
+        "jira" => {
+            let base = cfg_str(&spec, &["base_url", "url"])
+                .ok_or_else(|| ServerError::InvalidRequest("jira requires config.base_url".into()))?
+                .trim_end_matches('/');
+            let client = build_tracker_http_client(base)?;
+            let v3_url = format!("{base}/rest/api/3/issue/{external_id}/comment");
+            let adf_body = json!({
+                "body": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{ "type": "text", "text": body_text }]
+                    }]
+                }
+            });
+            let mut v3_req = client.post(&v3_url).json(&adf_body);
+            if let Some(tok) = &token {
+                v3_req = v3_req.bearer_auth(tok);
+            }
+            match v3_req.send().await {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|_| json!({ "ok": true, "api": "jira-v3" })),
+                Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) => {
+                    let mut req = client
+                        .post(format!("{base}/items/{external_id}/comments"))
+                        .json(&json!({ "body": body_text }));
+                    if let Some(tok) = &token {
+                        req = req.bearer_auth(tok);
+                    }
+                    let fallback = req
+                        .send()
+                        .await
+                        .map_err(|e| ServerError::BadGateway(format!("jira comment failed: {e}")))?;
+                    if !fallback.status().is_success() {
+                        return Err(ServerError::BadGateway(format!(
+                            "jira comment returned HTTP {}",
+                            fallback.status().as_u16()
+                        )));
+                    }
+                    fallback
+                        .json::<Value>()
+                        .await
+                        .unwrap_or_else(|_| json!({ "ok": true }))
+                }
+                Ok(resp) => {
+                    return Err(ServerError::BadGateway(format!(
+                        "jira comment returned HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                Err(e) => {
+                    return Err(ServerError::BadGateway(format!(
+                        "jira comment failed: {e}"
+                    )));
+                }
+            }
         }
         "multica" => {
             let base = cfg_str(&spec, &["base_url", "url"])
