@@ -1231,13 +1231,23 @@ pub(crate) async fn execute_prompt(
     }
 
     let usage_value = final_usage.map(|mut u| {
+        let provider_reported_model = u
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if u.model.is_none() {
             u.model = Some(model.clone());
         }
         if u.provider.is_none() {
             u.provider = resolved.provider.clone();
         }
-        u.into_json()
+        let mut val = u.into_json();
+        if let (Some(reported), Some(obj)) = (provider_reported_model, val.as_object_mut()) {
+            obj.insert("provider_reported_model".into(), json!(reported));
+        }
+        val
     });
 
     Ok(((!full_text.is_empty()).then_some(full_text), usage_value))

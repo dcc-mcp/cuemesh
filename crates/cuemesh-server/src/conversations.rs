@@ -909,6 +909,27 @@ async fn work_attempt(
         true,
     )
     .await;
+    // Emit a run-scoped receipt whenever a Model API provider explicitly
+    // reported the executed model (never fabricate one from the requested model).
+    if let Some(reported_model) = usage_raw
+        .as_ref()
+        .and_then(|u| u.get("provider_reported_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let receipt = event(
+            session_id,
+            "prompt.options.accepted",
+            json!({
+                "run_id": task.id,
+                "model": reported_model,
+                "provider": usage.provider,
+                "source": "model_api",
+            }),
+        );
+        let _ = state.store.append_event(&receipt).await;
+    }
     let message = output.map(|text| {
         let text = stream_privacy::Stream::new(state).complete(&text);
         let mut message = message_record(session_id, "assistant", &text);

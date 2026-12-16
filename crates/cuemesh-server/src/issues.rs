@@ -109,7 +109,7 @@ where
         let serialized = serde_json::to_value(&current)?;
         match state
             .store
-            .merge_settings(ISSUES_SETTINGS_KEY, rev, serialized)
+            .replace_settings(ISSUES_SETTINGS_KEY, rev, serialized)
             .await
         {
             Ok(_) => return Ok(outcome),
@@ -851,14 +851,82 @@ async fn import_external_handler(
     Ok(Json(import_external(&state, principal.as_deref(), input).await?))
 }
 
+fn resolve_local_parent(
+    st: &StoredIssuesState,
+    tracker_id: &str,
+    item: &cuemesh_core::work_tracker::WorkItem,
+) -> (Option<String>, Option<String>) {
+    if let Some(ext_parent) = item
+        .parent_key
+        .as_deref()
+        .or(item.parent_id.as_deref())
+    {
+        if let Some(parent_rec) = st.records.values().find(|rec| {
+            rec.external_bindings.iter().any(|b| {
+                b.tracker_id == tracker_id
+                    && (b.external_id == ext_parent
+                        || b.external_key.as_deref() == Some(ext_parent))
+            })
+        }) {
+            return (Some(parent_rec.id.clone()), Some(parent_rec.key.clone()));
+        }
+        return (item.parent_id.clone(), item.parent_key.clone());
+    }
+    (None, None)
+}
+
+fn binding_project(rec: &IssueRecord, binding: &ExternalIssueBinding) -> Option<String> {
+    binding
+        .raw_metadata
+        .get("project")
+        .or_else(|| rec.metadata.get("project"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    v.get("name")
+                        .or_else(|| v.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+        })
+        .or_else(|| {
+            rec.folder
+                .as_ref()
+                .map(|f| f.project.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 pub(crate) async fn import_external(
     state: &AppState,
     principal: Option<&Principal>,
     input: ImportExternalInput,
 ) -> Result<Value, ServerError> {
     let principal = require_write(principal)?;
-    let item = work_trackers::get_item(state, &input.tracker_id, &input.external_id, input.project)
-        .await?;
+    let requested_project = input
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut item = work_trackers::get_item(
+        state,
+        &input.tracker_id,
+        &input.external_id,
+        requested_project.clone(),
+    )
+    .await?;
+    if let Some(proj) = &requested_project {
+        item.metadata
+            .entry("project".into())
+            .or_insert_with(|| json!(proj));
+    }
+    let canonical_external_id = item.external_id.clone();
     let driver = state
         .custom_runtimes
         .get(&input.tracker_id)
@@ -867,35 +935,52 @@ pub(crate) async fn import_external(
     let ts = now();
 
     let (record, existed) = mutate_issues_state(state, |st| {
-        if let Some(existing) = st.records.values_mut().find(|rec| {
-            rec.external_bindings.iter().any(|b| {
-                b.tracker_id == input.tracker_id && b.external_id == input.external_id
+        let (resolved_parent_id, resolved_parent_key) =
+            resolve_local_parent(st, &input.tracker_id, &item);
+        if let Some(existing_id) = st
+            .records
+            .iter()
+            .find(|(_, rec)| {
+                rec.external_bindings.iter().any(|b| {
+                    b.tracker_id == input.tracker_id && b.external_id == canonical_external_id
+                })
             })
-        }) {
-            existing.kind = item.kind;
-            existing.raw_type = item.raw_type.clone().or_else(|| existing.raw_type.clone());
-            existing.parent_id = item.parent_id.clone().or_else(|| existing.parent_id.clone());
-            existing.parent_key = item.parent_key.clone().or_else(|| existing.parent_key.clone());
-            existing.title = item.title.clone();
-            existing.description = item.description.clone();
-            existing.raw_status = item.raw_status.clone();
-            existing.status_state = item.status_state;
-            existing.assignee = item.assignee.clone().or_else(|| existing.assignee.clone());
-            existing.priority = item.priority.clone().or_else(|| existing.priority.clone());
-            existing.dcc_app = item.dcc_app.clone().or_else(|| existing.dcc_app.clone());
-            existing.folder = item.folder.clone().or_else(|| existing.folder.clone());
-            for (k, v) in &item.metadata {
-                existing.metadata.insert(k.clone(), v.clone());
-            }
-            for eb in &mut existing.external_bindings {
-                if eb.tracker_id == input.tracker_id && eb.external_id == input.external_id {
-                    eb.sync_state = SyncState::Synced;
-                    eb.last_synced_at = Some(ts.clone());
-                    eb.remote_status = Some(item.raw_status.clone());
+            .map(|(k, _)| k.clone())
+        {
+            if let Some(existing) = st.records.get_mut(&existing_id) {
+                existing.kind = item.kind;
+                existing.raw_type = item.raw_type.clone().or_else(|| existing.raw_type.clone());
+                if resolved_parent_id.is_some() || resolved_parent_key.is_some() {
+                    existing.parent_id = resolved_parent_id.or_else(|| existing.parent_id.clone());
+                    existing.parent_key =
+                        resolved_parent_key.or_else(|| existing.parent_key.clone());
                 }
+                existing.title = item.title.clone();
+                existing.description = item.description.clone();
+                existing.raw_status = item.raw_status.clone();
+                existing.status_state = item.status_state;
+                existing.assignee = item.assignee.clone().or_else(|| existing.assignee.clone());
+                existing.priority = item.priority.clone().or_else(|| existing.priority.clone());
+                existing.dcc_app = item.dcc_app.clone().or_else(|| existing.dcc_app.clone());
+                existing.folder = item.folder.clone().or_else(|| existing.folder.clone());
+                for (k, v) in &item.metadata {
+                    existing.metadata.insert(k.clone(), v.clone());
+                }
+                for eb in &mut existing.external_bindings {
+                    if eb.tracker_id == input.tracker_id
+                        && eb.external_id == canonical_external_id
+                    {
+                        eb.sync_state = SyncState::Synced;
+                        eb.last_synced_at = Some(ts.clone());
+                        eb.remote_status = Some(item.raw_status.clone());
+                        for (k, v) in &item.metadata {
+                            eb.raw_metadata.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                existing.updated_at = ts.clone();
+                return Ok((existing.clone(), true));
             }
-            existing.updated_at = ts.clone();
-            return Ok((existing.clone(), true));
         }
 
         st.next_seq += 1;
@@ -904,8 +989,8 @@ pub(crate) async fn import_external(
         let binding = ExternalIssueBinding {
             tracker_id: input.tracker_id.clone(),
             driver: driver.clone(),
-            external_id: item.external_id.clone(),
-            external_key: Some(item.external_id.clone()),
+            external_id: canonical_external_id.clone(),
+            external_key: Some(canonical_external_id.clone()),
             url: item.url.clone(),
             sync_direction: input.sync_direction.unwrap_or(SyncDirection::Bidirectional),
             sync_state: SyncState::Synced,
@@ -926,27 +1011,6 @@ pub(crate) async fn import_external(
                 bound_at: s.updated_at.clone(),
             });
         }
-        let (resolved_parent_id, resolved_parent_key) = if let Some(ext_parent) = item
-            .parent_key
-            .as_deref()
-            .or(item.parent_id.as_deref())
-        {
-            if let Some(parent_rec) = st.records.values().find(|rec| {
-                rec.external_bindings.iter().any(|b| {
-                    b.tracker_id == input.tracker_id
-                        && (b.external_id.eq_ignore_ascii_case(ext_parent)
-                            || b.external_key
-                                .as_deref()
-                                .is_some_and(|k| k.eq_ignore_ascii_case(ext_parent)))
-                })
-            }) {
-                (Some(parent_rec.id.clone()), Some(parent_rec.key.clone()))
-            } else {
-                (item.parent_id.clone(), item.parent_key.clone())
-            }
-        } else {
-            (None, None)
-        };
         let record = IssueRecord {
             id: id.clone(),
             key,
@@ -1195,7 +1259,7 @@ pub(crate) struct SyncIssueInput {
     #[serde(default)]
     pub(crate) tracker_id: Option<String>,
     #[serde(default)]
-    pub(crate) direction: SyncDirection,
+    pub(crate) direction: Option<SyncDirection>,
     #[serde(default = "default_true_bool")]
     pub(crate) dry_run: bool,
     #[serde(default)]
@@ -1206,6 +1270,24 @@ pub(crate) struct SyncIssueInput {
 
 fn default_true_bool() -> bool {
     true
+}
+
+fn resolve_sync_direction(
+    binding_dir: SyncDirection,
+    requested: Option<SyncDirection>,
+) -> Result<SyncDirection, ServerError> {
+    let dir = requested.unwrap_or(binding_dir);
+    let permitted = match binding_dir {
+        SyncDirection::Bidirectional => true,
+        SyncDirection::Pull => dir == SyncDirection::Pull,
+        SyncDirection::Push => dir == SyncDirection::Push,
+    };
+    if !permitted {
+        return Err(ServerError::InvalidRequest(format!(
+            "sync direction '{dir:?}' is not permitted by binding direction '{binding_dir:?}'"
+        )));
+    }
+    Ok(dir)
 }
 
 async fn sync_issue_handler(
@@ -1249,16 +1331,33 @@ pub(crate) async fn sync_issue(
         ServerError::InvalidRequest("issue has no external tracker binding to sync".into())
     })?;
 
+    let effective_direction = resolve_sync_direction(binding.sync_direction, input.direction)?;
+    let project = binding_project(&rec, &binding);
+    let initial_raw_status = rec.raw_status.clone();
+    let initial_updated_at = rec.updated_at.clone();
+
     let mut pull_result = Value::Null;
     let mut push_result = Value::Null;
+    let mut conflict_preserved = false;
+    let mut local_persist_error: Option<String> = None;
     let ts = now();
 
-    if matches!(input.direction, SyncDirection::Pull | SyncDirection::Bidirectional) {
-        if let Ok(remote) = work_trackers::get_item(state, &binding.tracker_id, &binding.external_id, None).await {
-            pull_result = serde_json::to_value(&remote).unwrap_or(Value::Null);
-            let _ = mutate_issues_state(state, |st| {
+    if matches!(
+        effective_direction,
+        SyncDirection::Pull | SyncDirection::Bidirectional
+    ) {
+        let remote = work_trackers::get_item(
+            state,
+            &binding.tracker_id,
+            &binding.external_id,
+            project.clone(),
+        )
+        .await?;
+        pull_result = serde_json::to_value(&remote).unwrap_or(Value::Null);
+        if !input.dry_run {
+            mutate_issues_state(state, |st| {
                 if let Some(target) = st.records.get_mut(&resolved) {
-                    if input.direction == SyncDirection::Pull {
+                    if effective_direction == SyncDirection::Pull {
                         target.raw_status = remote.raw_status.clone();
                         target.status_state = remote.status_state;
                     }
@@ -1267,7 +1366,7 @@ pub(crate) async fn sync_issue(
                     }) {
                         eb.remote_status = Some(remote.raw_status.clone());
                         eb.last_synced_at = Some(ts.clone());
-                        if input.direction == SyncDirection::Pull {
+                        if effective_direction == SyncDirection::Pull {
                             eb.sync_state = SyncState::Synced;
                         }
                     }
@@ -1275,13 +1374,21 @@ pub(crate) async fn sync_issue(
                 }
                 Ok(())
             })
-            .await;
+            .await?;
         }
     }
 
-    if matches!(input.direction, SyncDirection::Push | SyncDirection::Bidirectional) {
-        let target_status = input
+    if matches!(
+        effective_direction,
+        SyncDirection::Push | SyncDirection::Bidirectional
+    ) {
+        let explicit_status = input
             .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let target_status = explicit_status
             .clone()
             .unwrap_or_else(|| rec.raw_status.clone());
         push_result = work_trackers::transition_item(
@@ -1292,7 +1399,7 @@ pub(crate) async fn sync_issue(
             &binding.external_id,
             work_trackers::TransitionInput {
                 status: target_status.clone(),
-                project: None,
+                project: project.clone(),
                 dry_run: input.dry_run,
                 approval_id: input.approval_id.clone(),
             },
@@ -1300,22 +1407,49 @@ pub(crate) async fn sync_issue(
         .await?;
 
         if push_result.get("executed").and_then(Value::as_bool) == Some(true) {
-            let _ = mutate_issues_state(state, |st| {
+            match mutate_issues_state(state, |st| {
+                let mut preserved = false;
                 if let Some(target) = st.records.get_mut(&resolved) {
-                    target.raw_status = target_status.clone();
-                    target.status_state = WorkStatusState::normalize(&target_status, None);
-                    if let Some(eb) = target.external_bindings.iter_mut().find(|b| {
-                        b.tracker_id == binding.tracker_id && b.external_id == binding.external_id
-                    }) {
-                        eb.remote_status = Some(target_status.clone());
-                        eb.sync_state = SyncState::Synced;
-                        eb.last_synced_at = Some(ts.clone());
+                    // Preserve any newer local status edit made while the push was
+                    // in flight: record the confirmed remote status without
+                    // clobbering local status or clearing PendingPush.
+                    let local_changed_in_flight = target.raw_status != initial_raw_status
+                        || (explicit_status.is_none()
+                            && target.updated_at != initial_updated_at
+                            && target.raw_status != target_status);
+                    if local_changed_in_flight && target.raw_status != target_status {
+                        preserved = true;
+                        if let Some(eb) = target.external_bindings.iter_mut().find(|b| {
+                            b.tracker_id == binding.tracker_id
+                                && b.external_id == binding.external_id
+                        }) {
+                            eb.remote_status = Some(target_status.clone());
+                            eb.last_synced_at = Some(ts.clone());
+                            eb.sync_state = SyncState::PendingPush;
+                        }
+                    } else {
+                        target.raw_status = target_status.clone();
+                        target.status_state = WorkStatusState::normalize(&target_status, None);
+                        if let Some(eb) = target.external_bindings.iter_mut().find(|b| {
+                            b.tracker_id == binding.tracker_id
+                                && b.external_id == binding.external_id
+                        }) {
+                            eb.remote_status = Some(target_status.clone());
+                            eb.sync_state = SyncState::Synced;
+                            eb.last_synced_at = Some(ts.clone());
+                        }
+                        target.updated_at = ts.clone();
                     }
-                    target.updated_at = ts.clone();
                 }
-                Ok(())
+                Ok(preserved)
             })
-            .await;
+            .await
+            {
+                Ok(preserved) => conflict_preserved = preserved,
+                Err(err) => {
+                    local_persist_error = Some(err.to_string());
+                }
+            }
         }
     }
 
@@ -1324,15 +1458,21 @@ pub(crate) async fn sync_issue(
         .records
         .remove(&resolved);
 
-    Ok(json!({
-        "direction": input.direction,
+    let mut response = json!({
+        "direction": effective_direction,
         "dry_run": input.dry_run,
         "tracker_id": binding.tracker_id,
         "external_id": binding.external_id,
         "pull": pull_result,
         "push": push_result,
+        "conflict_preserved": conflict_preserved,
         "issue": fresh,
-    }))
+    });
+    if let Some(err) = local_persist_error {
+        response["partial_outcome"] = json!(true);
+        response["local_persist_error"] = json!(err);
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -1567,14 +1707,17 @@ pub(crate) async fn add_comment(
     let stored = load_issues_state(state).await?;
     let resolved = find_issue_id(&stored, id)
         .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
-    let first_ext = stored
-        .records
-        .get(&resolved)
-        .and_then(|r| r.external_bindings.first().cloned());
+    let rec_opt = stored.records.get(&resolved);
+    let first_ext = rec_opt.and_then(|r| {
+        r.external_bindings
+            .first()
+            .cloned()
+            .map(|b| (binding_project(r, &b), b))
+    });
 
     let mut synced_tracker = None;
     if input.sync_external {
-        if let Some(ext) = first_ext {
+        if let Some((proj, ext)) = first_ext {
             external_result = work_trackers::comment_item(
                 state,
                 principal,
@@ -1583,7 +1726,7 @@ pub(crate) async fn add_comment(
                 &ext.external_id,
                 work_trackers::CommentInput {
                     body: body.clone(),
-                    project: None,
+                    project: proj,
                     dry_run: input.dry_run,
                     approval_id: input.approval_id.clone(),
                 },
@@ -1591,6 +1734,15 @@ pub(crate) async fn add_comment(
             .await?;
             if external_result.get("executed").and_then(Value::as_bool) == Some(true) {
                 synced_tracker = Some(ext.tracker_id);
+            } else {
+                // External sync returned a dry-run preview or requires PolicyGuard
+                // approval; do not append a local comment yet so retrying with
+                // `approval_id` will not create duplicate local comments.
+                return Ok(json!({
+                    "issue": rec_opt.cloned(),
+                    "external_sync": external_result,
+                    "local_comment_appended": false,
+                }));
             }
         }
     }
@@ -1784,6 +1936,27 @@ pub(crate) async fn find_issue_for_session(
         .map(|rec| (rec.id.clone(), rec.key.clone()))
 }
 
+pub(crate) async fn validate_issue_exists(
+    state: &AppState,
+    id_or_key: &str,
+) -> Result<(String, String), ServerError> {
+    let trimmed = id_or_key.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "issue_id cannot be empty".into(),
+        ));
+    }
+    let stored = load_issues_state(state).await?;
+    let resolved = find_issue_id(&stored, trimmed)
+        .ok_or_else(|| ServerError::NotFound(format!("issue '{trimmed}'")))?;
+    let rec = stored
+        .records
+        .get(&resolved)
+        .ok_or_else(|| ServerError::NotFound(format!("issue '{trimmed}'")))?;
+    Ok((rec.id.clone(), rec.key.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn bind_or_create_for_subagent(
     state: &AppState,
     explicit_issue_id: Option<&str>,
@@ -1794,9 +1967,13 @@ pub(crate) async fn bind_or_create_for_subagent(
     label: &str,
     role: Option<&str>,
     task_title: &str,
-) -> Option<(String, String)> {
-    let target_id = if let Some(id) = explicit_issue_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id.to_owned())
+) -> Result<Option<(String, String)>, ServerError> {
+    let explicit = explicit_issue_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target_id = if let Some(id) = explicit.clone() {
+        Some(id)
     } else if let Some((existing_id, _)) = find_issue_for_session(state, parent_session_id).await {
         Some(existing_id)
     } else {
@@ -1804,7 +1981,7 @@ pub(crate) async fn bind_or_create_for_subagent(
     };
 
     if target_id.is_none() && !auto_create {
-        return None;
+        return Ok(None);
     }
 
     let ts = now();
@@ -1833,6 +2010,9 @@ pub(crate) async fn bind_or_create_for_subagent(
                     rec.updated_at = ts.clone();
                     return Ok(Some((rec.id.clone(), rec.key.clone())));
                 }
+            }
+            if explicit.is_some() && !auto_create {
+                return Err(ServerError::NotFound(format!("issue '{tid}'")));
             }
         }
         if !auto_create {
@@ -1876,8 +2056,6 @@ pub(crate) async fn bind_or_create_for_subagent(
         Ok(Some((id, key)))
     })
     .await
-    .ok()
-    .flatten()
 }
 
 pub(crate) async fn attach_output_asset(

@@ -24,11 +24,13 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 #[derive(Clone, Default)]
 pub struct RuntimeRegistry {
     dir: Arc<RwLock<Option<PathBuf>>>,
     specs: Arc<RwLock<BTreeMap<String, CustomRuntimeSpec>>>,
+    sources: Arc<RwLock<BTreeMap<String, Vec<PathBuf>>>>,
     health: Arc<RwLock<BTreeMap<String, RuntimeHealthSnapshot>>>,
 }
 
@@ -63,6 +65,7 @@ impl RuntimeRegistry {
             ServerError::Unavailable(format!("cannot read runtimes directory: {e}"))
         })?;
         let mut loaded = BTreeMap::new();
+        let mut loaded_sources: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -82,11 +85,18 @@ impl RuntimeRegistry {
                 continue;
             };
             if spec.validate().is_ok() {
+                loaded_sources
+                    .entry(spec.id.clone())
+                    .or_default()
+                    .push(path);
                 loaded.insert(spec.id.clone(), spec);
             }
         }
         if let Ok(mut guard) = self.specs.write() {
             *guard = loaded;
+        }
+        if let Ok(mut guard) = self.sources.write() {
+            *guard = loaded_sources;
         }
         Ok(())
     }
@@ -136,7 +146,11 @@ impl RuntimeRegistry {
                 ServerError::Unavailable(format!("failed to serialize runtime spec: {e}"))
             })?;
             let final_path = dir.join(format!("{}.yaml", spec.id));
-            let tmp_path = dir.join(format!(".{}.yaml.tmp", spec.id));
+            let tmp_path = dir.join(format!(
+                ".{}.{}.yaml.tmp",
+                spec.id,
+                Uuid::new_v4().simple()
+            ));
             std::fs::write(&tmp_path, yaml).map_err(|e| {
                 ServerError::Unavailable(format!("failed to write runtime spec: {e}"))
             })?;
@@ -145,6 +159,12 @@ impl RuntimeRegistry {
                 return Err(ServerError::Unavailable(format!(
                     "failed to persist runtime spec: {err}"
                 )));
+            }
+            if let Ok(mut src_guard) = self.sources.write() {
+                let entry = src_guard.entry(spec.id.clone()).or_default();
+                if !entry.iter().any(|p| p == &final_path) {
+                    entry.push(final_path);
+                }
             }
         }
 
@@ -161,29 +181,60 @@ impl RuntimeRegistry {
         let _ = self.reload_from_disk();
         let existed = self
             .specs
-            .write()
+            .read()
             .ok()
-            .and_then(|mut g| g.remove(id))
-            .is_some();
-        if let Ok(mut guard) = self.health.write() {
-            guard.remove(id);
+            .is_some_and(|g| g.contains_key(id));
+        if !existed {
+            return Ok(false);
         }
+
+        let mut paths_to_remove: Vec<PathBuf> = self
+            .sources
+            .read()
+            .ok()
+            .and_then(|g| g.get(id).cloned())
+            .unwrap_or_default();
         if let Some(dir) = self.directory() {
             for ext in ["yaml", "yml"] {
-                let path = dir.join(format!("{id}.{ext}"));
-                if path.is_file() {
-                    let _ = std::fs::remove_file(path);
+                let canonical = dir.join(format!("{id}.{ext}"));
+                if canonical.is_file() && !paths_to_remove.iter().any(|p| p == &canonical) {
+                    paths_to_remove.push(canonical);
                 }
             }
         }
-        Ok(existed)
+        for path in &paths_to_remove {
+            if let Err(err) = std::fs::remove_file(path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(ServerError::Unavailable(format!(
+                        "failed to delete runtime spec '{}': {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        if let Ok(mut guard) = self.specs.write() {
+            guard.remove(id);
+        }
+        if let Ok(mut guard) = self.sources.write() {
+            guard.remove(id);
+        }
+        if let Ok(mut guard) = self.health.write() {
+            guard.remove(id);
+        }
+        Ok(true)
     }
 }
 
 /// Project all enabled outbound/bidirectional custom runtimes into a live
 /// [`ManifestSet`] so directory listing, chat, and `cuemesh_delegate` see them
 /// immediately with zero server restart.
+///
+/// Only projected for the host/default account scope so isolated accounts never
+/// inherit host-global runtime definitions without an explicit grant.
 pub(crate) fn augment_set(state: &AppState, set: &mut cuemesh_manifest::ManifestSet) -> bool {
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID {
+        return false;
+    }
     let specs = state.custom_runtimes.list();
     let mut mutated = false;
     for spec in specs {
@@ -199,6 +250,13 @@ pub(crate) fn augment_set(state: &AppState, set: &mut cuemesh_manifest::Manifest
 
 /// Compact summary for `GET /api/v1/super/discover` and `cuemesh_discover`.
 pub(crate) fn summary_snapshot(state: &AppState) -> Value {
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID {
+        return json!({
+            "count": 0,
+            "runtimes_dir": Value::Null,
+            "items": [],
+        });
+    }
     let specs = state.custom_runtimes.list();
     let items: Vec<Value> = specs
         .into_iter()
@@ -248,16 +306,24 @@ pub(crate) fn routes() -> Router<AppState> {
         )
 }
 
-fn require_write(principal: Option<&Principal>) -> Result<Principal, ServerError> {
+/// Verify that the caller has host-admin (instance owner) authority on the
+/// default host scope. Isolated account tokens carry `account:write` but NOT
+/// the `"owner"` role and must never read or mutate the host-global runtime
+/// registry or write consumer config files.
+pub(crate) fn require_host_admin(
+    state: &AppState,
+    principal: Option<&Principal>,
+) -> Result<Principal, ServerError> {
     let p = principal.cloned().ok_or(ServerError::Unauthorized)?;
-    if !p
-        .scopes
-        .iter()
-        .any(|s| matches!(s.as_str(), "*" | "account:write"))
-    {
+    accounts::require_owner(&p)?;
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID {
         return Err(ServerError::Forbidden);
     }
     Ok(p)
+}
+
+pub(crate) fn is_host_admin(state: &AppState, principal: Option<&Principal>) -> bool {
+    require_host_admin(state, principal).is_ok()
 }
 
 fn runtime_envelope(state: &AppState, spec: CustomRuntimeSpec) -> Value {
@@ -270,8 +336,12 @@ fn runtime_envelope(state: &AppState, spec: CustomRuntimeSpec) -> Value {
     })
 }
 
-async fn list_runtimes(ScopedState(state): ScopedState) -> Json<Value> {
-    Json(list_runtimes_value(&state))
+async fn list_runtimes(
+    ScopedState(state): ScopedState,
+    principal: Option<Extension<Principal>>,
+) -> Result<Json<Value>, ServerError> {
+    require_host_admin(&state, principal.as_deref())?;
+    Ok(Json(list_runtimes_value(&state)))
 }
 
 pub(crate) fn list_runtimes_value(state: &AppState) -> Value {
@@ -289,8 +359,10 @@ pub(crate) fn list_runtimes_value(state: &AppState) -> Value {
 
 async fn get_runtime(
     ScopedState(state): ScopedState,
+    principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
+    require_host_admin(&state, principal.as_deref())?;
     let spec = state
         .custom_runtimes
         .get(&id)
@@ -303,7 +375,7 @@ async fn upsert_runtime(
     principal: Option<Extension<Principal>>,
     Json(spec): Json<CustomRuntimeSpec>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    let principal = require_write(principal.as_deref())?;
+    let principal = require_host_admin(&state, principal.as_deref())?;
     let saved = state.custom_runtimes.upsert(spec)?;
     accounts::record_audit(
         &state,
@@ -355,7 +427,7 @@ async fn patch_runtime(
     Path(id): Path<String>,
     Json(input): Json<PatchRuntimeInput>,
 ) -> Result<Json<Value>, ServerError> {
-    let principal = require_write(principal.as_deref())?;
+    let principal = require_host_admin(&state, principal.as_deref())?;
     let mut spec = state
         .custom_runtimes
         .get(&id)
@@ -427,7 +499,7 @@ async fn delete_runtime(
     principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
-    let principal = require_write(principal.as_deref())?;
+    let principal = require_host_admin(&state, principal.as_deref())?;
     let deleted = state.custom_runtimes.delete(&id)?;
     if !deleted {
         return Err(ServerError::NotFound(format!("custom runtime '{id}'")));
@@ -446,8 +518,10 @@ async fn delete_runtime(
 
 async fn export_runtime(
     ScopedState(state): ScopedState,
+    principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
+    require_host_admin(&state, principal.as_deref())?;
     let spec = state
         .custom_runtimes
         .get(&id)
@@ -468,8 +542,10 @@ async fn export_runtime(
 
 async fn probe_runtime(
     ScopedState(state): ScopedState,
+    principal: Option<Extension<Principal>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
+    require_host_admin(&state, principal.as_deref())?;
     Ok(Json(probe_runtime_by_id(&state, &id).await?))
 }
 
@@ -1377,33 +1453,38 @@ fn apply_handshake_to_file(
         }
     }
 
-    let backup_path = if target_path.is_file() {
+    // Read the existing target snapshot ONCE so backup and merge operate on the
+    // exact same bytes (no TOCTOU window), use a unique backup suffix so rapid
+    // applies never clobber an earlier recovery copy, and publish via a unique
+    // temporary file + atomic rename.
+    let (existing_content, backup_path) = if target_path.is_file() {
+        let original = std::fs::read_to_string(target_path).map_err(|e| {
+            ServerError::Unavailable(format!("failed to read target config: {e}"))
+        })?;
         let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+        let unique = &Uuid::new_v4().simple().to_string()[..8];
         let bak = PathBuf::from(format!(
-            "{}.bak-cuemesh-{stamp}",
+            "{}.bak-cuemesh-{stamp}-{unique}",
             target_path.to_string_lossy()
         ));
-        std::fs::copy(target_path, &bak).map_err(|e| {
+        std::fs::write(&bak, &original).map_err(|e| {
             ServerError::Unavailable(format!(
                 "failed to create backup before handshake apply: {e}"
             ))
         })?;
-        Some(bak.to_string_lossy().into_owned())
+        (Some(original), Some(bak.to_string_lossy().into_owned()))
     } else {
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 ServerError::Unavailable(format!("failed to create target parent dir: {e}"))
             })?;
         }
-        None
+        (None, None)
     };
 
     let next_content = if format == "mcp_json" {
-        let mut root: Value = if target_path.is_file() {
-            let existing = std::fs::read_to_string(target_path).map_err(|e| {
-                ServerError::Unavailable(format!("failed to read target json: {e}"))
-            })?;
-            serde_json::from_str(&existing).map_err(|e| {
+        let mut root: Value = if let Some(existing) = existing_content.as_deref() {
+            serde_json::from_str(existing).map_err(|e| {
                 ServerError::InvalidRequest(format!("target json is not valid JSON: {e}"))
             })?
         } else {
@@ -1434,37 +1515,126 @@ fn apply_handshake_to_file(
         serde_json::to_string_pretty(&root)
             .map_err(|e| ServerError::Unavailable(format!("failed to format json: {e}")))?
     } else {
-        let existing = if target_path.is_file() {
-            std::fs::read_to_string(target_path)
-                .map_err(|e| ServerError::Unavailable(format!("failed to read target toml: {e}")))?
-        } else {
-            String::new()
-        };
+        let existing = existing_content.as_deref().unwrap_or("");
         let header = format!("[mcp_servers.{server_name}]");
-        upsert_toml_section(&existing, &header, snippet)
+        let merged = upsert_toml_section(existing, &header, snippet);
+        validate_toml_unique_headers(&merged)?;
+        merged
     };
 
-    std::fs::write(target_path, next_content)
+    let parent_dir = target_path.parent().unwrap_or_else(|| FsPath::new("."));
+    let file_stem = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp_path = parent_dir.join(format!(".{file_stem}.{}.tmp", Uuid::new_v4().simple()));
+    std::fs::write(&tmp_path, next_content)
         .map_err(|e| ServerError::Unavailable(format!("failed to write handshake config: {e}")))?;
+    if let Err(err) = std::fs::rename(&tmp_path, target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ServerError::Unavailable(format!(
+            "failed to replace handshake config: {err}"
+        )));
+    }
     Ok(backup_path)
 }
 
+/// Parse a standard TOML `[table.key]` header line (supporting trailing `# comments`,
+/// extra spaces, and quoted dotted segments) into its canonical key path.
+fn parse_toml_table_key(line: &str) -> Option<Vec<String>> {
+    let no_comment = strip_toml_comment(line).trim();
+    if !no_comment.starts_with('[') || !no_comment.ends_with(']') {
+        return None;
+    }
+    if no_comment.starts_with("[[") && no_comment.ends_with("]]") {
+        // Array-of-tables header starts a new section, never matches a plain table.
+        return Some(vec!["__array_table__".into(), no_comment.to_owned()]);
+    }
+    let inner = no_comment[1..no_comment.len() - 1].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && !in_double && ch == '.' {
+            let seg = current.trim().to_owned();
+            if seg.is_empty() {
+                return None;
+            }
+            parts.push(seg);
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+    if in_single || in_double {
+        return None;
+    }
+    let seg = current.trim().to_owned();
+    if seg.is_empty() {
+        return None;
+    }
+    parts.push(seg);
+    Some(parts)
+}
+
+fn validate_toml_unique_headers(content: &str) -> Result<(), ServerError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for line in content.lines() {
+        if let Some(key) = parse_toml_table_key(line) {
+            if key.first().map(String::as_str) == Some("__array_table__") {
+                continue;
+            }
+            if !seen.insert(key.clone()) {
+                return Err(ServerError::InvalidRequest(format!(
+                    "merged TOML contains duplicate table header [{}]",
+                    key.join(".")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn upsert_toml_section(existing: &str, header: &str, replacement: &str) -> String {
+    let target_key = parse_toml_table_key(header);
     let mut lines: Vec<&str> = Vec::new();
     let mut skipping = false;
     let mut replaced = false;
 
     for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Some(parsed_key) = parse_toml_table_key(line) {
             if skipping {
                 skipping = false;
             }
-            if trimmed == header {
+            if target_key.as_ref() == Some(&parsed_key) {
                 skipping = true;
-                replaced = true;
-                for rep_line in replacement.trim_end().lines() {
-                    lines.push(rep_line);
+                if !replaced {
+                    replaced = true;
+                    for rep_line in replacement.trim_end().lines() {
+                        lines.push(rep_line);
+                    }
                 }
                 continue;
             }
@@ -1504,6 +1674,7 @@ pub(crate) async fn handshake_runtime_by_id(
     id: &str,
     req: HandshakeRequest,
 ) -> Result<HandshakeResponse, ServerError> {
+    let admin = require_host_admin(state, principal)?;
     let spec = state
         .custom_runtimes
         .get(id)
@@ -1563,7 +1734,6 @@ pub(crate) async fn handshake_runtime_by_id(
     let mut applied = false;
     let mut backup_path = None;
     if req.apply {
-        let principal = require_write(principal)?;
         let target = req.target_path.as_deref().ok_or_else(|| {
             ServerError::InvalidRequest("apply=true requires explicit target_path".into())
         })?;
@@ -1579,7 +1749,7 @@ pub(crate) async fn handshake_runtime_by_id(
         applied = true;
         accounts::record_audit(
             state,
-            &principal,
+            &admin,
             "runtime.handshake.apply",
             &spec.id,
             AuditOutcome::Allowed,
@@ -1636,13 +1806,15 @@ wire_api = "responses"
 
     #[test]
     fn upserts_toml_section_without_clobbering_other_servers() {
-        let existing = "[mcp_servers.other]\nurl = \"http://127.0.0.1:9000/mcp\"\n\n[mcp_servers.cuemesh]\nurl = \"http://old/mcp\"\n\n[features]\nmulti_agent = true\n";
+        let existing = "[mcp_servers.other]\nurl = \"http://127.0.0.1:9000/mcp\"\n\n[mcp_servers.cuemesh] # managed locally\nurl = \"http://old/mcp\"\n\n[features]\nmulti_agent = true\n";
         let replacement =
             "[mcp_servers.cuemesh]\nenabled = true\nurl = \"http://127.0.0.1:4318/mcp\"\n";
         let updated = upsert_toml_section(existing, "[mcp_servers.cuemesh]", replacement);
+        validate_toml_unique_headers(&updated).expect("no duplicate headers");
         assert!(updated.contains("[mcp_servers.other]"));
         assert!(updated.contains("http://127.0.0.1:4318/mcp"));
         assert!(!updated.contains("http://old/mcp"));
+        assert_eq!(updated.matches("[mcp_servers.cuemesh]").count(), 1);
         assert!(updated.contains("[features]\nmulti_agent = true"));
     }
 }

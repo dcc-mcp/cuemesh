@@ -30,6 +30,7 @@ use cuemesh_persist::PersistError;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -106,14 +107,26 @@ async fn save_binding(
         map.insert(key.clone(), serde_json::to_value(&binding)?);
         if map.len() > MAX_TRACKER_BINDINGS {
             let excess = map.len() - MAX_TRACKER_BINDINGS;
-            let keys: Vec<String> = map.keys().take(excess).cloned().collect();
-            for k in keys {
-                map.remove(&k);
+            let mut candidates: Vec<(String, String)> = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .map(|(k, v)| {
+                    let ts = v
+                        .pointer("/session/updated_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    (k.clone(), ts)
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            for (evict_key, _) in candidates.into_iter().take(excess) {
+                map.remove(&evict_key);
             }
         }
         match state
             .store
-            .merge_settings(TRACKER_SESSIONS_KEY, rev, Value::Object(map))
+            .replace_settings(TRACKER_SESSIONS_KEY, rev, Value::Object(map))
             .await
         {
             Ok(_) => return Ok(()),
@@ -155,6 +168,9 @@ async fn reconcile_session_state(
 // ---------------------------------------------------------------------------
 
 fn tracker_spec(state: &AppState, tracker_id: &str) -> Result<CustomRuntimeSpec, ServerError> {
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID {
+        return Err(ServerError::Forbidden);
+    }
     let spec = state
         .custom_runtimes
         .get(tracker_id)
@@ -169,6 +185,21 @@ fn tracker_spec(state: &AppState, tracker_id: &str) -> Result<CustomRuntimeSpec,
         return Err(ServerError::InvalidRequest(format!(
             "work tracker '{tracker_id}' is disabled"
         )));
+    }
+    // Enforce CWE-319 transport guard at execution time as well as registration time.
+    if cfg_str(&spec, &["secret_ref", "token_env"]).is_some() {
+        for url_key in ["base_url", "url", "gateway_url"] {
+            if let Some(url) = cfg_str(&spec, &[url_key]) {
+                if url
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "work tracker '{tracker_id}' refuses to transmit credentials over cleartext http:// ({url_key})"
+                    )));
+                }
+            }
+        }
     }
     Ok(spec)
 }
@@ -194,13 +225,39 @@ fn driver_of(spec: &CustomRuntimeSpec) -> String {
         .to_ascii_lowercase()
 }
 
-fn resolve_secret_token(spec: &CustomRuntimeSpec) -> Option<String> {
+fn resolve_secret_token(state: &AppState, spec: &CustomRuntimeSpec) -> Option<String> {
     let raw_ref = cfg_str(spec, &["secret_ref", "token_env"])?;
     let env_name = raw_ref.strip_prefix("env:").unwrap_or(raw_ref);
-    std::env::var(env_name)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    crate::model_api::resolve_env_secret(&state.scope, env_name)
+}
+
+fn tracker_destination_fingerprint(spec: &CustomRuntimeSpec) -> String {
+    let driver = driver_of(spec);
+    let endpoint = cfg_str(spec, &["base_url", "url", "gateway_url", "binary_path", "repo"])
+        .unwrap_or("")
+        .trim_end_matches('/');
+    format!("{driver}@{endpoint}")
+}
+
+fn compute_write_fingerprint(
+    spec: &CustomRuntimeSpec,
+    action: &str,
+    external_id: &str,
+    project: Option<&str>,
+    payload: &Value,
+) -> String {
+    let canonical = json!({
+        "action": action,
+        "tracker_id": spec.id,
+        "destination": tracker_destination_fingerprint(spec),
+        "external_id": external_id,
+        "project": project.map(str::trim).filter(|s| !s.is_empty()),
+        "payload": payload,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string().as_bytes());
+    let digest = hasher.finalize();
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn custom_status_map(spec: &CustomRuntimeSpec) -> Option<BTreeMap<String, WorkStatusState>> {
@@ -279,15 +336,35 @@ fn infer_dcc_app(task_type: Option<&str>, title: &str) -> Option<String> {
 // PolicyGuard check for external tracker writes (`dry_run: false`)
 // ---------------------------------------------------------------------------
 
+enum TrackerWriteGate {
+    Proceed {
+        approved_record: Option<cuemesh_core::ApprovalRecord>,
+    },
+    Blocked(Value),
+}
+
+async fn consume_tracker_approval(
+    state: &AppState,
+    approved_record: Option<cuemesh_core::ApprovalRecord>,
+) {
+    if let Some(mut rec) = approved_record {
+        rec.status = "consumed".into();
+        let _ = state.store.upsert_approval(&rec).await;
+    }
+}
+
 async fn enforce_tracker_write_policy(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    tracker_id: &str,
+    spec: &CustomRuntimeSpec,
     action: &str,
     external_id: &str,
+    project: Option<&str>,
+    payload: &Value,
     approval_id: Option<&str>,
-) -> Result<Option<Value>, ServerError> {
+) -> Result<TrackerWriteGate, ServerError> {
+    let tracker_id = spec.id.as_str();
     let principal_id = principal
         .map(|p| p.subject_id.clone())
         .or_else(|| {
@@ -321,7 +398,9 @@ async fn enforce_tracker_write_policy(
     };
 
     match eval.decision {
-        PolicyDecision::Allow => Ok(None),
+        PolicyDecision::Allow => Ok(TrackerWriteGate::Proceed {
+            approved_record: None,
+        }),
         PolicyDecision::Deny => {
             state
                 .harness
@@ -341,17 +420,21 @@ async fn enforce_tracker_write_policy(
             Err(ServerError::Forbidden)
         }
         PolicyDecision::Ask => {
-            let expected_summary = format!("work_tracker:{action}:{resource}");
+            let fingerprint =
+                compute_write_fingerprint(spec, action, external_id, project, payload);
+            let expected_summary = format!("work_tracker:{action}:{resource}#fp:{fingerprint}");
             if let Some(aid) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(rec) = state.store.get_approval(aid).await? {
                     if matches!(rec.status.as_str(), "approved" | "allow" | "allowed")
                         && rec.summary == expected_summary
                     {
-                        return Ok(None);
+                        return Ok(TrackerWriteGate::Proceed {
+                            approved_record: Some(rec),
+                        });
                     }
                     return Err(ServerError::InvalidRequest(format!(
-                        "approval '{aid}' is not approved for '{expected_summary}' (status: {})",
-                        rec.status
+                        "approval '{aid}' is not valid for '{expected_summary}' (status: {}, bound: {})",
+                        rec.status, rec.summary
                     )));
                 }
                 return Err(ServerError::NotFound(format!("approval '{aid}'")));
@@ -382,14 +465,16 @@ async fn enforce_tracker_write_policy(
                     metadata: BTreeMap::from([
                         ("decision".into(), json!("ask")),
                         ("approval_id".into(), json!(record.id)),
+                        ("write_fingerprint".into(), json!(fingerprint)),
                     ]),
                 })
                 .await;
-            Ok(Some(json!({
+            Ok(TrackerWriteGate::Blocked(json!({
                 "status": "requires_approval",
                 "approval_id": record.id,
                 "summary": expected_summary,
-                "message": "External WorkTracker write gated by PolicyGuard. Approve via `cuemesh_approve` or `/api/v1/approvals/{id}` and retry with `approval_id`.",
+                "write_fingerprint": fingerprint,
+                "message": "External WorkTracker write gated by PolicyGuard. Approve via `cuemesh_approve` or `/api/v1/approvals/{id}` and retry the exact same write with `approval_id`.",
             })))
         }
     }
@@ -1121,6 +1206,12 @@ fn extract_rows(body: &Value) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn list_trackers(state: &AppState) -> Value {
+    if state.scope.account_id != accounts::DEFAULT_ACCOUNT_ID {
+        return json!({
+            "count": 0,
+            "trackers": [],
+        });
+    }
     let specs: Vec<CustomRuntimeSpec> = state
         .custom_runtimes
         .list()
@@ -1159,7 +1250,7 @@ pub(crate) async fn list_items(
     let driver = driver_of(&spec);
     let custom_map = custom_status_map(&spec);
     let limit = filter.limit.unwrap_or(30).clamp(1, 100);
-    let token = resolve_secret_token(&spec);
+    let token = resolve_secret_token(state, &spec);
 
     let mut items: Vec<WorkItem> = match driver.as_str() {
         "dcc-mcp-fpt" => {
@@ -1524,6 +1615,112 @@ pub(crate) async fn get_item(
     external_id: &str,
     project: Option<String>,
 ) -> Result<WorkItem, ServerError> {
+    let spec = tracker_spec(state, tracker_id)?;
+    let driver = driver_of(&spec);
+    let custom_map = custom_status_map(&spec);
+    let token = resolve_secret_token(state, &spec);
+
+    // Prefer direct item lookup endpoints so issues beyond the first search page
+    // are always reachable; fall back to list_items when a simplified proxy only
+    // exposes collection routes (HTTP 404/405).
+    match driver.as_str() {
+        "jira" => {
+            if let Some(base) = cfg_str(&spec, &["base_url", "url"]) {
+                let base = base.trim_end_matches('/');
+                let client = build_tracker_http_client(base)?;
+                let mut req = client.get(format!("{base}/rest/api/3/issue/{external_id}"));
+                if let Some(tok) = &token {
+                    req = req.bearer_auth(tok);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            if body.is_object() && (body.get("key").is_some() || body.get("id").is_some()) {
+                                let mut item =
+                                    normalize_jira_issue(&spec.id, &body, custom_map.as_ref());
+                                let bindings = load_bindings(state).await.unwrap_or_default();
+                                if let Some(b) = bindings.get(&binding_key(&spec.id, &item.external_id)) {
+                                    item.agent_session =
+                                        Some(reconcile_session_state(state, &b.session).await);
+                                }
+                                return Ok(item);
+                            }
+                        }
+                    }
+                    Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) => {}
+                    Ok(resp) => {
+                        return Err(ServerError::BadGateway(format!(
+                            "jira get_item returned HTTP {}",
+                            resp.status().as_u16()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(ServerError::BadGateway(format!("jira get_item failed: {e}")));
+                    }
+                }
+            }
+        }
+        "kitsu" => {
+            if let Some(base) = cfg_str(&spec, &["base_url", "url"]) {
+                let base = base.trim_end_matches('/');
+                let client = build_tracker_http_client(base)?;
+                let mut req = client.get(format!("{base}/api/data/tasks/{external_id}"));
+                if let Some(tok) = &token {
+                    req = req.bearer_auth(tok);
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            if body.is_object() && body.get("id").is_some() {
+                                let mut item =
+                                    normalize_kitsu_task(&spec.id, base, &body, custom_map.as_ref());
+                                let bindings = load_bindings(state).await.unwrap_or_default();
+                                if let Some(b) = bindings.get(&binding_key(&spec.id, &item.external_id)) {
+                                    item.agent_session =
+                                        Some(reconcile_session_state(state, &b.session).await);
+                                }
+                                return Ok(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "ayon" => {
+            if let (Some(base), Some(proj)) = (
+                cfg_str(&spec, &["base_url", "url"]),
+                project
+                    .as_deref()
+                    .or_else(|| cfg_str(&spec, &["default_project"])),
+            ) {
+                let base = base.trim_end_matches('/');
+                let client = build_tracker_http_client(base)?;
+                let mut req =
+                    client.get(format!("{base}/api/projects/{proj}/tasks/{external_id}"));
+                if let Some(tok) = &token {
+                    req = req.header("X-Api-Key", tok);
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.json::<Value>().await {
+                            if body.is_object() && body.get("id").is_some() {
+                                let mut item =
+                                    normalize_ayon_task(&spec.id, proj, &body, custom_map.as_ref());
+                                let bindings = load_bindings(state).await.unwrap_or_default();
+                                if let Some(b) = bindings.get(&binding_key(&spec.id, &item.external_id)) {
+                                    item.agent_session =
+                                        Some(reconcile_session_state(state, &b.session).await);
+                                }
+                                return Ok(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     let listed = list_items(
         state,
         tracker_id,
@@ -1577,6 +1774,18 @@ pub(crate) async fn transition_item(
     if target_status.is_empty() {
         return Err(ServerError::InvalidRequest("status cannot be empty".into()));
     }
+    let effective_project = input
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_str(&spec, &["default_project"]))
+        .map(str::to_owned);
+    if driver == "ayon" && effective_project.is_none() {
+        return Err(ServerError::InvalidRequest(
+            "ayon transition requires project".into(),
+        ));
+    }
     let normalized_state = WorkStatusState::normalize(target_status, custom_status_map(&spec).as_ref());
     let plan = TrackerWritePlan {
         tracker_id: spec.id.clone(),
@@ -1585,6 +1794,7 @@ pub(crate) async fn transition_item(
         dry_run: input.dry_run,
         changes: json!({
             "driver": driver,
+            "project": effective_project,
             "raw_status": target_status,
             "normalized_status_state": normalized_state,
         }),
@@ -1593,21 +1803,25 @@ pub(crate) async fn transition_item(
     if input.dry_run {
         return Ok(json!({ "executed": false, "plan": plan }));
     }
-    if let Some(gate) = enforce_tracker_write_policy(
+    let write_payload = json!({ "status": target_status });
+    let approved_record = match enforce_tracker_write_policy(
         state,
         principal,
         headers,
-        &spec.id,
+        &spec,
         "transition",
         external_id,
+        effective_project.as_deref(),
+        &write_payload,
         input.approval_id.as_deref(),
     )
     .await?
     {
-        return Ok(gate);
-    }
+        TrackerWriteGate::Blocked(gate) => return Ok(gate),
+        TrackerWriteGate::Proceed { approved_record } => approved_record,
+    };
 
-    let token = resolve_secret_token(&spec);
+    let token = resolve_secret_token(state, &spec);
     let driver_response = match driver.as_str() {
         "dcc-mcp-fpt" => {
             let gw = cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
@@ -1659,13 +1873,9 @@ pub(crate) async fn transition_item(
             let base = cfg_str(&spec, &["base_url", "url"])
                 .ok_or_else(|| ServerError::InvalidRequest("ayon requires config.base_url".into()))?
                 .trim_end_matches('/');
-            let project = input
-                .project
-                .as_deref()
-                .or_else(|| cfg_str(&spec, &["default_project"]))
-                .ok_or_else(|| {
-                    ServerError::InvalidRequest("ayon transition requires project".into())
-                })?;
+            let project = effective_project.as_deref().ok_or_else(|| {
+                ServerError::InvalidRequest("ayon transition requires project".into())
+            })?;
             let client = build_tracker_http_client(base)?;
             let mut req = client
                 .patch(format!("{base}/api/projects/{project}/tasks/{external_id}"))
@@ -1692,38 +1902,43 @@ pub(crate) async fn transition_item(
             let client = build_tracker_http_client(base)?;
             // Standard Atlassian Jira REST API v3 transition workflow:
             // GET /rest/api/3/issue/{key}/transitions -> POST matching transition ID.
-            // Falls back to flat PATCH /items/{key} when talking to simplified proxies.
+            // Falls back to flat PATCH /items/{key} ONLY when the native transitions
+            // endpoint is unsupported (HTTP 404 or 405).
             let trans_url = format!("{base}/rest/api/3/issue/{external_id}/transitions");
             let mut list_req = client.get(&trans_url);
             if let Some(tok) = &token {
                 list_req = list_req.bearer_auth(tok);
             }
-            let v3_matched = match list_req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
-                    body.get("transitions")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| {
-                            arr.iter().find_map(|t| {
-                                let id = t.get("id").and_then(Value::as_str)?;
-                                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
-                                let to_name = t
-                                    .pointer("/to/name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if name.eq_ignore_ascii_case(target_status)
-                                    || to_name.eq_ignore_ascii_case(target_status)
-                                {
-                                    Some(id.to_owned())
-                                } else {
-                                    None
-                                }
-                            })
+            let list_resp = list_req.send().await.map_err(|e| {
+                ServerError::BadGateway(format!("jira transitions lookup failed: {e}"))
+            })?;
+            if list_resp.status().is_success() {
+                let body = list_resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                let tid = body
+                    .get("transitions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find_map(|t| {
+                            let id = t.get("id").and_then(Value::as_str)?;
+                            let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                            let to_name = t
+                                .pointer("/to/name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if name.eq_ignore_ascii_case(target_status)
+                                || to_name.eq_ignore_ascii_case(target_status)
+                            {
+                                Some(id.to_owned())
+                            } else {
+                                None
+                            }
                         })
-                }
-                _ => None,
-            };
-            if let Some(tid) = v3_matched {
+                    })
+                    .ok_or_else(|| {
+                        ServerError::InvalidRequest(format!(
+                            "no Jira transition matches status '{target_status}' for '{external_id}'"
+                        ))
+                    })?;
                 let mut post_req = client
                     .post(&trans_url)
                     .json(&json!({ "transition": { "id": tid } }));
@@ -1741,7 +1956,7 @@ pub(crate) async fn transition_item(
                     )));
                 }
                 json!({ "ok": true, "jira_transition_id": tid, "api": "jira-v3" })
-            } else {
+            } else if matches!(list_resp.status().as_u16(), 404 | 405) {
                 let mut req = client
                     .patch(format!("{base}/items/{external_id}"))
                     .json(&json!({ "status": target_status }));
@@ -1759,6 +1974,11 @@ pub(crate) async fn transition_item(
                     )));
                 }
                 resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            } else {
+                return Err(ServerError::BadGateway(format!(
+                    "jira transitions lookup returned HTTP {}",
+                    list_resp.status().as_u16()
+                )));
             }
         }
         "multica" => {
@@ -1809,6 +2029,8 @@ pub(crate) async fn transition_item(
         }
     };
 
+    consume_tracker_approval(state, approved_record).await;
+
     if let Some(p) = principal {
         accounts::record_audit(
             state,
@@ -1853,6 +2075,18 @@ pub(crate) async fn comment_item(
     if body_text.is_empty() {
         return Err(ServerError::InvalidRequest("comment body cannot be empty".into()));
     }
+    let effective_project = input
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_str(&spec, &["default_project"]))
+        .map(str::to_owned);
+    if driver == "ayon" && effective_project.is_none() {
+        return Err(ServerError::InvalidRequest(
+            "ayon comment requires project".into(),
+        ));
+    }
     let plan = TrackerWritePlan {
         tracker_id: spec.id.clone(),
         action: "comment".into(),
@@ -1860,6 +2094,7 @@ pub(crate) async fn comment_item(
         dry_run: input.dry_run,
         changes: json!({
             "driver": driver,
+            "project": effective_project,
             "body": body_text,
         }),
         approval_id: input.approval_id.clone(),
@@ -1867,21 +2102,25 @@ pub(crate) async fn comment_item(
     if input.dry_run {
         return Ok(json!({ "executed": false, "plan": plan }));
     }
-    if let Some(gate) = enforce_tracker_write_policy(
+    let write_payload = json!({ "body": body_text });
+    let approved_record = match enforce_tracker_write_policy(
         state,
         principal,
         headers,
-        &spec.id,
+        &spec,
         "comment",
         external_id,
+        effective_project.as_deref(),
+        &write_payload,
         input.approval_id.as_deref(),
     )
     .await?
     {
-        return Ok(gate);
-    }
+        TrackerWriteGate::Blocked(gate) => return Ok(gate),
+        TrackerWriteGate::Proceed { approved_record } => approved_record,
+    };
 
-    let token = resolve_secret_token(&spec);
+    let token = resolve_secret_token(state, &spec);
     let driver_response = match driver.as_str() {
         "dcc-mcp-fpt" => {
             let gw = cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
@@ -1933,11 +2172,9 @@ pub(crate) async fn comment_item(
             let base = cfg_str(&spec, &["base_url", "url"])
                 .ok_or_else(|| ServerError::InvalidRequest("ayon requires config.base_url".into()))?
                 .trim_end_matches('/');
-            let project = input
-                .project
-                .as_deref()
-                .or_else(|| cfg_str(&spec, &["default_project"]))
-                .ok_or_else(|| ServerError::InvalidRequest("ayon comment requires project".into()))?;
+            let project = effective_project.as_deref().ok_or_else(|| {
+                ServerError::InvalidRequest("ayon comment requires project".into())
+            })?;
             let client = build_tracker_http_client(base)?;
             let mut req = client
                 .post(format!(
@@ -2066,6 +2303,8 @@ pub(crate) async fn comment_item(
             resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
         }
     };
+
+    consume_tracker_approval(state, approved_record).await;
 
     if let Some(p) = principal {
         accounts::record_audit(

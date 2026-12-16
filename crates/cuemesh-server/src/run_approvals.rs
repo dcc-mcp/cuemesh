@@ -158,6 +158,89 @@ impl PendingRunApprovals {
         false
     }
 
+    /// Resolve a pending ACP run approval while enforcing agreement with an
+    /// explicit `allow` / `deny` decision. Rejects mismatched `option_id`
+    /// selections (e.g. passing an allow option to `sa_run(deny)`).
+    pub(crate) async fn resolve_pending_with_decision(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        option_id: Option<&str>,
+        decision: Option<&str>,
+    ) -> Result<Option<String>, ServerError> {
+        let mut guard = self.0.lock().await;
+        let key = (run_id.to_owned(), approval_id.to_owned());
+        let Some(existing) = guard.get(&key) else {
+            return Ok(None);
+        };
+
+        let classify = |opt: &ApprovalOptionView| -> Option<&'static str> {
+            let kind = opt.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+            let id_low = opt.id.to_ascii_lowercase();
+            let lbl_low = opt.label.to_ascii_lowercase();
+            if kind.contains("reject")
+                || kind.contains("deny")
+                || id_low.contains("reject")
+                || id_low.contains("deny")
+                || id_low.contains("decline")
+                || id_low.contains("cancel")
+                || lbl_low.contains("deny")
+                || lbl_low.contains("reject")
+            {
+                Some("deny")
+            } else if kind.contains("allow")
+                || kind.contains("approve")
+                || id_low.contains("allow")
+                || id_low.contains("approve")
+                || id_low.contains("accept")
+                || lbl_low.contains("allow")
+                || lbl_low.contains("approve")
+            {
+                Some("allow")
+            } else {
+                None
+            }
+        };
+
+        let chosen = if let Some(oid) = option_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(opt) = existing.options.iter().find(|o| o.id == oid) else {
+                return Err(ServerError::InvalidRequest(format!(
+                    "option_id '{oid}' is not a valid option for approval '{approval_id}'"
+                )));
+            };
+            if let (Some(dec), Some(opt_dir)) = (decision, classify(opt)) {
+                if dec != opt_dir {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "option_id '{oid}' ({opt_dir}) conflicts with decision '{dec}'"
+                    )));
+                }
+            }
+            oid.to_owned()
+        } else if let Some(dec) = decision {
+            let matched = existing
+                .options
+                .iter()
+                .find(|o| classify(o) == Some(dec))
+                .map(|o| o.id.clone());
+            let Some(oid) = matched else {
+                return Err(ServerError::InvalidRequest(format!(
+                    "no ACP approval option matches decision '{dec}' for approval '{approval_id}'"
+                )));
+            };
+            oid
+        } else {
+            return Err(ServerError::InvalidRequest(
+                "option_id or decision ('allow' | 'deny') is required".into(),
+            ));
+        };
+
+        if let Some(entry) = guard.remove(&key) {
+            let _ = entry.sender.send(chosen.clone());
+            return Ok(Some(chosen));
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn for_session(&self, session_id: &str) -> Vec<PendingApprovalSummary> {
         let now_unix = Utc::now().timestamp();
         let guard = self.0.lock().await;

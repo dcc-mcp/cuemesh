@@ -219,6 +219,74 @@ pub fn is_indirect_secret_ref(value: &str) -> bool {
             .is_some_and(|b| b.is_ascii_uppercase())
 }
 
+fn is_sensitive_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "apikey"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-cuemesh-token"
+            | "cookie"
+            | "set-cookie"
+    )
+}
+
+fn is_indirect_header_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        return true;
+    }
+    if trimmed.starts_with("${") && trimmed.ends_with('}') && trimmed.len() > 3 {
+        let inner = &trimmed[2..trimmed.len() - 1];
+        return is_indirect_secret_ref(inner);
+    }
+    if is_indirect_secret_ref(trimmed) {
+        return true;
+    }
+    // Allow scheme-prefixed indirect references such as `Bearer env:MY_TOKEN`
+    // or `Bearer ${MY_TOKEN}` or `Bearer <MY_TOKEN>`.
+    if let Some((_, rest)) = trimmed.split_once(char::is_whitespace) {
+        let rest = rest.trim();
+        if (rest.starts_with('<') && rest.ends_with('>'))
+            || (rest.starts_with("${")
+                && rest.ends_with('}')
+                && rest.len() > 3
+                && is_indirect_secret_ref(&rest[2..rest.len() - 1]))
+            || ["env:", "secret:", "keychain:", "dpapi:"]
+                .iter()
+                .any(|p| rest.starts_with(p))
+                && is_indirect_secret_ref(rest)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn url_contains_userinfo(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        if let Some(after_scheme) = trimmed
+            .get(..scheme.len())
+            .filter(|s| s.eq_ignore_ascii_case(scheme))
+            .map(|_| &trimmed[scheme.len()..])
+        {
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.contains('@') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn reject_inline_secrets(value: &Value, path: &str) -> Result<(), String> {
     match value {
         Value::Object(map) => {
@@ -245,6 +313,30 @@ fn reject_inline_secrets(value: &Value, path: &str) -> Result<(), String> {
                         "plaintext credential field '{next_path}' is forbidden; use 'secret_ref' (e.g. 'env:MY_TOKEN' or 'secret:my-token')"
                     ));
                 }
+                if k_low == "headers" {
+                    if let Some(hmap) = v.as_object() {
+                        for (hk, hv) in hmap {
+                            if is_sensitive_header_name(hk) {
+                                let allowed = hv
+                                    .as_str()
+                                    .is_some_and(is_indirect_header_value);
+                                if !allowed {
+                                    return Err(format!(
+                                        "plaintext credential in header '{next_path}.{hk}' is forbidden; use 'secret_ref' or an indirect reference such as 'Bearer env:MY_TOKEN'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else if is_sensitive_header_name(&k_low) {
+                    if let Some(s) = v.as_str() {
+                        if !is_indirect_header_value(s) {
+                            return Err(format!(
+                                "plaintext credential field '{next_path}' is forbidden; use 'secret_ref' or an indirect reference"
+                            ));
+                        }
+                    }
+                }
                 if matches!(k_low.as_str(), "secret_ref" | "token_env") {
                     if let Some(s) = v.as_str() {
                         if !is_indirect_secret_ref(s) {
@@ -262,6 +354,13 @@ fn reject_inline_secrets(value: &Value, path: &str) -> Result<(), String> {
         Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
                 reject_inline_secrets(item, &format!("{path}[{idx}]"))?;
+            }
+        }
+        Value::String(s) => {
+            if url_contains_userinfo(s) {
+                return Err(format!(
+                    "URL credentials (userinfo) are forbidden in '{path}'; use 'secret_ref' instead"
+                ));
             }
         }
         _ => {}
@@ -356,6 +455,22 @@ impl CustomRuntimeSpec {
                         "work-tracker requires config.driver (e.g. multica, kitsu, ayon, dcc-mcp-fpt, fpt-cli, ftrack, linear, jira, mcp-bridge)"
                             .into(),
                     );
+                }
+                let has_secret_ref = non_empty_str(cfg, "secret_ref").is_some()
+                    || non_empty_str(cfg, "token_env").is_some();
+                if has_secret_ref {
+                    for url_key in ["base_url", "url", "gateway_url"] {
+                        if let Some(url) = non_empty_str(cfg, url_key) {
+                            if url
+                                .get(..7)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                            {
+                                return Err(format!(
+                                    "work-tracker config.{url_key} must use https:// when 'secret_ref'/'token_env' is configured (cleartext HTTP with credentials is forbidden)"
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             CustomRuntimeKind::A2aPeer => {
@@ -592,13 +707,62 @@ impl CustomRuntimeSpec {
     }
 }
 
+fn redact_url_userinfo(raw: &str) -> String {
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        if raw
+            .get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+        {
+            let rest = &raw[scheme.len()..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            if let Some(at_idx) = authority.rfind('@') {
+                return format!(
+                    "{}<REDACTED>@{}",
+                    &raw[..scheme.len()],
+                    &rest[at_idx + 1..]
+                );
+            }
+        }
+    }
+    raw.to_owned()
+}
+
 fn redact_home_paths(value: &Value) -> Value {
     match value {
-        Value::String(s) => Value::String(redact_home_str(s)),
+        Value::String(s) => Value::String(redact_url_userinfo(&redact_home_str(s))),
         Value::Array(items) => Value::Array(items.iter().map(redact_home_paths).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_home_paths(v)))
+                .map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("headers") {
+                        if let Some(hmap) = v.as_object() {
+                            let scrubbed: serde_json::Map<String, Value> = hmap
+                                .iter()
+                                .map(|(hk, hv)| {
+                                    if is_sensitive_header_name(hk) {
+                                        let keep = hv
+                                            .as_str()
+                                            .is_some_and(is_indirect_header_value);
+                                        if keep {
+                                            (hk.clone(), redact_home_paths(hv))
+                                        } else {
+                                            (hk.clone(), Value::String("<REDACTED>".into()))
+                                        }
+                                    } else {
+                                        (hk.clone(), redact_home_paths(hv))
+                                    }
+                                })
+                                .collect();
+                            return (k.clone(), Value::Object(scrubbed));
+                        }
+                    } else if is_sensitive_header_name(k)
+                        && !v.as_str().is_some_and(is_indirect_header_value)
+                    {
+                        return (k.clone(), Value::String("<REDACTED>".into()));
+                    }
+                    (k.clone(), redact_home_paths(v))
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -738,5 +902,87 @@ mod tests {
             r"<USER_HOME>\AppData\Local\Programs\Demo\Demo.exe"
         );
         assert!(exported.created_at.is_none());
+    }
+
+    #[test]
+    fn rejects_credential_headers_url_userinfo_and_cleartext_tracker_secrets() {
+        let mut mcp = CustomRuntimeSpec {
+            id: "remote-mcp".into(),
+            name: "Remote MCP".into(),
+            kind: CustomRuntimeKind::McpRemote,
+            enabled: true,
+            direction: RuntimeDirection::Outbound,
+            auth_mode: RuntimeAuthMode::SecretRef,
+            subscription_label: None,
+            chat_enabled: true,
+            delegate_enabled: true,
+            description: None,
+            role: None,
+            capability_tags: vec![],
+            cua_fallback: None,
+            config: json!({
+                "url": "https://mcp.example.com/sse",
+                "headers": { "Authorization": "Bearer sk-literal-secret-123" }
+            }),
+            created_at: None,
+            updated_at: None,
+        };
+        assert!(mcp.validate().is_err());
+
+        // Export redaction also scrubs sensitive headers defensively.
+        let exported = mcp.export_redacted();
+        assert_eq!(exported.config["headers"]["Authorization"], "<REDACTED>");
+
+        // Indirect reference in header is allowed.
+        mcp.config = json!({
+            "url": "https://mcp.example.com/sse",
+            "headers": { "Authorization": "Bearer env:MCP_TOKEN" }
+        });
+        assert!(mcp.validate().is_ok());
+
+        // URL userinfo credentials are rejected.
+        mcp.config = json!({
+            "url": "https://user:pass@mcp.example.com/sse"
+        });
+        assert!(mcp.validate().is_err());
+
+        // WorkTracker with secret_ref + http:// is rejected (CWE-319).
+        let mut tracker = CustomRuntimeSpec {
+            id: "jira-http".into(),
+            name: "Jira HTTP".into(),
+            kind: CustomRuntimeKind::WorkTracker,
+            enabled: true,
+            direction: RuntimeDirection::Bidirectional,
+            auth_mode: RuntimeAuthMode::SecretRef,
+            subscription_label: None,
+            chat_enabled: false,
+            delegate_enabled: false,
+            description: None,
+            role: None,
+            capability_tags: vec![],
+            cua_fallback: None,
+            config: json!({
+                "driver": "jira",
+                "base_url": "http://jira.internal.example",
+                "secret_ref": "env:JIRA_TOKEN"
+            }),
+            created_at: None,
+            updated_at: None,
+        };
+        assert!(tracker.validate().is_err());
+
+        // HTTPS with secret_ref succeeds; credential-free local HTTP also succeeds.
+        tracker.config = json!({
+            "driver": "jira",
+            "base_url": "https://jira.internal.example",
+            "secret_ref": "env:JIRA_TOKEN"
+        });
+        assert!(tracker.validate().is_ok());
+
+        tracker.config = json!({
+            "driver": "jira",
+            "base_url": "http://127.0.0.1:8080"
+        });
+        assert!(tracker.validate().is_ok());
     }
 }

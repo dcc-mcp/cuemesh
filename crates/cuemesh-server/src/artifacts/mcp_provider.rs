@@ -3,7 +3,7 @@
 //! `open_artifact`, `artifact_data`, `delete_artifact`, `artifact_guide`,
 //! `artifact_comments`) to all local and remote Agents.
 
-use super::store::{ArtifactStore, ArtifactStoreError};
+use super::store::ArtifactStoreError;
 use super::types::*;
 use crate::accounts::ScopedState;
 use crate::{
@@ -254,13 +254,7 @@ async fn dispatch_rpc_item(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let store = match state.artifact_store() {
-                Ok(s) => s,
-                Err(err) => {
-                    return Some(json_rpc_ok_value(id, tool_error_payload(&err.to_string())));
-                }
-            };
-            match dispatch_tool(state, principal, headers, &store, base_url, name, args).await {
+            match dispatch_tool(state, principal, headers, base_url, name, args).await {
                 Ok(payload) => json_rpc_ok_value(id, tool_success_payload(payload)),
                 Err(err) => json_rpc_ok_value(id, tool_error_payload(&err)),
             }
@@ -294,10 +288,9 @@ pub(crate) async fn invoke_builtin_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let store = state.artifact_store().map_err(|e| e.to_string())?;
     let base_url = format!("http://{}", state.bind);
     let headers = HeaderMap::new();
-    Box::pin(dispatch_tool(state, None, &headers, &store, &base_url, name, args)).await
+    Box::pin(dispatch_tool(state, None, &headers, &base_url, name, args)).await
 }
 
 fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
@@ -312,7 +305,6 @@ pub(crate) async fn dispatch_tool(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     name: &str,
     args: Value,
@@ -468,6 +460,21 @@ pub(crate) async fn dispatch_tool(
         "publish_artifact" => {
             let req: PublishArtifactRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+            let reads_host_files = req
+                .file_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+                || req
+                    .files
+                    .values()
+                    .any(|f| matches!(f, Some(super::types::ArtifactFileInput::LocalPath(_))));
+            if reads_host_files && !crate::runtime_registry::is_host_admin(state, principal) {
+                return Err(
+                    "server-side file_path and LocalPath file entries require host-admin authority; pass inline 'html' and inline {text|base64} 'files' instead"
+                        .into(),
+                );
+            }
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let manifest = store.publish(req, base_url).map_err(format_store_err)?;
             state.broadcast_artifact_event(json!({
                 "kind": "artifact_published",
@@ -499,6 +506,7 @@ pub(crate) async fn dispatch_tool(
                 .get("include_html")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let manifest = store
                 .read(target, version, include_html, base_url)
                 .map_err(format_store_err)?;
@@ -511,6 +519,7 @@ pub(crate) async fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(30)
                 .clamp(1, 200) as usize;
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             if let Some(target_id) = args.get("id").and_then(Value::as_str) {
                 let versions = store
                     .list_versions(target_id, base_url)
@@ -529,6 +538,7 @@ pub(crate) async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "open_artifact requires id".to_string())?;
             let version = args.get("version").and_then(Value::as_i64);
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let manifest = store
                 .read(target, version, false, base_url)
                 .map_err(format_store_err)?;
@@ -570,6 +580,7 @@ pub(crate) async fn dispatch_tool(
                     .map(str::to_string),
                 data: args.get("data").cloned(),
             };
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let out = store
                 .mutate_data(target, req.clone())
                 .map_err(format_store_err)?;
@@ -588,6 +599,7 @@ pub(crate) async fn dispatch_tool(
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "delete_artifact requires id".to_string())?;
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let deleted = store.delete(target).map_err(format_store_err)?;
             Ok(json!({ "id": target, "deleted": deleted }))
         }
@@ -600,6 +612,7 @@ pub(crate) async fn dispatch_tool(
                 .get("target_kind")
                 .and_then(Value::as_str)
                 .unwrap_or("artifact");
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             if let Some(body) = args.get("body").and_then(Value::as_str) {
                 let cmt = store
                     .add_comment(
@@ -1129,39 +1142,43 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
                 .ok_or_else(|| {
                     ServerError::InvalidRequest("approval_id is required for decide".into())
                 })?;
-            if let (Some(run_id), Some(option_id)) = (
-                args.get("run_id").and_then(Value::as_str),
-                args.get("option_id").and_then(Value::as_str),
-            ) {
-                let resolved = state
+            let decision = args.get("decision").and_then(Value::as_str);
+            if let Some(dec) = decision {
+                if dec != "allow" && dec != "deny" {
+                    return Err(ServerError::InvalidRequest(
+                        "decision must be allow or deny".into(),
+                    ));
+                }
+            }
+            if let Some(run_id) = args.get("run_id").and_then(Value::as_str) {
+                let option_id = args.get("option_id").and_then(Value::as_str);
+                if let Some(chosen_option) = state
                     .pending_run_approvals
-                    .resolve_pending(run_id, approval_id, option_id)
-                    .await;
-                if resolved {
+                    .resolve_pending_with_decision(run_id, approval_id, option_id, decision)
+                    .await?
+                {
                     return Ok(json!({
                         "resolved": true,
                         "run_id": run_id,
                         "approval_id": approval_id,
-                        "option_id": option_id
+                        "option_id": chosen_option
                     }));
                 }
             }
-            let decision = args
-                .get("decision")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
-                })?;
-            if decision != "allow" && decision != "deny" {
-                return Err(ServerError::InvalidRequest(
-                    "decision must be allow or deny".into(),
-                ));
-            }
+            let decision = decision.ok_or_else(|| {
+                ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
+            })?;
             let mut approval = state
                 .store
                 .get_approval(approval_id)
                 .await?
                 .ok_or_else(|| ServerError::NotFound(approval_id.into()))?;
+            if approval.status != "pending" {
+                return Err(ServerError::InvalidRequest(format!(
+                    "approval '{approval_id}' is already decided (status: {})",
+                    approval.status
+                )));
+            }
             approval.status = if decision == "allow" {
                 "approved".into()
             } else {

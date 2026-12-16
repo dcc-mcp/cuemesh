@@ -20,7 +20,6 @@ use crate::artifacts::mcp_provider::{
     dispatch_tool as dispatch_legacy_tool, json_rpc_error_value, json_rpc_ok_value,
     mcp_group_enabled, resolve_external_origin, tool_error_payload, tool_success_payload,
 };
-use crate::artifacts::store::ArtifactStore;
 use crate::{
     issues, library, mcp_skills, runtime_registry, settings, superagent, work_trackers, AppState,
     ServerError,
@@ -255,13 +254,7 @@ async fn dispatch_rpc_item(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let store = match state.artifact_store() {
-                Ok(s) => s,
-                Err(err) => {
-                    return Some(json_rpc_ok_value(id, tool_error_payload(&err.to_string())));
-                }
-            };
-            match dispatch_sa_tool(state, principal, headers, &store, base_url, name, args).await {
+            match dispatch_sa_tool(state, principal, headers, base_url, name, args).await {
                 Ok(payload) => json_rpc_ok_value(id, tool_success_payload(payload)),
                 Err(err) => json_rpc_ok_value(id, tool_error_payload(&err)),
             }
@@ -313,19 +306,18 @@ async fn dispatch_sa_tool(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
     match name {
-        "sa_discover" => handle_sa_discover(state, principal, headers, store, base_url, args).await,
-        "sa_dispatch" => handle_sa_dispatch(state, principal, headers, store, base_url, args).await,
-        "sa_run" => handle_sa_run(state, principal, headers, store, base_url, args).await,
-        "sa_issue" => handle_sa_issue(state, principal, headers, store, base_url, args).await,
-        "sa_library" => handle_sa_library(state, principal, headers, store, base_url, args).await,
-        "sa_context" => handle_sa_context(state, principal, headers, store, base_url, args).await,
-        "sa_dcc" => handle_sa_dcc(state, principal, headers, store, base_url, args).await,
+        "sa_discover" => handle_sa_discover(state, principal, headers, base_url, args).await,
+        "sa_dispatch" => handle_sa_dispatch(state, principal, headers, base_url, args).await,
+        "sa_run" => handle_sa_run(state, principal, headers, base_url, args).await,
+        "sa_issue" => handle_sa_issue(state, principal, headers, base_url, args).await,
+        "sa_library" => handle_sa_library(state, principal, headers, base_url, args).await,
+        "sa_context" => handle_sa_context(state, principal, headers, base_url, args).await,
+        "sa_dcc" => handle_sa_dcc(state, principal, headers, base_url, args).await,
         other => Err(format!("unknown super-agent tool: {other}")),
     }
 }
@@ -334,7 +326,6 @@ async fn handle_sa_discover(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -356,14 +347,22 @@ async fn handle_sa_discover(
             }
             Ok(snap)
         }
-        "runtimes" => Ok(runtime_registry::list_runtimes_value(state)),
+        "runtimes" => {
+            runtime_registry::require_host_admin(state, principal)
+                .map_err(|e| e.to_string())?;
+            Ok(runtime_registry::list_runtimes_value(state))
+        }
         "probe_runtime" => {
+            runtime_registry::require_host_admin(state, principal)
+                .map_err(|e| e.to_string())?;
             let rid = req_str(&args, "runtime_id", "sa_discover(probe_runtime)")?;
             runtime_registry::probe_runtime_by_id(state, rid)
                 .await
                 .map_err(|e| e.to_string())
         }
         "handshake_runtime" => {
+            runtime_registry::require_host_admin(state, principal)
+                .map_err(|e| e.to_string())?;
             let rid = req_str(&args, "runtime_id", "sa_discover(handshake_runtime)")?;
             // Over MCP, handshake is strictly preview-only (`apply: false`) to avoid
             // modifying arbitrary local host files without explicit user confirmation.
@@ -390,7 +389,7 @@ async fn handle_sa_discover(
             Ok(json!({ "count": agents.len(), "agents": agents }))
         }
         "mesh_nodes" => {
-            dispatch_legacy_tool(state, principal, headers, store, base_url, "mesh_list_nodes", args)
+            dispatch_legacy_tool(state, principal, headers, base_url, "mesh_list_nodes", args)
                 .await
         }
         other => Err(format!(
@@ -403,7 +402,6 @@ async fn handle_sa_dispatch(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -417,7 +415,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_delegate",
                 args,
@@ -429,7 +426,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_subagent",
                 with_action(&args, "spawn"),
@@ -441,7 +437,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_subagent",
                 with_action(&args, "list"),
@@ -453,7 +448,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_subagent",
                 with_action(&args, "inspect"),
@@ -465,7 +459,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_subagent",
                 with_action(&args, "send"),
@@ -477,7 +470,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_subagent",
                 with_action(&args, "cancel"),
@@ -485,7 +477,7 @@ async fn handle_sa_dispatch(
             .await
         }
         "mesh_delegate" => {
-            dispatch_legacy_tool(state, principal, headers, store, base_url, "mesh_delegate", args)
+            dispatch_legacy_tool(state, principal, headers, base_url, "mesh_delegate", args)
                 .await
         }
         "mesh_batch" => {
@@ -493,7 +485,6 @@ async fn handle_sa_dispatch(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "mesh_batch_delegate",
                 args,
@@ -510,7 +501,6 @@ async fn handle_sa_run(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -524,7 +514,6 @@ async fn handle_sa_run(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_status",
                 args,
@@ -536,7 +525,6 @@ async fn handle_sa_run(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_cancel",
                 args,
@@ -554,7 +542,6 @@ async fn handle_sa_run(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_approve",
                 with_action(&args, "list"),
@@ -572,7 +559,6 @@ async fn handle_sa_run(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_approve",
                 Value::Object(forwarded),
@@ -589,7 +575,6 @@ async fn handle_sa_issue(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -759,13 +744,12 @@ async fn handle_sa_issue(
         }
         "sync" => {
             let id = req_str(&args, "id", "sa_issue(sync)")?;
-            let direction: SyncDirection = args
+            let direction: Option<SyncDirection> = args
                 .get("direction")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|e| format!("invalid direction: {e}"))?
-                .unwrap_or_default();
+                .map_err(|e| format!("invalid direction: {e}"))?;
             issues::sync_issue(
                 state,
                 principal,
@@ -890,7 +874,6 @@ async fn handle_sa_issue(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_tracker",
                 with_action(&args, "list_items"),
@@ -902,7 +885,6 @@ async fn handle_sa_issue(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_tracker",
                 with_action(&args, "transition"),
@@ -914,7 +896,6 @@ async fn handle_sa_issue(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_tracker",
                 with_action(&args, "comment"),
@@ -931,7 +912,6 @@ async fn handle_sa_library(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -1018,7 +998,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "publish_artifact",
                 args,
@@ -1030,7 +1009,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "read_artifact",
                 args,
@@ -1042,7 +1020,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "list_artifacts",
                 args,
@@ -1054,7 +1031,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "open_artifact",
                 args,
@@ -1066,7 +1042,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "artifact_data",
                 args,
@@ -1078,7 +1053,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "artifact_comments",
                 args,
@@ -1090,7 +1064,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "delete_artifact",
                 args,
@@ -1107,7 +1080,6 @@ async fn handle_sa_library(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "artifact_guide",
                 guide_args,
@@ -1124,7 +1096,6 @@ async fn handle_sa_context(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -1138,7 +1109,6 @@ async fn handle_sa_context(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_feed",
                 with_action(&args, "overview"),
@@ -1151,7 +1121,6 @@ async fn handle_sa_context(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_feed",
                 args,
@@ -1163,7 +1132,6 @@ async fn handle_sa_context(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "memory_search",
                 args,
@@ -1171,11 +1139,11 @@ async fn handle_sa_context(
             .await
         }
         "memory_read" => {
-            dispatch_legacy_tool(state, principal, headers, store, base_url, "memory_read", args)
+            dispatch_legacy_tool(state, principal, headers, base_url, "memory_read", args)
                 .await
         }
         "memory_query" => {
-            dispatch_legacy_tool(state, principal, headers, store, base_url, "memory_query", args)
+            dispatch_legacy_tool(state, principal, headers, base_url, "memory_query", args)
                 .await
         }
         "evolution_summary" => {
@@ -1183,7 +1151,6 @@ async fn handle_sa_context(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_evolution",
                 with_action(&args, "summary"),
@@ -1195,7 +1162,6 @@ async fn handle_sa_context(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_evolution",
                 args,
@@ -1212,7 +1178,6 @@ async fn handle_sa_dcc(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -1223,7 +1188,7 @@ async fn handle_sa_dcc(
     match action {
         "instances" | "inspect" | "skills" | "search" | "canvas" | "activate_skill" | "call"
         | "workflows" | "run_workflow" => {
-            dispatch_legacy_tool(state, principal, headers, store, base_url, "cuemesh_dcc", args)
+            dispatch_legacy_tool(state, principal, headers, base_url, "cuemesh_dcc", args)
                 .await
         }
         "surface_state" => {
@@ -1231,7 +1196,6 @@ async fn handle_sa_dcc(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_surface",
                 with_action(&args, "state"),
@@ -1243,7 +1207,6 @@ async fn handle_sa_dcc(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_surface",
                 with_action(&args, "hotspots"),
@@ -1255,7 +1218,6 @@ async fn handle_sa_dcc(
                 state,
                 principal,
                 headers,
-                store,
                 base_url,
                 "cuemesh_surface",
                 with_action(&args, "dispatch"),

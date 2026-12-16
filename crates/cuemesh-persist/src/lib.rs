@@ -190,6 +190,15 @@ pub trait Store: work::WorkStore + Send + Sync {
         revision: i64,
         patch: Value,
     ) -> Result<(i64, Value), PersistError>;
+    /// Revision-checked full replacement of a settings snapshot (does not
+    /// recursively merge prior keys, so cleared optional fields and evicted
+    /// map entries are genuinely removed on subsequent reads).
+    async fn replace_settings(
+        &self,
+        key: &str,
+        revision: i64,
+        value: Value,
+    ) -> Result<(i64, Value), PersistError>;
     fn snapshot_database(&self, destination: &Path) -> Result<(), PersistError>;
     async fn plugin_overrides(
         &self,
@@ -820,6 +829,28 @@ impl Store for RelationalStore {
             "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
              ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
             params![key, updated.to_string()],
+        )?;
+        let updated = read_settings(&transaction, key)?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    async fn replace_settings(
+        &self,
+        key: &str,
+        revision: i64,
+        value: Value,
+    ) -> Result<(i64, Value), PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (current, _) = read_settings(&transaction, key)?;
+        if current != revision {
+            return Err(PersistError::StaleRevision);
+        }
+        transaction.execute(
+            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
+            params![key, value.to_string()],
         )?;
         let updated = read_settings(&transaction, key)?;
         transaction.commit()?;

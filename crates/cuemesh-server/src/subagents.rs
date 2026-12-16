@@ -305,7 +305,7 @@ async fn save_settings_with_retry(
     for _ in 0..8 {
         let (revision, current) = state.store.settings(key).await?;
         let next = build_patch(current)?;
-        match state.store.merge_settings(key, revision, next).await {
+        match state.store.replace_settings(key, revision, next).await {
             Ok(_) => return Ok(()),
             Err(PersistError::StaleRevision) => continue,
             Err(err) => return Err(err.into()),
@@ -319,6 +319,11 @@ fn models_match(requested: &str, actual: &str) -> bool {
     let act = actual.trim();
     if req.eq_ignore_ascii_case(act) {
         return true;
+    }
+    // Preserve provider namespaces when both identifiers are qualified so
+    // `vendor-a/model-x` never matches `vendor-b/model-x`.
+    if req.contains('/') && act.contains('/') {
+        return false;
     }
     let req_tail = req.rsplit('/').next().unwrap_or(req);
     let act_tail = act.rsplit('/').next().unwrap_or(act);
@@ -691,6 +696,31 @@ async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Va
         (Some(req), Some(act)) => Some(models_match(req, act)),
         _ => None,
     };
+    let mut effective_status = status;
+    let mut model_verification_error: Option<String> = None;
+    if child.strict_model
+        && child.requested_model.is_some()
+        && effective_status.as_deref() == Some("completed")
+    {
+        match model_verified {
+            Some(true) => {}
+            Some(false) => {
+                effective_status = Some("failed".to_owned());
+                model_verification_error = Some(format!(
+                    "strict_model verification failed: requested '{}', runtime reported '{}'",
+                    child.requested_model.as_deref().unwrap_or(""),
+                    actual_model.as_deref().unwrap_or("")
+                ));
+            }
+            None => {
+                effective_status = Some("failed".to_owned());
+                model_verification_error = Some(format!(
+                    "strict_model verification failed: requested '{}' but runtime emitted no model receipt",
+                    child.requested_model.as_deref().unwrap_or("")
+                ));
+            }
+        }
+    }
     Ok(json!({
         "proposal_id": child.proposal_id,
         "agent_id": child.agent_id,
@@ -704,7 +734,8 @@ async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Va
         "actual_effort": actual_effort,
         "model_verified": model_verified,
         "strict_model": child.strict_model,
-        "status": status,
+        "model_verification_error": model_verification_error,
+        "status": effective_status,
         "mode": MODE_MANAGED,
         "can_continue": true,
         "effective_skill_ids": child.effective_skill_ids,
@@ -750,14 +781,14 @@ async fn build_state_payload(state: &AppState, session_id: &str) -> Result<Value
 }
 
 pub(super) async fn get_state(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(build_state_payload(&state, &id).await?))
 }
 
 pub(super) async fn start_proposal(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<StartProposalInput>,
 ) -> Result<Json<Value>, ServerError> {
@@ -777,7 +808,7 @@ pub(super) async fn start_proposal(
 }
 
 pub(super) async fn assign(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(input): Json<AssignSubagentInput>,
 ) -> Result<Json<Value>, ServerError> {
@@ -852,6 +883,23 @@ pub(super) async fn assign(
         })));
     }
 
+    let explicit_issue_id = input
+        .options
+        .as_ref()
+        .and_then(|o| o.issue_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let auto_create_issue = input
+        .options
+        .as_ref()
+        .and_then(|o| o.auto_create_issue)
+        .unwrap_or(false);
+    if let Some(iid) = explicit_issue_id {
+        if !auto_create_issue {
+            crate::issues::validate_issue_exists(&state, iid).await?;
+        }
+    }
+
     let directory = custom_agents::directory(&state).await?;
     let proposal_id = format!("prop_assign_{}", Uuid::new_v4().simple());
     let seed = format!("assign:{}", input.key);
@@ -872,14 +920,10 @@ pub(super) async fn assign(
     )
     .await?;
     let hydrated = hydrate_child(&state, &record).await?;
-    let bound_issue = crate::issues::bind_or_create_for_subagent(
+    let (bound_issue, issue_binding_error) = match crate::issues::bind_or_create_for_subagent(
         &state,
-        input.options.as_ref().and_then(|o| o.issue_id.as_deref()),
-        input
-            .options
-            .as_ref()
-            .and_then(|o| o.auto_create_issue)
-            .unwrap_or(false),
+        explicit_issue_id,
+        auto_create_issue,
         &id,
         &record.session_id,
         &record.agent_id,
@@ -887,14 +931,22 @@ pub(super) async fn assign(
         record.role.as_deref(),
         &input.recipient.task,
     )
-    .await;
+    .await
+    {
+        Ok(bound) => (bound, None),
+        Err(err) => (None, Some(err.to_string())),
+    };
     stored.children.push(record);
     let serialized = serde_json::to_value(&stored)?;
     save_settings_with_retry(&state, &key, |_| Ok(serialized.clone())).await?;
-    Ok(Json(json!({
+    let mut payload = json!({
         "children": [hydrated],
         "issue": bound_issue.map(|(issue_id, issue_key)| json!({ "id": issue_id, "key": issue_key })),
-    })))
+    });
+    if let Some(err) = issue_binding_error {
+        payload["issue_binding_error"] = json!(err);
+    }
+    Ok(Json(payload))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -943,6 +995,20 @@ pub(crate) async fn spawn_named_subagent(
         req.agent_id.trim().to_owned()
     };
 
+    let explicit_key = req
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let assign_key = explicit_key
+        .clone()
+        .unwrap_or_else(|| format!("sub_{}", Uuid::new_v4().simple()));
+
+    let _guard = state.subagent_lock.lock().await;
+    let implicit_key_setting = explicit_key
+        .as_deref()
+        .map(|k| format!("subagent:implicit_key:{k}"));
     let parent_session_id = match req
         .parent_session_id
         .as_deref()
@@ -953,18 +1019,36 @@ pub(crate) async fn spawn_named_subagent(
             ensure_session(state, sid).await?;
             sid.to_owned()
         }
-        None => open_session_for_agent(state, &resolved_agent_id).await?.id,
+        None => {
+            // If an idempotency key was provided without a parent_session_id,
+            // resolve any previously created implicit parent BEFORE opening a
+            // fresh session so retries remain strictly idempotent.
+            let reused_parent = if let Some(ref ikey) = implicit_key_setting {
+                state
+                    .store
+                    .settings(ikey)
+                    .await
+                    .ok()
+                    .and_then(|(_, v)| {
+                        v.get("parent_session_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+            } else {
+                None
+            };
+            if let Some(existing_parent) = reused_parent {
+                if ensure_session(state, &existing_parent).await.is_ok() {
+                    existing_parent
+                } else {
+                    open_session_for_agent(state, &resolved_agent_id).await?.id
+                }
+            } else {
+                open_session_for_agent(state, &resolved_agent_id).await?.id
+            }
+        }
     };
 
-    let assign_key = req
-        .key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("sub_{}", Uuid::new_v4().simple()));
-
-    let _guard = state.subagent_lock.lock().await;
     let key = parent_settings_key(&parent_session_id);
     let (_, raw_parent) = state.store.settings(&key).await?;
     let mut stored =
@@ -979,6 +1063,17 @@ pub(crate) async fn spawn_named_subagent(
             "reused": true,
             "subagent": hydrate_child(state, existing).await?,
         }));
+    }
+
+    let explicit_issue_id = req
+        .issue_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(iid) = explicit_issue_id {
+        if !req.auto_create_issue {
+            crate::issues::validate_issue_exists(state, iid).await?;
+        }
     }
 
     let recipient = SubagentRecipient {
@@ -1016,9 +1111,9 @@ pub(crate) async fn spawn_named_subagent(
     )
     .await?;
     let hydrated = hydrate_child(state, &record).await?;
-    let bound_issue = crate::issues::bind_or_create_for_subagent(
+    let (bound_issue, issue_binding_error) = match crate::issues::bind_or_create_for_subagent(
         state,
-        req.issue_id.as_deref(),
+        explicit_issue_id,
         req.auto_create_issue,
         &parent_session_id,
         &record.session_id,
@@ -1027,16 +1122,30 @@ pub(crate) async fn spawn_named_subagent(
         record.role.as_deref(),
         &recipient.task,
     )
-    .await;
+    .await
+    {
+        Ok(bound) => (bound, None),
+        Err(err) => (None, Some(err.to_string())),
+    };
     stored.children.push(record);
     let serialized = serde_json::to_value(&stored)?;
     save_settings_with_retry(state, &key, |_| Ok(serialized.clone())).await?;
-    Ok(json!({
+    if req.parent_session_id.is_none() {
+        if let Some(ref ikey) = implicit_key_setting {
+            let mapping = json!({ "parent_session_id": parent_session_id });
+            let _ = save_settings_with_retry(state, ikey, |_| Ok(mapping.clone())).await;
+        }
+    }
+    let mut payload = json!({
         "parent_session_id": parent_session_id,
         "reused": false,
         "subagent": hydrated,
         "issue": bound_issue.map(|(issue_id, issue_key)| json!({ "id": issue_id, "key": issue_key })),
-    }))
+    });
+    if let Some(err) = issue_binding_error {
+        payload["issue_binding_error"] = json!(err);
+    }
+    Ok(payload)
 }
 
 pub(crate) async fn list_subagents(
@@ -1202,14 +1311,42 @@ pub(crate) async fn cancel_subagent(
         .iter()
         .find(|c| c.session_id == child_session_id)
         .ok_or_else(|| ServerError::NotFound(format!("subagent '{child_session_id}'")))?;
-    let task = conversations::request_cancel(state, &child.run_id).await?;
+    // Cancel ALL active and queued turns belonging to this child session (not
+    // only the latest queued follow-up) so an in-flight earlier run stops too.
+    let all_tasks = state.store.list_tasks().await?;
+    let mut target_run_ids: Vec<String> = all_tasks
+        .into_iter()
+        .filter(|t| {
+            t.session_id.as_deref() == Some(child_session_id)
+                && matches!(t.status.as_str(), "running" | "queued" | "cancel_requested")
+        })
+        .map(|t| t.id)
+        .collect();
+    if !target_run_ids.iter().any(|rid| rid == &child.run_id) {
+        target_run_ids.push(child.run_id.clone());
+    }
+    let mut cancelled_run_ids = Vec::new();
+    let mut primary_status = String::new();
+    for rid in &target_run_ids {
+        match conversations::request_cancel(state, rid).await {
+            Ok(t) => {
+                cancelled_run_ids.push(t.id.clone());
+                if rid == &child.run_id || primary_status.is_empty() {
+                    primary_status = t.status;
+                }
+            }
+            Err(_) if rid != &child.run_id => {}
+            Err(err) => return Err(err),
+        }
+    }
     Ok(json!({
         "parent_session_id": meta.parent_session_id,
         "session_id": child.session_id,
         "run_id": child.run_id,
+        "cancelled_run_ids": cancelled_run_ids,
         "label": child.label,
         "cancelled": true,
-        "status": task.status,
+        "status": primary_status,
     }))
 }
 
