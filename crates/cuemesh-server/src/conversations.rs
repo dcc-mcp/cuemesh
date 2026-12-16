@@ -181,7 +181,7 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
         .ok_or_else(|| invalid("must be an object"))?;
     if !matches!(
         object.get("kind").and_then(Value::as_str),
-        Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "other")
+        Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "voice" | "other")
     ) {
         return Err(invalid(
             "kind is required and must be a supported source type",
@@ -211,6 +211,41 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
         let attrs = attrs
             .as_object()
             .ok_or_else(|| invalid("attrs must be an object"))?;
+        if let Some(modality) = attrs.get("input_modality") {
+            if !matches!(
+                modality.as_str(),
+                Some("text" | "voice_dictation" | "voice_live_call")
+            ) {
+                return Err(invalid(
+                    "attrs.input_modality must be 'text', 'voice_dictation', or 'voice_live_call'",
+                ));
+            }
+        }
+        if let Some(speech) = attrs.get("speech") {
+            let speech_obj = speech
+                .as_object()
+                .ok_or_else(|| invalid("attrs.speech must be an object"))?;
+            for field in ["source", "provider", "locale", "utterance_id"] {
+                if let Some(v) = speech_obj.get(field) {
+                    if !v.is_string() {
+                        return Err(invalid(&format!("attrs.speech.{field} must be a string")));
+                    }
+                }
+            }
+            if let Some(conf) = speech_obj.get("confidence") {
+                let valid = conf
+                    .as_f64()
+                    .is_some_and(|n| (0.0..=1.0).contains(&n) && n.is_finite());
+                if !valid {
+                    return Err(invalid("attrs.speech.confidence must be a number in 0.0..=1.0"));
+                }
+            }
+            if let Some(homo) = speech_obj.get("possible_homophones") {
+                if !homo.is_boolean() {
+                    return Err(invalid("attrs.speech.possible_homophones must be a boolean"));
+                }
+            }
+        }
         if object["kind"] == "dcc" {
             if let Some(target) = attrs.get("gateway_session") {
                 identifier(
@@ -889,6 +924,27 @@ async fn work_attempt(
         true,
     )
     .await;
+    // Emit a run-scoped receipt whenever a Model API provider explicitly
+    // reported the executed model (never fabricate one from the requested model).
+    if let Some(reported_model) = usage_raw
+        .as_ref()
+        .and_then(|u| u.get("provider_reported_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let receipt = event(
+            session_id,
+            "prompt.options.accepted",
+            json!({
+                "run_id": task.id,
+                "model": reported_model,
+                "provider": usage.provider,
+                "source": "model_api",
+            }),
+        );
+        let _ = state.store.append_event(&receipt).await;
+    }
     let message = output.map(|text| {
         let text = stream_privacy::Stream::new(state).complete(&text);
         let mut message = message_record(session_id, "assistant", &text);

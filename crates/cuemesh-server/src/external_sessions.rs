@@ -339,8 +339,7 @@ fn folder_basename(p: &str) -> String {
 
 fn clean_title(raw: &str, max_chars: usize) -> String {
     let single: String = raw
-        .replace('\r', " ")
-        .replace('\n', " ")
+        .replace(['\r', '\n'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -777,7 +776,7 @@ where
     for root in allowed_roots {
         collect_recent_jsonl(root, max_depth, &mut files);
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     // Pass 1: fast lookup for filenames matching or ending with the exact external_id.
     let mut checked = HashSet::new();
@@ -824,18 +823,9 @@ pub fn default_build_digest(
     let budget = max_chars.clamp(400, 12_000);
     let safe_title = clean_title(&sanitize_external_text(&summary.title), 120);
     let safe_preview = clean_title(&sanitize_external_text(&summary.preview), 160);
-    let safe_space = summary
-        .space_name
-        .as_deref()
-        .map(|s| sanitize_external_text(s));
-    let safe_project_dir = summary
-        .project_dir
-        .as_deref()
-        .map(|s| sanitize_external_text(s));
-    let safe_branch = summary
-        .git_branch
-        .as_deref()
-        .map(|s| sanitize_external_text(s));
+    let safe_space = summary.space_name.as_deref().map(sanitize_external_text);
+    let safe_project_dir = summary.project_dir.as_deref().map(sanitize_external_text);
+    let safe_branch = summary.git_branch.as_deref().map(sanitize_external_text);
 
     let recent_slice = if messages.len() > 6 {
         &messages[messages.len() - 6..]
@@ -982,13 +972,13 @@ fn parse_codex_file(
                 cwd = v
                     .pointer("/payload/cwd")
                     .and_then(Value::as_str)
-                    .map(|s| sanitize_external_text(s));
+                    .map(sanitize_external_text);
             }
             if git_branch.is_none() {
                 git_branch = v
                     .pointer("/payload/git/branch")
                     .and_then(Value::as_str)
-                    .map(|s| sanitize_external_text(s));
+                    .map(sanitize_external_text);
             }
         } else if kind == "response_item"
             && v.pointer("/payload/type").and_then(Value::as_str) == Some("message")
@@ -1084,7 +1074,7 @@ impl ExternalSessionProvider for CodexProvider {
         let index = load_codex_index(&root);
         let mut files = Vec::new();
         collect_recent_jsonl(&sessions_root, 4, &mut files);
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, p) in files.into_iter().take(limit.saturating_mul(2)) {
             if let Some((s, _)) = parse_codex_file(&allowed_roots, &p, &index, false) {
@@ -1171,14 +1161,14 @@ fn parse_claude_file(
                 .get("cwd")
                 .or_else(|| v.pointer("/attachment/snapshot/workingDirectory"))
                 .and_then(Value::as_str)
-                .map(|s| sanitize_external_text(s));
+                .map(sanitize_external_text);
         }
         if git_branch.is_none() {
             git_branch = v
                 .get("gitBranch")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| sanitize_external_text(s));
+                .map(sanitize_external_text);
         }
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "user" || kind == "assistant" {
@@ -1264,7 +1254,7 @@ impl ExternalSessionProvider for ClaudeCodeProvider {
         let allowed_roots = [projects_root.clone()];
         let mut files = Vec::new();
         collect_recent_jsonl(&projects_root, 3, &mut files);
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, p) in files.into_iter().take(limit.saturating_mul(2)) {
             if let Some((s, _)) = parse_claude_file(&allowed_roots, &p, false) {
@@ -1450,7 +1440,7 @@ impl ExternalSessionProvider for AntigravityProvider {
                 files.push((file_mtime_epoch(&transcript), id, transcript));
             }
         }
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, id, p) in files.into_iter().take(limit.saturating_mul(2)) {
             if let Some((s, _)) = parse_antigravity_file(&allowed_roots, &p, &id, false) {
@@ -1579,7 +1569,7 @@ fn parse_buddy_jsonl(
                 .get("cwd")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| sanitize_external_text(s));
+                .map(sanitize_external_text);
         } else if kind == "message" {
             let role = v.get("role").and_then(Value::as_str).unwrap_or("");
             if role != "user" && role != "assistant" {
@@ -1674,7 +1664,7 @@ impl ExternalSessionProvider for CodeBuddyProvider {
         let allowed_roots = [projects_root.clone()];
         let mut files = Vec::new();
         collect_recent_jsonl(&projects_root, 3, &mut files);
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, p) in files.into_iter().take(limit.saturating_mul(3)) {
             if let Some((s, _)) =
@@ -1741,7 +1731,7 @@ impl ExternalSessionProvider for WorkBuddyProvider {
         let index = load_workbuddy_db_titles(home);
         let mut files = Vec::new();
         collect_recent_jsonl(&projects_root, 3, &mut files);
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, p) in files.into_iter().take(limit.saturating_mul(3)) {
             if let Some((s, _)) = parse_buddy_jsonl(
@@ -1959,6 +1949,7 @@ impl ExternalSessionProvider for OpenMausBotProvider {
 struct GrokBotProvider;
 struct DshProvider;
 
+#[allow(clippy::too_many_arguments)]
 fn parse_generic_jsonl(
     allowed_roots: &[PathBuf],
     path: &Path,
@@ -2069,7 +2060,7 @@ impl ExternalSessionProvider for GrokBotProvider {
         for root in &allowed_roots {
             collect_recent_jsonl(root, 3, &mut files);
         }
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, p) in files.into_iter().take(limit.saturating_mul(2)) {
             if let Some((s, _)) = parse_generic_jsonl(
@@ -2144,7 +2135,7 @@ impl ExternalSessionProvider for DshProvider {
         let allowed_roots = [sessions_root.clone()];
         let mut files = Vec::new();
         collect_recent_jsonl(&sessions_root, 4, &mut files);
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut out = Vec::new();
         for (_, p) in files.into_iter().take(limit.saturating_mul(2)) {
             if let Some((s, _)) = parse_generic_jsonl(
@@ -2285,7 +2276,7 @@ pub(crate) fn query_sessions_payload(
         });
     }
 
-    sessions.sort_by(|a, b| b.updated_epoch.cmp(&a.updated_epoch));
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_epoch));
     sessions.truncate(max_items);
 
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -3103,17 +3094,21 @@ mod tests {
         let sessions_dir = codex_root.join("sessions").join("2026");
         fs::create_dir_all(&sessions_dir).unwrap();
 
+        let fake_sk = format!("{}-{}", "sk", "proj-1234567890abcdef");
+        let fake_gh = format!("{}_{}", "ghp", "1234567890abcdef1234567890abcdef1234");
         fs::write(
             codex_root.join("session_index.jsonl"),
-            "{\"id\":\"thr-sec\",\"thread_name\":\"Debug token=topsecret999 and api_key=sk-proj-1234567890abcdef\"}\n",
+            format!(
+                "{{\"id\":\"thr-sec\",\"thread_name\":\"Debug token=topsecret999 and api_key={fake_sk}\"}}\n"
+            ),
         )
         .unwrap();
         fs::write(
             sessions_dir.join("rollout-thr-sec.jsonl"),
-            concat!(
-                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thr-sec\",\"cwd\":\"/work/app\"}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Use Authorization: Bearer eyJsecretTokenValue12345 and OPENAI_API_KEY=sk-proj-1234567890abcdef with ghp_1234567890abcdef1234567890abcdef1234\"}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Rotated password=myPassWord123! cleanly\"}}\n"
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"thr-sec\",\"cwd\":\"/work/app\"}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":\"Use Authorization: Bearer eyJsecretTokenValue12345 and OPENAI_API_KEY={fake_sk} with {fake_gh}\"}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Rotated password=myPassWord123! cleanly\"}}}}\n"
             ),
         )
         .unwrap();
@@ -3142,9 +3137,9 @@ mod tests {
         );
         for leaked in [
             "topsecret999",
-            "sk-proj-1234567890abcdef",
+            fake_sk.as_str(),
             "eyJsecretTokenValue12345",
-            "ghp_1234567890abcdef1234567890abcdef1234",
+            fake_gh.as_str(),
             "myPassWord123!",
         ] {
             assert!(

@@ -91,6 +91,9 @@ pub(super) async fn for_agent<'a>(
     if plugins::augment_set(state, &mut set).await? {
         mutated = true;
     }
+    if runtime_registry::augment_set(state, &mut set) {
+        mutated = true;
+    }
     if !mutated {
         return Ok(Cow::Borrowed(&state.directory));
     }
@@ -113,6 +116,9 @@ pub(super) async fn directory(state: &AppState) -> Result<Cow<'_, Directory>, Se
         }
     }
     if plugins::augment_set(state, &mut set).await? {
+        mutated = true;
+    }
+    if runtime_registry::augment_set(state, &mut set) {
         mutated = true;
     }
     if !mutated {

@@ -3,7 +3,7 @@
 //! `open_artifact`, `artifact_data`, `delete_artifact`, `artifact_guide`,
 //! `artifact_comments`) to all local and remote Agents.
 
-use super::store::{ArtifactStore, ArtifactStoreError};
+use super::store::ArtifactStoreError;
 use super::types::*;
 use crate::accounts::ScopedState;
 use crate::{
@@ -38,9 +38,9 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
             "capabilities": [
                 "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
                 "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
-                "cuemesh_discover", "cuemesh_delegate", "cuemesh_status",
-                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution", "cuemesh_feed",
-                "cuemesh_dcc", "cuemesh_surface"
+                "cuemesh_discover", "cuemesh_delegate", "cuemesh_subagent", "cuemesh_tracker",
+                "cuemesh_status", "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution",
+                "cuemesh_feed", "cuemesh_dcc", "cuemesh_surface"
             ]
         })),
     )
@@ -254,13 +254,7 @@ async fn dispatch_rpc_item(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let store = match state.artifact_store() {
-                Ok(s) => s,
-                Err(err) => {
-                    return Some(json_rpc_ok_value(id, tool_error_payload(&err.to_string())));
-                }
-            };
-            match dispatch_tool(state, principal, headers, &store, base_url, name, args).await {
+            match dispatch_tool(state, principal, headers, base_url, name, args).await {
                 Ok(payload) => json_rpc_ok_value(id, tool_success_payload(payload)),
                 Err(err) => json_rpc_ok_value(id, tool_error_payload(&err)),
             }
@@ -269,7 +263,7 @@ async fn dispatch_rpc_item(
     })
 }
 
-fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
+pub(crate) fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
@@ -277,7 +271,7 @@ fn json_rpc_ok_value(id: Option<Value>, result: Value) -> Value {
     })
 }
 
-fn json_rpc_error_value(id: Option<Value>, code: i64, message: &str) -> Value {
+pub(crate) fn json_rpc_error_value(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),
@@ -294,10 +288,9 @@ pub(crate) async fn invoke_builtin_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let store = state.artifact_store().map_err(|e| e.to_string())?;
     let base_url = format!("http://{}", state.bind);
     let headers = HeaderMap::new();
-    Box::pin(dispatch_tool(state, None, &headers, &store, &base_url, name, args)).await
+    Box::pin(dispatch_tool(state, None, &headers, &base_url, name, args)).await
 }
 
 fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
@@ -308,11 +301,10 @@ fn mesh_tenant(state: &AppState, args: &Value) -> Result<String, String> {
     crate::relay::mesh::tenant_for(state, requested).map_err(|error| error.to_string())
 }
 
-async fn dispatch_tool(
+pub(crate) async fn dispatch_tool(
     state: &AppState,
     principal: Option<&Principal>,
     headers: &HeaderMap,
-    store: &ArtifactStore,
     base_url: &str,
     name: &str,
     args: Value,
@@ -322,6 +314,12 @@ async fn dispatch_tool(
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_delegate" => call_super_delegate(state, principal, headers, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_subagent" => call_super_subagent(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_tracker" => call_super_tracker(state, principal, headers, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_status" => call_super_status(state, &args)
@@ -462,6 +460,21 @@ async fn dispatch_tool(
         "publish_artifact" => {
             let req: PublishArtifactRequest =
                 serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+            let reads_host_files = req
+                .file_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+                || req
+                    .files
+                    .values()
+                    .any(|f| matches!(f, Some(super::types::ArtifactFileInput::LocalPath(_))));
+            if reads_host_files && !crate::runtime_registry::is_host_admin(state, principal) {
+                return Err(
+                    "server-side file_path and LocalPath file entries require host-admin authority; pass inline 'html' and inline {text|base64} 'files' instead"
+                        .into(),
+                );
+            }
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let manifest = store.publish(req, base_url).map_err(format_store_err)?;
             state.broadcast_artifact_event(json!({
                 "kind": "artifact_published",
@@ -493,6 +506,7 @@ async fn dispatch_tool(
                 .get("include_html")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let manifest = store
                 .read(target, version, include_html, base_url)
                 .map_err(format_store_err)?;
@@ -505,6 +519,7 @@ async fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(30)
                 .clamp(1, 200) as usize;
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             if let Some(target_id) = args.get("id").and_then(Value::as_str) {
                 let versions = store
                     .list_versions(target_id, base_url)
@@ -523,6 +538,7 @@ async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "open_artifact requires id".to_string())?;
             let version = args.get("version").and_then(Value::as_i64);
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let manifest = store
                 .read(target, version, false, base_url)
                 .map_err(format_store_err)?;
@@ -564,6 +580,7 @@ async fn dispatch_tool(
                     .map(str::to_string),
                 data: args.get("data").cloned(),
             };
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let out = store
                 .mutate_data(target, req.clone())
                 .map_err(format_store_err)?;
@@ -582,6 +599,7 @@ async fn dispatch_tool(
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "delete_artifact requires id".to_string())?;
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             let deleted = store.delete(target).map_err(format_store_err)?;
             Ok(json!({ "id": target, "deleted": deleted }))
         }
@@ -594,6 +612,7 @@ async fn dispatch_tool(
                 .get("target_kind")
                 .and_then(Value::as_str)
                 .unwrap_or("artifact");
+            let store = state.artifact_store().map_err(|e| e.to_string())?;
             if let Some(body) = args.get("body").and_then(Value::as_str) {
                 let cmt = store
                     .add_comment(
@@ -719,6 +738,333 @@ async fn call_super_delegate(
     Ok(receipt)
 }
 
+async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    match action {
+        "spawn" => {
+            let task = args
+                .get("task")
+                .or_else(|| args.get("instruction"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_subagent spawn requires 'task'".into())
+                })?
+                .to_owned();
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Worker")
+                .to_owned();
+            let agent_id = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned();
+            let skill_ids: Vec<String> = args
+                .get("skill_ids")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let req = crate::subagents::SpawnNamedSubagentRequest {
+                parent_session_id: args
+                    .get("parent_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                agent_id,
+                label,
+                task,
+                role: args.get("role").and_then(Value::as_str).map(str::to_owned),
+                instructions: args
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                skill_ids,
+                model: args.get("model").and_then(Value::as_str).map(str::to_owned),
+                effort: args.get("effort").and_then(Value::as_str).map(str::to_owned),
+                strict_model: args
+                    .get("strict_model")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                open_in_pane: args
+                    .get("open_in_pane")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                key: args
+                    .get("idempotency_key")
+                    .or_else(|| args.get("key"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                parent_run_id: args
+                    .get("parent_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                issue_id: args
+                    .get("issue_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                auto_create_issue: args
+                    .get("auto_create_issue")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            crate::subagents::spawn_named_subagent(state, req).await
+        }
+        "list" => {
+            let parent_session_id = args
+                .get("parent_session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent list requires 'parent_session_id'".into(),
+                    )
+                })?;
+            crate::subagents::list_subagents(state, parent_session_id).await
+        }
+        "inspect" => {
+            let child_session_id = args
+                .get("child_session_id")
+                .or_else(|| args.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent inspect requires 'child_session_id'".into(),
+                    )
+                })?;
+            crate::subagents::inspect_subagent(state, child_session_id).await
+        }
+        "send" => {
+            let child_session_id = args
+                .get("child_session_id")
+                .or_else(|| args.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent send requires 'child_session_id'".into(),
+                    )
+                })?;
+            let message = args
+                .get("message")
+                .or_else(|| args.get("task"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_subagent send requires 'message'".into())
+                })?;
+            crate::subagents::send_subagent_followup(
+                state,
+                child_session_id,
+                message,
+                args.get("model").and_then(Value::as_str).map(str::to_owned),
+                args.get("effort").and_then(Value::as_str).map(str::to_owned),
+            )
+            .await
+        }
+        "cancel" => {
+            let child_session_id = args
+                .get("child_session_id")
+                .or_else(|| args.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(
+                        "cuemesh_subagent cancel requires 'child_session_id'".into(),
+                    )
+                })?;
+            crate::subagents::cancel_subagent(state, child_session_id).await
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown subagent action '{other}' (use spawn, list, inspect, send, or cancel)"
+        ))),
+    }
+}
+
+async fn call_super_tracker(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    args: &Value,
+) -> Result<Value, ServerError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list_trackers");
+    match action {
+        "list_trackers" => Ok(crate::work_trackers::list_trackers(state)),
+        "needs_you" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 100) as usize;
+            crate::work_trackers::needs_you_inbox(state, limit).await
+        }
+        "list_items" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker list_items requires 'tracker_id'".into())
+                })?;
+            let filter = crate::work_trackers::ListItemsFilter {
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                status: args.get("status").and_then(Value::as_str).map(str::to_owned),
+                assignee: args.get("assignee").and_then(Value::as_str).map(str::to_owned),
+                query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+                limit: args.get("limit").and_then(Value::as_u64).map(|n| n as usize),
+            };
+            crate::work_trackers::list_items(state, tracker_id, filter).await
+        }
+        "get_item" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker get_item requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker get_item requires 'external_id'".into())
+                })?;
+            let item = crate::work_trackers::get_item(
+                state,
+                tracker_id,
+                external_id,
+                args.get("project").and_then(Value::as_str).map(str::to_owned),
+            )
+            .await?;
+            Ok(serde_json::to_value(item)?)
+        }
+        "transition" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker transition requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker transition requires 'external_id'".into())
+                })?;
+            let status = args
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker transition requires 'status'".into())
+                })?
+                .to_owned();
+            let input = crate::work_trackers::TransitionInput {
+                status,
+                dry_run: args.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                approval_id: args
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            crate::work_trackers::transition_item(
+                state,
+                principal,
+                headers,
+                tracker_id,
+                external_id,
+                input,
+            )
+            .await
+        }
+        "comment" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker comment requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker comment requires 'external_id'".into())
+                })?;
+            let body = args
+                .get("body")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker comment requires 'body'".into())
+                })?
+                .to_owned();
+            let input = crate::work_trackers::CommentInput {
+                body,
+                dry_run: args.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                approval_id: args
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            crate::work_trackers::comment_item(
+                state,
+                principal,
+                headers,
+                tracker_id,
+                external_id,
+                input,
+            )
+            .await
+        }
+        "dispatch" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker dispatch requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker dispatch requires 'external_id'".into())
+                })?;
+            let mode: superagent::SuperMode = args
+                .get("mode")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let input = crate::work_trackers::DispatchItemInput {
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                agent_id: args.get("agent_id").and_then(Value::as_str).map(str::to_owned),
+                instruction: args
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                mode,
+                wait: args.get("wait").and_then(Value::as_bool).unwrap_or(false),
+            };
+            crate::work_trackers::dispatch_item(
+                state,
+                principal,
+                headers,
+                tracker_id,
+                external_id,
+                input,
+            )
+            .await
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown tracker action '{other}' (use list_trackers, list_items, get_item, transition, comment, dispatch, or needs_you)"
+        ))),
+    }
+}
+
 async fn call_super_status(state: &AppState, args: &Value) -> Result<Value, ServerError> {
     let id = args
         .get("id")
@@ -796,39 +1142,43 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
                 .ok_or_else(|| {
                     ServerError::InvalidRequest("approval_id is required for decide".into())
                 })?;
-            if let (Some(run_id), Some(option_id)) = (
-                args.get("run_id").and_then(Value::as_str),
-                args.get("option_id").and_then(Value::as_str),
-            ) {
-                let resolved = state
+            let decision = args.get("decision").and_then(Value::as_str);
+            if let Some(dec) = decision {
+                if dec != "allow" && dec != "deny" {
+                    return Err(ServerError::InvalidRequest(
+                        "decision must be allow or deny".into(),
+                    ));
+                }
+            }
+            if let Some(run_id) = args.get("run_id").and_then(Value::as_str) {
+                let option_id = args.get("option_id").and_then(Value::as_str);
+                if let Some(chosen_option) = state
                     .pending_run_approvals
-                    .resolve_pending(run_id, approval_id, option_id)
-                    .await;
-                if resolved {
+                    .resolve_pending_with_decision(run_id, approval_id, option_id, decision)
+                    .await?
+                {
                     return Ok(json!({
                         "resolved": true,
                         "run_id": run_id,
                         "approval_id": approval_id,
-                        "option_id": option_id
+                        "option_id": chosen_option
                     }));
                 }
             }
-            let decision = args
-                .get("decision")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
-                })?;
-            if decision != "allow" && decision != "deny" {
-                return Err(ServerError::InvalidRequest(
-                    "decision must be allow or deny".into(),
-                ));
-            }
+            let decision = decision.ok_or_else(|| {
+                ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
+            })?;
             let mut approval = state
                 .store
                 .get_approval(approval_id)
                 .await?
                 .ok_or_else(|| ServerError::NotFound(approval_id.into()))?;
+            if approval.status != "pending" {
+                return Err(ServerError::InvalidRequest(format!(
+                    "approval '{approval_id}' is already decided (status: {})",
+                    approval.status
+                )));
+            }
             approval.status = if decision == "allow" {
                 "approved".into()
             } else {
@@ -1704,7 +2054,7 @@ pub fn resolve_external_origin(state: &AppState, headers: &HeaderMap) -> String 
     format!("http://{bind}")
 }
 
-fn tool_success_payload(payload: Value) -> Value {
+pub(crate) fn tool_success_payload(payload: Value) -> Value {
     let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": pretty }],
@@ -1713,7 +2063,7 @@ fn tool_success_payload(payload: Value) -> Value {
     })
 }
 
-fn tool_error_payload(message: &str) -> Value {
+pub(crate) fn tool_error_payload(message: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": message }],
         "isError": true
@@ -1801,7 +2151,7 @@ fn build_artifact_guide(filter: Option<&[String]>) -> Value {
     })
 }
 
-fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
+pub(crate) fn mcp_group_enabled(state: &AppState, group: &str) -> bool {
     let Some(cfg) = state.harness.kernel.plugin_config("mcp-server") else {
         return false;
     };
@@ -2174,8 +2524,69 @@ fn mcp_tool_descriptors() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "cuemesh_subagent",
+            "description": "Codex-style named subagent orchestration with independent per-subagent model/effort overrides, live model verification receipts (`model_verified`), interactive follow-ups, and optional right split-pane opening (`open_in_pane`). Works across Claude, Codex, custom local runtimes, and Model API agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["spawn", "list", "inspect", "send", "cancel"],
+                        "default": "list"
+                    },
+                    "parent_session_id": { "type": "string", "description": "Parent coordinator session ID (auto-created on spawn if omitted)." },
+                    "child_session_id": { "type": "string", "description": "Subagent session ID for inspect, send, or cancel." },
+                    "label": { "type": "string", "description": "Human-readable worker name (e.g. 'Laplace', 'Reviewer')." },
+                    "role": { "type": "string", "description": "Optional role label (e.g. 'vision-tester', 'worker')." },
+                    "agent_id": { "type": "string", "description": "Target agent or custom runtime ID, or 'auto'." },
+                    "task": { "type": "string", "description": "Subagent task instruction for action='spawn'." },
+                    "message": { "type": "string", "description": "Follow-up prompt for action='send'." },
+                    "instructions": { "type": "string", "description": "Optional scoped system instructions for the subagent." },
+                    "model": { "type": "string", "description": "Explicit per-subagent model override (e.g. 'gpt-6.1-terra')." },
+                    "effort": { "type": "string", "description": "Explicit reasoning effort override (low, medium, high, xhigh, max)." },
+                    "strict_model": { "type": "boolean", "default": false, "description": "Record strict model-verification intent on this subagent." },
+                    "open_in_pane": { "type": "boolean", "default": false, "description": "Dispatch open_session_tab to open the subagent interactively in the right split pane." },
+                    "skill_ids": { "type": "array", "items": { "type": "string" } },
+                    "parent_run_id": { "type": "string", "description": "Optional parent run ID for ADR 0006 cascade cancellation." },
+                    "issue_id": { "type": "string", "description": "Optional CueMesh Issue ID or key (e.g. 'CM-101') to bind to this subagent." },
+                    "auto_create_issue": { "type": "boolean", "default": false, "description": "Auto-create a CueMesh Issue bound to this subagent when no issue_id is supplied." },
+                    "idempotency_key": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cuemesh_tracker",
+            "description": "Unified WorkTracker gateway across CG production trackers (dcc-mcp-fpt, fpt-cli, CGWire Kitsu, Ynput AYON, ftrack) and software issue trackers (Multica, Linear, Jira, GitHub) using AYON-style canonical hierarchy (`Project -> Folder -> Task -> Product -> Version`), safe `dry_run` write previews with PolicyGuard, one-click WorkItem->SuperRun dispatch with AgentSession binding, and the Orca-style `Needs You` unified inbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_trackers", "list_items", "get_item", "transition", "comment", "dispatch", "needs_you"],
+                        "default": "list_trackers"
+                    },
+                    "tracker_id": { "type": "string", "description": "Registered work-tracker custom runtime ID." },
+                    "external_id": { "type": "string", "description": "External task/issue ID (e.g. 'Task:4821', 'ENG-42')." },
+                    "project": { "type": "string", "description": "Optional project filter or AYON/GitHub project slug." },
+                    "status": { "type": "string", "description": "Filter status for list_items, or target status for transition." },
+                    "assignee": { "type": "string" },
+                    "query": { "type": "string" },
+                    "body": { "type": "string", "description": "Comment text for action='comment'." },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Preview write plan without mutating the external tracker (defaults to true)." },
+                    "approval_id": { "type": "string", "description": "Approved CueMesh approval_id when retrying a PolicyGuard-gated write." },
+                    "agent_id": { "type": "string", "description": "Target agent for action='dispatch'." },
+                    "instruction": { "type": "string", "description": "Extra operator guidance for action='dispatch'." },
+                    "mode": { "type": "string", "enum": ["auto", "fast", "fanout", "hyra"], "default": "auto" },
+                    "wait": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "cuemesh_surface",
-            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
+            "description": "Inspect and drive connected Desktop UI surfaces (DCC Buddy Desktop, AuroraView DCC docks, Web UI): read live workspace state, query UTC-sorted hotspots, or dispatch validated UI actions (open_report, open_url, open_file, open_artifact, open_session_tab, navigate_view, toggle_right_pane, switch_workspace_mode, refresh_feed).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2190,10 +2601,10 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
                     "ui_action": {
                         "type": "string",
-                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
+                        "enum": ["open_report", "open_url", "open_file", "open_artifact", "open_session_tab", "navigate_view", "toggle_right_pane", "toggle_sidebar", "switch_workspace_mode", "refresh_feed"],
                         "description": "Allowlisted Desktop UI command for action='dispatch'."
                     },
-                    "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report)." }
+                    "params": { "type": "object", "description": "Action parameters for action='dispatch' (e.g. {title, markdown} for open_report or {session_id, label, model, pane} for open_session_tab)." }
                 },
                 "additionalProperties": false
             }

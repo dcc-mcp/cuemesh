@@ -49,6 +49,12 @@ pub(crate) fn protected_routes() -> Router<AppState> {
                 .delete(mcp_provider::handle_mcp_delete),
         )
         .route(
+            "/mcp/super-agent",
+            get(crate::super_agent_mcp::handle_get)
+                .post(crate::super_agent_mcp::handle_post)
+                .delete(crate::super_agent_mcp::handle_delete),
+        )
+        .route(
             "/api/v1/artifacts",
             get(list_artifacts).post(publish_artifact),
         )
@@ -204,9 +210,27 @@ async fn list_artifacts(
 
 async fn publish_artifact(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    principal: Option<axum::Extension<cuemesh_core::platform::Principal>>,
     headers: HeaderMap,
     Json(req): Json<PublishArtifactRequest>,
 ) -> Response {
+    let reads_host_files = req
+        .file_path
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        || req
+            .files
+            .values()
+            .any(|f| matches!(f, Some(types::ArtifactFileInput::LocalPath(_))));
+    if reads_host_files && !crate::runtime_registry::is_host_admin(&state, principal.as_deref()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "server-side file_path and LocalPath file entries require host-admin authority; pass inline 'html' and inline {text|base64} 'files' instead"
+            })),
+        )
+            .into_response();
+    }
     let store = match state.artifact_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
