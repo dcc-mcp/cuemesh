@@ -38,6 +38,7 @@ mod run_approvals;
 mod run_options;
 mod runtime_discovery;
 mod runtime_options;
+mod runtime_registry;
 mod scheduler;
 mod session_provenance;
 mod session_runtime;
@@ -124,6 +125,7 @@ pub struct AppState {
     mcp_apps: Arc<mcp_apps::Apps>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
     runtime_options: runtime_options::Registry,
+    pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
     codex_warm: codex_app_server::WarmSessions,
     wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
@@ -269,6 +271,12 @@ impl AppState {
 
     pub fn with_backup_directory(mut self, directory: std::path::PathBuf) -> Self {
         self.backup_dir = Some(directory);
+        self
+    }
+
+    /// Configure the directory used to store private local custom runtime specs (`*.yaml`).
+    pub fn with_runtimes_directory(self, directory: std::path::PathBuf) -> Self {
+        self.custom_runtimes.set_dir(directory);
         self
     }
 
@@ -422,6 +430,9 @@ impl AppState {
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             local_discovery: None,
             runtime_options: runtime_options::Registry::default(),
+            custom_runtimes: runtime_registry::RuntimeRegistry::new(
+                std::env::var_os("CUEMESH_RUNTIMES_DIR").map(Into::into),
+            ),
             codex_catalogs: codex_app_server::Catalogs::default(),
             codex_warm: codex_app_server::WarmSessions::default(),
             wecom_senders: Arc::new(Mutex::new(HashMap::new())),
@@ -645,6 +656,7 @@ pub fn router(state: AppState) -> Router {
         .merge(context_recall::evolution::routes())
         .merge(evolution_engine::routes())
         .merge(harness_runtime::routes())
+        .merge(runtime_registry::routes())
         .merge(superagent::routes())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
@@ -3655,6 +3667,17 @@ async fn spawn_agent_process(
     agent_env::augment_dccmcp_path(&mut process);
     if let Some((depth, chain)) = call_lineage {
         agent_env::apply_call_lineage(&mut process, *depth, chain);
+    }
+    if let Some(env_map) = entrypoint.extra.get("env").and_then(Value::as_object) {
+        for (k, v) in env_map {
+            let key = k.trim();
+            if key.is_empty() || agent_env::withheld(key) {
+                continue;
+            }
+            if let Some(val) = v.as_str() {
+                process.env(key, val);
+            }
+        }
     }
     if let Some((config, strict)) = mcp_config {
         if strict {

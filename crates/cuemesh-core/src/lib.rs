@@ -1,6 +1,8 @@
 pub mod harness;
 pub mod mesh;
 pub mod platform;
+pub mod runtime_registry;
+pub mod work_tracker;
 
 use async_trait::async_trait;
 use cuemesh_manifest::{

@@ -326,6 +326,7 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
     let topology = state.harness.kernel.topology();
     let skills = mcp_skills::skill_summaries(state).await;
     let evolution = evolution_engine::summary_snapshot(state).await;
+    let custom_runtimes = crate::runtime_registry::summary_snapshot(state);
     let subscriptions_count = state
         .store
         .subscriptions()
@@ -404,6 +405,7 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
         "desktop_hotspots_count": desktop_hotspots_count,
         "workflows": workflows,
         "skills": skills,
+        "custom_runtimes": custom_runtimes,
         "evolution": evolution,
         "seams": topology.seams,
     }))

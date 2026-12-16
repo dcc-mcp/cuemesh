@@ -156,6 +156,39 @@ pub(super) async fn warm_pool_status_handler(
     ))
 }
 
+fn codex_home_config_fingerprint(entry: &cuemesh_manifest::Entrypoint) -> Option<String> {
+    let home = entry
+        .extra
+        .get("codex_home")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            entry
+                .extra
+                .get("env")
+                .and_then(Value::as_object)
+                .and_then(|env| env.get("CODEX_HOME"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let watch = entry
+        .extra
+        .get("watch_config_toml")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(home.as_bytes());
+    if watch {
+        let cfg_path = std::path::Path::new(home).join("config.toml");
+        if let Ok(bytes) = std::fs::read(&cfg_path) {
+            hasher.update(b":");
+            hasher.update(&bytes);
+        }
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_contract_hash(
     command: Option<&Vec<String>>,
     cwd: Option<&str>,
@@ -165,6 +198,7 @@ fn compute_contract_hash(
     effort: Option<&str>,
     instructions: Option<&str>,
     mcp_config_args: &[String],
+    codex_home_fp: Option<&str>,
 ) -> String {
     let mut hasher = sha2::Sha256::new();
     let payload = json!({
@@ -176,6 +210,7 @@ fn compute_contract_hash(
         "effort": effort,
         "instructions": instructions,
         "mcp": mcp_config_args,
+        "codex_home_fp": codex_home_fp,
     });
     hasher.update(payload.to_string().as_bytes());
     format!("{:x}", hasher.finalize())
@@ -305,6 +340,7 @@ pub(super) async fn prompt(
     }
 
     let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
+    let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
     let contract_hash = compute_contract_hash(
         effective_entry.command.as_ref(),
         effective_cwd.as_deref(),
@@ -314,6 +350,7 @@ pub(super) async fn prompt(
         effective_effort,
         instructions,
         mcp_config_args,
+        codex_home_fp.as_deref(),
     );
 
     // Try reusing a healthy warm `codex app-server` for this exact session & contract.
@@ -1197,6 +1234,7 @@ pub(super) struct Catalogs(Arc<Mutex<HashMap<CatalogKey, Arc<CatalogSlot>>>>);
 struct CatalogKey {
     command: Option<Vec<String>>,
     cwd: Option<String>,
+    codex_home: Option<String>,
 }
 
 #[derive(Default)]
@@ -1221,6 +1259,11 @@ impl Catalogs {
         let key = CatalogKey {
             command: entry.command.clone(),
             cwd: entrypoint_cwd(entry),
+            codex_home: entry
+                .extra
+                .get("codex_home")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         };
         let slot = self.0.lock().await.entry(key).or_default().clone();
         {
