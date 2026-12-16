@@ -45,8 +45,8 @@ automatically powers:
      - Keep the default trait implementation unless the client provides richer native
        metadata (such as explicit task summaries or edited file lists).
    - `native_resume_spec(&self, summary) -> Option<NativeResumeSpec>`
-     - Return `Some(...)` **only** if the upstream client officially supports resuming
-       `external_id` through its own CLI or ACP server.
+     - Return `Some(...)` **only** if CueMesh natively executes resuming `external_id`
+       through the upstream client's own CLI or ACP server.
      - Never write directly to third-party `.jsonl` or `.db` files.
 
 2. **Register the provider** inside `ExternalProviderRegistry::default_registry()`:

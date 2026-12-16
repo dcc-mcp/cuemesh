@@ -29,8 +29,9 @@ Any contributor or coding agent adding support for a new external AI client
      `SessionDigest` (`summary`, `decisions`, `files`, `recent_turns`, `prompt_context`,
      `estimated_tokens`) used by `@` mentions and cross-engine Fork.
    - `native_resume_spec(&self, summary)`: returns `Some(NativeResumeSpec)` **only** when
-     the upstream client natively supports resuming its own `external_id` and writing back
-     through its own runtime (never forge or mutate external `.jsonl`/SQLite files directly).
+     CueMesh natively executes resuming its own `external_id` through the upstream runtime
+     (never advertise native resume without a wired execution path, and never forge or
+     mutate external `.jsonl`/SQLite files directly).
 2. **Register in `ExternalProviderRegistry::default_registry()`**:
    - Never add ad-hoc `if source == "..."` branches directly inside HTTP handlers or MCP
      dispatchers. All routes (`/api/v1/external-sessions/*`) and Agent MCP tools

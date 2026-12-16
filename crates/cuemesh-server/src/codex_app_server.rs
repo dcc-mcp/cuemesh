@@ -57,7 +57,22 @@ impl WarmSessions {
         }
     }
 
-    async fn take(&self, session_id: &str, contract_hash: &str) -> Option<WarmCodexEntry> {
+    fn matches_request(
+        entry_contract_hash: &str,
+        expected_contract_hash: &str,
+        entry_thread_id: &str,
+        expected_thread_id: Option<&str>,
+    ) -> bool {
+        entry_contract_hash == expected_contract_hash
+            && expected_thread_id.is_none_or(|target| entry_thread_id == target)
+    }
+
+    async fn take(
+        &self,
+        session_id: &str,
+        contract_hash: &str,
+        expected_thread_id: Option<&str>,
+    ) -> Option<WarmCodexEntry> {
         if !Self::keep_enabled() || session_id.is_empty() {
             return None;
         }
@@ -67,7 +82,13 @@ impl WarmSessions {
             guard.remove(session_id)
         };
         let mut entry = removed?;
-        if entry.contract_hash == contract_hash && entry.last_used.elapsed() < Self::idle_limit() {
+        if Self::matches_request(
+            &entry.contract_hash,
+            contract_hash,
+            &entry.thread_id,
+            expected_thread_id,
+        ) && entry.last_used.elapsed() < Self::idle_limit()
+        {
             return Some(entry);
         }
         entry.process.terminate().await;
@@ -258,6 +279,129 @@ pub(super) fn matches(entry: &cuemesh_manifest::Entrypoint) -> bool {
     entry.extra.get("protocol").and_then(Value::as_str) == Some("codex-app-server")
 }
 
+fn external_binding_key(session_id: &str) -> String {
+    format!("session:{session_id}:codex_external_binding")
+}
+
+pub(super) async fn load_external_thread_binding(
+    store: &dyn cuemesh_persist::Store,
+    session_id: &str,
+) -> Result<Option<String>, ServerError> {
+    if session_id.is_empty() {
+        return Ok(None);
+    }
+    let (_, stored) = store.settings(&external_binding_key(session_id)).await?;
+    Ok(stored
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
+}
+
+pub(super) async fn save_external_thread_binding(
+    store: &dyn cuemesh_persist::Store,
+    session_id: &str,
+    thread_id: &str,
+) -> Result<(), ServerError> {
+    if session_id.is_empty() || thread_id.trim().is_empty() {
+        return Ok(());
+    }
+    let key = external_binding_key(session_id);
+    let (revision, _) = store.settings(&key).await?;
+    store
+        .merge_settings(
+            &key,
+            revision,
+            json!({
+                "source": "codex",
+                "thread_id": thread_id.trim(),
+                "updated_at": now(),
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn clear_external_thread_binding(
+    store: &dyn cuemesh_persist::Store,
+    session_id: &str,
+) -> Result<(), ServerError> {
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    let key = external_binding_key(session_id);
+    let (revision, stored) = store.settings(&key).await?;
+    if stored.get("thread_id").is_some_and(|v| !v.is_null()) {
+        store
+            .merge_settings(
+                &key,
+                revision,
+                json!({
+                    "source": Value::Null,
+                    "thread_id": Value::Null,
+                    "updated_at": now(),
+                }),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn requested_codex_resume_id(context: Option<&Value>) -> Result<Option<String>, ServerError> {
+    let Some(resume) = context.and_then(|ctx| ctx.pointer("/external_resume")) else {
+        return Ok(None);
+    };
+    if resume.is_null() {
+        return Ok(None);
+    }
+    if resume.get("source").and_then(Value::as_str) != Some("codex") {
+        return Ok(None);
+    }
+    let Some(raw_id) = resume.get("external_id").and_then(Value::as_str) else {
+        return Err(ServerError::InvalidRequest(
+            "external_resume.external_id is required for codex".into(),
+        ));
+    };
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+    {
+        return Err(ServerError::InvalidRequest(
+            "invalid codex external_resume.external_id".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn build_thread_resume_params(
+    resume_id: &str,
+    effective_cwd: Option<&str>,
+    sandbox_mode: &str,
+    approval_policy: &str,
+    instructions: Option<&str>,
+    effective_model: Option<&str>,
+    effective_effort: Option<&str>,
+) -> Value {
+    let mut resume_params = json!({
+        "threadId": resume_id,
+        "cwd": effective_cwd,
+        "sandbox": sandbox_mode,
+        "approvalPolicy": approval_policy,
+        "developerInstructions": instructions,
+    });
+    if let Some(model) = effective_model {
+        resume_params["model"] = json!(model);
+    }
+    if let Some(effort) = effective_effort {
+        resume_params["config"] = json!({"model_reasoning_effort": effort});
+    }
+    resume_params
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prompt(
     selection: Option<&Selection>,
@@ -305,6 +449,26 @@ pub(super) async fn prompt(
     }
 
     let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
+    let is_owner_account = warm
+        .map(|(_, account_id)| account_id == accounts::DEFAULT_ACCOUNT_ID)
+        .unwrap_or(false);
+    let has_external_resume = sink
+        .task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume"))
+        .is_some_and(|v| !v.is_null());
+    if has_external_resume && !is_owner_account {
+        return Err(ServerError::Forbidden);
+    }
+    let explicit_resume_id = requested_codex_resume_id(sink.task.context.as_ref())?;
+    let persisted_resume_id = if is_owner_account && !session_id_owned.is_empty() {
+        load_external_thread_binding(sink.store, &session_id_owned).await?
+    } else {
+        None
+    };
+    let target_resume_id = explicit_resume_id.or(persisted_resume_id);
+
     let contract_hash = compute_contract_hash(
         effective_entry.command.as_ref(),
         effective_cwd.as_deref(),
@@ -316,11 +480,18 @@ pub(super) async fn prompt(
         mcp_config_args,
     );
 
-    // Try reusing a healthy warm `codex app-server` for this exact session & contract.
-    // A lightweight pre-dispatch `config/read` confirms the warm child is alive before
-    // `mark_dispatch`; if it exited while idle, cleanly fall back to a cold start.
+    // Try reusing a healthy warm `codex app-server` for this exact session, contract,
+    // and target thread. If an explicit or persisted external resume targets a different
+    // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
     let mut warm_candidate = match warm {
-        Some((pool, _)) => pool.take(&session_id_owned, &contract_hash).await,
+        Some((pool, _)) => {
+            pool.take(
+                &session_id_owned,
+                &contract_hash,
+                target_resume_id.as_deref(),
+            )
+            .await
+        }
         None => None,
     };
     if let Some(mut entry_warm) = warm_candidate.take() {
@@ -351,29 +522,18 @@ pub(super) async fn prompt(
                 reused.next_rpc_id,
             )
         } else {
-            let resume_thread_id = sink
-                .task
-                .context
-                .as_ref()
-                .and_then(|ctx| ctx.pointer("/external_resume"))
-                .filter(|r| r.get("source").and_then(Value::as_str) == Some("codex"))
-                .and_then(|r| r.get("external_id").and_then(Value::as_str))
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
             let mut proc = initialize(&effective_entry).await?;
-            let thread = if let Some(resume_id) = resume_thread_id {
-                let mut resume_params = json!({
-                    "threadId": resume_id,
-                    "cwd": effective_cwd,
-                    "sandbox": sandbox_mode,
-                    "approvalPolicy": approval_policy
-                });
-                if let Some(model) = effective_model {
-                    resume_params["model"] = json!(model);
-                }
-                if let Some(effort) = effective_effort {
-                    resume_params["config"] = json!({"model_reasoning_effort": effort});
-                }
+            let resumed = target_resume_id.is_some();
+            let thread = if let Some(resume_id) = target_resume_id.as_deref() {
+                let resume_params = build_thread_resume_params(
+                    resume_id,
+                    effective_cwd.as_deref(),
+                    sandbox_mode,
+                    approval_policy,
+                    instructions,
+                    effective_model,
+                    effective_effort,
+                );
                 exchange(&mut proc, 2, "thread/resume", resume_params).await?
             } else {
                 let mut thread_params = json!({
@@ -411,6 +571,9 @@ pub(super) async fn prompt(
                         ));
                     }
                 }
+            }
+            if resumed && is_owner_account && !session_id_owned.is_empty() {
+                save_external_thread_binding(sink.store, &session_id_owned, &tid).await?;
             }
             (
                 proc,
@@ -1837,6 +2000,152 @@ mod image_tests {
         assert!(
             form_with_fields.is_none(),
             "form elicitation requiring fields must decline cleanly instead of sending empty content"
+        );
+    }
+
+    #[test]
+    fn thread_resume_params_forward_developer_instructions_and_match_target_thread() {
+        let params = build_thread_resume_params(
+            "thr-ext-42",
+            Some("/repo"),
+            "workspace-write",
+            "on-request",
+            Some("Use cuemesh_automation tools."),
+            Some("gpt-5.4"),
+            Some("high"),
+        );
+        assert_eq!(params["threadId"], "thr-ext-42");
+        assert_eq!(params["cwd"], "/repo");
+        assert_eq!(params["sandbox"], "workspace-write");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(
+            params["developerInstructions"],
+            "Use cuemesh_automation tools."
+        );
+        assert_eq!(params["model"], "gpt-5.4");
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+
+        // Warm pool reuse must match both contract hash and target thread id.
+        assert!(WarmSessions::matches_request(
+            "hash-a",
+            "hash-a",
+            "thr-ext-42",
+            Some("thr-ext-42")
+        ));
+        assert!(!WarmSessions::matches_request(
+            "hash-a",
+            "hash-a",
+            "thr-old-1",
+            Some("thr-ext-42")
+        ));
+        assert!(WarmSessions::matches_request(
+            "hash-a",
+            "hash-a",
+            "thr-ephemeral",
+            None
+        ));
+        assert!(!WarmSessions::matches_request(
+            "hash-a",
+            "hash-b",
+            "thr-ext-42",
+            Some("thr-ext-42")
+        ));
+    }
+
+    #[tokio::test]
+    async fn external_codex_resume_enforces_owner_scope_and_persists_binding_across_cold_starts() {
+        let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let session = new_session("codex-agent");
+        store.upsert_session(&session).await.unwrap();
+
+        // Ordinary sessions start without any external thread binding.
+        assert_eq!(
+            load_external_thread_binding(&store, &session.id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Authorized resume binding persists across warm eviction and clears on reset.
+        save_external_thread_binding(&store, &session.id, "thr-native-99")
+            .await
+            .unwrap();
+        assert_eq!(
+            load_external_thread_binding(&store, &session.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("thr-native-99")
+        );
+        clear_external_thread_binding(&store, &session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_external_thread_binding(&store, &session.id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // An isolated account attempting to resume an external Codex thread is forbidden.
+        let at = now();
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "isolated-resume",
+            "agent_id": "codex-agent",
+            "session_id": session.id,
+            "source": "web",
+            "kind": "prompt",
+            "prompt": "hello",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+            "context": {
+                "kind": "runtime",
+                "app": "codex",
+                "external_resume": {
+                    "source": "codex",
+                    "external_id": "thr-owner-secret"
+                }
+            }
+        }))
+        .unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        task = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = conversations::message_record(&session.id, "user", "hello");
+        assert!(store.prepare_prompt_attempt(&task, &user).await.unwrap());
+        let entry = serde_json::from_value(json!({"command": ["unused-codex-test"]})).unwrap();
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let pool = WarmSessions::default();
+        let err = prompt(
+            None,
+            None,
+            &entry,
+            Some("developer guidance"),
+            &[],
+            &json!([{"type": "text", "text": "hello"}]),
+            DeltaSink {
+                store: &store,
+                task: &task,
+                approvals: &approvals,
+                media: None,
+                privacy: &crate::stream_privacy::Stream::default(),
+            },
+            &user,
+            Some((&pool, "work")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ServerError::Forbidden),
+            "expected Forbidden for isolated account external resume, got {err:?}"
         );
     }
 }

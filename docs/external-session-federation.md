@@ -26,13 +26,13 @@ capabilities automatically:
 | Canonical ID | Aliases | Icon ID (`@lobehub/icons`) | Local Read-Only Storage | Continuation Semantics |
 | --- | --- | --- | --- | --- |
 | `codex` | `openai-codex` | `Codex` | `~/.codex/sessions/**/*.jsonl`, `~/.codex/session_index.jsonl` | Same-source: bidirectional `thread/resume` (`codex app-server`); cross-engine: `fork` |
-| `claude-code` | `claude` | `ClaudeCode` | `~/.claude/projects/**/*.jsonl` | Same-source: bidirectional `claude --resume <id>`; cross-engine: `fork` |
+| `claude-code` | `claude` | `ClaudeCode` | `~/.claude/projects/**/*.jsonl` | Digest-backed `fork` (until native `--resume` execution is wired) |
 | `antigravity` | `agy`, `反重力` | `Antigravity` | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` | Child handoff / `fork` (never mutates `.pb` or transcript logs directly) |
-| `codebuddy` | `codebuddy-code` | `CodeBuddy` | `~/.codebuddy/projects/**/*.jsonl` | Same-source: `codebuddy --resume <id>`; cross-engine: `fork` |
-| `workbuddy` | `workbuddy-code` | `WorkBuddy` | `~/.workbuddy/projects/**/*.jsonl` + read-only `~/.workbuddy/workbuddy.db` titles | Same-source: `codebuddy --resume <id>` / WorkBuddy CLI; cross-engine: `fork` |
+| `codebuddy` | `codebuddy-code` | `CodeBuddy` | `~/.codebuddy/projects/**/*.jsonl` | Digest-backed `fork` (until native resume execution is wired) |
+| `workbuddy` | `workbuddy-code` | `WorkBuddy` | `~/.workbuddy/projects/**/*.jsonl` + read-only `~/.workbuddy/workbuddy.db` titles | Digest-backed `fork` (until native resume execution is wired) |
 | `openmausbot` | `mausbot` | `OpenClaw` | Read-only `~/.openmausbot/registry.db` (`threads` table) | `fork` |
 | `grok-bot` | `grok`, `grokbot` | `GrokBot` | `~/.grokbot/` / `~/.grok/` local session logs | `fork` |
-| `dsh` | `deepseek-harness` | `DeepSeek` | `~/.dsh/sessions/**/*.jsonl` | Same-source: `dsh --resume <id>`; cross-engine: `fork` |
+| `dsh` | `deepseek-harness` | `DeepSeek` | `~/.dsh/sessions/**/*.jsonl` | Digest-backed `fork` (until native resume execution is wired) |
 
 ## Required Trait Methods
 
@@ -55,17 +55,25 @@ Every provider in `crates/cuemesh-server/src/external_sessions.rs` implements
 
 ## Dual-Semantic Continuation (`POST /api/v1/external-sessions/{source}/{external_id}/continue`)
 
+Before computing a plan, CueMesh resolves the executable chat agent and its actual
+runtime backend (rejecting any explicit `target_backend` that conflicts with the
+resolved agent). By default (`plan_only: false`), `/continue` creates a CueMesh session
+with provenance metadata, enqueues the turn (`202 Accepted`), and returns both
+`cuemesh_session` and `run` alongside the plan. Pass `"plan_only": true` to preview
+the plan (`200 OK`, `"planned_only": true`) without creating a session or run.
+
 - **Native Resume (`mode: "resume"`, `bidirectional: true`)**:
-  Triggered automatically when `target_backend` matches the session's source provider
-  and `capabilities.can_native_resume` is `true` (e.g., Codex session continued with
-  Codex via `codex_app_server` `thread/resume`, or Claude Code session continued with
-  Claude via `--resume`). Upstream client state stays synchronized so the user can
-  switch back to the original app seamlessly.
-- **Cross-Engine Fork (`mode: "fork"`, `bidirectional: false`)**:
-  Triggered automatically whenever the user chooses a different engine/model or the
-  source provider is read-only. CueMesh compresses the source session via `build_digest`,
-  creates a clean native CueMesh session stamped with `forked_from` provenance, and
-  continues without touching or polluting the source client.
+  Triggered automatically when the resolved agent's actual backend matches the session's
+  source provider and CueMesh wires native resume execution (`capabilities.can_native_resume`
+  is `true` — currently `codex` via `codex_app_server` `thread/resume`). CueMesh persists
+  the authorized thread binding on the CueMesh session so follow-up turns restore the same
+  native thread even after warm-process eviction, while forwarding `developerInstructions`.
+- **Cross-Engine / Digest-Backed Fork (`mode: "fork"`, `bidirectional: false`)**:
+  Triggered automatically whenever the resolved agent uses a different engine/model or the
+  source provider does not wire native resume execution. CueMesh compresses the redacted
+  source session via `build_digest`, creates a clean native CueMesh session stamped with
+  `forked_from` provenance, enqueues the prompt, and continues without touching or
+  polluting the source client.
 
 ## HTTP & MCP Surfaces
 
@@ -90,7 +98,22 @@ Every provider in `crates/cuemesh-server/src/external_sessions.rs` implements
 
 ## Security & Read-Only Guarantees
 
-- Discovery, listing, search, reading, and digesting are **100% read-only**.
+- **Instance-owner authorization**: All `/api/v1/external-sessions/*` HTTP routes sit
+  behind `require_instance_owner`, and the `cuemesh_automation` external-session MCP
+  tools (`list_external_providers`, `list_external_sessions`, `read_external_session`)
+  plus Codex external `thread/resume` are strictly gated to the instance owner account
+  so isolated accounts can never read host-home transcripts or resume owner threads.
+- **Canonicalized containment & exact identity**: Every file open is canonicalized and
+  verified inside the selected provider's allowed roots (skipping symlinks), traversal
+  IDs are rejected, `file_path` hints are validated against the exact `external_id`, and
+  lookups match exact parsed session identities rather than arbitrary path substrings.
+- **Credential redaction & reminder stripping**: Secrets are redacted and injected
+  system reminder blocks (`<system-reminder>`, `<app-context>`, `<environment_context>`,
+  `<developer_instructions>`, `<INSTRUCTIONS>`, `<CONTEXT_SUMMARY>`) are stripped from
+  mixed-content turns before deriving titles, previews, messages, digests, or fork prompts.
+- **Bounded read-only I/O**: Discovery, listing, search, reading, and digesting are
+  **100% read-only** and enforce strict `Read::take` byte budgets (`<= 256 KB` list,
+  `<= 3 MB` detail, `<= 1 MB` Codex index) directly on the open file handle.
 - SQLite databases (`workbuddy.db`, `registry.db`) open exclusively via CueMesh's
   zero-footprint read-only VFS (`cuemesh-readonly`) with isolated temp-copy fallback,
   never creating `-wal`/`-shm` sidecars next to live third-party databases.
