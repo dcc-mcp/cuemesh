@@ -38,9 +38,9 @@ pub async fn handle_mcp_get() -> impl IntoResponse {
             "capabilities": [
                 "publish_artifact", "read_artifact", "list_artifacts", "open_artifact",
                 "artifact_data", "delete_artifact", "artifact_guide", "artifact_comments",
-                "cuemesh_discover", "cuemesh_delegate", "cuemesh_subagent", "cuemesh_status",
-                "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution", "cuemesh_feed",
-                "cuemesh_dcc", "cuemesh_surface"
+                "cuemesh_discover", "cuemesh_delegate", "cuemesh_subagent", "cuemesh_tracker",
+                "cuemesh_status", "cuemesh_cancel", "cuemesh_approve", "cuemesh_evolution",
+                "cuemesh_feed", "cuemesh_dcc", "cuemesh_surface"
             ]
         })),
     )
@@ -325,6 +325,9 @@ async fn dispatch_tool(
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_subagent" => call_super_subagent(state, &args)
+            .await
+            .map_err(|e| e.to_string()),
+        "cuemesh_tracker" => call_super_tracker(state, principal, headers, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_status" => call_super_status(state, &args)
@@ -856,6 +859,187 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
         }
         other => Err(ServerError::InvalidRequest(format!(
             "unknown subagent action '{other}' (use spawn, list, inspect, send, or cancel)"
+        ))),
+    }
+}
+
+async fn call_super_tracker(
+    state: &AppState,
+    principal: Option<&Principal>,
+    headers: &HeaderMap,
+    args: &Value,
+) -> Result<Value, ServerError> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list_trackers");
+    match action {
+        "list_trackers" => Ok(crate::work_trackers::list_trackers(state)),
+        "needs_you" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 100) as usize;
+            crate::work_trackers::needs_you_inbox(state, limit).await
+        }
+        "list_items" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker list_items requires 'tracker_id'".into())
+                })?;
+            let filter = crate::work_trackers::ListItemsFilter {
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                status: args.get("status").and_then(Value::as_str).map(str::to_owned),
+                assignee: args.get("assignee").and_then(Value::as_str).map(str::to_owned),
+                query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+                limit: args.get("limit").and_then(Value::as_u64).map(|n| n as usize),
+            };
+            crate::work_trackers::list_items(state, tracker_id, filter).await
+        }
+        "get_item" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker get_item requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker get_item requires 'external_id'".into())
+                })?;
+            let item = crate::work_trackers::get_item(
+                state,
+                tracker_id,
+                external_id,
+                args.get("project").and_then(Value::as_str).map(str::to_owned),
+            )
+            .await?;
+            Ok(serde_json::to_value(item)?)
+        }
+        "transition" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker transition requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker transition requires 'external_id'".into())
+                })?;
+            let status = args
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker transition requires 'status'".into())
+                })?
+                .to_owned();
+            let input = crate::work_trackers::TransitionInput {
+                status,
+                dry_run: args.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                approval_id: args
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            crate::work_trackers::transition_item(
+                state,
+                principal,
+                headers,
+                tracker_id,
+                external_id,
+                input,
+            )
+            .await
+        }
+        "comment" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker comment requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker comment requires 'external_id'".into())
+                })?;
+            let body = args
+                .get("body")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker comment requires 'body'".into())
+                })?
+                .to_owned();
+            let input = crate::work_trackers::CommentInput {
+                body,
+                dry_run: args.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                approval_id: args
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            crate::work_trackers::comment_item(
+                state,
+                principal,
+                headers,
+                tracker_id,
+                external_id,
+                input,
+            )
+            .await
+        }
+        "dispatch" => {
+            let tracker_id = args
+                .get("tracker_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker dispatch requires 'tracker_id'".into())
+                })?;
+            let external_id = args
+                .get("external_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("cuemesh_tracker dispatch requires 'external_id'".into())
+                })?;
+            let mode: superagent::SuperMode = args
+                .get("mode")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let input = crate::work_trackers::DispatchItemInput {
+                project: args.get("project").and_then(Value::as_str).map(str::to_owned),
+                agent_id: args.get("agent_id").and_then(Value::as_str).map(str::to_owned),
+                instruction: args
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                mode,
+                wait: args.get("wait").and_then(Value::as_bool).unwrap_or(false),
+            };
+            crate::work_trackers::dispatch_item(
+                state,
+                principal,
+                headers,
+                tracker_id,
+                external_id,
+                input,
+            )
+            .await
+        }
+        other => Err(ServerError::InvalidRequest(format!(
+            "unknown tracker action '{other}' (use list_trackers, list_items, get_item, transition, comment, dispatch, or needs_you)"
         ))),
     }
 }
@@ -2340,6 +2524,35 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "skill_ids": { "type": "array", "items": { "type": "string" } },
                     "parent_run_id": { "type": "string", "description": "Optional parent run ID for ADR 0006 cascade cancellation." },
                     "idempotency_key": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cuemesh_tracker",
+            "description": "Unified WorkTracker gateway across CG production trackers (dcc-mcp-fpt, fpt-cli, CGWire Kitsu, Ynput AYON, ftrack) and software issue trackers (Multica, Linear, Jira, GitHub) using AYON-style canonical hierarchy (`Project -> Folder -> Task -> Product -> Version`), safe `dry_run` write previews with PolicyGuard, one-click WorkItem->SuperRun dispatch with AgentSession binding, and the Orca-style `Needs You` unified inbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_trackers", "list_items", "get_item", "transition", "comment", "dispatch", "needs_you"],
+                        "default": "list_trackers"
+                    },
+                    "tracker_id": { "type": "string", "description": "Registered work-tracker custom runtime ID." },
+                    "external_id": { "type": "string", "description": "External task/issue ID (e.g. 'Task:4821', 'ENG-42')." },
+                    "project": { "type": "string", "description": "Optional project filter or AYON/GitHub project slug." },
+                    "status": { "type": "string", "description": "Filter status for list_items, or target status for transition." },
+                    "assignee": { "type": "string" },
+                    "query": { "type": "string" },
+                    "body": { "type": "string", "description": "Comment text for action='comment'." },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Preview write plan without mutating the external tracker (defaults to true)." },
+                    "approval_id": { "type": "string", "description": "Approved CueMesh approval_id when retrying a PolicyGuard-gated write." },
+                    "agent_id": { "type": "string", "description": "Target agent for action='dispatch'." },
+                    "instruction": { "type": "string", "description": "Extra operator guidance for action='dispatch'." },
+                    "mode": { "type": "string", "enum": ["auto", "fast", "fanout", "hyra"], "default": "auto" },
+                    "wait": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 }
                 },
                 "additionalProperties": false
             }

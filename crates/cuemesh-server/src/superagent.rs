@@ -333,6 +333,7 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
     let skills = mcp_skills::skill_summaries(state).await;
     let evolution = evolution_engine::summary_snapshot(state).await;
     let custom_runtimes = crate::runtime_registry::summary_snapshot(state);
+    let work_trackers = crate::work_trackers::list_trackers(state);
     let subscriptions_count = state
         .store
         .subscriptions()
@@ -412,6 +413,7 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
         "workflows": workflows,
         "skills": skills,
         "custom_runtimes": custom_runtimes,
+        "work_trackers": work_trackers,
         "evolution": evolution,
         "seams": topology.seams,
     }))

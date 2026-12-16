@@ -56,6 +56,7 @@ mod tool_activity;
 mod turn_admission;
 mod web_chat;
 mod work;
+mod work_trackers;
 mod workflows;
 
 use axum::body::Bytes;
@@ -657,6 +658,7 @@ pub fn router(state: AppState) -> Router {
         .merge(evolution_engine::routes())
         .merge(harness_runtime::routes())
         .merge(runtime_registry::routes())
+        .merge(work_trackers::routes())
         .merge(superagent::routes())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
