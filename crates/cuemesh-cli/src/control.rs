@@ -189,6 +189,63 @@ impl DelegateArgs {
 }
 
 #[derive(Subcommand)]
+pub enum Runtimes {
+    /// List registered private custom runtimes and cached health status.
+    List,
+    /// Show a single custom runtime spec and health snapshot.
+    Get { id: String },
+    /// Run a live protocol probe (binary, dynamic config.toml proxy, tracker gateway).
+    Probe { id: String },
+    /// Export a redacted shareable YAML template (scrubs OS user home paths).
+    Export { id: String },
+    /// Preview (or apply with backup) bidirectional MCP/Codex/A2A handshake config.
+    Handshake {
+        id: String,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long, help = "MCP surface mode: 'super-agent' (/mcp/super-agent) or 'legacy' (/mcp)")]
+        mode: Option<String>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        target_path: Option<String>,
+    },
+    /// Remove a custom runtime spec.
+    Delete { id: String },
+}
+
+impl Runtimes {
+    pub fn operation(self) -> Operation {
+        match self {
+            Self::List => Operation::get(&["custom-runtimes"]),
+            Self::Get { id } => Operation::get(&["custom-runtimes", &id]),
+            Self::Probe { id } => Operation::post(&["custom-runtimes", &id, "probe"], json!({})),
+            Self::Export { id } => Operation::get(&["custom-runtimes", &id, "export"]),
+            Self::Handshake {
+                id,
+                format,
+                mode,
+                apply,
+                target_path,
+            } => {
+                let mut body = json!({ "apply": apply });
+                if let Some(f) = format {
+                    body["format"] = json!(f);
+                }
+                if let Some(m) = mode {
+                    body["mode"] = json!(m);
+                }
+                if let Some(t) = target_path {
+                    body["target_path"] = json!(t);
+                }
+                Operation::post(&["custom-runtimes", &id, "handshake"], body)
+            }
+            Self::Delete { id } => Operation::new(Method::DELETE, &["custom-runtimes", &id]),
+        }
+    }
+}
+
+#[derive(Subcommand)]
 pub enum Plugins {
     /// List mounted harness plugins and their current status.
     List,

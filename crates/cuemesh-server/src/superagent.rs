@@ -197,10 +197,16 @@ pub(crate) struct DccTargetSpec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SubagentTaskSpec {
     #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
     pub role: Option<String>,
     pub instruction: String,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
@@ -326,6 +332,8 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
     let topology = state.harness.kernel.topology();
     let skills = mcp_skills::skill_summaries(state).await;
     let evolution = evolution_engine::summary_snapshot(state).await;
+    let custom_runtimes = crate::runtime_registry::summary_snapshot(state);
+    let work_trackers = crate::work_trackers::list_trackers(state);
     let subscriptions_count = state
         .store
         .subscriptions()
@@ -404,6 +412,8 @@ pub(crate) async fn discover_snapshot(state: &AppState) -> Result<Value, ServerE
         "desktop_hotspots_count": desktop_hotspots_count,
         "workflows": workflows,
         "skills": skills,
+        "custom_runtimes": custom_runtimes,
+        "work_trackers": work_trackers,
         "evolution": evolution,
         "seams": topology.seams,
     }))
@@ -1264,8 +1274,13 @@ pub(crate) async fn delegate_internal(
     } else {
         1
     };
-    let mut workers = vec![(primary_agent.clone(), next_lineage.clone(),
-        first_worker.map_or(req.goal.as_str(), |w| w.instruction.as_str()))];
+    let mut workers = vec![(
+        primary_agent.clone(),
+        next_lineage.clone(),
+        first_worker.map_or(req.goal.as_str(), |w| w.instruction.as_str()),
+        first_worker.and_then(|w| w.model.clone()),
+        first_worker.and_then(|w| w.effort.clone()),
+    )];
     if effective_mode == SuperMode::Fanout {
         let cap = state.harness.max_parallel_subagents();
         let limit = req.budget.max_subagents.unwrap_or(cap).min(cap);
@@ -1278,10 +1293,16 @@ pub(crate) async fn delegate_internal(
             let target = route_agent(state, &worker.instruction, &worker.capabilities,
                 req.dcc_target.as_ref(), worker.agent_id.as_deref(), None).await?;
             let child_lineage = lineage.check_and_advance(state, &target)?;
-            workers.push((target, child_lineage, worker.instruction.as_str()));
+            workers.push((
+                target,
+                child_lineage,
+                worker.instruction.as_str(),
+                worker.model.clone(),
+                worker.effort.clone(),
+            ));
         }
     }
-    for (_, _, instruction) in &workers {
+    for (_, _, instruction, _, _) in &workers {
         conversations::validate_prompt(instruction)?;
     }
     let root_session = match existing_session {
@@ -1326,7 +1347,9 @@ pub(crate) async fn delegate_internal(
         _ => 4,
     };
     let mut batch = lifecycle::Batch::default();
-    for (index, (agent, lineage, instruction)) in workers.into_iter().enumerate() {
+    for (index, (agent, lineage, instruction, worker_model, worker_effort)) in
+        workers.into_iter().enumerate()
+    {
         let session = if index == 0 {
             root_session.clone()
         } else {
@@ -1335,10 +1358,17 @@ pub(crate) async fn delegate_internal(
         let mut context = build_dcc_context(req.dcc_target.as_ref(), &lineage);
         context["attrs"]["super_run_id"] = json!(record.id);
         let content = format!("{}{instruction}", hydrated_prefix.as_deref().unwrap_or(""));
+        let mut options = options_for_skills(&effective_skills);
+        if worker_model.is_some() {
+            options.model = worker_model;
+        }
+        if worker_effort.is_some() {
+            options.effort = worker_effort;
+        }
         batch.push(state, &mut record, &session, TurnRequest {
             content: &content,
             context: Some(context),
-            options: options_for_skills(&effective_skills),
+            options,
             source,
             key: None,
             thread_id: None,

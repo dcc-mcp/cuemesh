@@ -2464,7 +2464,7 @@ pub(super) async fn post_utterance(
         &effective_permission_mode,
     )
     .await;
-    let voice_context = build_voice_turn_context(&state, &call).await;
+    let voice_context = build_voice_turn_context(&state, &call, &req.utterance_id).await;
     let task = enqueue_admitted_turn(
         &state,
         &session,
@@ -3042,9 +3042,22 @@ async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
         .await;
 }
 
-async fn build_voice_turn_context(state: &AppState, call: &ActiveCall) -> Value {
+async fn build_voice_turn_context(
+    state: &AppState,
+    call: &ActiveCall,
+    utterance_id: &str,
+) -> Value {
     let mut attrs = serde_json::Map::new();
     attrs.insert("call_id".into(), json!(call.call_id));
+    attrs.insert("input_modality".into(), json!("voice_live_call"));
+    attrs.insert(
+        "speech".into(),
+        json!({
+            "source": "live_realtime",
+            "utterance_id": utterance_id,
+            "possible_homophones": true
+        }),
+    );
     attrs.insert(
         "voice_directive".into(),
         json!(
@@ -3065,7 +3078,7 @@ async fn build_voice_turn_context(state: &AppState, call: &ActiveCall) -> Value 
         }
     }
     json!({
-        "kind": "other",
+        "kind": "voice",
         "app": "live_voice",
         "attrs": Value::Object(attrs),
     })

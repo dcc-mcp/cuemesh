@@ -63,6 +63,11 @@ enum Command {
     },
     /// Delegate a goal to the CueMesh Super Agent (auto/fast/fanout/hyra + Gear evolution).
     Delegate(control::DelegateArgs),
+    /// Manage private local custom runtimes (`$CUEMESH_HOME/runtimes/*.yaml`).
+    Runtimes {
+        #[command(subcommand)]
+        command: control::Runtimes,
+    },
     /// Inspect or toggle live Harness plugins and seam topology.
     Plugins {
         #[command(subcommand)]
@@ -153,6 +158,9 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Delegate(args) => {
             control::execute(args.operation(), cli.url, cli.output).await?;
         }
+        Command::Runtimes { command } => {
+            control::execute(command.operation(), cli.url, cli.output).await?;
+        }
         Command::Plugins { command } => {
             control::execute(command.operation(), cli.url, cli.output).await?;
         }
@@ -205,7 +213,8 @@ fn print_paths() -> Result<(), Failure> {
             "logs": home.logs(),
             "daemon_log": home.daemon_log(),
             "upgrades": home.upgrades(),
-            "backups": home.backups()
+            "backups": home.backups(),
+            "runtimes": home.runtimes()
         }))?
     );
     Ok(())

@@ -468,6 +468,16 @@ impl Store for PostgresStore {
         dispatch!(self, Store::merge_settings, &key, revision, patch)
     }
 
+    async fn replace_settings(
+        &self,
+        key: &str,
+        revision: i64,
+        value: Value,
+    ) -> Result<(i64, Value), PersistError> {
+        let key = key.to_owned();
+        dispatch!(self, Store::replace_settings, &key, revision, value)
+    }
+
     async fn plugin_overrides(
         &self,
         agent_id: &str,

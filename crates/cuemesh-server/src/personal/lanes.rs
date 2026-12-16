@@ -277,7 +277,7 @@ pub(crate) async fn start_personal_run(
         Some(Value::Object(mut map)) => {
             let valid_kind = matches!(
                 map.get("kind").and_then(Value::as_str),
-                Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "other")
+                Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "voice" | "other")
             );
             if !valid_kind {
                 map.insert("kind".to_string(), json!(default_kind));

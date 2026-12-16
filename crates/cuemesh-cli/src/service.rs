@@ -179,6 +179,7 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     .with_resolved_profile(resolved_profile)
     .with_skills_dirs(args.skills_dirs.clone())
     .with_backup_directory(home.backups())
+    .with_runtimes_directory(home.runtimes())
     .with_manifest_directory(std::fs::canonicalize(&args.dir)?)
     .with_owner_pid(owner_pid);
     if let Some(web_enabled) = args.web_enabled() {
