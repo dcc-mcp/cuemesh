@@ -105,7 +105,7 @@ pub(super) fn catalog_in_team(
                 "models": models,
                 "model_labels": {},
                 "efforts": EFFORT,
-                "tiers": ["standard"],
+                "tiers": ["standard", "primary", "auxiliary"],
                 "fast_models": [],
             });
         }
@@ -218,7 +218,11 @@ impl RunOptions {
                 "Effort is unavailable for this agent".into(),
             ));
         }
-        if self.tier.as_deref().is_some_and(|tier| tier != "standard") {
+        if self
+            .tier
+            .as_deref()
+            .is_some_and(|tier| !matches!(tier, "standard" | "primary" | "auxiliary"))
+        {
             return Err(ServerError::InvalidRequest(
                 "Tier is unavailable for this model-api agent".into(),
             ));

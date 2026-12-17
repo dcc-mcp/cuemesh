@@ -9,6 +9,110 @@ const MAX_ERROR_BODY_CHARS: usize = 512;
 const MAX_RATE_LIMIT_RETRIES: usize = 2;
 const MAX_RETRY_AFTER_SECS: u64 = 10;
 
+/// Hard ceilings applied to auxiliary (lightweight / scheduled) model-api turns
+/// so an unattended call can never inherit an unbounded reasoning budget.
+const AUXILIARY_MAX_OUTPUT_TOKENS: u32 = 1024;
+const AUXILIARY_TIMEOUT_MS: u64 = 30_000;
+
+/// Task tier for a model-api request. `Primary` turns are interactive and keep
+/// the full reasoning/budget behaviour. `Auxiliary` turns are scheduled or
+/// lightweight work that must not opt into reasoning and are subject to strict
+/// token and wall-time caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelApiTier {
+    Primary,
+    Auxiliary,
+}
+
+/// Task sources that represent scheduled, proactive or otherwise unattended
+/// work. These are folded into the auxiliary tier unless a caller opts back in
+/// with an explicit `primary` tier.
+const AUXILIARY_TASK_SOURCES: &[&str] = &["proactive", "autonomy", "schedule", "provider-check"];
+
+impl ModelApiTier {
+    /// Resolve the effective tier from an explicit run-option tier and the task
+    /// source. Explicit selection wins; otherwise scheduled/lightweight sources
+    /// default to `Auxiliary` and everything else stays `Primary`.
+    fn resolve(explicit: Option<&str>, source: &str) -> Self {
+        match explicit.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("auxiliary") => Self::Auxiliary,
+            Some("primary") | Some("standard") => Self::Primary,
+            _ if AUXILIARY_TASK_SOURCES.contains(&source.trim().to_ascii_lowercase().as_str()) => {
+                Self::Auxiliary
+            }
+            _ => Self::Primary,
+        }
+    }
+}
+
+/// Provider capability table for turning reasoning off. Omitting every
+/// reasoning field is the universal safe default (absence means disabled for
+/// OpenAI Responses, Anthropic Messages and Gemini). A few OpenAI-compatible
+/// Chat gateways default into thinking mode and need an explicit body flag;
+/// those are enumerated here and keyed by the resolved provider id.
+fn reasoning_disable_fields(provider: Option<&str>, protocol: ModelApiProtocol) -> Option<Value> {
+    let provider = provider.unwrap_or("").trim().to_ascii_lowercase();
+    match protocol {
+        ModelApiProtocol::Chat if provider.contains("deepseek") => {
+            Some(json!({ "thinking": { "type": "disabled" } }))
+        }
+        ModelApiProtocol::Chat
+            if provider.contains("qwen") || provider.contains("dashscope") || provider.contains("aliyun") =>
+        {
+            Some(json!({ "enable_thinking": false }))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a request should enable provider reasoning. Auxiliary turns and
+/// explicit `none`/`minimal` efforts never do; other primary efforts are passed
+/// through unchanged so interactive turns keep their reasoning behaviour.
+fn wants_reasoning(req: &ModelRequest) -> bool {
+    if req.tier == ModelApiTier::Auxiliary {
+        return false;
+    }
+    let effort = req
+        .effort
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    !matches!(effort.as_str(), "" | "none" | "minimal")
+}
+
+/// Merge a provider's explicit disable fields into an otherwise reasoning-free
+/// body. No-op when the provider relies on omission.
+fn apply_reasoning_disable(body: &mut Value, req: &ModelRequest, protocol: ModelApiProtocol) {
+    let Some(fields) = reasoning_disable_fields(req.provider.as_deref(), protocol) else {
+        return;
+    };
+    let (Some(target), Some(patch)) = (body.as_object_mut(), fields.as_object()) else {
+        return;
+    };
+    for (key, value) in patch {
+        target.insert(key.clone(), value.clone());
+    }
+}
+
+fn capped_max_output_tokens(tier: ModelApiTier, configured: Option<u32>) -> Option<u32> {
+    match tier {
+        ModelApiTier::Auxiliary => Some(
+            configured
+                .unwrap_or(AUXILIARY_MAX_OUTPUT_TOKENS)
+                .min(AUXILIARY_MAX_OUTPUT_TOKENS),
+        ),
+        ModelApiTier::Primary => configured,
+    }
+}
+
+fn capped_timeout_ms(tier: ModelApiTier, configured: u64) -> u64 {
+    match tier {
+        ModelApiTier::Auxiliary => configured.min(AUXILIARY_TIMEOUT_MS),
+        ModelApiTier::Primary => configured,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelApiError {
     NeedsToken(String),
@@ -88,6 +192,8 @@ pub(crate) struct ModelRequest {
     pub(crate) instructions: Option<String>,
     pub(crate) messages: Vec<ModelTurnMessage>,
     pub(crate) effort: Option<String>,
+    pub(crate) tier: ModelApiTier,
+    pub(crate) provider: Option<String>,
     pub(crate) stream: bool,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) temperature: Option<f32>,
@@ -389,10 +495,14 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
             if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty()) {
                 body["instructions"] = json!(instructions);
             }
-            if let Some(effort) = req.effort.as_deref().filter(|s| !s.trim().is_empty()) {
-                body["reasoning"] = json!({ "effort": effort });
+            if wants_reasoning(req) {
+                if let Some(effort) = req.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+                    body["reasoning"] = json!({ "effort": effort });
+                }
+            } else {
+                apply_reasoning_disable(&mut body, req, ModelApiProtocol::Responses);
             }
-            if let Some(max_tokens) = req.max_output_tokens {
+            if let Some(max_tokens) = capped_max_output_tokens(req.tier, req.max_output_tokens) {
                 body["max_output_tokens"] = json!(max_tokens);
             }
             if let Some(temp) = req.temperature {
@@ -416,10 +526,14 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
             if req.stream {
                 body["stream_options"] = json!({ "include_usage": true });
             }
-            if let Some(effort) = req.effort.as_deref().filter(|s| !s.trim().is_empty()) {
-                body["reasoning_effort"] = json!(effort);
+            if wants_reasoning(req) {
+                if let Some(effort) = req.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            } else {
+                apply_reasoning_disable(&mut body, req, ModelApiProtocol::Chat);
             }
-            if let Some(max_tokens) = req.max_output_tokens {
+            if let Some(max_tokens) = capped_max_output_tokens(req.tier, req.max_output_tokens) {
                 body["max_tokens"] = json!(max_tokens);
             }
             if let Some(temp) = req.temperature {
@@ -432,10 +546,12 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                 .iter()
                 .map(|m| json!({ "role": m.role, "content": m.content }))
                 .collect();
+            let max_tokens = capped_max_output_tokens(req.tier, req.max_output_tokens)
+                .unwrap_or(4096);
             let mut body = json!({
                 "model": req.model,
                 "messages": messages,
-                "max_tokens": req.max_output_tokens.unwrap_or(4096),
+                "max_tokens": max_tokens,
                 "stream": req.stream,
             });
             if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -443,6 +559,11 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
             }
             if let Some(temp) = req.temperature {
                 body["temperature"] = json!(temp);
+            }
+            if !wants_reasoning(req) {
+                // Anthropic extended thinking: explicit budget of 0 disables it
+                // instead of inheriting a provider-side default.
+                body["thinking"] = json!({ "type": "disabled" });
             }
             body
         }
@@ -459,11 +580,18 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                 body["systemInstruction"] = json!({ "parts": [{ "text": instructions }] });
             }
             let mut gen_config = serde_json::Map::new();
-            if let Some(max_tokens) = req.max_output_tokens {
+            if let Some(max_tokens) = capped_max_output_tokens(req.tier, req.max_output_tokens) {
                 gen_config.insert("maxOutputTokens".into(), json!(max_tokens));
             }
             if let Some(temp) = req.temperature {
                 gen_config.insert("temperature".into(), json!(temp));
+            }
+            if !wants_reasoning(req) {
+                // Gemini thinking budget 0 disables reasoning explicitly.
+                gen_config.insert(
+                    "thinkingConfig".into(),
+                    json!({ "thinkingBudget": 0 }),
+                );
             }
             if !gen_config.is_empty() {
                 body["generationConfig"] = Value::Object(gen_config);
@@ -926,6 +1054,19 @@ pub(crate) async fn execute_prompt(
 
     let effort = run_options.effort.clone().or_else(|| resolved.effort.clone());
 
+    // Resolve the task tier from the explicit option (when present) or the
+    // task source. Scheduled/proactive turns become auxiliary automatically;
+    // an explicit `primary` tier opts a scheduled turn back into full reasoning.
+    let tier = ModelApiTier::resolve(run_options.tier.as_deref(), &task.source);
+    let effective_effort = if tier == ModelApiTier::Auxiliary {
+        "none".to_string()
+    } else {
+        effort.clone().unwrap_or_default()
+    };
+
+    // Cap the wall-time budget for auxiliary turns before any HTTP call.
+    let timeout_ms = capped_timeout_ms(tier, resolved.timeout_ms);
+
     let token = match resolved.token_env.as_deref() {
         Some(var) => {
             let secret = resolve_env_secret(scope, var).ok_or_else(|| {
@@ -1016,7 +1157,9 @@ pub(crate) async fn execute_prompt(
         model: model.clone(),
         instructions,
         messages: turn_messages,
-        effort,
+        effort: Some(effective_effort),
+        tier,
+        provider: resolved.provider.clone(),
         stream: resolved.stream,
         max_output_tokens: resolved.max_output_tokens,
         temperature: resolved.temperature,
@@ -1055,7 +1198,7 @@ pub(crate) async fn execute_prompt(
     let mut response = loop {
         let mut req_builder = client
             .post(&endpoint_url)
-            .timeout(Duration::from_millis(resolved.timeout_ms))
+            .timeout(Duration::from_millis(timeout_ms))
             .header(CONTENT_TYPE, "application/json")
             .headers(extra_headers.clone())
             .json(&body);
@@ -1295,6 +1438,139 @@ mod tests {
             .unwrap();
         let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, val)
+    }
+
+    fn test_request(tier: ModelApiTier, effort: Option<&str>, provider: Option<&str>) -> ModelRequest {
+        ModelRequest {
+            model: "test-model".into(),
+            instructions: None,
+            messages: vec![ModelTurnMessage {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            effort: effort.map(str::to_owned),
+            tier,
+            provider: provider.map(str::to_owned),
+            stream: false,
+            max_output_tokens: None,
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn none_effort_omits_reasoning_fields_on_chat_and_responses() {
+        for protocol in [ModelApiProtocol::Chat, ModelApiProtocol::Responses] {
+            let req = test_request(ModelApiTier::Primary, Some("none"), None);
+            let body = build_request_body(protocol, &req);
+            let key = if protocol == ModelApiProtocol::Chat {
+                "reasoning_effort"
+            } else {
+                "reasoning"
+            };
+            assert!(body.get(key).is_none(), "{key} must be omitted: {body}");
+        }
+    }
+
+    #[test]
+    fn primary_medium_effort_keeps_reasoning_fields() {
+        let chat = build_request_body(ModelApiProtocol::Chat, &test_request(ModelApiTier::Primary, Some("medium"), None));
+        assert_eq!(chat["reasoning_effort"], json!("medium"));
+        let responses = build_request_body(
+            ModelApiProtocol::Responses,
+            &test_request(ModelApiTier::Primary, Some("high"), None),
+        );
+        assert_eq!(responses["reasoning"]["effort"], json!("high"));
+    }
+
+    #[test]
+    fn auxiliary_tier_forces_none_even_when_high_effort_requested() {
+        for protocol in [
+            ModelApiProtocol::Chat,
+            ModelApiProtocol::Responses,
+            ModelApiProtocol::Messages,
+            ModelApiProtocol::Gemini,
+        ] {
+            let req = test_request(ModelApiTier::Auxiliary, Some("high"), None);
+            let body = build_request_body(protocol, &req);
+            assert!(
+                body.get("reasoning").is_none() && body.get("reasoning_effort").is_none(),
+                "auxiliary must not enable reasoning for {protocol:?}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_capability_table_adds_explicit_disable_only_for_known_gateways() {
+        let deepseek = build_request_body(
+            ModelApiProtocol::Chat,
+            &test_request(ModelApiTier::Auxiliary, None, Some("deepseek")),
+        );
+        assert_eq!(deepseek["thinking"]["type"], json!("disabled"));
+
+        let qwen = build_request_body(
+            ModelApiProtocol::Chat,
+            &test_request(ModelApiTier::Auxiliary, None, Some("qwen")),
+        );
+        assert_eq!(qwen["enable_thinking"], json!(false));
+
+        // Unknown providers rely on omission, so no disable field is sent.
+        let unknown = build_request_body(
+            ModelApiProtocol::Chat,
+            &test_request(ModelApiTier::Auxiliary, None, Some("generic-gateway")),
+        );
+        assert!(unknown.get("thinking").is_none() && unknown.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn messages_and_gemini_disable_thinking_for_auxiliary() {
+        let messages = build_request_body(
+            ModelApiProtocol::Messages,
+            &test_request(ModelApiTier::Auxiliary, None, None),
+        );
+        assert_eq!(messages["thinking"]["type"], json!("disabled"));
+
+        let gemini = build_request_body(
+            ModelApiProtocol::Gemini,
+            &test_request(ModelApiTier::Auxiliary, None, None),
+        );
+        assert_eq!(gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(0));
+    }
+
+    #[test]
+    fn auxiliary_requests_honor_token_and_timeout_caps() {
+        let mut req = test_request(ModelApiTier::Auxiliary, None, None);
+        req.max_output_tokens = Some(99_999);
+        let body = build_request_body(ModelApiProtocol::Chat, &req);
+        assert_eq!(body["max_tokens"], json!(AUXILIARY_MAX_OUTPUT_TOKENS));
+
+        // Token cap applies across protocols when configured above the ceiling.
+        let gemini = build_request_body(ModelApiProtocol::Gemini, &req);
+        assert_eq!(
+            gemini["generationConfig"]["maxOutputTokens"],
+            json!(AUXILIARY_MAX_OUTPUT_TOKENS)
+        );
+
+        assert_eq!(
+            capped_timeout_ms(ModelApiTier::Auxiliary, 600_000),
+            AUXILIARY_TIMEOUT_MS
+        );
+        assert_eq!(capped_timeout_ms(ModelApiTier::Auxiliary, 5_000), 5_000);
+        assert_eq!(capped_timeout_ms(ModelApiTier::Primary, 600_000), 600_000);
+    }
+
+    #[test]
+    fn task_source_and_explicit_tier_resolve_auxiliary_or_primary() {
+        assert_eq!(ModelApiTier::resolve(None, "proactive"), ModelApiTier::Auxiliary);
+        assert_eq!(ModelApiTier::resolve(None, "schedule"), ModelApiTier::Auxiliary);
+        assert_eq!(ModelApiTier::resolve(None, "web"), ModelApiTier::Primary);
+        assert_eq!(
+            ModelApiTier::resolve(Some("primary"), "proactive"),
+            ModelApiTier::Primary
+        );
+        assert_eq!(
+            ModelApiTier::resolve(Some("auxiliary"), "web"),
+            ModelApiTier::Auxiliary
+        );
     }
 
     #[tokio::test]
@@ -1753,6 +2029,77 @@ agents:
         .unwrap();
         assert_eq!(start_usage.input_tokens, Some(28));
         assert_eq!(start_usage.cached_tokens, Some(5));
+
+        std::env::remove_var(token_var);
+    }
+
+    #[tokio::test]
+    async fn scheduled_chat_turn_uses_auxiliary_fast_path_without_reasoning() {
+        let seen = Arc::new(tokio::sync::Mutex::new(Value::Null));
+        let seen_clone = seen.clone();
+        let mock = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let s = seen_clone.clone();
+                async move {
+                    *s.lock().await = body;
+                    axum::Json(json!({
+                        "model": "muse-spark-1.3",
+                        "choices": [{ "message": { "content": "Aux OK" } }],
+                        "usage": { "prompt_tokens": 8, "completion_tokens": 4 }
+                    }))
+                }
+            }),
+        );
+        let base_url = spawn_mock_provider(mock).await;
+        let token_var = "CUEMESH_TEST_MODEL_API_AUX_KEY";
+        std::env::set_var(token_var, "sk-test-secret-aux-111");
+
+        let manifest = format!(
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cloud
+agents:
+  - id: muse
+    type: model-api
+    name: Muse Spark
+    provider: meta
+    model: muse-spark-1.3
+    entrypoints:
+      model:
+        base_url: {base_url}
+        token_env: {token_var}
+        protocol: chat
+        effort: high
+        stream: false
+        allow_private_base_url: true
+"#
+        );
+        let (_dir, state, _app) = build_model_api_app(&manifest).await;
+        let session = open_session_for_agent(&state, "muse").await.unwrap();
+        // A proactive/scheduled source must be folded into the auxiliary tier
+        // even though the gateway entrypoint declares effort: high.
+        let task = enqueue_prompt(&state, &session, "routine check", "proactive", None)
+            .await
+            .unwrap();
+        let claimed = state
+            .store
+            .claim_next_task(&now(), &timestamp_after_seconds(60), &state.instance_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, task.id);
+        conversations::execute_task(&state, claimed).await;
+
+        let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, "completed", "task error: {:?}", finished.last_error);
+        let sent = seen.lock().await.clone();
+        assert!(sent.get("reasoning_effort").is_none(), "no reasoning field: {sent}");
+        assert_eq!(sent["max_tokens"], json!(AUXILIARY_MAX_OUTPUT_TOKENS));
+        let msgs = state.store.list_messages(&session.id).await.unwrap();
+        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "Aux OK"));
 
         std::env::remove_var(token_var);
     }
