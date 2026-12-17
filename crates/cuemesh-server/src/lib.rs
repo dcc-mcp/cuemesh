@@ -240,6 +240,18 @@ impl AppState {
         self
     }
 
+    /// Pin this state's personal integration storage to an isolated directory.
+    /// Unlike the process-wide `CUEMESH_PERSONAL_DIR`, this is scoped to the
+    /// state instance so concurrent tests cannot overwrite each other's fixture
+    /// credentials.
+    pub fn with_personal_directory(mut self, directory: std::path::PathBuf) -> Self {
+        // Only callable during the builder chain while this state owns the
+        // sole reference to its scope (before it is cloned into a router).
+        Arc::get_mut(&mut self.scope).expect("personal directory must be set before sharing state")
+            .personal_dir_override = Some(directory);
+        self
+    }
+
     pub fn with_web_directory(mut self, directory: std::path::PathBuf) -> Self {
         if directory.join("index.html").is_file() {
             self.web_dir = Some(directory);

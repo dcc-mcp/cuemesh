@@ -8,7 +8,7 @@
 
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
-    append_trace_event, ensure_workspace_dirs, personal_base_dir, workspace_root,
+    append_trace_event, atomic_write_raw, ensure_workspace_dirs, personal_base_dir, workspace_root,
 };
 use crate::{now, AppState, ServerError};
 use axum::extract::{Path, Query, State};
@@ -56,6 +56,11 @@ pub struct GitHubConfigFile {
     /// Encrypted refresh credential for expiring GitHub App user tokens.
     #[serde(default)]
     pub encrypted_refresh_token: String,
+    /// Client ID that issued `encrypted_refresh_token`. A refresh credential
+    /// must only ever be exchanged using the same Client ID, otherwise switching
+    /// GitHub Apps could apply a new app's identity to an old app's token.
+    #[serde(default)]
+    pub refresh_client_id: Option<String>,
     /// Unix epoch second at which the access token expires (0 = unknown/never).
     #[serde(default)]
     pub token_expires_at: i64,
@@ -122,6 +127,7 @@ impl Default for GitHubConfigFile {
             encrypted_token: String::new(),
             token_api_base: None,
             encrypted_refresh_token: String::new(),
+            refresh_client_id: None,
             token_expires_at: 0,
             token_masked: String::new(),
             login: None,
@@ -221,13 +227,10 @@ fn load_config(base_dir: &FsPath) -> GitHubConfigFile {
 }
 
 fn save_config(base_dir: &FsPath, cfg: &GitHubConfigFile) -> Result<(), ServerError> {
-    let p = config_path(base_dir);
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let body = serde_json::to_string_pretty(cfg)?;
-    fs::write(&p, body)
-        .map_err(|e| ServerError::InvalidRequest(format!("github config save failed: {e}")))
+    // Write atomically: a crash or concurrent reader can never observe a
+    // half-written config with credentials in an inconsistent state.
+    atomic_write_raw(&config_path(base_dir), &body)
 }
 
 fn effective_api_base(cfg: &GitHubConfigFile) -> String {
@@ -457,6 +460,19 @@ async fn refresh_github_app_token(
     {
         return;
     }
+
+    // A refresh credential is bound to the Client ID that issued it. Never
+    // exchange it under a different GitHub App's identity, and never refresh a
+    // legacy config that has no recorded binding.
+    let current_client = effective_client_id(cfg);
+    match (
+        cfg.refresh_client_id.as_deref(),
+        current_client.as_deref(),
+    ) {
+        (Some(saved), Some(current)) if saved == current => {}
+        _ => return,
+    }
+
     let Some(refresh) = decrypt_secret(base_dir, &cfg.encrypted_refresh_token) else {
         return;
     };
@@ -474,14 +490,20 @@ async fn refresh_github_app_token(
         return;
     };
     let refresh_url = format!("{}/login/oauth/access_token", app_url.origin().ascii_serialization());
+    let client_id = current_client.clone().unwrap_or_default();
+    // Snapshot the exact credential + revision this refresh is based on. A
+    // disconnect or concurrent edit that lands on disk while the network call
+    // is in flight must not be undone when we persist the refreshed token.
+    let base_token = cfg.encrypted_token.clone();
+    let base_revision = cfg.updated_at.clone();
     let Ok(resp) = client
         .post(&refresh_url)
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
         .form(&[
-            ("client_id", effective_client_id(cfg).unwrap_or_default()),
-            ("refresh_token", refresh.trim().to_string()),
-            ("grant_type", "refresh_token".to_string()),
+            ("client_id", client_id.as_str()),
+            ("refresh_token", refresh.trim()),
+            ("grant_type", "refresh_token"),
         ])
         .send()
         .await
@@ -501,6 +523,17 @@ async fn refresh_github_app_token(
     let Ok(new_enc) = encrypt_secret(base_dir, new_token) else {
         return;
     };
+
+    // Re-check on-disk state before committing. If the user disconnected (or
+    // another request changed the credential) during the await, drop the
+    // refreshed token rather than resurrecting a revoked credential.
+    {
+        let disk = load_config(base_dir);
+        if disk.encrypted_token != base_token || disk.updated_at != base_revision {
+            return;
+        }
+    }
+
     cfg.encrypted_token = new_enc;
     cfg.token_masked = mask_secret(new_token);
     if let Some(next_refresh) = val
@@ -510,6 +543,7 @@ async fn refresh_github_app_token(
     {
         if let Ok(enc) = encrypt_secret(base_dir, next_refresh) {
             cfg.encrypted_refresh_token = enc;
+            cfg.refresh_client_id = current_client.clone();
         }
     }
     cfg.token_expires_at = val
@@ -661,15 +695,17 @@ pub(crate) async fn get_github_status(
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(&state);
     let mut cfg = load_config(&base_dir);
-    // Snapshot the verified credential and config revision before any await, so
-    // a disconnect or edit during verification is not overwritten on save.
-    let verified_token = cfg.encrypted_token.clone();
-    let verified_revision = cfg.updated_at.clone();
     let web_base = effective_web_base(&cfg);
     let api_base = effective_api_base(&cfg);
     let client_id = effective_client_id(&cfg);
     let (gh_installed, gh_token) = detect_gh_cli();
     let resolved = resolve_github_auth_async(&base_dir, &mut cfg).await;
+    // Snapshot the credential AFTER the async refresh: the refresh may have
+    // rotated the token and persisted a new revision, and that verified result
+    // must survive the verification await below. A later disconnect/edit during
+    // verification is detected by re-reading the config and comparing here.
+    let verified_token = cfg.encrypted_token.clone();
+    let verified_revision = cfg.updated_at.clone();
 
     let mut login = cfg.login.clone();
     let mut name = cfg.name.clone();
@@ -859,6 +895,7 @@ pub(crate) async fn put_github_config(
                 .map_err(|e| ServerError::InvalidRequest(format!("vault error: {e}")))?;
             cfg.token_api_base = Some(api_origin);
             cfg.encrypted_refresh_token.clear();
+            cfg.refresh_client_id = None;
             cfg.token_expires_at = 0;
             cfg.token_masked = mask_secret(tok);
             cfg.auth_mode = "pat".to_string();
@@ -910,6 +947,12 @@ pub(crate) async fn disconnect_github_token(
     cfg.auth_mode = "none".to_string();
     cfg.encrypted_token.clear();
     cfg.token_masked.clear();
+    // Clear every credential artifact, including refresh material and its
+    // bindings, so a later refresh cannot resurrect a disconnected token.
+    cfg.encrypted_refresh_token.clear();
+    cfg.refresh_client_id = None;
+    cfg.token_expires_at = 0;
+    cfg.token_api_base = None;
     cfg.login = None;
     cfg.name = None;
     cfg.avatar_url = None;
@@ -1141,8 +1184,13 @@ pub(crate) async fn poll_github_device_flow(
                                 .map_err(|e| {
                                     ServerError::InvalidRequest(format!("vault error: {e}"))
                                 })?;
+                            // Bind the refresh credential to the exact Client ID
+                            // used for this Device Flow so it can only be
+                            // refreshed by the same GitHub App.
+                            cfg.refresh_client_id = Some(snapshot.client_id.clone());
                         } else {
                             cfg.encrypted_refresh_token.clear();
+                            cfg.refresh_client_id = None;
                         }
                         let expires_in = val
                             .get("expires_in")
@@ -2444,5 +2492,55 @@ mod tests {
             graphql_endpoint("https://git.corp.local/api/v3"),
             "https://git.corp.local/api/graphql"
         );
+    }
+
+    #[test]
+    fn refresh_client_id_defaults_to_none_and_round_trips_in_config() {
+        // A legacy config has no refresh binding; it must never refresh.
+        let cfg = GitHubConfigFile::default();
+        assert_eq!(cfg.refresh_client_id, None);
+
+        let mut cfg = GitHubConfigFile::default();
+        cfg.refresh_client_id = Some("Iv1.abc123".to_string());
+        cfg.encrypted_refresh_token = "enc_v1:ciphertext".to_string();
+        cfg.token_expires_at = 1_700_000_000;
+        cfg.token_api_base = Some("https://api.github.com".to_string());
+        let body = serde_json::to_string(&cfg).unwrap();
+        let restored: GitHubConfigFile = serde_json::from_str(&body).unwrap();
+        assert_eq!(restored.refresh_client_id.as_deref(), Some("Iv1.abc123"));
+        assert_eq!(restored.encrypted_refresh_token, "enc_v1:ciphertext");
+        assert_eq!(restored.token_expires_at, 1_700_000_000);
+        assert_eq!(
+            restored.token_api_base.as_deref(),
+            Some("https://api.github.com")
+        );
+    }
+
+    #[test]
+    fn disconnect_helper_clears_all_refresh_material() {
+        // Mirrors disconnect_github_token's clearing so a disconnected token
+        // cannot be resurrected by a later refresh.
+        let mut cfg = GitHubConfigFile::default();
+        cfg.auth_mode = "github_app_device".to_string();
+        cfg.encrypted_token = "enc".into();
+        cfg.token_masked = "masked-token".into();
+        cfg.encrypted_refresh_token = "refresh".into();
+        cfg.refresh_client_id = Some("Iv1.abc".into());
+        cfg.token_expires_at = 1_700_000_000;
+        cfg.token_api_base = Some("https://api.github.com".into());
+
+        cfg.auth_mode = "none".to_string();
+        cfg.encrypted_token.clear();
+        cfg.token_masked.clear();
+        cfg.encrypted_refresh_token.clear();
+        cfg.refresh_client_id = None;
+        cfg.token_expires_at = 0;
+        cfg.token_api_base = None;
+
+        assert!(cfg.encrypted_token.is_empty());
+        assert!(cfg.encrypted_refresh_token.is_empty());
+        assert!(cfg.refresh_client_id.is_none());
+        assert_eq!(cfg.token_expires_at, 0);
+        assert!(cfg.token_api_base.is_none());
     }
 }

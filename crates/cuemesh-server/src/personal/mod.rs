@@ -52,6 +52,24 @@ use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
+/// Whether a request path is exactly one of the two unauthenticated GitHub App
+/// manifest browser-handoff routes (`/{agent}/github/app-manifest/{launch|callback}`).
+/// Matching is exact: no trailing segments, no nested/encoded paths, so an
+/// unrelated attachment route ending in the same segment cannot bypass the
+/// owner check.
+fn is_manifest_handoff_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/personal/") else {
+        return false;
+    };
+    let Some((agent_id, tail)) = rest.split_once("/github/app-manifest/") else {
+        return false;
+    };
+    if agent_id.is_empty() || agent_id.contains('/') || tail.contains('/') {
+        return false;
+    }
+    tail == "launch" || tail == "callback"
+}
+
 /// Every personal route reads or writes instance-wide state (the shared vault,
 /// connector registry, credential caches and installations), so account tokens
 /// must never reach them. The only exceptions are the GitHub App manifest
@@ -64,8 +82,7 @@ async fn require_personal_owner(
 ) -> Response {
     let path = request.uri().path();
     let browser_handoff = request.method() == Method::GET
-        && (path.ends_with("/github/app-manifest/launch")
-            || path.ends_with("/github/app-manifest/callback"))
+        && is_manifest_handoff_path(path)
         && github::has_valid_manifest_state(request.uri().query());
     if browser_handoff {
         return next.run(request).await;
@@ -327,4 +344,36 @@ fn personal_routes(state: &AppState) -> Router<AppState> {
             state.clone(),
             require_personal_owner,
         ))
+}
+
+#[cfg(test)]
+mod handoff_route_tests {
+    use super::is_manifest_handoff_path;
+
+    #[test]
+    fn manifest_handoff_path_matches_only_exact_routes() {
+        assert!(is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/github/app-manifest/launch"
+        ));
+        assert!(is_manifest_handoff_path(
+            "/api/v1/personal/agent_1/github/app-manifest/callback"
+        ));
+        // A nested route or an extra trailing segment must not be treated as
+        // an unauthenticated handoff.
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/github/app-manifest/launch/attachment"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/nested/github/app-manifest/launch"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/github/app-manifest/prepare"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "other/github/app-manifest/launch"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal//github/app-manifest/launch"
+        ));
+    }
 }

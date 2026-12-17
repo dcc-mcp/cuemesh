@@ -169,7 +169,7 @@ fn update_session_if_current(
     apply(sess);
     if !matches!(
         sess.status.as_str(),
-        "pending" | "scanned" | "needs_verify_code"
+        "pending" | "scanned" | "needs_verify_code" | "confirming"
     ) {
         sess.generation = sess.generation.saturating_add(1);
     }
@@ -385,7 +385,13 @@ fn save_installations(root: &FsPath, items: &[WechatInstallation]) -> Result<(),
     fs::write(&p, body).map_err(|e| ServerError::InvalidRequest(format!("wechat save failed: {e}")))
 }
 
-fn update_cursor_on_disk(root: &FsPath, install_id: &str, new_cursor: &str) {
+fn update_cursor_on_disk(
+    root: &FsPath,
+    base_dir: &FsPath,
+    install_id: &str,
+    token: &str,
+    new_cursor: &str,
+) {
     if new_cursor.is_empty() {
         return;
     }
@@ -397,11 +403,19 @@ fn update_cursor_on_disk(root: &FsPath, install_id: &str, new_cursor: &str) {
     let mut items = load_installations(root);
     let mut changed = false;
     for item in &mut items {
-        if item.id == install_id && item.cursor != new_cursor {
-            item.cursor = new_cursor.to_string();
-            item.updated_at = now();
-            changed = true;
+        if item.id != install_id || item.cursor == new_cursor {
+            continue;
         }
+        // A re-binding can reuse the same installation id with a new token.
+        // An in-flight poller holding the old token must not advance the cursor
+        // of the newly bound installation, or messages would be skipped.
+        let current_token = decrypt_secret(base_dir, &item.encrypted_token);
+        if current_token.as_deref().map(str::trim) != Some(token.trim()) {
+            continue;
+        }
+        item.cursor = new_cursor.to_string();
+        item.updated_at = now();
+        changed = true;
     }
     if changed {
         let _ = save_installations(root, &items);
@@ -607,6 +621,7 @@ async fn run_personal_wechat_connector(
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let root = workspace_root(&state, &agent_id);
+    let base_dir = personal_base_dir(&state);
     let mut cursor = inst.cursor.clone();
     let mut backoff = Duration::from_secs(2);
     let mut started = false;
@@ -770,7 +785,7 @@ async fn run_personal_wechat_connector(
                 if let Some(next_cursor) = next_cursor {
                     if !cursor_advance_blocked && !*shutdown_rx.borrow() {
                         cursor = next_cursor.clone();
-                        update_cursor_on_disk(&root, &inst.id, &cursor);
+                        update_cursor_on_disk(&root, &base_dir, &inst.id, &token, &cursor);
                     }
                 }
             }
@@ -1020,7 +1035,7 @@ async fn poll_and_advance_wechat_session(
                         }) {
                             return poll_result_from_session(session_id);
                         }
-                        let inst = finalize_wechat_installation(
+                        let inst = match finalize_wechat_installation(
                             state,
                             agent_id,
                             bot_id,
@@ -1028,7 +1043,23 @@ async fn poll_and_advance_wechat_session(
                             owner_id,
                             &verified_base,
                             bot_token,
-                        )?;
+                        ) {
+                            Ok(inst) => inst,
+                            Err(err) => {
+                                // A transient save failure must not strand the
+                                // session in `confirming` forever. Return it to
+                                // a retryable state so the next poll can finish
+                                // the pairing once storage recovers.
+                                let mut map = scan_sessions().lock().unwrap();
+                                if let Some(s) = map.get_mut(session_id) {
+                                    if s.status == "confirming" {
+                                        s.status = "needs_verify_code".to_string();
+                                        s.pending_verify_code = None;
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        };
                         spawn_wechat_connector(state, agent_id, &inst);
 
                         {
@@ -1138,6 +1169,7 @@ pub(crate) async fn verify_wechat_scan_pin(
             "请输入微信手机端显示的纯数字配对验证码".into(),
         ));
     }
+    let now_ep = current_epoch_secs();
     {
         let mut map = scan_sessions().lock().unwrap();
         let Some(sess) = map.get_mut(&session_id) else {
@@ -1146,7 +1178,25 @@ pub(crate) async fn verify_wechat_scan_pin(
         if sess.agent_id != agent_id {
             return Err(ServerError::NotFound(session_id));
         }
+        // A confirmation arriving after the QR TTL has elapsed must not revive
+        // an expired pairing; force the session into its terminal state first.
+        if now_ep >= sess.expires_epoch {
+            if matches!(
+                sess.status.as_str(),
+                "pending" | "scanned" | "needs_verify_code" | "confirming"
+            ) {
+                sess.status = "error".to_string();
+                sess.error_reason = Some("expired".to_string());
+                sess.error_detail = Some("微信扫码二维码已过期，请刷新重试。".to_string());
+                sess.generation = sess.generation.saturating_add(1);
+            }
+            return poll_result_from_session(&session_id);
+        }
+        // Bump the generation when a PIN is submitted so any in-flight poll
+        // that snapshotted the older view is rejected by
+        // `update_session_if_current` and cannot clear the freshly stored PIN.
         sess.pending_verify_code = Some(code.to_string());
+        sess.generation = sess.generation.saturating_add(1);
     }
     poll_and_advance_wechat_session(&state, &agent_id, &session_id).await
 }

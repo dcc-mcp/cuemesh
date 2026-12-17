@@ -122,6 +122,14 @@ struct LiveWecomEntry {
 
 static WECOM_SCAN_SESSIONS: OnceLock<Mutex<HashMap<String, WecomScanSession>>> = OnceLock::new();
 static PERSONAL_WECOM_LIVE: OnceLock<Mutex<HashMap<String, LiveWecomEntry>>> = OnceLock::new();
+/// Serializes installation lifecycle mutations (persist + connector reconcile
+/// and delete + connector stop) so a registration cannot start a connector for
+/// an installation deleted concurrently, and vice versa.
+static WECOM_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lifecycle_lock() -> &'static Mutex<()> {
+    WECOM_LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn scan_sessions() -> &'static Mutex<HashMap<String, WecomScanSession>> {
     WECOM_SCAN_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1147,6 +1155,14 @@ pub(crate) async fn get_wecom_scan_status(
                                     .and_then(Value::as_str)
                                     .unwrap_or_default();
                                 if !bot_id.is_empty() && !secret.is_empty() {
+                                    // Hold the lifecycle lock across persist +
+                                    // connector start so a concurrent delete
+                                    // cannot leave a connector for a removed bot.
+                                    let Ok(_lifecycle) = lifecycle_lock().lock() else {
+                                        return Err(ServerError::InvalidRequest(
+                                            "wecom lifecycle lock poisoned".into(),
+                                        ));
+                                    };
                                     let inst = finalize_wecom_installation(
                                         &state,
                                         &agent_id,
@@ -1243,6 +1259,11 @@ pub(crate) async fn confirm_wecom_scan_session(
         .secret
         .unwrap_or_else(|| format!("sec_{}", Uuid::new_v4().simple()));
 
+    let Ok(_lifecycle) = lifecycle_lock().lock() else {
+        return Err(ServerError::InvalidRequest(
+            "wecom lifecycle lock poisoned".into(),
+        ));
+    };
     let inst = finalize_wecom_installation(
         &state,
         &agent_id,
@@ -1383,6 +1404,14 @@ pub(crate) async fn register_wecom_byo(
         .existing_candidate_id
         .unwrap_or_else(|| "byo_credentials".to_string());
 
+    // Hold the lifecycle lock across the persist + connector reconcile so a
+    // concurrent delete cannot slip between them and leave a connector running
+    // for an installation that no longer exists.
+    let Ok(_guard) = lifecycle_lock().lock() else {
+        return Err(ServerError::InvalidRequest(
+            "wecom lifecycle lock poisoned".into(),
+        ));
+    };
     let inst = finalize_wecom_installation(
         &state,
         &agent_id,
@@ -1412,6 +1441,11 @@ pub(crate) async fn reconnect_wecom_installation(
     State(state): State<AppState>,
     Path((agent_id, install_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
+    let Ok(_guard) = lifecycle_lock().lock() else {
+        return Err(ServerError::InvalidRequest(
+            "wecom lifecycle lock poisoned".into(),
+        ));
+    };
     let root = workspace_root(&state, &agent_id);
     let items = load_installations(&root);
     let Some(inst) = items.into_iter().find(|i| i.id == install_id) else {
@@ -1439,6 +1473,14 @@ pub(crate) async fn delete_wecom_installation(
     State(state): State<AppState>,
     Path((agent_id, install_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
+    // Hold the lifecycle lock across connector removal and persistence so a
+    // concurrent registration cannot start a connector for this installation
+    // after it has been deleted.
+    let Ok(_guard) = lifecycle_lock().lock() else {
+        return Err(ServerError::InvalidRequest(
+            "wecom lifecycle lock poisoned".into(),
+        ));
+    };
     stop_installation_connector(&agent_id, &install_id);
     let root = workspace_root(&state, &agent_id);
     let mut items = load_installations(&root);

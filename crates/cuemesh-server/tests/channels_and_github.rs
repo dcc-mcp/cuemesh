@@ -63,16 +63,15 @@ async fn build_app() -> (axum::Router, tempfile::TempDir) {
     let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
     store.migrate().await.expect("migrate");
 
-    // Pin personal integration writes to this test's temp directory so a
-    // developer's CUEMESH_PERSONAL_DIR cannot be overwritten by fixture
-    // credentials.
-    std::env::set_var("CUEMESH_PERSONAL_DIR", dir.path().join("personal_test"));
-
+    // Pin personal integration writes to this test's own state so concurrent
+    // tests cannot overwrite each other's fixture credentials through the
+    // process-wide CUEMESH_PERSONAL_DIR environment variable.
     let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:4318", None)
         .expect("state")
         .with_resolved_profile(resolved)
         .with_manifest_directory(manifest_dir)
-        .with_runtimes_directory(runtimes_dir);
+        .with_runtimes_directory(runtimes_dir)
+        .with_personal_directory(dir.path().join("personal_test"));
 
     (router(state), dir)
 }
