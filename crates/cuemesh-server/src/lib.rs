@@ -1052,8 +1052,7 @@ async fn authenticate(
     }
 
     if request.method() == http::Method::GET
-        && (request.uri().path().ends_with("/github/app-manifest/launch")
-            || request.uri().path().ends_with("/github/app-manifest/callback"))
+        && personal::is_manifest_handoff_path(request.uri().path())
         && personal::github::has_valid_manifest_state(request.uri().query())
     {
         return next.run(request).await;

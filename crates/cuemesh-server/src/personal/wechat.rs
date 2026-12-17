@@ -979,6 +979,10 @@ async fn poll_and_advance_wechat_session(
             sess.status = "error".to_string();
             sess.error_reason = Some("expired".to_string());
             sess.error_detail = Some("微信扫码二维码已过期，请刷新重试。".to_string());
+            // Bump the generation on expiry so an in-flight poll that captured
+            // the older generation cannot apply a late `confirmed` result and
+            // overwrite the expired terminal state with an installation.
+            sess.generation = sess.generation.saturating_add(1);
         }
         sess.clone()
     };

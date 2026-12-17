@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -207,6 +208,22 @@ fn manifest_states() -> &'static Mutex<HashMap<String, ManifestPendingState>> {
 fn pr_cache() -> &'static Mutex<Option<CachedPrPayload>> {
     PR_CACHE.get_or_init(|| Mutex::new(None))
 }
+
+/// Monotonic generation for the PR-list cache. A review/merge that succeeds
+/// advances it so a list fetch that started earlier cannot repopulate stale
+/// results after the mutation invalidated the cache.
+static PR_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn pr_cache_generation() -> u64 {
+    PR_CACHE_GENERATION.load(Ordering::Acquire)
+}
+
+fn invalidate_pr_cache() {
+    if let Ok(mut guard) = pr_cache().lock() {
+        *guard = None;
+    }
+    PR_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
 fn watch_snapshots() -> &'static Mutex<HashMap<String, PrWatchSnapshot>> {
     WATCH_SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -284,10 +301,16 @@ fn url_is_loopback(url: &reqwest::Url) -> bool {
     if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => false,
-    }
+    // `url` 2.x reports an IPv6 host in bracketed form (e.g. `[::1]`), which
+    // `str::parse::<IpAddr>()` rejects. Strip the brackets before parsing so
+    // IPv6 loopback is accepted for the plaintext test-endpoint exception.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 /// Validates a GitHub API/web origin from any configuration source before any
@@ -555,9 +578,7 @@ async fn refresh_github_app_token(
     cfg.updated_at = now();
     if save_config(base_dir, cfg).is_ok() {
         auth.token = new_token.to_string();
-        if let Ok(mut guard) = pr_cache().lock() {
-            *guard = None;
-        }
+        invalidate_pr_cache();
     }
 }
 
@@ -904,9 +925,7 @@ pub(crate) async fn put_github_config(
 
     cfg.updated_at = now();
     save_config(&base_dir, &cfg)?;
-    if let Ok(mut guard) = pr_cache().lock() {
-        *guard = None;
-    }
+    invalidate_pr_cache();
 
     append_trace_event(
         &root,
@@ -960,9 +979,7 @@ pub(crate) async fn disconnect_github_token(
     cfg.last_verified_at = None;
     cfg.updated_at = now();
     save_config(&base_dir, &cfg)?;
-    if let Ok(mut guard) = pr_cache().lock() {
-        *guard = None;
-    }
+    invalidate_pr_cache();
     append_trace_event(
         &root,
         "github",
@@ -1214,9 +1231,7 @@ pub(crate) async fn poll_github_device_flow(
                         }
                         cfg.updated_at = now();
                         save_config(&base_dir, &cfg)?;
-                        if let Ok(mut guard) = pr_cache().lock() {
-                            *guard = None;
-                        }
+                        invalidate_pr_cache();
                         let mut map = device_sessions().lock().unwrap();
                         if let Some(s) = map.get_mut(&session_id) {
                             s.status = "success".to_string();
@@ -2004,6 +2019,10 @@ pub(crate) async fn list_github_prs(
     let base_dir = personal_base_dir(&state);
     let mut cfg = load_config(&base_dir);
     let web_base = effective_web_base(&cfg);
+    // Capture the cache generation before the network fetch. If a review or
+    // merge advances it while we are in flight, this fetched snapshot is stale
+    // and must not be published over the invalidated entry.
+    let fetch_generation = pr_cache_generation();
 
     let Some(auth) = resolve_github_auth_async(&base_dir, &mut cfg).await else {
         let (gh_installed, _) = detect_gh_cli();
@@ -2156,12 +2175,18 @@ pub(crate) async fn list_github_prs(
         "items": items,
     });
 
-    if let Ok(mut guard) = pr_cache().lock() {
-        *guard = Some(CachedPrPayload {
-            fetched_at: Instant::now(),
-            cache_key,
-            payload: payload.clone(),
-        });
+    if pr_cache_generation() == fetch_generation {
+        if let Ok(mut guard) = pr_cache().lock() {
+            // Re-check under the lock so a mutation that lands between the
+            // generation read and the lock cannot be overwritten.
+            if PR_CACHE_GENERATION.load(Ordering::Acquire) == fetch_generation {
+                *guard = Some(CachedPrPayload {
+                    fetched_at: Instant::now(),
+                    cache_key,
+                    payload: payload.clone(),
+                });
+            }
+        }
     }
 
     Ok(Json(payload))
@@ -2242,9 +2267,7 @@ pub(crate) async fn submit_github_pr_review(
             "GitHub review failed (HTTP {status}): {msg}"
         )));
     }
-    if let Ok(mut guard) = pr_cache().lock() {
-        *guard = None;
-    }
+    invalidate_pr_cache();
     let root = workspace_root(&state, &agent_id);
     append_trace_event(
         &root,
@@ -2337,9 +2360,7 @@ pub(crate) async fn merge_github_pr(
             "GitHub merge failed (HTTP {status}): {msg}"
         )));
     }
-    if let Ok(mut guard) = pr_cache().lock() {
-        *guard = None;
-    }
+    invalidate_pr_cache();
     let root = workspace_root(&state, &agent_id);
     append_trace_event(
         &root,
@@ -2492,6 +2513,40 @@ mod tests {
             graphql_endpoint("https://git.corp.local/api/v3"),
             "https://git.corp.local/api/graphql"
         );
+    }
+
+    #[test]
+    fn github_origin_validation_accepts_ipv6_loopback_and_rejects_public_plaintext() {
+        // Bracketed IPv6 loopback is reported by `url` as `[::1]`; it must be
+        // accepted as a plaintext test endpoint for both API and web origins.
+        assert!(validate_github_origin("http://[::1]:7474", "api").is_ok());
+        assert!(validate_github_origin("http://127.0.0.1:7474", "api").is_ok());
+        assert!(validate_github_origin("http://localhost:7474", "api").is_ok());
+        assert!(validate_github_origin("https://api.github.com", "api").is_ok());
+        // Public plaintext origins must be rejected.
+        assert!(validate_github_origin("http://api.github.com", "api").is_err());
+        assert!(validate_github_origin("ws://example.com", "web").is_err());
+        assert!(url_is_loopback(
+            &reqwest::Url::parse("http://[::1]:7474").unwrap()
+        ));
+        assert!(!url_is_loopback(
+            &reqwest::Url::parse("http://[2001:db8::1]:7474").unwrap()
+        ));
+    }
+
+    #[test]
+    fn invalidate_pr_cache_advances_generation_and_clears_entry() {
+        // Seed the cache directly, then invalidate: both the entry and the
+        // generation must move so an in-flight fetch can detect the mutation.
+        *pr_cache().lock().unwrap() = Some(CachedPrPayload {
+            fetched_at: Instant::now(),
+            cache_key: "k".to_string(),
+            payload: json!({ "items": [] }),
+        });
+        let before = pr_cache_generation();
+        invalidate_pr_cache();
+        assert!(pr_cache().lock().unwrap().is_none());
+        assert_eq!(pr_cache_generation(), before + 1);
     }
 
     #[test]

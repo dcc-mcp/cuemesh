@@ -57,7 +57,7 @@ use axum::Router;
 /// Matching is exact: no trailing segments, no nested/encoded paths, so an
 /// unrelated attachment route ending in the same segment cannot bypass the
 /// owner check.
-fn is_manifest_handoff_path(path: &str) -> bool {
+pub(crate) fn is_manifest_handoff_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/personal/") else {
         return false;
     };
