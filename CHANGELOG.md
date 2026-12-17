@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.1](https://github.com/dcc-mcp/cuemesh/compare/v0.11.0...v0.11.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **model-api:** address review findings on non-reasoning fast path ([896679b](https://github.com/dcc-mcp/cuemesh/commit/896679b802f16661e6a791ae0ea0ccdc4fc97016))
+
+
+### Performance Improvements
+
+* **model-api:** add non-reasoning fast path for auxiliary turns ([b8742fa](https://github.com/dcc-mcp/cuemesh/commit/b8742fa6afa94634b99436cc2d57cbff8ef108d7))
+* **model-api:** non-reasoning fast path for auxiliary turns ([cae28c5](https://github.com/dcc-mcp/cuemesh/commit/cae28c5124772cae27efee6ae3d6fe7893563ecf))
+* **persist:** materialize inbox unread and approval counters ([01f1f21](https://github.com/dcc-mcp/cuemesh/commit/01f1f21be87613d91957333135dddb8fe8811ddb))
+* **persist:** materialize inbox unread and approval counters ([289d673](https://github.com/dcc-mcp/cuemesh/commit/289d67372ba44b9d1d0491a2cdbd87e81da50d99))
+
 ## [0.11.0](https://github.com/dcc-mcp/cuemesh/compare/v0.10.0...v0.11.0) (2026-12-16)
 
 
