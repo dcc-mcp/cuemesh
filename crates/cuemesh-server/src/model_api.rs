@@ -2,7 +2,7 @@ use super::*;
 use cuemesh_manifest::{AgentManifest, AgentType, ModelApiProtocol, TeamManifest};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_CHARS: usize = 512;
@@ -65,9 +65,10 @@ fn reasoning_disable_fields(provider: Option<&str>, protocol: ModelApiProtocol) 
     }
 }
 
-/// Whether a request should enable provider reasoning. Auxiliary turns and
-/// explicit `none`/`minimal` efforts never do; other primary efforts are passed
-/// through unchanged so interactive turns keep their reasoning behaviour.
+/// Whether a request should enable provider reasoning. Auxiliary turns and an
+/// explicit `none` effort never do; every other effort (including `minimal`,
+/// which is a distinct reduced-reasoning mode) is forwarded unchanged so
+/// interactive turns keep the caller's selected reasoning behaviour.
 fn wants_reasoning(req: &ModelRequest) -> bool {
     if req.tier == ModelApiTier::Auxiliary {
         return false;
@@ -78,7 +79,28 @@ fn wants_reasoning(req: &ModelRequest) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    !matches!(effort.as_str(), "" | "none" | "minimal")
+    !matches!(effort.as_str(), "" | "none")
+}
+
+/// Whether the caller explicitly opted out of reasoning with `effort: none`.
+/// An auxiliary turn always opts out; its tier forces the effective effort to
+/// `none`, so it takes the same path even though the request may carry a higher
+/// original effort.
+fn explicit_none_effort(req: &ModelRequest) -> bool {
+    req.tier == ModelApiTier::Auxiliary
+        || matches!(
+            req.effort.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            Some("none")
+        )
+}
+
+/// Whether a reasoning-free Chat/Responses request should send an explicit
+/// `none` effort. Gateways that default to reasoning on omission (for example
+/// GPT-5.x, which defaults to `medium`) need it to actually disable reasoning.
+/// Providers that expose a dedicated disable control in the capability table
+/// use that control instead, so the two mechanisms are not stacked.
+fn should_emit_explicit_none(req: &ModelRequest, protocol: ModelApiProtocol) -> bool {
+    explicit_none_effort(req) && reasoning_disable_fields(req.provider.as_deref(), protocol).is_none()
 }
 
 /// Merge a provider's explicit disable fields into an otherwise reasoning-free
@@ -93,6 +115,15 @@ fn apply_reasoning_disable(body: &mut Value, req: &ModelRequest, protocol: Model
     for (key, value) in patch {
         target.insert(key.clone(), value.clone());
     }
+}
+
+/// Gemini models that cannot disable thinking reject `thinkingBudget: 0`.
+/// Sending a zero budget to those models produces an invalid request, so keep
+/// the provider default for them. The check is case-insensitive and matches the
+/// model id used in the request body.
+fn gemini_supports_disabling_thinking(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    !model.contains("gemini-2.5-pro")
 }
 
 fn capped_max_output_tokens(tier: ModelApiTier, configured: Option<u32>) -> Option<u32> {
@@ -110,6 +141,20 @@ fn capped_timeout_ms(tier: ModelApiTier, configured: u64) -> u64 {
     match tier {
         ModelApiTier::Auxiliary => configured.min(AUXILIARY_TIMEOUT_MS),
         ModelApiTier::Primary => configured,
+    }
+}
+
+/// Compute the timeout for the next HTTP attempt from a shared wall-time
+/// deadline. Returns `None` when the budget is already exhausted, meaning the
+/// caller must stop before dispatch. Primary turns have no shared deadline and
+/// always use the full configured timeout for each attempt.
+fn attempt_timeout(deadline: Option<Instant>, timeout_ms: u64, now: Instant) -> Option<Duration> {
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(now);
+            (!remaining.is_zero()).then_some(remaining)
+        }
+        None => Some(Duration::from_millis(timeout_ms)),
     }
 }
 
@@ -500,6 +545,9 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                     body["reasoning"] = json!({ "effort": effort });
                 }
             } else {
+                if should_emit_explicit_none(req, ModelApiProtocol::Responses) {
+                    body["reasoning"] = json!({ "effort": "none" });
+                }
                 apply_reasoning_disable(&mut body, req, ModelApiProtocol::Responses);
             }
             if let Some(max_tokens) = capped_max_output_tokens(req.tier, req.max_output_tokens) {
@@ -531,6 +579,9 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                     body["reasoning_effort"] = json!(effort);
                 }
             } else {
+                if should_emit_explicit_none(req, ModelApiProtocol::Chat) {
+                    body["reasoning_effort"] = json!("none");
+                }
                 apply_reasoning_disable(&mut body, req, ModelApiProtocol::Chat);
             }
             if let Some(max_tokens) = capped_max_output_tokens(req.tier, req.max_output_tokens) {
@@ -586,8 +637,11 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
             if let Some(temp) = req.temperature {
                 gen_config.insert("temperature".into(), json!(temp));
             }
-            if !wants_reasoning(req) {
-                // Gemini thinking budget 0 disables reasoning explicitly.
+            if !wants_reasoning(req) && gemini_supports_disabling_thinking(&req.model) {
+                // Gemini thinking budget 0 disables reasoning explicitly, but
+                // only on models that allow thinking to be turned off. Models
+                // such as Gemini 2.5 Pro reject a zero budget, so keep the
+                // provider default for them instead of sending an invalid body.
                 gen_config.insert(
                     "thinkingConfig".into(),
                     json!({ "thinkingBudget": 0 }),
@@ -1194,11 +1248,28 @@ pub(crate) async fn execute_prompt(
         privacy: &stream_privacy::Stream::new(state),
     };
 
+    // Auxiliary turns promise a hard wall-time budget. Enforce one deadline
+    // across every HTTP attempt, 429 backoff wait and response read so retries
+    // cannot push an unattended turn past the cap. Primary turns keep the
+    // original per-attempt timeout and are unaffected.
+    let auxiliary_deadline = if tier == ModelApiTier::Auxiliary {
+        Some(Instant::now() + Duration::from_millis(timeout_ms))
+    } else {
+        None
+    };
     let mut attempt = 0usize;
     let mut response = loop {
+        let Some(attempt_timeout) = attempt_timeout(auxiliary_deadline, timeout_ms, Instant::now())
+        else {
+            // Budget exhausted before dispatch: no fence or reconciliation needed.
+            return Err(ModelApiError::Timeout(format!(
+                "auxiliary turn exceeded {timeout_ms}ms wall-time budget"
+            ))
+            .into_server_error());
+        };
         let mut req_builder = client
             .post(&endpoint_url)
-            .timeout(Duration::from_millis(timeout_ms))
+            .timeout(attempt_timeout)
             .header(CONTENT_TYPE, "application/json")
             .headers(extra_headers.clone())
             .json(&body);
@@ -1229,8 +1300,21 @@ pub(crate) async fn execute_prompt(
                     let wait_secs = parse_retry_after(resp.headers())
                         .unwrap_or(1)
                         .min(MAX_RETRY_AFTER_SECS);
+                    let wait = Duration::from_secs(wait_secs);
+                    // Never wait past the shared deadline. If the remaining
+                    // budget is already smaller than the backoff, stop rather
+                    // than begin an attempt that cannot complete in time.
+                    if let Some(deadline) = auxiliary_deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining <= wait {
+                            return Err(ModelApiError::Timeout(format!(
+                                "auxiliary turn exceeded {timeout_ms}ms wall-time budget during retry"
+                            ))
+                            .into_server_error());
+                        }
+                    }
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 if !status.is_success() {
@@ -1458,17 +1542,32 @@ mod tests {
     }
 
     #[test]
-    fn none_effort_omits_reasoning_fields_on_chat_and_responses() {
+    fn explicit_none_effort_disables_reasoning_on_chat_and_responses() {
         for protocol in [ModelApiProtocol::Chat, ModelApiProtocol::Responses] {
             let req = test_request(ModelApiTier::Primary, Some("none"), None);
             let body = build_request_body(protocol, &req);
-            let key = if protocol == ModelApiProtocol::Chat {
-                "reasoning_effort"
+            // An explicit opt-out must be forwarded verbatim: gateways such as
+            // GPT-5.x default to medium reasoning when the field is omitted.
+            if protocol == ModelApiProtocol::Chat {
+                assert_eq!(body["reasoning_effort"], json!("none"), "must disable reasoning: {body}");
             } else {
-                "reasoning"
-            };
-            assert!(body.get(key).is_none(), "{key} must be omitted: {body}");
+                assert_eq!(body["reasoning"]["effort"], json!("none"), "must disable reasoning: {body}");
+            }
         }
+    }
+
+    #[test]
+    fn minimal_effort_is_forwarded_on_primary_requests() {
+        let chat = build_request_body(
+            ModelApiProtocol::Chat,
+            &test_request(ModelApiTier::Primary, Some("minimal"), None),
+        );
+        assert_eq!(chat["reasoning_effort"], json!("minimal"));
+        let responses = build_request_body(
+            ModelApiProtocol::Responses,
+            &test_request(ModelApiTier::Primary, Some("minimal"), None),
+        );
+        assert_eq!(responses["reasoning"]["effort"], json!("minimal"));
     }
 
     #[test]
@@ -1483,15 +1582,34 @@ mod tests {
     }
 
     #[test]
+    fn unset_effort_omits_reasoning_fields() {
+        // Without an explicit opt-out, absence is the universal safe default.
+        for protocol in [ModelApiProtocol::Chat, ModelApiProtocol::Responses] {
+            let body = build_request_body(protocol, &test_request(ModelApiTier::Primary, None, None));
+            assert!(body.get("reasoning").is_none() && body.get("reasoning_effort").is_none());
+        }
+    }
+
+    #[test]
     fn auxiliary_tier_forces_none_even_when_high_effort_requested() {
-        for protocol in [
-            ModelApiProtocol::Chat,
-            ModelApiProtocol::Responses,
-            ModelApiProtocol::Messages,
-            ModelApiProtocol::Gemini,
-        ] {
+        for protocol in [ModelApiProtocol::Chat, ModelApiProtocol::Responses] {
             let req = test_request(ModelApiTier::Auxiliary, Some("high"), None);
             let body = build_request_body(protocol, &req);
+            let key = if protocol == ModelApiProtocol::Chat {
+                "reasoning_effort"
+            } else {
+                "reasoning"
+            };
+            if key == "reasoning_effort" {
+                assert_eq!(body[key], json!("none"), "auxiliary must disable reasoning: {body}");
+            } else {
+                assert_eq!(body[key]["effort"], json!("none"), "auxiliary must disable reasoning: {body}");
+            }
+        }
+        // Messages and Gemini do not carry an effort field; they must simply
+        // enable no reasoning at all for an auxiliary turn.
+        for protocol in [ModelApiProtocol::Messages, ModelApiProtocol::Gemini] {
+            let body = build_request_body(protocol, &test_request(ModelApiTier::Auxiliary, Some("high"), None));
             assert!(
                 body.get("reasoning").is_none() && body.get("reasoning_effort").is_none(),
                 "auxiliary must not enable reasoning for {protocol:?}: {body}"
@@ -1537,6 +1655,25 @@ mod tests {
     }
 
     #[test]
+    fn gemini_models_without_thinking_opt_out_keep_provider_default() {
+        // Gemini 2.5 Pro requires thinking and rejects thinkingBudget=0. The
+        // request must not send a zero budget for it, even on an auxiliary turn.
+        let mut pro = test_request(ModelApiTier::Auxiliary, None, None);
+        pro.model = "gemini-2.5-pro".into();
+        let body = build_request_body(ModelApiProtocol::Gemini, &pro);
+        assert!(
+            body["generationConfig"].get("thinkingConfig").is_none(),
+            "gemini-2.5-pro must not receive thinkingConfig: {body}"
+        );
+
+        // A model that supports disabling thinking still gets the explicit zero.
+        let mut flash = test_request(ModelApiTier::Auxiliary, None, None);
+        flash.model = "gemini-2.5-flash".into();
+        let body = build_request_body(ModelApiProtocol::Gemini, &flash);
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(0));
+    }
+
+    #[test]
     fn auxiliary_requests_honor_token_and_timeout_caps() {
         let mut req = test_request(ModelApiTier::Auxiliary, None, None);
         req.max_output_tokens = Some(99_999);
@@ -1556,6 +1693,25 @@ mod tests {
         );
         assert_eq!(capped_timeout_ms(ModelApiTier::Auxiliary, 5_000), 5_000);
         assert_eq!(capped_timeout_ms(ModelApiTier::Primary, 600_000), 600_000);
+    }
+
+    #[test]
+    fn auxiliary_attempt_timeout_shrinks_with_shared_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(30_000);
+
+        // First attempt gets the full budget.
+        assert_eq!(attempt_timeout(Some(deadline), 30_000, now), Some(Duration::from_millis(30_000)));
+        // A later attempt gets only the remaining time.
+        assert_eq!(
+            attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(12)),
+            Some(Duration::from_secs(18))
+        );
+        // Once the budget is exhausted, no attempt may be dispatched.
+        assert_eq!(attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(30)), None);
+        assert_eq!(attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(45)), None);
+        // Primary turns keep the full per-attempt timeout regardless of elapsed time.
+        assert_eq!(attempt_timeout(None, 30_000, now + Duration::from_secs(45)), Some(Duration::from_millis(30_000)));
     }
 
     #[test]
@@ -2096,7 +2252,7 @@ agents:
         let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
         assert_eq!(finished.status, "completed", "task error: {:?}", finished.last_error);
         let sent = seen.lock().await.clone();
-        assert!(sent.get("reasoning_effort").is_none(), "no reasoning field: {sent}");
+        assert_eq!(sent["reasoning_effort"], json!("none"), "auxiliary must disable reasoning: {sent}");
         assert_eq!(sent["max_tokens"], json!(AUXILIARY_MAX_OUTPUT_TOKENS));
         let msgs = state.store.list_messages(&session.id).await.unwrap();
         assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "Aux OK"));
