@@ -7,18 +7,24 @@
 //! - `scheduler`: 5-field Cron evaluator, 10s zero-LLM `WorldSensorState` loop, and proactive dispatcher
 //! - `script_watcher`: zero-token deterministic script polls with structured JSON events
 //! - `autonomy_api`: HTTP handlers for schedules, self-directed autonomy tasks, and proactive heartbeat
-//! - `wecom`: Multica-aligned Enterprise WeChat QR scan install & BYO / existing bot binding
+//! - `wecom`: Multica-aligned Enterprise WeChat QR scan install, encrypted vault & live WebSocket connectors
+//! - `wechat`: Native Rust Tencent iLink personal WeChat QR pairing & owner-only long-polling bridge
+//! - `github`: Unified 3-tier GitHub auth (App Manifest/Device Flow, PAT, gh CLI), GraphQL PR sync, Review/Merge & Watcher
+//! - `vault`: Local authenticated AES-256-CBC + HMAC-SHA256 credential vault
 //! - `ecosystem`: Unified version & background auto-upgrade service (`dcc-mcp`, `dcc-cua`, `agent-buddy`, `cuemesh`) + flexible user `dcc-mcp` coexistence
 
 pub mod autonomy_api;
 pub mod context;
 pub mod ecosystem;
+pub mod github;
 pub mod lanes;
 pub mod memory_api;
 pub mod scheduler;
 pub mod script_watcher;
 pub mod types;
+pub mod vault;
 pub mod watcher_api;
+pub mod wechat;
 pub mod wecom;
 pub mod workspace;
 
@@ -155,7 +161,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/personal/watchers/validate",
             post(watcher_api::validate_result),
         )
-        // Enterprise WeChat (WeCom) Scan-Code & BYO / Existing Binding (Multica Pattern)
+        // Enterprise WeChat (WeCom) Scan-Code, BYO Probe & Live WebSocket Binding
         .route(
             "/api/v1/personal/{id}/wecom/installations",
             get(wecom::list_wecom_installations),
@@ -173,12 +179,94 @@ pub fn routes() -> Router<AppState> {
             post(wecom::confirm_wecom_scan_session),
         )
         .route(
+            "/api/v1/personal/{id}/wecom/probe",
+            post(wecom::probe_wecom_byo),
+        )
+        .route(
             "/api/v1/personal/{id}/wecom/byo",
             post(wecom::register_wecom_byo),
         )
         .route(
+            "/api/v1/personal/{id}/wecom/installations/{install_id}/reconnect",
+            post(wecom::reconnect_wecom_installation),
+        )
+        .route(
             "/api/v1/personal/{id}/wecom/installations/{install_id}",
             delete(wecom::delete_wecom_installation),
+        )
+        // Personal WeChat (Tencent iLink) Native Rust QR Pairing & Owner-Only Bridge
+        .route(
+            "/api/v1/personal/{id}/wechat/installations",
+            get(wechat::list_wechat_installations),
+        )
+        .route(
+            "/api/v1/personal/{id}/wechat/install/begin",
+            post(wechat::begin_wechat_scan_install),
+        )
+        .route(
+            "/api/v1/personal/{id}/wechat/install/{session_id}",
+            get(wechat::get_wechat_scan_status),
+        )
+        .route(
+            "/api/v1/personal/{id}/wechat/install/{session_id}/verify",
+            post(wechat::verify_wechat_scan_pin),
+        )
+        .route(
+            "/api/v1/personal/{id}/wechat/installations/{install_id}/reconnect",
+            post(wechat::reconnect_wechat_installation),
+        )
+        .route(
+            "/api/v1/personal/{id}/wechat/installations/{install_id}",
+            delete(wechat::delete_wechat_installation),
+        )
+        // Unified GitHub Auth (App Manifest / Device Flow / PAT / gh CLI), PR Sync, Review & Merge
+        .route(
+            "/api/v1/personal/{id}/github/status",
+            get(github::get_github_status),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/config",
+            put(github::put_github_config),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/token",
+            delete(github::disconnect_github_token),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/device/begin",
+            post(github::begin_github_device_flow),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/device/{session_id}",
+            get(github::poll_github_device_flow),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/app-manifest/prepare",
+            post(github::prepare_github_app_manifest),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/app-manifest/launch",
+            get(github::launch_github_app_manifest),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/app-manifest/callback",
+            get(github::callback_github_app_manifest),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/prs",
+            get(github::list_github_prs),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/prs/review",
+            post(github::submit_github_pr_review),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/prs/merge",
+            post(github::merge_github_pr),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/watch/check",
+            post(github::check_github_watch_deltas),
         )
         // Ecosystem Component Versions, Auto-Updater & Flexible User DCC-MCP Coexistence
         .route(

@@ -984,6 +984,8 @@ where
         .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
     let scheduler_handle = scheduler::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
+    personal::wecom::start_personal_wecom_connectors(&state);
+    personal::wechat::start_personal_wechat_connectors(&state);
     let relay_handle = relay::connector::start_relay_connector(&state);
     let stop_for_signal = stop.clone();
     let signal_handle = tokio::spawn(async move {
@@ -1014,6 +1016,8 @@ where
     for handle in wecom_handles {
         handle.abort();
     }
+    personal::wecom::stop_all_personal_wecom_connectors();
+    personal::wechat::stop_all_personal_wechat_connectors();
     scheduler_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.codex_warm.close_all().await;
@@ -1031,6 +1035,14 @@ async fn authenticate(
         && (request.uri().path() == "/api/v1/channels/feishu/events"
             || (request.uri().path().contains("/sync/replica/")
                 && headers.contains_key("x-cuemesh-signature")))
+    {
+        return next.run(request).await;
+    }
+
+    if request.method() == http::Method::GET
+        && (request.uri().path().ends_with("/github/app-manifest/launch")
+            || request.uri().path().ends_with("/github/app-manifest/callback"))
+        && personal::github::has_valid_manifest_state(request.uri().query())
     {
         return next.run(request).await;
     }
