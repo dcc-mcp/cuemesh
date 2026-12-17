@@ -63,6 +63,11 @@ async fn build_app() -> (axum::Router, tempfile::TempDir) {
     let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
     store.migrate().await.expect("migrate");
 
+    // Pin personal integration writes to this test's temp directory so a
+    // developer's CUEMESH_PERSONAL_DIR cannot be overwritten by fixture
+    // credentials.
+    std::env::set_var("CUEMESH_PERSONAL_DIR", dir.path().join("personal_test"));
+
     let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:4318", None)
         .expect("state")
         .with_resolved_profile(resolved)
@@ -679,4 +684,37 @@ async fn wecom_wechat_and_github_end_to_end_flows() {
         std::env::remove_var("CUEMESH_GITHUB_API_BASE");
         std::env::remove_var("CUEMESH_GITHUB_WEB_BASE");
     }
+}
+
+/// Instance-wide personal routes must reject isolated account tokens (the
+/// Critical authorization finding). The GitHub App browser-handoff routes are
+/// exempt because they are authorized by the signed state nonce.
+#[tokio::test]
+async fn personal_routes_reject_isolated_account_tokens() {
+    let (app, _dir) = build_app().await;
+
+    // Create a non-owner account as the anonymous local owner.
+    let create_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/accounts")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"id":"alice"}"#))
+        .unwrap();
+    let create_resp = app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_bytes = axum::body::to_bytes(create_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let created: Value = serde_json::from_slice(&create_bytes).unwrap();
+    let alice_token = created["token"].as_str().unwrap();
+
+    // An account token must not reach the instance-wide GitHub config route.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/personal/voxy-lead/github/status")
+        .header("authorization", format!("Bearer {alice_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }

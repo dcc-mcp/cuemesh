@@ -770,7 +770,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(delete_session),
         )
         .merge(mcp_apps::routes(state.clone()))
-        .merge(personal::routes())
+        .merge(personal::routes(&state))
         .merge(federation::routes())
         .merge(artifacts::protected_routes())
         .merge(relay::protected_routes())

@@ -44,10 +44,65 @@ pub(crate) use workspace::{
 };
 
 use crate::AppState;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Method, Request};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
-pub fn routes() -> Router<AppState> {
+/// Every personal route reads or writes instance-wide state (the shared vault,
+/// connector registry, credential caches and installations), so account tokens
+/// must never reach them. The only exceptions are the GitHub App manifest
+/// launch/callback browser handoff, which is authorized by the signed state
+/// nonce checked in `authenticate` rather than by an account credential.
+async fn require_personal_owner(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let browser_handoff = request.method() == Method::GET
+        && (path.ends_with("/github/app-manifest/launch")
+            || path.ends_with("/github/app-manifest/callback"))
+        && github::has_valid_manifest_state(request.uri().query());
+    if browser_handoff {
+        return next.run(request).await;
+    }
+    crate::collaboration::require_instance_owner(State(state), request, next).await
+}
+
+pub fn routes(state: &AppState) -> Router<AppState> {
+    // Ecosystem routes enforce instance ownership inside their handlers
+    // (returning 403 for account tokens); keep them outside the personal
+    // owner layer so their established status codes are preserved.
+    let ecosystem = Router::new()
+        .route(
+            "/api/v1/ecosystem/components",
+            get(ecosystem::get_ecosystem_components),
+        )
+        .route(
+            "/api/v1/ecosystem/update-policy",
+            put(ecosystem::put_ecosystem_update_policy),
+        )
+        .route(
+            "/api/v1/ecosystem/check-updates",
+            post(ecosystem::check_ecosystem_updates_now),
+        )
+        .route(
+            "/api/v1/ecosystem/upgrade",
+            post(ecosystem::trigger_ecosystem_upgrade),
+        )
+        .route(
+            "/api/v1/ecosystem/dcc-mcp-binding",
+            get(ecosystem::get_dcc_mcp_binding_status).put(ecosystem::put_dcc_mcp_binding_policy),
+        );
+
+    personal_routes(state).merge(ecosystem)
+}
+
+fn personal_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         // Timeline & Multi-Lane Execution
         .route("/api/v1/personal/{id}/timeline", get(lanes::get_timeline))
@@ -268,25 +323,8 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/personal/{id}/github/watch/check",
             post(github::check_github_watch_deltas),
         )
-        // Ecosystem Component Versions, Auto-Updater & Flexible User DCC-MCP Coexistence
-        .route(
-            "/api/v1/ecosystem/components",
-            get(ecosystem::get_ecosystem_components),
-        )
-        .route(
-            "/api/v1/ecosystem/update-policy",
-            put(ecosystem::put_ecosystem_update_policy),
-        )
-        .route(
-            "/api/v1/ecosystem/check-updates",
-            post(ecosystem::check_ecosystem_updates_now),
-        )
-        .route(
-            "/api/v1/ecosystem/upgrade",
-            post(ecosystem::trigger_ecosystem_upgrade),
-        )
-        .route(
-            "/api/v1/ecosystem/dcc-mcp-binding",
-            get(ecosystem::get_dcc_mcp_binding_status).put(ecosystem::put_dcc_mcp_binding_policy),
-        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_personal_owner,
+        ))
 }

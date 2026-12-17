@@ -17,6 +17,7 @@ use axum::response::{Html, IntoResponse};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
@@ -48,6 +49,16 @@ pub struct GitHubConfigFile {
     /// Encrypted GitHub token persisted on disk (never included in HTTP responses).
     #[serde(default)]
     pub encrypted_token: String,
+    /// Origin (API base) the encrypted token was issued for. A token is never
+    /// reused for a different origin.
+    #[serde(default)]
+    pub token_api_base: Option<String>,
+    /// Encrypted refresh credential for expiring GitHub App user tokens.
+    #[serde(default)]
+    pub encrypted_refresh_token: String,
+    /// Unix epoch second at which the access token expires (0 = unknown/never).
+    #[serde(default)]
+    pub token_expires_at: i64,
     #[serde(default)]
     pub token_masked: String,
     #[serde(default)]
@@ -109,6 +120,9 @@ impl Default for GitHubConfigFile {
             web_base_url: default_web_base(),
             auth_mode: "none".to_string(),
             encrypted_token: String::new(),
+            token_api_base: None,
+            encrypted_refresh_token: String::new(),
+            token_expires_at: 0,
             token_masked: String::new(),
             login: None,
             name: None,
@@ -258,6 +272,48 @@ fn effective_client_id(cfg: &GitHubConfigFile) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns true when a URL points at a loopback host (explicit test endpoints
+/// are the only case where plaintext transport is acceptable).
+fn url_is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// Validates a GitHub API/web origin from any configuration source before any
+/// credential is sent: public hosts must use HTTPS, plaintext is allowed only
+/// for explicit loopback endpoints.
+fn validate_github_origin(raw: &str, label: &str) -> Result<reqwest::Url, ServerError> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| ServerError::InvalidRequest(format!("{label} is not a valid URL: {e}")))?;
+    let secure = url.scheme().eq_ignore_ascii_case("https");
+    if !secure && !url_is_loopback(&url) {
+        return Err(ServerError::InvalidRequest(format!(
+            "{label} must use https:// for non-loopback hosts"
+        )));
+    }
+    Ok(url)
+}
+
+/// Canonical origin (scheme://host:port) used to bind credentials to the
+/// endpoint they were issued for.
+fn origin_of(url: &reqwest::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+fn is_default_origin(origin: &str) -> bool {
+    reqwest::Url::parse(DEFAULT_GITHUB_API_BASE)
+        .map(|u| origin_of(&u) == origin)
+        .unwrap_or(false)
+}
+
 fn graphql_endpoint(api_base: &str) -> String {
     let trimmed = api_base.trim_end_matches('/');
     if let Some(prefix) = trimmed.strip_suffix("/api/v3") {
@@ -302,44 +358,184 @@ struct ResolvedGitHubAuth {
     api_base: String,
 }
 
+/// A vault token is only valid for the origin it was saved against. Legacy
+/// configs without a recorded origin are treated as belonging to the default
+/// public GitHub endpoint.
+fn vault_token_matches_origin(cfg: &GitHubConfigFile, api_base: &str) -> bool {
+    let Ok(current) = reqwest::Url::parse(api_base) else {
+        return false;
+    };
+    let current_origin = origin_of(&current);
+    match cfg.token_api_base.as_deref() {
+        Some(saved) if !saved.trim().is_empty() => {
+            reqwest::Url::parse(saved.trim())
+                .map(|u| origin_of(&u) == current_origin)
+                .unwrap_or(false)
+        }
+        // Legacy/empty binding: safe to use only on the default public origin.
+        _ => is_default_origin(&current_origin),
+    }
+}
+
 fn resolve_github_auth(base_dir: &FsPath, cfg: &GitHubConfigFile) -> Option<ResolvedGitHubAuth> {
     let api_base = effective_api_base(cfg);
-    // 1. Vault token (GitHub App Device Flow or Personal Access Token)
-    if let Some(tok) = decrypt_secret(base_dir, &cfg.encrypted_token) {
-        if !tok.trim().is_empty() {
-            let source = if cfg.auth_mode == "github_app_device" {
-                "github_app_device"
-            } else {
-                "pat"
-            };
+    // 1. Vault token (GitHub App Device Flow or Personal Access Token), bound
+    //    to the origin it was issued for.
+    if vault_token_matches_origin(cfg, &api_base) {
+        if let Some(tok) = decrypt_secret(base_dir, &cfg.encrypted_token) {
+            if !tok.trim().is_empty() {
+                let source = if cfg.auth_mode == "github_app_device" {
+                    "github_app_device"
+                } else {
+                    "pat"
+                };
+                return Some(ResolvedGitHubAuth {
+                    source,
+                    token: tok,
+                    api_base,
+                });
+            }
+        }
+    }
+    let Ok(api_url) = reqwest::Url::parse(&api_base) else {
+        return None;
+    };
+    let api_origin = origin_of(&api_url);
+    // 2. Environment variables are unqualified: only trust them for the public
+    //    origin so a custom origin cannot receive a credential through an env
+    //    override.
+    if is_default_origin(&api_origin) {
+        if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+            let t = tok.trim().to_string();
+            if !t.is_empty() {
+                return Some(ResolvedGitHubAuth {
+                    source: "env_token",
+                    token: t,
+                    api_base,
+                });
+            }
+        }
+    }
+    // 3. Local `gh` CLI token fallback is also unqualified. For a custom host,
+    //    only accept it when gh is explicitly authenticated for that host.
+    let (_, gh_tok) = detect_gh_cli();
+    if let Some(tok) = gh_tok {
+        if is_default_origin(&api_origin) {
             return Some(ResolvedGitHubAuth {
-                source,
+                source: "gh_cli",
                 token: tok,
                 api_base,
             });
         }
-    }
-    // 2. Environment variables (`GITHUB_TOKEN` / `GH_TOKEN`)
-    if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
-        let t = tok.trim().to_string();
-        if !t.is_empty() {
-            return Some(ResolvedGitHubAuth {
-                source: "env_token",
-                token: t,
-                api_base,
-            });
+        if let Some(hosts) = run_hidden_short("gh", &["auth", "hosts", "--show", "--hostname"]) {
+            if hosts
+                .lines()
+                .map(str::trim)
+                .any(|h| !h.is_empty() && api_url.host_str() == Some(h))
+            {
+                return Some(ResolvedGitHubAuth {
+                    source: "gh_cli",
+                    token: tok,
+                    api_base,
+                });
+            }
         }
     }
-    // 3. Local `gh` CLI token fallback
-    let (_, gh_tok) = detect_gh_cli();
-    if let Some(tok) = gh_tok {
-        return Some(ResolvedGitHubAuth {
-            source: "gh_cli",
-            token: tok,
-            api_base,
-        });
-    }
     None
+}
+
+/// Refreshes an expiring GitHub App user token against the origin that issued
+/// it, persisting the new access/refresh pair atomically before it is used.
+async fn refresh_github_app_token(
+    base_dir: &FsPath,
+    cfg: &mut GitHubConfigFile,
+    auth: &mut ResolvedGitHubAuth,
+) {
+    if auth.source != "github_app_device"
+        || cfg.token_expires_at <= 0
+        || current_epoch_secs() < cfg.token_expires_at - 60
+    {
+        return;
+    }
+    let Some(refresh) = decrypt_secret(base_dir, &cfg.encrypted_refresh_token) else {
+        return;
+    };
+    if refresh.trim().is_empty() {
+        return;
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let Ok(app_url) = reqwest::Url::parse(&auth.api_base) else {
+        return;
+    };
+    let refresh_url = format!("{}/login/oauth/access_token", app_url.origin().ascii_serialization());
+    let Ok(resp) = client
+        .post(&refresh_url)
+        .header("Accept", "application/json")
+        .header("User-Agent", USER_AGENT)
+        .form(&[
+            ("client_id", effective_client_id(cfg).unwrap_or_default()),
+            ("refresh_token", refresh.trim().to_string()),
+            ("grant_type", "refresh_token".to_string()),
+        ])
+        .send()
+        .await
+    else {
+        return;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return;
+    };
+    let Some(new_token) = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let Ok(new_enc) = encrypt_secret(base_dir, new_token) else {
+        return;
+    };
+    cfg.encrypted_token = new_enc;
+    cfg.token_masked = mask_secret(new_token);
+    if let Some(next_refresh) = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(enc) = encrypt_secret(base_dir, next_refresh) {
+            cfg.encrypted_refresh_token = enc;
+        }
+    }
+    cfg.token_expires_at = val
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0)
+        .map(|secs| current_epoch_secs().saturating_add(secs))
+        .unwrap_or(0);
+    cfg.updated_at = now();
+    if save_config(base_dir, cfg).is_ok() {
+        auth.token = new_token.to_string();
+        if let Ok(mut guard) = pr_cache().lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Async auth resolution: resolves credentials and refreshes an expiring GitHub
+/// App user token before any verification or PR/API call uses it.
+async fn resolve_github_auth_async(
+    base_dir: &FsPath,
+    cfg: &mut GitHubConfigFile,
+) -> Option<ResolvedGitHubAuth> {
+    let mut auth = resolve_github_auth(base_dir, cfg)?;
+    refresh_github_app_token(base_dir, cfg, &mut auth).await;
+    Some(auth)
 }
 
 #[derive(Debug, Clone)]
@@ -465,11 +661,15 @@ pub(crate) async fn get_github_status(
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(&state);
     let mut cfg = load_config(&base_dir);
+    // Snapshot the verified credential and config revision before any await, so
+    // a disconnect or edit during verification is not overwritten on save.
+    let verified_token = cfg.encrypted_token.clone();
+    let verified_revision = cfg.updated_at.clone();
     let web_base = effective_web_base(&cfg);
     let api_base = effective_api_base(&cfg);
     let client_id = effective_client_id(&cfg);
     let (gh_installed, gh_token) = detect_gh_cli();
-    let resolved = resolve_github_auth(&base_dir, &cfg);
+    let resolved = resolve_github_auth_async(&base_dir, &mut cfg).await;
 
     let mut login = cfg.login.clone();
     let mut name = cfg.name.clone();
@@ -496,12 +696,26 @@ pub(crate) async fn get_github_status(
                     }
                     rate_limit_remaining = user.rate_limit_remaining;
                     if matches!(auth.source, "pat" | "github_app_device") {
-                        cfg.login = login.clone();
-                        cfg.name = name.clone();
-                        cfg.avatar_url = avatar_url.clone();
-                        cfg.scopes = scopes.clone();
-                        cfg.last_verified_at = Some(now());
-                        let _ = save_config(&base_dir, &cfg);
+                        // Re-read the persisted config: if the credential changed
+                        // (disconnect) or a concurrent edit bumped the revision,
+                        // drop our stale snapshot and keep the newer state.
+                        let current = load_config(&base_dir);
+                        if current.encrypted_token == verified_token
+                            && current.updated_at == verified_revision
+                        {
+                            cfg.login = login.clone();
+                            cfg.name = name.clone();
+                            cfg.avatar_url = avatar_url.clone();
+                            cfg.scopes = scopes.clone();
+                            cfg.last_verified_at = Some(now());
+                            let _ = save_config(&base_dir, &cfg);
+                        } else {
+                            login = current.login.clone();
+                            name = current.name.clone();
+                            avatar_url = current.avatar_url.clone();
+                            scopes = current.scopes.clone();
+                            cfg = current;
+                        }
                     }
                 }
                 Err(err) => {
@@ -578,20 +792,14 @@ pub(crate) async fn put_github_config(
     if let Some(ref api) = req.api_base_url {
         let trimmed = api.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            if !trimmed.starts_with("https://")
-                && !trimmed.starts_with("http://127.0.0.1")
-                && !trimmed.starts_with("http://localhost")
-            {
-                return Err(ServerError::InvalidRequest(
-                    "GitHub API base URL must use https://".into(),
-                ));
-            }
+            validate_github_origin(trimmed, "GitHub API base URL")?;
             cfg.api_base_url = trimmed.to_string();
         }
     }
     if let Some(ref web) = req.web_base_url {
         let trimmed = web.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
+            validate_github_origin(trimmed, "GitHub web base URL")?;
             cfg.web_base_url = trimmed.to_string();
         }
     }
@@ -644,8 +852,14 @@ pub(crate) async fn put_github_config(
                 cfg.scopes = user.scopes;
                 cfg.last_verified_at = Some(now());
             }
+            let api_origin = reqwest::Url::parse(&api_base)
+                .map(|u| origin_of(&u))
+                .unwrap_or_default();
             cfg.encrypted_token = encrypt_secret(&base_dir, tok)
                 .map_err(|e| ServerError::InvalidRequest(format!("vault error: {e}")))?;
+            cfg.token_api_base = Some(api_origin);
+            cfg.encrypted_refresh_token.clear();
+            cfg.token_expires_at = 0;
             cfg.token_masked = mask_secret(tok);
             cfg.auth_mode = "pat".to_string();
         }
@@ -907,10 +1121,36 @@ pub(crate) async fn poll_github_device_flow(
                     {
                         let base_dir = personal_base_dir(&state);
                         let mut cfg = load_config(&base_dir);
+                        // Bind the token to the origin that issued it and keep
+                        // the refresh credential so expiring App user tokens
+                        // can be renewed instead of becoming permanently stale.
+                        let api_origin = reqwest::Url::parse(&snapshot.api_base_url)
+                            .map(|u| origin_of(&u))
+                            .unwrap_or_default();
                         cfg.encrypted_token =
                             encrypt_secret(&base_dir, access_token).map_err(|e| {
                                 ServerError::InvalidRequest(format!("vault error: {e}"))
                             })?;
+                        cfg.token_api_base = Some(api_origin);
+                        if let Some(refresh) = val
+                            .get("refresh_token")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            cfg.encrypted_refresh_token = encrypt_secret(&base_dir, refresh)
+                                .map_err(|e| {
+                                    ServerError::InvalidRequest(format!("vault error: {e}"))
+                                })?;
+                        } else {
+                            cfg.encrypted_refresh_token.clear();
+                        }
+                        let expires_in = val
+                            .get("expires_in")
+                            .and_then(Value::as_i64)
+                            .filter(|n| *n > 0);
+                        cfg.token_expires_at = expires_in
+                            .map(|secs| current_epoch_secs().saturating_add(secs))
+                            .unwrap_or(0);
                         cfg.token_masked = mask_secret(access_token);
                         cfg.auth_mode = "github_app_device".to_string();
                         if let Ok(user) =
@@ -1131,7 +1371,7 @@ pub(crate) async fn launch_github_app_manifest(
         "request_oauth_on_install": true,
         "default_permissions": {
             "pull_requests": "write",
-            "contents": "read",
+            "contents": "write",
             "checks": "read",
             "issues": "write",
             "statuses": "read",
@@ -1245,10 +1485,20 @@ pub(crate) async fn callback_github_app_manifest(
 
     let base_dir = personal_base_dir(&state);
     let mut cfg = load_config(&base_dir);
+    // A successful conversion must include a usable Client ID; without it the
+    // nonce is consumed but Device Flow would read a stale/empty config.
     let client_id = val
         .get("client_id")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let Some(client_id) = client_id else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Html("<!doctype html><meta charset=\"utf-8\"><h3>GitHub 未返回有效的 Client ID，绑定未完成。请到 GitHub 应用设置页手动回填 Client ID，无需重新创建应用。</h3>".to_string()),
+        );
+    };
     let app_slug = val
         .get("slug")
         .and_then(Value::as_str)
@@ -1262,25 +1512,40 @@ pub(crate) async fn callback_github_app_manifest(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let app_id = val.get("id").and_then(Value::as_u64);
-    if let Some(cs) = val.get("client_secret").and_then(Value::as_str) {
-        if let Ok(enc) = encrypt_secret(&base_dir, cs) {
-            cfg.encrypted_client_secret = enc;
+    if let Some(cs) = val
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        match encrypt_secret(&base_dir, cs) {
+            Ok(enc) => cfg.encrypted_client_secret = enc,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Html(format!("<!doctype html><meta charset=\"utf-8\"><h3>保存应用密钥失败: {e}。请到 GitHub 应用设置页手动回填 Client ID，无需重新创建应用。</h3>")),
+                );
+            }
         }
     }
-    cfg.client_id = client_id.clone();
+    cfg.client_id = Some(client_id.clone());
     cfg.app_id = app_id;
     cfg.app_slug = app_slug.clone();
     cfg.app_name = app_name.clone();
     cfg.app_html_url = app_html_url.clone();
     cfg.updated_at = now();
-    let _ = save_config(&base_dir, &cfg);
+    if let Err(e) = save_config(&base_dir, &cfg) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(format!("<!doctype html><meta charset=\"utf-8\"><h3>保存应用配置失败: {e}。应用已在 GitHub 创建，请到应用设置页手动回填 Client ID（client_id={}），无需重新创建应用。</h3>", escape_html_attr(&client_id))),
+        );
+    }
 
     let settings_hint = app_slug
         .as_deref()
         .map(|s| format!("{}/settings/apps/{s}", entry.web_base_url))
         .unwrap_or_else(|| format!("{}/settings/apps", entry.web_base_url));
     let safe_name = escape_html_attr(app_name.as_deref().unwrap_or("DCC Buddy App"));
-    let safe_cid = escape_html_attr(client_id.as_deref().unwrap_or("—"));
+    let safe_cid = escape_html_attr(&client_id);
     let safe_settings = escape_html_attr(&settings_hint);
 
     let html = format!(
@@ -1689,10 +1954,10 @@ pub(crate) async fn list_github_prs(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(&state);
-    let cfg = load_config(&base_dir);
+    let mut cfg = load_config(&base_dir);
     let web_base = effective_web_base(&cfg);
 
-    let Some(auth) = resolve_github_auth(&base_dir, &cfg) else {
+    let Some(auth) = resolve_github_auth_async(&base_dir, &mut cfg).await else {
         let (gh_installed, _) = detect_gh_cli();
         return Ok(Json(json!({
             "generated_at": now(),
@@ -1719,7 +1984,22 @@ pub(crate) async fn list_github_prs(
     });
     let (scope_name, qualifier, scope_targets) =
         build_pr_search_qualifiers(&cfg, explicit_orgs.as_deref());
-    let cache_key = format!("{}:{}:{qualifier}", auth.source, auth.api_base);
+    // Partition the cache by account and credential identity so a fetch under
+    // an old credential cannot repopulate data after the credential changes.
+    let credential_fp = {
+        let mut h = Sha256::new();
+        h.update(auth.source.as_bytes());
+        h.update(b"\0");
+        h.update(auth.token.trim().as_bytes());
+        hex::encode(&h.finalize()[..8])
+    };
+    let cache_key = format!(
+        "{}:{}:{}:{}:{qualifier}",
+        auth.source,
+        auth.api_base,
+        cfg.login.as_deref().unwrap_or(""),
+        credential_fp
+    );
 
     if !query.force.unwrap_or(false) {
         if let Ok(guard) = pr_cache().lock() {
@@ -1774,6 +2054,26 @@ pub(crate) async fn list_github_prs(
         .json()
         .await
         .map_err(|e| ServerError::InvalidRequest(format!("Invalid GitHub GraphQL JSON: {e}")))?;
+
+    // A 200 response carrying GraphQL `errors`, no `data`, or missing search
+    // results must not be cached or treated as a successful empty list.
+    let has_errors = parsed
+        .get("errors")
+        .map(|v| v.is_array() && !v.as_array().unwrap().is_empty())
+        .unwrap_or(false);
+    let has_search_data = parsed
+        .pointer("/data/openPrs/nodes")
+        .and_then(Value::as_array)
+        .is_some()
+        && parsed
+            .pointer("/data/mergedPrs/nodes")
+            .and_then(Value::as_array)
+            .is_some();
+    if has_errors || !has_search_data {
+        return Err(ServerError::InvalidRequest(
+            "GitHub GraphQL returned no usable search data".into(),
+        ));
+    }
 
     let viewer_login = parsed
         .pointer("/data/viewer/login")
@@ -1840,8 +2140,8 @@ pub(crate) async fn submit_github_pr_review(
     Json(req): Json<SubmitPrReviewRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let base_dir = personal_base_dir(&state);
-    let cfg = load_config(&base_dir);
-    let Some(auth) = resolve_github_auth(&base_dir, &cfg) else {
+    let mut cfg = load_config(&base_dir);
+    let Some(auth) = resolve_github_auth_async(&base_dir, &mut cfg).await else {
         return Err(ServerError::InvalidRequest(
             "请先连接 GitHub 账号后再提交代码审查".into(),
         ));
@@ -1928,8 +2228,8 @@ pub(crate) async fn merge_github_pr(
     Json(req): Json<MergePrRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let base_dir = personal_base_dir(&state);
-    let cfg = load_config(&base_dir);
-    let Some(auth) = resolve_github_auth(&base_dir, &cfg) else {
+    let mut cfg = load_config(&base_dir);
+    let Some(auth) = resolve_github_auth_async(&base_dir, &mut cfg).await else {
         return Err(ServerError::InvalidRequest(
             "请先连接 GitHub 账号后再执行合并".into(),
         ));

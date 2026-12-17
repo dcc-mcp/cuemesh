@@ -140,11 +140,38 @@ fn current_epoch_secs() -> i64 {
 }
 
 fn wecom_ws_url() -> String {
-    std::env::var("CUEMESH_WECOM_WS_URL")
+    let raw = std::env::var("CUEMESH_WECOM_WS_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| WECOM_DEFAULT_WS_URL.to_string())
+        .unwrap_or_else(|| WECOM_DEFAULT_WS_URL.to_string());
+    if !wecom_ws_url_is_safe(&raw) {
+        return WECOM_DEFAULT_WS_URL.to_string();
+    }
+    raw
+}
+
+/// The Bot Secret must never travel over plaintext to a non-loopback host.
+/// Only an explicit loopback endpoint may use `ws://`; everything else needs
+/// `wss://`.
+fn wecom_ws_url_is_safe(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return false;
+    }
+    if url.scheme() == "wss" {
+        return true;
+    }
+    match url.host_str() {
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]") => true,
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false),
+        None => false,
+    }
 }
 
 fn wecom_qc_base_url() -> String {
@@ -1367,10 +1394,11 @@ pub(crate) async fn register_wecom_byo(
         &origin,
     )?;
 
-    // Hot-start live WebSocket connector immediately for long-connection smart bots!
-    if mode != "group_webhook" {
-        spawn_installation_connector(&state, &agent_id, &inst);
-    }
+    // Reconcile the live connector on every upsert. For webhook mode the
+    // connector branch stops any previous WebSocket task, so re-registering a
+    // long-connection bot as webhook cannot leave a stale wss:// connection
+    // routing messages while the API reports webhook-only.
+    spawn_installation_connector(&state, &agent_id, &inst);
 
     let base_dir = personal_base_dir(&state);
     Ok(Json(json!({

@@ -27,46 +27,100 @@ fn vault_key_path(base_dir: &Path) -> PathBuf {
     base_dir.join("_vault.key")
 }
 
-fn load_or_create_master_key(base_dir: &Path) -> [u8; 32] {
-    if let Ok(env_key) = std::env::var("CUEMESH_SECRET_VAULT_KEY")
+fn env_master_key() -> Option<[u8; 32]> {
+    let env_key = std::env::var("CUEMESH_SECRET_VAULT_KEY")
         .or_else(|_| std::env::var("CUEMESH_WECOM_SECRET_KEY"))
-    {
-        let trimmed = env_key.trim();
-        if !trimmed.is_empty() {
-            let digest = Sha256::digest(trimmed.as_bytes());
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&digest);
-            return out;
-        }
+        .ok()?;
+    let trimmed = env_key.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
 
+fn read_master_key_file(base_dir: &Path) -> Option<[u8; 32]> {
+    let raw = fs::read_to_string(vault_key_path(base_dir)).ok()?;
+    let decoded = hex::decode(raw.trim()).ok()?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Some(out)
+}
+
+#[cfg(unix)]
+fn make_key_file_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn make_key_file_private(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Publish a brand-new key file atomically, so concurrent creators cannot each
+/// persist a different key. The file is created owner-only before any key bytes
+/// are written, avoiding a window where the key is readable by other local users.
+fn publish_new_key(key_file: &Path, hex_key: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = key_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(key_file)?;
+    file.write_all(hex_key.as_bytes())
+}
+
+/// Load the existing master key without creating or replacing one. Used by
+/// decryption so a missing/corrupt key never produces a fresh key silently.
+fn load_master_key(base_dir: &Path) -> Option<[u8; 32]> {
+    env_master_key().or_else(|| read_master_key_file(base_dir))
+}
+
+/// Load the existing master key, or publish a single new key shared by all
+/// concurrent callers. Errors are propagated so ciphertext is never written
+/// with a key that could not be persisted.
+fn load_or_create_master_key(base_dir: &Path) -> Result<[u8; 32], String> {
+    if let Some(key) = env_master_key() {
+        return Ok(key);
+    }
     let key_file = vault_key_path(base_dir);
-    if let Ok(raw) = fs::read_to_string(&key_file) {
-        if let Ok(decoded) = hex::decode(raw.trim()) {
-            if decoded.len() == 32 {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(&decoded);
-                return out;
-            }
-        }
+    if key_file.exists() {
+        // An existing key must be made private before it is reused for writes,
+        // and the operation fails if private permissions cannot be established.
+        make_key_file_private(&key_file)
+            .map_err(|e| format!("vault key permissions error: {e}"))?;
+        return read_master_key_file(base_dir)
+            .ok_or_else(|| "vault key file is corrupt".to_string());
     }
 
     // Generate 32 random bytes from two UUIDv4 values (CSPRNG-backed via getrandom).
     let mut seed = [0u8; 32];
     seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-
-    if let Some(parent) = key_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let hex_key = hex::encode(seed);
-    let _ = fs::write(&key_file, &hex_key);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
+
+    match publish_new_key(&key_file, &hex_key) {
+        Ok(()) => Ok(seed),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another caller published its key first; use that key so both
+            // callers encrypt with the same master key.
+            read_master_key_file(base_dir)
+                .ok_or_else(|| "vault key file is not yet readable".to_string())
+        }
+        Err(e) => Err(format!("vault key persistence error: {e}")),
     }
-    seed
 }
 
 fn derive_subkeys(master: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -94,7 +148,7 @@ pub(crate) fn encrypt_secret(base_dir: &Path, plaintext: &str) -> Result<String,
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let master = load_or_create_master_key(base_dir);
+    let master = load_or_create_master_key(base_dir)?;
     let (enc_key, mac_key) = derive_subkeys(&master);
     let iv = *Uuid::new_v4().as_bytes();
 
@@ -131,7 +185,7 @@ pub(crate) fn decrypt_secret(base_dir: &Path, encoded: &str) -> Option<String> {
     let ct = &raw[16..raw.len() - 32];
     let tag = &raw[raw.len() - 32..];
 
-    let master = load_or_create_master_key(base_dir);
+    let master = load_master_key(base_dir)?;
     let (enc_key, mac_key) = derive_subkeys(&master);
 
     let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key).ok()?;
@@ -206,6 +260,37 @@ mod tests {
         raw[20] ^= 0xFF;
         let tampered = format!("{VAULT_PREFIX}{}", B64.encode(raw));
         assert_eq!(decrypt_secret(tmp.path(), &tampered), None);
+    }
+
+    #[test]
+    fn decryption_never_creates_or_replaces_a_key_file() {
+        // This test exercises the file-backed key path; skip it when an
+        // environment override is in effect (that path never writes a key file).
+        if env_master_key().is_some() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = vault_key_path(tmp.path());
+
+        // Decrypting a vault payload with no key present must return None and
+        // must not create a brand-new key file.
+        let enc = encrypt_secret(tmp.path(), "first-secret").unwrap();
+        let saved = fs::read_to_string(&key_path).unwrap();
+        fs::remove_file(&key_path).unwrap();
+        assert_eq!(decrypt_secret(tmp.path(), &enc), None);
+        assert!(!key_path.exists(), "decrypt must not create a key file");
+
+        // Restoring the original key makes the ciphertext readable again.
+        fs::write(&key_path, &saved).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            decrypt_secret(tmp.path(), &enc).as_deref(),
+            Some("first-secret")
+        );
     }
 
     #[test]

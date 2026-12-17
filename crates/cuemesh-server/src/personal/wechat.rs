@@ -97,18 +97,83 @@ struct WechatScanSession {
     installation_id: Option<String>,
     error_reason: Option<String>,
     error_detail: Option<String>,
+    /// Incremented on every terminal transition so a stale poll or a duplicate
+    /// confirmation cannot overwrite a completed pairing.
+    generation: u64,
 }
 
 struct LiveWechatEntry {
     handle: tokio::task::JoinHandle<()>,
     status: WechatRuntimeStatus,
+    /// Signals the poller and all reply tasks it spawned to stop. Dropping a
+    /// connector (delete / re-pair / shutdown) cancels pending replies so they
+    /// cannot send with a stale token or recipient.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 static WECHAT_SCAN_SESSIONS: OnceLock<Mutex<HashMap<String, WechatScanSession>>> = OnceLock::new();
 static PERSONAL_WECHAT_LIVE: OnceLock<Mutex<HashMap<String, LiveWechatEntry>>> = OnceLock::new();
+/// Serializes installation-list read-modify-write cycles so a stale cursor
+/// write cannot resurrect an installation deleted concurrently.
+static INSTALLATIONS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn scan_sessions() -> &'static Mutex<HashMap<String, WechatScanSession>> {
     WECHAT_SCAN_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn installations_write_lock() -> &'static Mutex<()> {
+    INSTALLATIONS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Build a status response from the current persisted session (used when a
+/// concurrent caller already completed a pairing).
+fn poll_result_from_session(session_id: &str) -> Result<Json<serde_json::Value>, ServerError> {
+    let snap = scan_sessions()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wechat session lock poisoned".into()))?
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+    let active = matches!(
+        snap.status.as_str(),
+        "pending" | "scanned" | "needs_verify_code" | "confirming"
+    );
+    Ok(Json(json!({
+        "status": snap.status,
+        "qr_code_url": if active { Some(snap.qr_code_url) } else { None },
+        "expires_in_seconds": if active { Some((snap.expires_epoch - current_epoch_secs()).max(0)) } else { None },
+        "poll_interval_seconds": 2,
+        "installation_id": snap.installation_id,
+        "error_reason": snap.error_reason,
+        "error_detail": snap.error_detail,
+    })))
+}
+
+/// Apply a session update only if no terminal transition happened since the
+/// snapshot was taken. Bumps `generation` when the update makes the session
+/// terminal so concurrent/older replies are rejected.
+fn update_session_if_current(
+    session_id: &str,
+    snapshot_generation: u64,
+    apply: impl FnOnce(&mut WechatScanSession),
+) -> bool {
+    let Ok(mut map) = scan_sessions().lock() else {
+        return false;
+    };
+    let Some(sess) = map.get_mut(session_id) else {
+        return false;
+    };
+    if sess.generation != snapshot_generation {
+        return false;
+    }
+    apply(sess);
+    if !matches!(
+        sess.status.as_str(),
+        "pending" | "scanned" | "needs_verify_code"
+    ) {
+        sess.generation = sess.generation.saturating_add(1);
+    }
+    true
 }
 
 fn live_registry() -> &'static Mutex<HashMap<String, LiveWechatEntry>> {
@@ -324,6 +389,11 @@ fn update_cursor_on_disk(root: &FsPath, install_id: &str, new_cursor: &str) {
     if new_cursor.is_empty() {
         return;
     }
+    // Hold the write lock across the whole read-modify-write so a concurrent
+    // delete cannot be undone by this cursor update.
+    let Ok(_guard) = installations_write_lock().lock() else {
+        return;
+    };
     let mut items = load_installations(root);
     let mut changed = false;
     for item in &mut items {
@@ -401,6 +471,8 @@ fn stop_wechat_connector(agent_id: &str, install_id: &str) {
     let key = runtime_key(agent_id, install_id);
     if let Ok(mut reg) = live_registry().lock() {
         if let Some(prev) = reg.remove(&key) {
+            // Cancel the poller and every reply task it spawned before aborting.
+            let _ = prev.shutdown_tx.send(true);
             prev.handle.abort();
         }
     }
@@ -425,6 +497,7 @@ fn spawn_wechat_connector(state: &AppState, agent_id: &str, inst: &WechatInstall
     // Hold the registry lock across `tokio::spawn` + `insert` to prevent fast-connect status races.
     if let Ok(mut reg) = live_registry().lock() {
         if let Some(prev) = reg.remove(&key) {
+            let _ = prev.shutdown_tx.send(true);
             prev.handle.abort();
         }
 
@@ -432,6 +505,7 @@ fn spawn_wechat_connector(state: &AppState, agent_id: &str, inst: &WechatInstall
         let agent_id_owned = agent_id.to_string();
         let inst_clone = inst.clone();
         let key_clone = key.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         let handle = tokio::spawn(async move {
             run_personal_wechat_connector(
@@ -440,6 +514,7 @@ fn spawn_wechat_connector(state: &AppState, agent_id: &str, inst: &WechatInstall
                 agent_id_owned,
                 inst_clone,
                 token,
+                shutdown_rx,
             )
             .await;
         });
@@ -453,6 +528,7 @@ fn spawn_wechat_connector(state: &AppState, agent_id: &str, inst: &WechatInstall
                     state: "connecting".to_string(),
                     ..Default::default()
                 },
+                shutdown_tx,
             },
         );
     }
@@ -528,6 +604,7 @@ async fn run_personal_wechat_connector(
     agent_id: String,
     inst: WechatInstallation,
     token: String,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let root = workspace_root(&state, &agent_id);
     let mut cursor = inst.cursor.clone();
@@ -535,6 +612,9 @@ async fn run_personal_wechat_connector(
     let mut started = false;
 
     loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
         if !started {
             match ilink_post_with_base_info(
                 &inst.base_url,
@@ -593,16 +673,16 @@ async fn run_personal_wechat_connector(
                     s.state = "connected".to_string();
                     s.last_error = None;
                 });
-                if let Some(next_cursor) = page
+                let next_cursor = page
                     .get("get_updates_buf")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                {
-                    cursor = next_cursor.to_string();
-                    update_cursor_on_disk(&root, &inst.id, &cursor);
-                }
+                    .map(ToOwned::to_owned);
 
                 let messages = extract_owner_text_messages(&page, &inst.owner_id);
+                // Only advance the cursor when every accepted message has been
+                // durably recorded; otherwise we would skip work on restart.
+                let mut cursor_advance_blocked = false;
                 for (event_id, context_token, content) in messages {
                     let dedup_channel = format!("personal_wechat:{agent_id}:{}", inst.id);
                     let Ok(is_new) = state
@@ -610,6 +690,7 @@ async fn run_personal_wechat_connector(
                         .remember_channel_event(&dedup_channel, &event_id)
                         .await
                     else {
+                        cursor_advance_blocked = true;
                         continue;
                     };
                     if !is_new {
@@ -624,8 +705,14 @@ async fn run_personal_wechat_connector(
                     let inst_id_c = inst.id.clone();
                     let token_c = token.clone();
                     let key_c = key.clone();
+                    let reply_shutdown = shutdown_rx.clone();
 
                     tokio::spawn(async move {
+                        // Do not start work for an installation that was stopped
+                        // while the page was being processed.
+                        if *reply_shutdown.borrow() {
+                            return;
+                        }
                         let reply_text = match ensure_personal_session(&state_c, &agent_c).await {
                             Ok(session) => {
                                 let req_key = format!("personal-wechat:{inst_id_c}:{event_id}");
@@ -660,6 +747,9 @@ async fn run_personal_wechat_connector(
                             "message_state": 2,
                             "item_list": [{ "type": 1, "text_item": { "text": reply_text } }],
                         });
+                        if *reply_shutdown.borrow() {
+                            return;
+                        }
                         if let Some(ctx_tok) = context_token {
                             msg_obj["context_token"] = json!(ctx_tok);
                         }
@@ -676,6 +766,12 @@ async fn run_personal_wechat_connector(
                             update_live_status(&key_c, |s| s.messages_replied += 1);
                         }
                     });
+                }
+                if let Some(next_cursor) = next_cursor {
+                    if !cursor_advance_blocked && !*shutdown_rx.borrow() {
+                        cursor = next_cursor.clone();
+                        update_cursor_on_disk(&root, &inst.id, &cursor);
+                    }
                 }
             }
             Err(err) if err.expired => {
@@ -815,6 +911,7 @@ pub(crate) async fn begin_wechat_scan_install(
         installation_id: None,
         error_reason: err_reason.clone(),
         error_detail: err_detail.clone(),
+        generation: 0,
     };
 
     {
@@ -861,7 +958,7 @@ async fn poll_and_advance_wechat_session(
         }
         if matches!(
             sess.status.as_str(),
-            "pending" | "scanned" | "needs_verify_code"
+            "pending" | "scanned" | "needs_verify_code" | "confirming"
         ) && now_ep >= sess.expires_epoch
         {
             sess.status = "error".to_string();
@@ -915,6 +1012,14 @@ async fn poll_and_advance_wechat_session(
                         trusted_ilink_base(raw_base).unwrap_or_else(|_| snapshot.base_url.clone());
 
                     if !bot_id.is_empty() && !owner_id.is_empty() && !bot_token.is_empty() {
+                        // Single-flight: only one caller may claim this session
+                        // for finalization; a stale poll from an earlier GET
+                        // must not persist a second installation.
+                        if !update_session_if_current(session_id, snapshot.generation, |s| {
+                            s.status = "confirming".to_string();
+                        }) {
+                            return poll_result_from_session(session_id);
+                        }
                         let inst = finalize_wechat_installation(
                             state,
                             agent_id,
@@ -926,11 +1031,14 @@ async fn poll_and_advance_wechat_session(
                         )?;
                         spawn_wechat_connector(state, agent_id, &inst);
 
-                        let mut map = scan_sessions().lock().unwrap();
-                        if let Some(s) = map.get_mut(session_id) {
-                            s.status = "success".to_string();
-                            s.pending_verify_code = None;
-                            s.installation_id = Some(inst.id.clone());
+                        {
+                            let mut map = scan_sessions().lock().unwrap();
+                            if let Some(s) = map.get_mut(session_id) {
+                                s.status = "success".to_string();
+                                s.pending_verify_code = None;
+                                s.installation_id = Some(inst.id.clone());
+                                s.generation = s.generation.saturating_add(1);
+                            }
                         }
                         return Ok(Json(json!({
                             "status": "success",
@@ -943,33 +1051,29 @@ async fn poll_and_advance_wechat_session(
                 "scaned_but_redirect" => {
                     if let Some(host) = resp.get("redirect_host").and_then(Value::as_str) {
                         if let Ok(next_base) = trusted_ilink_base(&format!("https://{host}")) {
-                            let mut map = scan_sessions().lock().unwrap();
-                            if let Some(s) = map.get_mut(session_id) {
+                            update_session_if_current(session_id, snapshot.generation, |s| {
                                 s.base_url = next_base;
                                 s.status = "scanned".to_string();
-                            }
+                            });
                         }
                     }
                 }
                 "need_verifycode" | "confirmed_but_need_verifycode" => {
-                    let mut map = scan_sessions().lock().unwrap();
-                    if let Some(s) = map.get_mut(session_id) {
+                    update_session_if_current(session_id, snapshot.generation, |s| {
                         s.status = "needs_verify_code".to_string();
                         s.pending_verify_code = None;
-                    }
+                    });
                 }
                 "scaned" => {
-                    let mut map = scan_sessions().lock().unwrap();
-                    if let Some(s) = map.get_mut(session_id) {
+                    update_session_if_current(session_id, snapshot.generation, |s| {
                         s.status = "scanned".to_string();
                         s.pending_verify_code = None;
-                    }
+                    });
                 }
                 "wait" => {
-                    let mut map = scan_sessions().lock().unwrap();
-                    if let Some(s) = map.get_mut(session_id) {
+                    update_session_if_current(session_id, snapshot.generation, |s| {
                         s.pending_verify_code = None;
-                    }
+                    });
                 }
                 "expired" | "verify_code_blocked" | "binded_redirect" => {
                     let detail = match phase {
@@ -978,12 +1082,11 @@ async fn poll_and_advance_wechat_session(
                         "binded_redirect" => "该微信账号已存在有效绑定。",
                         _ => "微信扫码状态异常。",
                     };
-                    let mut map = scan_sessions().lock().unwrap();
-                    if let Some(s) = map.get_mut(session_id) {
+                    update_session_if_current(session_id, snapshot.generation, |s| {
                         s.status = "error".to_string();
                         s.error_reason = Some(phase.to_string());
                         s.error_detail = Some(detail.to_string());
-                    }
+                    });
                 }
                 _ => {}
             }
@@ -999,7 +1102,7 @@ async fn poll_and_advance_wechat_session(
     let remaining = (updated.expires_epoch - now_ep).max(0);
     let active = matches!(
         updated.status.as_str(),
-        "pending" | "scanned" | "needs_verify_code"
+        "pending" | "scanned" | "needs_verify_code" | "confirming"
     );
     Ok(Json(json!({
         "status": updated.status,
@@ -1070,6 +1173,9 @@ pub(crate) async fn delete_wechat_installation(
 ) -> Result<Json<Value>, ServerError> {
     stop_wechat_connector(&agent_id, &install_id);
     let root = workspace_root(&state, &agent_id);
+    let _guard = installations_write_lock()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wechat write lock poisoned".into()))?;
     let mut items = load_installations(&root);
     items.retain(|i| i.id != install_id);
     save_installations(&root, &items)?;
@@ -1099,6 +1205,9 @@ fn finalize_wechat_installation(
     let root = workspace_root(state, agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(state);
+    let _guard = installations_write_lock()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wechat write lock poisoned".into()))?;
     let mut items = load_installations(&root);
     let ts = now();
     let encrypted = encrypt_secret(&base_dir, token)
