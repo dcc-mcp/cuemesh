@@ -240,6 +240,18 @@ impl AppState {
         self
     }
 
+    /// Pin this state's personal integration storage to an isolated directory.
+    /// Unlike the process-wide `CUEMESH_PERSONAL_DIR`, this is scoped to the
+    /// state instance so concurrent tests cannot overwrite each other's fixture
+    /// credentials.
+    pub fn with_personal_directory(mut self, directory: std::path::PathBuf) -> Self {
+        // Only callable during the builder chain while this state owns the
+        // sole reference to its scope (before it is cloned into a router).
+        Arc::get_mut(&mut self.scope).expect("personal directory must be set before sharing state")
+            .personal_dir_override = Some(directory);
+        self
+    }
+
     pub fn with_web_directory(mut self, directory: std::path::PathBuf) -> Self {
         if directory.join("index.html").is_file() {
             self.web_dir = Some(directory);
@@ -770,7 +782,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(delete_session),
         )
         .merge(mcp_apps::routes(state.clone()))
-        .merge(personal::routes())
+        .merge(personal::routes(&state))
         .merge(federation::routes())
         .merge(artifacts::protected_routes())
         .merge(relay::protected_routes())
@@ -984,6 +996,8 @@ where
         .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
     let scheduler_handle = scheduler::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
+    personal::wecom::start_personal_wecom_connectors(&state);
+    personal::wechat::start_personal_wechat_connectors(&state);
     let relay_handle = relay::connector::start_relay_connector(&state);
     let stop_for_signal = stop.clone();
     let signal_handle = tokio::spawn(async move {
@@ -1014,6 +1028,8 @@ where
     for handle in wecom_handles {
         handle.abort();
     }
+    personal::wecom::stop_all_personal_wecom_connectors();
+    personal::wechat::stop_all_personal_wechat_connectors();
     scheduler_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.codex_warm.close_all().await;
@@ -1031,6 +1047,13 @@ async fn authenticate(
         && (request.uri().path() == "/api/v1/channels/feishu/events"
             || (request.uri().path().contains("/sync/replica/")
                 && headers.contains_key("x-cuemesh-signature")))
+    {
+        return next.run(request).await;
+    }
+
+    if request.method() == http::Method::GET
+        && personal::is_manifest_handoff_path(request.uri().path())
+        && personal::github::has_valid_manifest_state(request.uri().query())
     {
         return next.run(request).await;
     }

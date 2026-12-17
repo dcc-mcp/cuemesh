@@ -7,18 +7,24 @@
 //! - `scheduler`: 5-field Cron evaluator, 10s zero-LLM `WorldSensorState` loop, and proactive dispatcher
 //! - `script_watcher`: zero-token deterministic script polls with structured JSON events
 //! - `autonomy_api`: HTTP handlers for schedules, self-directed autonomy tasks, and proactive heartbeat
-//! - `wecom`: Multica-aligned Enterprise WeChat QR scan install & BYO / existing bot binding
+//! - `wecom`: Multica-aligned Enterprise WeChat QR scan install, encrypted vault & live WebSocket connectors
+//! - `wechat`: Native Rust Tencent iLink personal WeChat QR pairing & owner-only long-polling bridge
+//! - `github`: Unified 3-tier GitHub auth (App Manifest/Device Flow, PAT, gh CLI), GraphQL PR sync, Review/Merge & Watcher
+//! - `vault`: Local authenticated AES-256-CBC + HMAC-SHA256 credential vault
 //! - `ecosystem`: Unified version & background auto-upgrade service (`dcc-mcp`, `dcc-cua`, `agent-buddy`, `cuemesh`) + flexible user `dcc-mcp` coexistence
 
 pub mod autonomy_api;
 pub mod context;
 pub mod ecosystem;
+pub mod github;
 pub mod lanes;
 pub mod memory_api;
 pub mod scheduler;
 pub mod script_watcher;
 pub mod types;
+pub mod vault;
 pub mod watcher_api;
+pub mod wechat;
 pub mod wecom;
 pub mod workspace;
 
@@ -38,10 +44,82 @@ pub(crate) use workspace::{
 };
 
 use crate::AppState;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Method, Request};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
-pub fn routes() -> Router<AppState> {
+/// Whether a request path is exactly one of the two unauthenticated GitHub App
+/// manifest browser-handoff routes (`/{agent}/github/app-manifest/{launch|callback}`).
+/// Matching is exact: no trailing segments, no nested/encoded paths, so an
+/// unrelated attachment route ending in the same segment cannot bypass the
+/// owner check.
+pub(crate) fn is_manifest_handoff_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/personal/") else {
+        return false;
+    };
+    let Some((agent_id, tail)) = rest.split_once("/github/app-manifest/") else {
+        return false;
+    };
+    if agent_id.is_empty() || agent_id.contains('/') || tail.contains('/') {
+        return false;
+    }
+    tail == "launch" || tail == "callback"
+}
+
+/// Every personal route reads or writes instance-wide state (the shared vault,
+/// connector registry, credential caches and installations), so account tokens
+/// must never reach them. The only exceptions are the GitHub App manifest
+/// launch/callback browser handoff, which is authorized by the signed state
+/// nonce checked in `authenticate` rather than by an account credential.
+async fn require_personal_owner(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let browser_handoff = request.method() == Method::GET
+        && is_manifest_handoff_path(path)
+        && github::has_valid_manifest_state(request.uri().query());
+    if browser_handoff {
+        return next.run(request).await;
+    }
+    crate::collaboration::require_instance_owner(State(state), request, next).await
+}
+
+pub fn routes(state: &AppState) -> Router<AppState> {
+    // Ecosystem routes enforce instance ownership inside their handlers
+    // (returning 403 for account tokens); keep them outside the personal
+    // owner layer so their established status codes are preserved.
+    let ecosystem = Router::new()
+        .route(
+            "/api/v1/ecosystem/components",
+            get(ecosystem::get_ecosystem_components),
+        )
+        .route(
+            "/api/v1/ecosystem/update-policy",
+            put(ecosystem::put_ecosystem_update_policy),
+        )
+        .route(
+            "/api/v1/ecosystem/check-updates",
+            post(ecosystem::check_ecosystem_updates_now),
+        )
+        .route(
+            "/api/v1/ecosystem/upgrade",
+            post(ecosystem::trigger_ecosystem_upgrade),
+        )
+        .route(
+            "/api/v1/ecosystem/dcc-mcp-binding",
+            get(ecosystem::get_dcc_mcp_binding_status).put(ecosystem::put_dcc_mcp_binding_policy),
+        );
+
+    personal_routes(state).merge(ecosystem)
+}
+
+fn personal_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         // Timeline & Multi-Lane Execution
         .route("/api/v1/personal/{id}/timeline", get(lanes::get_timeline))
@@ -155,7 +233,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/personal/watchers/validate",
             post(watcher_api::validate_result),
         )
-        // Enterprise WeChat (WeCom) Scan-Code & BYO / Existing Binding (Multica Pattern)
+        // Enterprise WeChat (WeCom) Scan-Code, BYO Probe & Live WebSocket Binding
         .route(
             "/api/v1/personal/{id}/wecom/installations",
             get(wecom::list_wecom_installations),
@@ -173,32 +251,129 @@ pub fn routes() -> Router<AppState> {
             post(wecom::confirm_wecom_scan_session),
         )
         .route(
+            "/api/v1/personal/{id}/wecom/probe",
+            post(wecom::probe_wecom_byo),
+        )
+        .route(
             "/api/v1/personal/{id}/wecom/byo",
             post(wecom::register_wecom_byo),
+        )
+        .route(
+            "/api/v1/personal/{id}/wecom/installations/{install_id}/reconnect",
+            post(wecom::reconnect_wecom_installation),
         )
         .route(
             "/api/v1/personal/{id}/wecom/installations/{install_id}",
             delete(wecom::delete_wecom_installation),
         )
-        // Ecosystem Component Versions, Auto-Updater & Flexible User DCC-MCP Coexistence
+        // Personal WeChat (Tencent iLink) Native Rust QR Pairing & Owner-Only Bridge
         .route(
-            "/api/v1/ecosystem/components",
-            get(ecosystem::get_ecosystem_components),
+            "/api/v1/personal/{id}/wechat/installations",
+            get(wechat::list_wechat_installations),
         )
         .route(
-            "/api/v1/ecosystem/update-policy",
-            put(ecosystem::put_ecosystem_update_policy),
+            "/api/v1/personal/{id}/wechat/install/begin",
+            post(wechat::begin_wechat_scan_install),
         )
         .route(
-            "/api/v1/ecosystem/check-updates",
-            post(ecosystem::check_ecosystem_updates_now),
+            "/api/v1/personal/{id}/wechat/install/{session_id}",
+            get(wechat::get_wechat_scan_status),
         )
         .route(
-            "/api/v1/ecosystem/upgrade",
-            post(ecosystem::trigger_ecosystem_upgrade),
+            "/api/v1/personal/{id}/wechat/install/{session_id}/verify",
+            post(wechat::verify_wechat_scan_pin),
         )
         .route(
-            "/api/v1/ecosystem/dcc-mcp-binding",
-            get(ecosystem::get_dcc_mcp_binding_status).put(ecosystem::put_dcc_mcp_binding_policy),
+            "/api/v1/personal/{id}/wechat/installations/{install_id}/reconnect",
+            post(wechat::reconnect_wechat_installation),
         )
+        .route(
+            "/api/v1/personal/{id}/wechat/installations/{install_id}",
+            delete(wechat::delete_wechat_installation),
+        )
+        // Unified GitHub Auth (App Manifest / Device Flow / PAT / gh CLI), PR Sync, Review & Merge
+        .route(
+            "/api/v1/personal/{id}/github/status",
+            get(github::get_github_status),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/config",
+            put(github::put_github_config),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/token",
+            delete(github::disconnect_github_token),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/device/begin",
+            post(github::begin_github_device_flow),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/device/{session_id}",
+            get(github::poll_github_device_flow),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/app-manifest/prepare",
+            post(github::prepare_github_app_manifest),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/app-manifest/launch",
+            get(github::launch_github_app_manifest),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/app-manifest/callback",
+            get(github::callback_github_app_manifest),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/prs",
+            get(github::list_github_prs),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/prs/review",
+            post(github::submit_github_pr_review),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/prs/merge",
+            post(github::merge_github_pr),
+        )
+        .route(
+            "/api/v1/personal/{id}/github/watch/check",
+            post(github::check_github_watch_deltas),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_personal_owner,
+        ))
+}
+
+#[cfg(test)]
+mod handoff_route_tests {
+    use super::is_manifest_handoff_path;
+
+    #[test]
+    fn manifest_handoff_path_matches_only_exact_routes() {
+        assert!(is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/github/app-manifest/launch"
+        ));
+        assert!(is_manifest_handoff_path(
+            "/api/v1/personal/agent_1/github/app-manifest/callback"
+        ));
+        // A nested route or an extra trailing segment must not be treated as
+        // an unauthenticated handoff.
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/github/app-manifest/launch/attachment"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/nested/github/app-manifest/launch"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal/agent-1/github/app-manifest/prepare"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "other/github/app-manifest/launch"
+        ));
+        assert!(!is_manifest_handoff_path(
+            "/api/v1/personal//github/app-manifest/launch"
+        ));
+    }
 }
