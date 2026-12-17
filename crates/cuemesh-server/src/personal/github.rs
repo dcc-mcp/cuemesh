@@ -250,6 +250,32 @@ fn save_config(base_dir: &FsPath, cfg: &GitHubConfigFile) -> Result<(), ServerEr
     atomic_write_raw(&config_path(base_dir), &body)
 }
 
+/// Serializes config read-modify-write cycles so a token refresh cannot race a
+/// disconnect / credential replacement, nor clobber a settings-only edit that
+/// landed on disk while the refresh network call was in flight.
+fn github_config_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The credential material a token refresh is bound to. A settings-only edit
+/// (scope, watched repos, API bases, ...) leaves this unchanged; a disconnect,
+/// a PAT replacement or a new Device Flow changes it. `updated_at` is
+/// deliberately excluded because settings-only edits bump it while keeping the
+/// same credential — treating it as part of the identity would discard a
+/// validly rotated token pair.
+fn credential_identity(
+    cfg: &GitHubConfigFile,
+) -> (String, String, Option<String>, Option<String>, String) {
+    (
+        cfg.encrypted_token.clone(),
+        cfg.encrypted_refresh_token.clone(),
+        cfg.refresh_client_id.clone(),
+        cfg.token_api_base.clone(),
+        cfg.auth_mode.clone(),
+    )
+}
+
 fn effective_api_base(cfg: &GitHubConfigFile) -> String {
     if let Ok(env_api) = std::env::var("CUEMESH_GITHUB_API_BASE") {
         let t = env_api.trim();
@@ -514,11 +540,11 @@ async fn refresh_github_app_token(
     };
     let refresh_url = format!("{}/login/oauth/access_token", app_url.origin().ascii_serialization());
     let client_id = current_client.clone().unwrap_or_default();
-    // Snapshot the exact credential + revision this refresh is based on. A
-    // disconnect or concurrent edit that lands on disk while the network call
-    // is in flight must not be undone when we persist the refreshed token.
-    let base_token = cfg.encrypted_token.clone();
-    let base_revision = cfg.updated_at.clone();
+    // Snapshot the exact credential identity this refresh is based on. Only a
+    // credential change (disconnect / replacement) invalidates the refresh; a
+    // settings-only edit keeps the identity and must not discard the rotated
+    // token pair below.
+    let base_identity = credential_identity(cfg);
     let Ok(resp) = client
         .post(&refresh_url)
         .header("Accept", "application/json")
@@ -547,36 +573,37 @@ async fn refresh_github_app_token(
         return;
     };
 
-    // Re-check on-disk state before committing. If the user disconnected (or
-    // another request changed the credential) during the await, drop the
-    // refreshed token rather than resurrecting a revoked credential.
-    {
-        let disk = load_config(base_dir);
-        if disk.encrypted_token != base_token || disk.updated_at != base_revision {
-            return;
-        }
+    // Hold the shared write lock across the disk re-check and the save, so the
+    // commit is atomic with respect to disconnect / credential replacement.
+    let _guard = github_config_write_lock().lock().await;
+    let mut disk = load_config(base_dir);
+    // A disconnect or credential replacement during the await invalidates the
+    // refresh. Otherwise merge the rotated credentials into the *fresh* disk
+    // state so concurrent settings-only edits survive the commit.
+    if credential_identity(&disk) != base_identity {
+        return;
     }
-
-    cfg.encrypted_token = new_enc;
-    cfg.token_masked = mask_secret(new_token);
-    if let Some(next_refresh) = val
+    let next_refresh_enc = val
         .get("refresh_token")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-    {
-        if let Ok(enc) = encrypt_secret(base_dir, next_refresh) {
-            cfg.encrypted_refresh_token = enc;
-            cfg.refresh_client_id = current_client.clone();
-        }
+        .and_then(|next| encrypt_secret(base_dir, next).ok());
+
+    disk.encrypted_token = new_enc;
+    disk.token_masked = mask_secret(new_token);
+    if let Some(enc) = next_refresh_enc {
+        disk.encrypted_refresh_token = enc;
+        disk.refresh_client_id = current_client.clone();
     }
-    cfg.token_expires_at = val
+    disk.token_expires_at = val
         .get("expires_in")
         .and_then(Value::as_i64)
         .filter(|n| *n > 0)
         .map(|secs| current_epoch_secs().saturating_add(secs))
         .unwrap_or(0);
-    cfg.updated_at = now();
-    if save_config(base_dir, cfg).is_ok() {
+    disk.updated_at = now();
+    if save_config(base_dir, &disk).is_ok() {
+        *cfg = disk;
         auth.token = new_token.to_string();
         invalidate_pr_cache();
     }
@@ -844,6 +871,9 @@ pub(crate) async fn put_github_config(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(&state);
+    // Serialize this read-modify-write against token refresh / disconnect so
+    // neither clobbers the other's config changes.
+    let config_guard = github_config_write_lock().lock().await;
     let mut cfg = load_config(&base_dir);
 
     if let Some(ref api) = req.api_base_url {
@@ -926,6 +956,9 @@ pub(crate) async fn put_github_config(
     cfg.updated_at = now();
     save_config(&base_dir, &cfg)?;
     invalidate_pr_cache();
+    // Release before get_github_status, which may trigger a refresh that needs
+    // the same lock.
+    drop(config_guard);
 
     append_trace_event(
         &root,
@@ -962,6 +995,9 @@ pub(crate) async fn disconnect_github_token(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(&state);
+    // Take the shared write lock so an in-flight token refresh cannot commit
+    // after this disconnect and resurrect the just-revoked credentials.
+    let _guard = github_config_write_lock().lock().await;
     let mut cfg = load_config(&base_dir);
     cfg.auth_mode = "none".to_string();
     cfg.encrypted_token.clear();
@@ -2568,6 +2604,42 @@ mod tests {
         assert_eq!(
             restored.token_api_base.as_deref(),
             Some("https://api.github.com")
+        );
+    }
+
+    #[test]
+    fn credential_identity_ignores_settings_only_edits_and_tracks_credential_changes() {
+        // A settings-only edit bumps updated_at (and changes scope/watch lists)
+        // but keeps the credential. The refresh commit must still recognize the
+        // same identity so a rotated token pair is not discarded.
+        let mut base = GitHubConfigFile::default();
+        base.auth_mode = "github_app_device".to_string();
+        base.encrypted_token = "enc_v1:access".to_string();
+        base.encrypted_refresh_token = "enc_v1:refresh".to_string();
+        base.refresh_client_id = Some("Iv1.app".to_string());
+        base.token_api_base = Some("https://api.github.com".to_string());
+        base.updated_at = "t1".to_string();
+
+        let mut edited = base.clone();
+        edited.pr_scope = "orgs".to_string();
+        edited.watched_repos = vec!["org/repo".to_string()];
+        edited.updated_at = "t2".to_string();
+        assert_eq!(credential_identity(&edited), credential_identity(&base));
+
+        // A token rotation itself changes the identity (so a stale in-flight
+        // refresh using the old token is rejected), as does a disconnect.
+        let mut rotated = base.clone();
+        rotated.encrypted_token = "enc_v1:rotated".to_string();
+        assert_ne!(credential_identity(&rotated), credential_identity(&base));
+
+        let mut disconnected = base.clone();
+        disconnected.encrypted_token.clear();
+        disconnected.encrypted_refresh_token.clear();
+        disconnected.refresh_client_id = None;
+        disconnected.auth_mode = "none".to_string();
+        assert_ne!(
+            credential_identity(&disconnected),
+            credential_identity(&base)
         );
     }
 

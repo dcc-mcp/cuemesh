@@ -125,28 +125,39 @@ fn installations_write_lock() -> &'static Mutex<()> {
     INSTALLATIONS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Build a status response from the current persisted session (used when a
-/// concurrent caller already completed a pairing).
-fn poll_result_from_session(session_id: &str) -> Result<Json<serde_json::Value>, ServerError> {
-    let snap = scan_sessions()
-        .lock()
-        .map_err(|_| ServerError::InvalidRequest("wechat session lock poisoned".into()))?
-        .get(session_id)
-        .cloned()
-        .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+/// Build a status response from a session value without taking any lock.
+///
+/// Callers that already hold the `scan_sessions` mutex must use this helper
+/// instead of `poll_result_from_session`, which re-locks the same
+/// non-reentrant mutex and would deadlock.
+fn wechat_session_status_json(snap: &WechatScanSession) -> Json<serde_json::Value> {
     let active = matches!(
         snap.status.as_str(),
         "pending" | "scanned" | "needs_verify_code" | "confirming"
     );
-    Ok(Json(json!({
+    Json(json!({
         "status": snap.status,
-        "qr_code_url": if active { Some(snap.qr_code_url) } else { None },
+        "qr_code_url": if active { Some(snap.qr_code_url.clone()) } else { None },
         "expires_in_seconds": if active { Some((snap.expires_epoch - current_epoch_secs()).max(0)) } else { None },
         "poll_interval_seconds": 2,
         "installation_id": snap.installation_id,
         "error_reason": snap.error_reason,
         "error_detail": snap.error_detail,
-    })))
+    }))
+}
+
+/// Build a status response from the current persisted session (used when a
+/// concurrent caller already completed a pairing).
+fn poll_result_from_session(session_id: &str) -> Result<Json<serde_json::Value>, ServerError> {
+    let snap = {
+        scan_sessions()
+            .lock()
+            .map_err(|_| ServerError::InvalidRequest("wechat session lock poisoned".into()))?
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?
+    };
+    Ok(wechat_session_status_json(&snap))
 }
 
 /// Apply a session update only if no terminal transition happened since the
@@ -1194,7 +1205,10 @@ pub(crate) async fn verify_wechat_scan_pin(
                 sess.error_detail = Some("微信扫码二维码已过期，请刷新重试。".to_string());
                 sess.generation = sess.generation.saturating_add(1);
             }
-            return poll_result_from_session(&session_id);
+            // Build the response from the session we already hold. Calling
+            // `poll_result_from_session` here would re-lock the non-reentrant
+            // `scan_sessions` mutex and deadlock every WeChat pairing request.
+            return Ok(wechat_session_status_json(sess));
         }
         // Bump the generation when a PIN is submitted so any in-flight poll
         // that snapshotted the older view is rejected by
@@ -1327,6 +1341,97 @@ mod tests {
         assert!(trusted_ilink_base("https://ilinkai.weixin.qq.com.evil.com").is_err());
         assert!(trusted_ilink_base("https://evil.com@ilinkai.weixin.qq.com").is_err());
         assert!(trusted_ilink_base("https://ilinkai.weixin.qq.com:8443").is_err());
+    }
+
+    /// The expired-PIN branch of `verify_wechat_scan_pin` used to call
+    /// `poll_result_from_session` while still holding the `scan_sessions`
+    /// mutex; because that helper re-locks the same non-reentrant mutex, any
+    /// expired PIN request deadlocked the whole WeChat pairing flow. Keep a
+    /// regression that returns promptly with the terminal `error` status.
+    #[tokio::test]
+    async fn expired_pin_verification_does_not_deadlock_and_marks_session_expired() {
+        use cuemesh_core::Directory;
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::{SqliteStore, Store};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_dir = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("team.cuemesh.yaml"),
+            r#"apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: wechat-deadlock-test
+agents:
+  - id: lead
+    type: generic
+    entrypoints:
+      acp:
+        command: ["echo", "ok"]
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(&manifest_dir).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = crate::AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+            .unwrap()
+            .with_personal_directory(tmp.path().join("personal"));
+
+        let session_id = "sess_expired_pin_deadlock";
+        let agent_id = "lead";
+        {
+            let mut map = scan_sessions().lock().unwrap();
+            map.insert(
+                session_id.to_string(),
+                WechatScanSession {
+                    session_id: session_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    bot_name: "bot".to_string(),
+                    base_url: ILINK_DEFAULT_BASE.to_string(),
+                    qr_id: "qr".to_string(),
+                    qr_code_url: "https://example.invalid/qr".to_string(),
+                    pending_verify_code: None,
+                    status: "needs_verify_code".to_string(),
+                    created_epoch: current_epoch_secs() - 1000,
+                    expires_epoch: current_epoch_secs() - 1,
+                    installation_id: None,
+                    error_reason: None,
+                    error_detail: None,
+                    generation: 0,
+                },
+            );
+        }
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verify_wechat_scan_pin(
+                State(state),
+                Path((agent_id.to_string(), session_id.to_string())),
+                Json(VerifyWechatPinRequest {
+                    verify_code: "123456".to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect("expired PIN verification must not deadlock");
+
+        let body = result.expect("handler must return a JSON body").0;
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["error_reason"], "expired");
+
+        // The terminal transition bumped the generation, so a late confirmation
+        // poll cannot revive the expired pairing.
+        let sess = scan_sessions()
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .unwrap()
+            .clone();
+        assert_eq!(sess.status, "error");
+        assert_eq!(sess.generation, 1);
     }
 
     #[test]
