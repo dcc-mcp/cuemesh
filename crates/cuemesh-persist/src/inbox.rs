@@ -26,6 +26,30 @@ pub(super) fn migrate(connection: &rusqlite::Connection) -> Result<(), PersistEr
     Ok(())
 }
 
+/// Recompute the materialized counters from `inbox_items` and return the
+/// rebuilt `(active_unread, pending_approvals)` pair. Used by tests to assert
+/// the maintained counters match the authoritative item rows; it is
+/// intentionally O(n) and never called on the read path. The equivalent
+/// migration-time backfill lives in SQL (see `inbox.sql` / `008_inbox_counters.sql`).
+#[cfg(test)]
+pub(super) fn rebuild_counters(
+    connection: &rusqlite::Connection,
+) -> Result<(i64, i64), PersistError> {
+    let (active_unread, pending_approvals): (i64, i64) = connection.query_row(
+        "SELECT
+            COUNT(*) FILTER (WHERE archived = 0 AND read_through < activity_revision),
+            COUNT(*) FILTER (WHERE kind = 'approval' AND pending = 1)
+         FROM inbox_items",
+        params![],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    connection.execute(
+        "UPDATE inbox_counters SET active_unread = ?1, pending_approvals = ?2 WHERE id = 1",
+        params![active_unread, pending_approvals],
+    )?;
+    Ok((active_unread, pending_approvals))
+}
+
 fn decode(row: &db::Row<'_, '_>) -> rusqlite::Result<String> {
     row.get(0)
 }
@@ -74,14 +98,19 @@ pub(super) fn page(
     } else {
         None
     };
-    let counts = transaction.query_row("SELECT payload FROM inbox_counts", params![], decode)?;
+    // O(1) primary-key read of the maintained row. No scan of inbox_items.
+    let (active_unread, pending_approvals): (i64, i64) = transaction.query_row(
+        "SELECT active_unread, pending_approvals FROM inbox_counters WHERE id = 1",
+        params![],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let revision: i64 =
         transaction.query_row("SELECT n - 1 FROM inbox_next_revision", params![], |row| {
             row.get(0)
         })?;
     Ok(json!({
         "items": items, "next_cursor": next, "sync_cursor": revision,
-        "counts": serde_json::from_str::<Value>(&counts)?,
+        "counts": json!({"active_unread": active_unread, "pending_approvals": pending_approvals}),
     }))
 }
 
@@ -153,6 +182,167 @@ pub(super) fn changes(
 mod tests {
     use super::*;
 
+    fn live_counters(store: &SqliteStore) -> (i64, i64) {
+        let connection = store.connection().unwrap();
+        live_counters_from(&connection)
+    }
+
+    fn live_counters_from(connection: &db::Connection) -> (i64, i64) {
+        connection
+            .query_row(
+                "SELECT active_unread, pending_approvals FROM inbox_counters WHERE id = 1",
+                params![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// Return `(live, rebuilt)` from a single locked connection.
+    fn live_and_rebuilt(store: &SqliteStore) -> ((i64, i64), (i64, i64)) {
+        let connection = store.connection().unwrap();
+        let live = live_counters_from(&connection);
+        let rebuilt = rebuild_counters(connection.sqlite().unwrap()).unwrap();
+        (live, rebuilt)
+    }
+
+    /// Insert a large fixture directly, bypassing the source triggers. Each
+    /// item gets a unique revision so the change-log PK stays unique.
+    fn seed_items(store: &SqliteStore, count: i64) {
+        let connection = store.connection().unwrap();
+        let sqlite = connection.sqlite().unwrap();
+        let mut statement = sqlite
+            .prepare(
+                "INSERT INTO inbox_items
+                    (id, kind, source, title, preview, updated_at, target,
+                     activity_revision, revision, read_through, archived, pending)
+                 VALUES (?1, 'conversation', 'import', 't', 'p', '2026-01-01T00:00:00Z',
+                         '{}', ?2, ?2, ?3, ?4, 0)",
+            )
+            .unwrap();
+        for i in 1..=count {
+            // Every 3rd item is read; every 5th is archived.
+            let read_through = if i % 3 == 0 { i } else { 0 };
+            let archived = i64::from(i % 5 == 0);
+            statement
+                .execute(params![format!("conversation:s{i}"), i, read_through, archived])
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_follow_every_edit_kind_and_match_rebuild() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        seed_items(&store, 60);
+        let expected = {
+            let connection = store.connection().unwrap();
+            rebuild_counters(connection.sqlite().unwrap()).unwrap()
+        };
+        assert_eq!(live_counters(&store), expected);
+        assert_eq!(expected.0, 32); // 60 items: unread = not(read every 3rd) and not(archived every 5th)
+        assert!(expected.1 >= 0);
+
+        // Read one unread item -> active_unread drops by one.
+        let page = store
+            .inbox_page(InboxFilter {
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let first = &page["items"][0];
+        let before = live_counters(&store);
+        store
+            .edit_inbox(
+                first["id"].as_str().unwrap(),
+                InboxEdit::Read(first["activity_revision"].as_i64().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_counters(&store).0, before.0 - 1);
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+
+        // Archive one item -> active_unread drops by one if it was unread.
+        let page = store
+            .inbox_page(InboxFilter {
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let target = &page["items"][0];
+        let was_unread = target["unread"].as_bool().unwrap_or(false);
+        let before = live_counters(&store);
+        store
+            .edit_inbox(
+                target["id"].as_str().unwrap(),
+                InboxEdit::Preferences {
+                    revision: target["revision"].as_i64().unwrap(),
+                    pinned: None,
+                    archived: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        if was_unread {
+            assert_eq!(live_counters(&store).0, before.0 - 1);
+        }
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+    }
+
+    #[tokio::test]
+    async fn page_reads_counter_row_without_full_recount() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        seed_items(&store, 2000);
+
+        // Poison the maintained row with sentinel values. If the page read
+        // recomputed counts from inbox_items it would return the real values;
+        // returning the sentinels proves the O(1) row is the source.
+        {
+            let connection = store.connection().unwrap();
+            connection
+                .execute(
+                    "UPDATE inbox_counters SET active_unread = 111, pending_approvals = 222 WHERE id = 1",
+                    params![],
+                )
+                .unwrap();
+        }
+        let page = store
+            .inbox_page(InboxFilter {
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            page["counts"],
+            json!({"active_unread": 111, "pending_approvals": 222})
+        );
+
+        // A rebuild recomputes the authoritative values from the fixture.
+        let expected = {
+            let connection = store.connection().unwrap();
+            rebuild_counters(connection.sqlite().unwrap()).unwrap()
+        };
+        assert_ne!(expected, (111, 222));
+        assert_eq!(live_counters(&store), expected);
+        let page = store
+            .inbox_page(InboxFilter {
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            page["counts"],
+            json!({"active_unread": expected.0, "pending_approvals": expected.1})
+        );
+    }
+
     #[tokio::test]
     async fn approval_changes_keep_pending_and_unread_counts_independent() {
         let store = SqliteStore::open_memory().unwrap();
@@ -204,5 +394,66 @@ mod tests {
         );
         let changes = store.inbox_changes(0).await.unwrap();
         assert_eq!(changes.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn delete_maintains_counters() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        seed_items(&store, 9);
+        // Also add a pending approval item so pending_approvals is exercised.
+        {
+            let connection = store.connection().unwrap();
+            connection.execute(
+                "INSERT INTO inbox_items
+                    (id, kind, source, title, preview, updated_at, target,
+                     activity_revision, revision, read_through, archived, pending)
+                 VALUES ('approval:del', 'approval', 'approval', 't', 'p',
+                         '2026-01-01T00:00:00Z', '{}', 100, 100, 100, 0, 1)",
+                params![],
+            ).unwrap();
+        }
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+        assert_eq!(live.1, 1);
+
+        {
+            let connection = store.connection().unwrap();
+            connection.execute("DELETE FROM inbox_items WHERE id = 'approval:del'", params![]).unwrap();
+            connection.execute("DELETE FROM inbox_items WHERE id = 'conversation:s1'", params![]).unwrap();
+        }
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+        assert_eq!(live.1, 0);
+        assert_eq!(live.0, rebuilt.0);
+    }
+
+    #[tokio::test]
+    async fn reimport_upsert_does_not_double_count() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        seed_items(&store, 9);
+        let before = live_counters(&store);
+        {
+            let connection = store.connection().unwrap();
+            // Simulate the upsert path used by inbox_conversation: a conflict
+            // update that refreshes an existing active unread item.
+            connection.execute(
+                "INSERT INTO inbox_items
+                    (id, kind, source, title, preview, updated_at, target,
+                     activity_revision, revision, read_through, archived, pending)
+                 VALUES ('conversation:s1', 'conversation', 'import', 't2', 'p2',
+                         '2026-01-02T00:00:00Z', '{}', 1, 50, 0, 0, 0)
+                 ON CONFLICT(id) DO UPDATE SET
+                    source=excluded.source, preview=excluded.preview,
+                    updated_at=excluded.updated_at, target=excluded.target,
+                    activity_revision=excluded.activity_revision,
+                    revision=excluded.revision, archived=0",
+                params![],
+            ).unwrap();
+        }
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+        assert_eq!(live, before); // item stayed active-unread: no net change
     }
 }

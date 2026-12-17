@@ -24,11 +24,32 @@ CREATE TABLE IF NOT EXISTS workspace_settings (
     revision INTEGER NOT NULL,
     value TEXT NOT NULL CHECK(json_valid(value))
 );
-CREATE VIEW IF NOT EXISTS inbox_counts AS
+-- Materialized badge counters. Maintained by the inbox_items triggers below
+-- inside the same write transaction as the item change that moves them. Both
+-- the change-log snapshot view (`inbox_counts`) and the page read path resolve
+-- counts from this single row in O(1) instead of scanning the whole inbox table.
+DROP TRIGGER IF EXISTS inbox_change_insert;
+DROP TRIGGER IF EXISTS inbox_change_update;
+DROP TRIGGER IF EXISTS inbox_counters_delete;
+DROP VIEW IF EXISTS inbox_counts;
+CREATE TABLE IF NOT EXISTS inbox_counters (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    active_unread INTEGER NOT NULL DEFAULT 0,
+    pending_approvals INTEGER NOT NULL DEFAULT 0
+);
+-- Backfill exactly once: when the counter row is first created (fresh DB or
+-- migration of an older DB). Later startups keep the transactionally
+-- maintained values and skip this full-table scan.
+INSERT INTO inbox_counters (id, active_unread, pending_approvals)
+SELECT 1,
+    (SELECT COUNT(*) FROM inbox_items WHERE archived = 0 AND read_through < activity_revision),
+    (SELECT COUNT(*) FROM inbox_items WHERE kind = 'approval' AND pending = 1)
+WHERE NOT EXISTS (SELECT 1 FROM inbox_counters WHERE id = 1);
+CREATE VIEW inbox_counts AS
     SELECT json_object(
-        'active_unread', COUNT(*) FILTER (WHERE archived = 0 AND read_through < activity_revision),
-        'pending_approvals', COUNT(*) FILTER (WHERE kind = 'approval' AND pending = 1)
-    ) AS payload FROM inbox_items;
+        'active_unread', active_unread,
+        'pending_approvals', pending_approvals
+    ) AS payload FROM inbox_counters WHERE id = 1;
 CREATE VIEW IF NOT EXISTS inbox_payload AS
     SELECT *,
         json_object(
@@ -42,15 +63,38 @@ CREATE VIEW IF NOT EXISTS inbox_payload AS
             'pending', json(CASE WHEN pending THEN 'true' ELSE 'false' END)
         ) AS payload
     FROM inbox_items;
+-- AFTER triggers compute the counter delta from OLD/NEW so every path
+-- (plain INSERT, INSERT ... ON CONFLICT DO UPDATE, ON CONFLICT DO NOTHING,
+-- direct UPDATE) adjusts the row exactly once, in the writer transaction.
+-- active_unread = archived = 0 AND read_through < activity_revision;
+-- pending_approvals = kind = 'approval' AND pending = 1 (independent of read state).
 CREATE TRIGGER IF NOT EXISTS inbox_change_insert AFTER INSERT ON inbox_items BEGIN
+    UPDATE inbox_counters SET
+        active_unread = active_unread + (NEW.archived = 0 AND NEW.read_through < NEW.activity_revision),
+        pending_approvals = pending_approvals + (NEW.kind = 'approval' AND NEW.pending = 1)
+    WHERE id = 1;
     INSERT INTO inbox_changes
     SELECT NEW.revision, json_object('item', json(inbox_payload.payload), 'counts', json(inbox_counts.payload))
     FROM inbox_payload, inbox_counts WHERE id = NEW.id;
 END;
 CREATE TRIGGER IF NOT EXISTS inbox_change_update AFTER UPDATE ON inbox_items BEGIN
+    UPDATE inbox_counters SET
+        active_unread = active_unread
+            + (NEW.archived = 0 AND NEW.read_through < NEW.activity_revision)
+            - (OLD.archived = 0 AND OLD.read_through < OLD.activity_revision),
+        pending_approvals = pending_approvals
+            + (NEW.kind = 'approval' AND NEW.pending = 1)
+            - (OLD.kind = 'approval' AND OLD.pending = 1)
+    WHERE id = 1;
     INSERT INTO inbox_changes
     SELECT NEW.revision, json_object('item', json(inbox_payload.payload), 'counts', json(inbox_counts.payload))
     FROM inbox_payload, inbox_counts WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS inbox_counters_delete AFTER DELETE ON inbox_items BEGIN
+    UPDATE inbox_counters SET
+        active_unread = active_unread - (OLD.archived = 0 AND OLD.read_through < OLD.activity_revision),
+        pending_approvals = pending_approvals - (OLD.kind = 'approval' AND OLD.pending = 1)
+    WHERE id = 1;
 END;
 CREATE VIEW IF NOT EXISTS inbox_next_revision AS
     SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM inbox_changes;

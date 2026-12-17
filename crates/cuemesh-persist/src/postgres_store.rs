@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("postgres/007_sync.sql"),
     include_str!("lineage.sql"),
     include_str!("goals.sql"),
+    include_str!("postgres/008_inbox_counters.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
