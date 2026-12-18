@@ -239,6 +239,14 @@ fn personal_routes(state: &AppState) -> Router<AppState> {
             get(wecom::list_wecom_installations),
         )
         .route(
+            "/api/v1/personal/{id}/wecom/channels",
+            get(wecom::list_wecom_channels),
+        )
+        .route(
+            "/api/v1/personal/{id}/wecom/channels/{install_id}/verify",
+            post(wecom::verify_wecom_channel),
+        )
+        .route(
             "/api/v1/personal/{id}/wecom/install/begin",
             post(wecom::begin_wecom_scan_install),
         )

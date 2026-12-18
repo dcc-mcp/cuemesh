@@ -23,9 +23,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path as FsPath;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -36,6 +37,8 @@ const WECOM_DEFAULT_WS_URL: &str = "wss://openws.work.weixin.qq.com";
 pub const DEFAULT_WECOM_SOURCE_ID: &str = "cuemesh";
 const WECOM_QR_TTL_SECONDS: i64 = 300;
 const WECOM_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const WECOM_VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PENDING_VERIFICATIONS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WecomInstallation {
@@ -118,10 +121,19 @@ struct WecomScanSession {
 struct LiveWecomEntry {
     handle: tokio::task::JoinHandle<()>,
     status: WecomRuntimeStatus,
+    generation: u64,
+    connection: u64,
+    probes: mpsc::UnboundedSender<ProbeRequest>,
+}
+
+struct ProbeRequest {
+    connection: u64,
+    reply: oneshot::Sender<bool>,
 }
 
 static WECOM_SCAN_SESSIONS: OnceLock<Mutex<HashMap<String, WecomScanSession>>> = OnceLock::new();
 static PERSONAL_WECOM_LIVE: OnceLock<Mutex<HashMap<String, LiveWecomEntry>>> = OnceLock::new();
+static LIVE_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// Serializes installation lifecycle mutations (persist + connector reconcile
 /// and delete + connector stop) so a registration cannot start a connector for
 /// an installation deleted concurrently, and vice versa.
@@ -141,6 +153,10 @@ fn live_registry() -> &'static Mutex<HashMap<String, LiveWecomEntry>> {
 
 fn runtime_key(agent_id: &str, install_id: &str) -> String {
     format!("{agent_id}:{install_id}")
+}
+
+fn next_generation() -> u64 {
+    LIVE_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 fn current_epoch_secs() -> i64 {
@@ -257,12 +273,16 @@ pub(crate) fn configured_wecom_source_id(root: &FsPath) -> Option<String> {
     Some(DEFAULT_WECOM_SOURCE_ID.to_string())
 }
 
-fn update_live_status(key: &str, update: impl FnOnce(&mut WecomRuntimeStatus)) {
+fn update_live_entry(key: &str, update: impl FnOnce(&mut LiveWecomEntry)) {
     if let Ok(mut reg) = live_registry().lock() {
         if let Some(entry) = reg.get_mut(key) {
-            update(&mut entry.status);
+            update(entry);
         }
     }
+}
+
+fn update_live_status(key: &str, update: impl FnOnce(&mut WecomRuntimeStatus)) {
+    update_live_entry(key, |entry| update(&mut entry.status));
 }
 
 fn snapshot_live_status(
@@ -393,6 +413,7 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
         let install_id_owned = inst.id.clone();
         let bot_id_owned = inst.bot_id.clone();
         let key_clone = key.clone();
+        let (probes, probe_rx) = mpsc::unbounded_channel();
 
         let handle = tokio::spawn(async move {
             run_personal_wecom_connector(
@@ -402,6 +423,7 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
                 install_id_owned,
                 bot_id_owned,
                 secret,
+                probe_rx,
             )
             .await;
         });
@@ -415,6 +437,9 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
                     ws_state: "connecting".to_string(),
                     ..Default::default()
                 },
+                generation: next_generation(),
+                connection: 0,
+                probes,
             },
         );
     }
@@ -456,6 +481,16 @@ where
         .send(Message::Text(frame.to_string().into()))
         .await
         .map_err(|_| ())
+}
+
+fn ping_acknowledged(frame: &Value) -> bool {
+    if frame.get("errcode").and_then(Value::as_i64) != Some(0) {
+        return false;
+    }
+    matches!(
+        frame.get("cmd").and_then(Value::as_str),
+        None | Some("ping")
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -565,15 +600,17 @@ async fn run_personal_wecom_connector(
     install_id: String,
     bot_id: String,
     secret: String,
+    mut probe_rx: mpsc::UnboundedReceiver<ProbeRequest>,
 ) {
     let ws_url = wecom_ws_url();
     let mut retry_delay = Duration::from_secs(2);
 
     loop {
-        update_live_status(&key, |s| {
-            s.ws_connected = false;
-            if s.ws_state != "reconnecting" {
-                s.ws_state = "connecting".to_string();
+        update_live_entry(&key, |entry| {
+            entry.connection = 0;
+            entry.status.ws_connected = false;
+            if entry.status.ws_state != "reconnecting" {
+                entry.status.ws_state = "connecting".to_string();
             }
         });
 
@@ -630,15 +667,18 @@ async fn run_personal_wecom_connector(
         })
         .await;
 
-        match ack {
+        let connection = match ack {
             Ok(Some((0, _))) => {
                 retry_delay = Duration::from_secs(2);
-                update_live_status(&key, |s| {
-                    s.ws_connected = true;
-                    s.ws_state = "connected".to_string();
-                    s.last_connected_at = Some(now());
-                    s.last_error = None;
+                let connection = next_generation();
+                update_live_entry(&key, |entry| {
+                    entry.connection = connection;
+                    entry.status.ws_connected = true;
+                    entry.status.ws_state = "connected".to_string();
+                    entry.status.last_connected_at = Some(now());
+                    entry.status.last_error = None;
                 });
+                connection
             }
             Ok(Some((code, msg))) => {
                 update_live_status(&key, |s| {
@@ -664,9 +704,10 @@ async fn run_personal_wecom_connector(
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
                 continue;
             }
-        }
+        };
 
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+        let mut pending: HashMap<String, oneshot::Sender<bool>> = HashMap::new();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
         heartbeat.tick().await;
 
@@ -685,19 +726,44 @@ async fn run_personal_wecom_connector(
                         break;
                     }
                 }
+                probe = probe_rx.recv() => {
+                    let Some(probe) = probe else { return; };
+                    pending.retain(|_, reply| !reply.is_closed());
+                    if probe.connection != connection || pending.len() >= MAX_PENDING_VERIFICATIONS {
+                        let _ = probe.reply.send(false);
+                        continue;
+                    }
+                    let req_id = Uuid::new_v4().simple().to_string();
+                    if send_ws_json(&mut writer, &json!({
+                        "cmd": "ping",
+                        "headers": { "req_id": req_id }
+                    })).await.is_err() {
+                        let _ = probe.reply.send(false);
+                        break;
+                    }
+                    pending.insert(req_id, probe.reply);
+                }
                 incoming = reader.next() => {
                     let Some(Ok(message)) = incoming else { break; };
                     match message {
                         Message::Text(text) => {
                             if let Ok(frame) = serde_json::from_str::<Value>(text.as_ref()) {
-                                handle_personal_wecom_frame(
-                                    &state,
-                                    &key,
-                                    &agent_id,
-                                    &install_id,
-                                    &outbound_tx,
-                                    frame,
-                                ).await;
+                                let reply = frame
+                                    .pointer("/headers/req_id")
+                                    .and_then(Value::as_str)
+                                    .and_then(|req_id| pending.remove(req_id));
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(ping_acknowledged(&frame));
+                                } else {
+                                    handle_personal_wecom_frame(
+                                        &state,
+                                        &key,
+                                        &agent_id,
+                                        &install_id,
+                                        &outbound_tx,
+                                        frame,
+                                    ).await;
+                                }
                             }
                         }
                         Message::Ping(payload) => {
@@ -712,10 +778,13 @@ async fn run_personal_wecom_connector(
             }
         }
 
-        update_live_status(&key, |s| {
-            s.ws_connected = false;
-            s.ws_state = "reconnecting".to_string();
-            s.last_error = Some("WebSocket connection closed; reconnecting...".to_string());
+        pending.clear();
+        update_live_entry(&key, |entry| {
+            entry.connection = 0;
+            entry.status.ws_connected = false;
+            entry.status.ws_state = "reconnecting".to_string();
+            entry.status.last_error =
+                Some("WebSocket connection closed; reconnecting...".to_string());
         });
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
@@ -932,6 +1001,112 @@ pub(crate) async fn list_wecom_installations(
         "scan_install_supported": source_id.is_some(),
         "official_qc_source_configured": source_id.is_some(),
         "active_source_id": source_id,
+    })))
+}
+
+fn is_live_connected(agent_id: &str, inst: &WecomInstallation) -> bool {
+    if inst.agent_id != agent_id || inst.mode == "group_webhook" || inst.status != "active" {
+        return false;
+    }
+    let key = runtime_key(agent_id, &inst.id);
+    live_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| {
+            reg.get(&key).map(|entry| {
+                entry.status.ws_connected && entry.connection != 0 && !entry.handle.is_finished()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn live_probe_target(key: &str) -> Option<(u64, u64, mpsc::UnboundedSender<ProbeRequest>)> {
+    let reg = live_registry().lock().ok()?;
+    let entry = reg.get(key)?;
+    (entry.status.ws_connected && entry.connection != 0 && !entry.handle.is_finished())
+        .then(|| (entry.generation, entry.connection, entry.probes.clone()))
+}
+
+fn same_live_connection(key: &str, generation: u64, connection: u64) -> bool {
+    live_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| {
+            reg.get(key).map(|entry| {
+                entry.generation == generation
+                    && entry.connection == connection
+                    && entry.status.ws_connected
+                    && !entry.handle.is_finished()
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) async fn list_wecom_channels(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let installations = load_installations(&workspace_root(&state, &agent_id));
+    let channels: Vec<Value> = installations
+        .into_iter()
+        .filter(|inst| inst.agent_id == agent_id && inst.mode != "group_webhook")
+        .map(|inst| {
+            let connected = is_live_connected(&agent_id, &inst);
+            json!({
+                "id": inst.id,
+                "agent_id": inst.agent_id,
+                "bot_name": inst.bot_name,
+                "connected": connected,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "channels": channels })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifyWecomChannelRequest {
+    pub request_id: String,
+}
+
+pub(crate) async fn verify_wecom_channel(
+    State(state): State<AppState>,
+    Path((agent_id, install_id)): Path<(String, String)>,
+    Json(req): Json<VerifyWecomChannelRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let request_id = req.request_id.trim().to_string();
+    if request_id.is_empty() || request_id.len() > 64 || Uuid::parse_str(&request_id).is_err() {
+        return Err(ServerError::InvalidRequest(
+            "request_id must be a UUID".into(),
+        ));
+    }
+    let installations = load_installations(&workspace_root(&state, &agent_id));
+    let Some(inst) = installations
+        .into_iter()
+        .find(|inst| inst.id == install_id && inst.agent_id == agent_id)
+    else {
+        return Err(ServerError::NotFound(install_id));
+    };
+
+    let key = runtime_key(&agent_id, &install_id);
+    let mut verified = false;
+    if inst.mode != "group_webhook" && inst.status == "active" {
+        if let Some((generation, connection, probes)) = live_probe_target(&key) {
+            let (reply, rx) = oneshot::channel();
+            if probes.send(ProbeRequest { connection, reply }).is_ok()
+                && matches!(timeout(WECOM_VERIFY_TIMEOUT, rx).await, Ok(Ok(true)))
+            {
+                verified = same_live_connection(&key, generation, connection);
+            }
+        }
+    }
+    let connected = is_live_connected(&agent_id, &inst);
+    Ok(Json(json!({
+        "request_id": request_id,
+        "agent_id": agent_id,
+        "installation_id": install_id,
+        "connected": connected,
+        "ok": verified && connected,
     })))
 }
 
@@ -1577,4 +1752,27 @@ fn finalize_wecom_installation(
         }),
     );
     Ok(inst)
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::ping_acknowledged;
+    use serde_json::json;
+
+    #[test]
+    fn ping_acknowledgement_requires_a_successful_ping_reply() {
+        assert!(ping_acknowledged(
+            &json!({"headers": {"req_id": "r"}, "errcode": 0})
+        ));
+        assert!(ping_acknowledged(
+            &json!({"headers": {"req_id": "r"}, "errcode": 0, "cmd": "ping"})
+        ));
+        assert!(!ping_acknowledged(
+            &json!({"headers": {"req_id": "r"}, "errcode": 1})
+        ));
+        assert!(!ping_acknowledged(&json!({"headers": {"req_id": "r"}})));
+        assert!(!ping_acknowledged(
+            &json!({"headers": {"req_id": "r"}, "errcode": 0, "cmd": "aibot_msg_callback"})
+        ));
+    }
 }
