@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.12.0](https://github.com/dcc-mcp/cuemesh/compare/v0.11.1...v0.12.0) (2026-12-18)
+
+
+### Features
+
+* **personal:** WeCom official QR + hot WS, native WeChat iLink, and unified GitHub auth & PR sync ([546d92c](https://github.com/dcc-mcp/cuemesh/commit/546d92c211c71bbd7596037c6ae9869e1f92f719))
+* **personal:** WeCom official QR + hot WS, native WeChat iLink, and unified GitHub auth & PR sync ([71c889f](https://github.com/dcc-mcp/cuemesh/commit/71c889f02ba7b89ed263c9a9f10063f1433e7218))
+
+
+### Bug Fixes
+
+* **personal:** address remaining PR review findings on manifest nonce, IPv6 loopback and PR cache ([2205b49](https://github.com/dcc-mcp/cuemesh/commit/2205b4930184d81bac476d861974bf6d8b13dc5f))
+* **personal:** harden channel and GitHub integration review findings ([86eee73](https://github.com/dcc-mcp/cuemesh/commit/86eee7376ea685e24e3ee8ec391fb1cbb70a91a6))
+* **personal:** harden GitHub refresh, WeChat pairing, and WeCom lifecycle review findings ([1365826](https://github.com/dcc-mcp/cuemesh/commit/13658260f0286a4846d26a541e1faf514f005e2a))
+* **personal:** resolve GitHub refresh race and WeChat PIN deadlock ([acd21a0](https://github.com/dcc-mcp/cuemesh/commit/acd21a0e8bf97fafb4d010bd43ced5ce21b6c1b5))
+
 ## [0.11.1](https://github.com/dcc-mcp/cuemesh/compare/v0.11.0...v0.11.1) (2026-12-17)
 
 
