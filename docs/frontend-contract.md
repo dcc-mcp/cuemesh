@@ -126,6 +126,9 @@ Reusing a run idempotency key with a different context returns a conflict.
 
 ### Voice dictation & Live Call input modality metadata
 
+The full Live Call transport contract is documented in
+[live-calls.md](live-calls.md).
+
 Any client performing speech-to-text dictation (Desktop, Web, Mobile, or DCC
 sidebar) or Live Voice Calls may attach typed input-modality metadata on
 `context.attrs` (either with `kind: "voice"` or alongside another source kind
