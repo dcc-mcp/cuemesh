@@ -126,6 +126,16 @@ fn sql_filters_counts_and_keyset_pages_agree() {
         ..Default::default()
     };
     assert_eq!(page(&db, &missing).unwrap().counts.total, 0);
+    let boundary = IssueFilter {
+        q: Some(
+            std::iter::repeat("term")
+                .take(64)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        ..Default::default()
+    };
+    assert!(page(&db, &boundary).is_ok());
 }
 
 #[test]
@@ -209,10 +219,13 @@ fn long_descriptions_are_stored_outside_indexed_terms_and_searchable() {
         0
     );
     assert_eq!(
-        page(&db, &IssueFilter {
-            q: Some("xxxx".into()),
-            ..Default::default()
-        })
+        page(
+            &db,
+            &IssueFilter {
+                q: Some("xxxx".into()),
+                ..Default::default()
+            }
+        )
         .unwrap()
         .items
         .len(),
@@ -221,11 +234,108 @@ fn long_descriptions_are_stored_outside_indexed_terms_and_searchable() {
 }
 
 #[test]
+fn external_ids_and_keys_are_searchable_without_text_terms() {
+    let db = setup();
+    let mut item = record(1);
+    item.external_bindings.push(
+        serde_json::from_value(json!({
+            "tracker_id":"jira", "driver":"generic", "external_id":"JIRA-402",
+            "external_key":"402", "sync_direction":"bidirectional", "sync_state":"synced"
+        }))
+        .unwrap(),
+    );
+    put(&db, &item).unwrap();
+    for query in ["JIRA-402", "402"] {
+        assert_eq!(
+            page(
+                &db,
+                &IssueFilter {
+                    q: Some(query.into()),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .items
+            .len(),
+            1
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM issue_terms WHERE issue_id=?1 AND kind='text'",
+            [&item.id],
+            |row| row.get::<i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn deciding_approval_removes_issue_link() {
+    use crate::Store;
+    let store = crate::SqliteStore::open_memory().unwrap();
+    store.migrate().await.unwrap();
+    let mut item = record(1);
+    item.external_bindings.push(
+        serde_json::from_value(json!({
+            "tracker_id":"tracker", "driver":"generic", "external_id":"ITEM-1",
+            "sync_direction":"bidirectional", "sync_state":"synced"
+        }))
+        .unwrap(),
+    );
+    store.commit_issues(0, 101, vec![item]).await.unwrap();
+    let approval = ApprovalRecord {
+        id: "approval-1".into(),
+        session_id: None,
+        run_id: None,
+        status: "pending".into(),
+        summary: "tracker:ITEM-1".into(),
+        created_at: "2026-01-01".into(),
+        decided_at: None,
+        decided_by: None,
+    };
+    store.upsert_approval(&approval).await.unwrap();
+    let links = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM issue_approval_links WHERE approval_id=?1",
+            [&approval.id],
+            |row| row.get::<i64>(0),
+        )
+        .unwrap();
+    assert_eq!(links, 1);
+    let mut decided = approval.clone();
+    decided.status = "approved".into();
+    assert!(store.decide_pending_approval(&decided).await.unwrap());
+    let links = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM issue_approval_links WHERE approval_id=?1",
+            [&approval.id],
+            |row| row.get::<i64>(0),
+        )
+        .unwrap();
+    assert_eq!(links, 0);
+}
+
+#[test]
 fn issue_query_rejects_unbounded_term_lists() {
     let db = setup();
-    let query = std::iter::repeat("term").take(65).collect::<Vec<_>>().join(" ");
+    let query = std::iter::repeat("term")
+        .take(65)
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(matches!(
-        page(&db, &IssueFilter { q: Some(query), ..Default::default() }),
+        page(
+            &db,
+            &IssueFilter {
+                q: Some(query),
+                ..Default::default()
+            }
+        ),
         Err(PersistError::InvalidInput("issue query has too many terms"))
     ));
 }

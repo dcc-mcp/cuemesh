@@ -146,7 +146,7 @@ fn ensure_search_text_column(connection: &Connection) -> Result<bool, PersistErr
             params![], |row| row.get::<i64>(0),
         )? > 0,
         Connection::Postgres(_) => connection.query_row(
-            "SELECT COUNT(*) FROM information_schema.columns WHERE table_name='issue_records' AND column_name='search_text'",
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='issue_records' AND column_name='search_text'",
             params![], |row| row.get::<i64>(0),
         )? > 0,
     };
@@ -298,21 +298,22 @@ fn put(connection: &Connection, r: &IssueRecord) -> Result<(), PersistError> {
         search_text.push(' ');
         search_text.push_str(&pr.repo);
     }
+    for binding in &r.external_bindings {
+        search_text.push(' ');
+        search_text.push_str(&binding.external_id);
+        if let Some(key) = &binding.external_key {
+            search_text.push(' ');
+            search_text.push_str(key);
+        }
+    }
     connection.execute("INSERT INTO issue_records(id, issue_key, lookup_key, updated_at, status, raw_status, project, project_lookup, kind, raw_type, parent_id, parent_key, priority, assignee, has_pr, has_external, search_text, payload)
         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
         ON CONFLICT(id) DO UPDATE SET issue_key=excluded.issue_key, lookup_key=excluded.lookup_key, updated_at=excluded.updated_at, status=excluded.status, raw_status=excluded.raw_status, project=excluded.project, project_lookup=excluded.project_lookup, kind=excluded.kind, raw_type=excluded.raw_type, parent_id=excluded.parent_id, parent_key=excluded.parent_key, priority=excluded.priority, assignee=excluded.assignee, has_pr=excluded.has_pr, has_external=excluded.has_external, search_text=excluded.search_text, payload=excluded.payload",
         params![r.id,r.key,r.key.to_ascii_lowercase(),r.updated_at,status_name(r.status_state),r.raw_status.to_ascii_lowercase(),project,project.map(str::to_ascii_lowercase),r.kind.as_str(),r.raw_type.as_ref().map(|s| s.to_ascii_lowercase()),r.parent_id,r.parent_key,r.priority.as_ref().map(|s| s.to_ascii_lowercase()),r.assignee.as_ref().map(|s| s.to_ascii_lowercase()),i64::from(!r.linked_prs.is_empty()),i64::from(!r.external_bindings.is_empty()),search_text.to_ascii_lowercase(),serde_json::to_string(r)?])?;
     connection.execute("DELETE FROM issue_terms WHERE issue_id=?1", [&r.id])?;
     let mut terms = std::collections::BTreeSet::new();
-    for s in [&r.key, &r.title] {
-        terms.insert(("text", s.to_ascii_lowercase()));
-    }
-    if let Some(p) = project {
-        terms.insert(("text", p.to_ascii_lowercase()));
-    }
     for label in &r.labels {
         terms.insert(("label", label.to_ascii_lowercase()));
-        terms.insert(("text", label.to_ascii_lowercase()));
     }
     for binding in &r.bound_sessions {
         terms.insert(("session", binding.session_id.clone()));
@@ -334,18 +335,10 @@ fn put(connection: &Connection, r: &IssueRecord) -> Result<(), PersistError> {
         }
         terms.insert(("source", binding.tracker_id.to_ascii_lowercase()));
         terms.insert(("source", binding.driver.to_ascii_lowercase()));
-        terms.insert(("text", binding.external_id.to_ascii_lowercase()));
-        if let Some(key) = &binding.external_key {
-            terms.insert(("text", key.to_ascii_lowercase()));
-        }
         terms.insert((
             "approval_key",
             format!("{}:{}", binding.tracker_id, binding.external_id),
         ));
-    }
-    for pr in &r.linked_prs {
-        terms.insert(("text", pr.title.to_ascii_lowercase()));
-        terms.insert(("text", pr.repo.to_ascii_lowercase()));
     }
     for (kind, value) in terms {
         connection.execute(
@@ -535,7 +528,7 @@ fn predicate(filter: &IssueFilter) -> Result<Predicate, PersistError> {
             }
             let value = p.bind(format!("%{}%", escaped(&low)));
             p.clauses
-                .push(format!("LOWER(i.search_text) LIKE {value} ESCAPE '!'"));
+                .push(format!("i.search_text LIKE {value} ESCAPE '!'"));
         }
     }
     Ok(p)
