@@ -44,6 +44,7 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/models", get(handle))
         .route("/v1/services", get(handle))
+        .route("/v1/services/{alias}/{capability}/usage", get(handle))
         .route("/v1/chat/completions", post(handle))
         .route("/v1/responses", post(handle))
         .route("/v1/messages", post(handle))
@@ -208,6 +209,13 @@ async fn dispatch(
         return Ok(Json(catalog(&state, &r, app, path == "/v1/models", &search.q)).into_response());
     }
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    if let ["v1", "services", alias, op, "usage"] = parts.as_slice() {
+        if !body.is_empty() || header(headers, "x-cuemesh-connection")?.is_none() {
+            return Err(invalid);
+        }
+        let call = Call::new(&state, &r, app, alias, op, headers)?;
+        return usage::app_summary(&call).await.map(IntoResponse::into_response);
+    }
     let mut input = if body.is_empty() {
         json!({})
     } else {

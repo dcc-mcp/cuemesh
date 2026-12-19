@@ -2,7 +2,9 @@
 //! idempotency key or upstream error is part of the attempt interface.
 #[cfg(test)]
 mod tests;
-use crate::{accounts::ScopedState, custom_agents, AppState, ServerError};
+#[cfg(test)]
+use crate::AppState;
+use crate::{accounts::ScopedState, custom_agents, ServerError};
 use axum::{
     extract::Query,
     http::{HeaderMap, StatusCode},
@@ -82,6 +84,33 @@ fn decode<T: serde::de::DeserializeOwned>(v: String) -> Result<T, ServerError> {
 }
 fn encode<T: serde::Serialize>(v: T) -> Result<String, ServerError> {
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v)?))
+}
+
+/// Grants authorize a fixed aggregate, never the account's usage records or
+/// arbitrary client-provided filters. Querying the aggregate is not an attempt.
+pub(super) async fn app_summary(call: &super::Call<'_>) -> Result<Json<Value>, StatusCode> {
+    let filter = UsageFilter {
+        app: Some(call.app.id.clone()),
+        tenant: Some(call.app.tenant.clone()),
+        workspace: Some(call.app.workspace.clone()),
+        service: Some(call.conn.id.clone()),
+        route: Some(format!("{}/{}", call.alias, call.op)),
+        origin: Some("gateway".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    let store = call.state.store.clone();
+    let permit = READS.acquire().await.expect("static semaphore");
+    let page = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        tokio::runtime::Handle::current().block_on(store.usage_page(filter))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(
+        json!({"connection":call.conn.id,"summary":page.summary}),
+    ))
 }
 
 pub(crate) async fn get_usage(

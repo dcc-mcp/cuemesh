@@ -7,7 +7,7 @@ use tokio::io::AsyncReadExt;
 #[derive(Clone)]
 pub(crate) struct Gateway {
     pub(crate) journal: usage::Journal,
-    pub(super) path: Option<PathBuf>,
+    pub(crate) path: Option<PathBuf>,
     pub(super) client: Option<reqwest::Client>,
 }
 

@@ -16,6 +16,15 @@ Bind locally to the **alias and connection ID** under the current app identity. 
 
 ## Read one connection
 
+The Desktop-enabled gateway build exposes `GET /v1/services/{alias}/{capability}/usage`.
+Send the application key and required `X-CueMesh-Connection`. The server resolves
+the current grant again and returns only `connection` and `summary`, scoped to
+the exact account, tenant, workspace, app, operation and service. This endpoint
+accepts no query parameters. It excludes external reports and never returns
+event bodies or broader account records. A usage lookup does not create a
+billable attempt. Older standalone builds can return 404. Do not repeat the
+original operation to recover a missing summary.
+
 All examples use `POST /v1/services/{alias}/{capability}` and `Content-Type: application/json`.
 
 | Alias | Grant | JSON input | Successful result |

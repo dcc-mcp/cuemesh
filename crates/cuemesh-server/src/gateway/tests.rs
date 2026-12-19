@@ -331,6 +331,33 @@ async fn concurrent_owner_decisions_have_one_winner() {
 }
 
 #[tokio::test]
+async fn app_usage_exposes_only_the_current_granted_route() {
+    let f = Fixture::new().await;
+    let route = "/v1/services/issues/work.get";
+    let usage = "/v1/services/issues/work.get/usage";
+    let lan = &[("x-cuemesh-connection", "multica-lan")];
+    let cloud = &[("x-cuemesh-connection", "multica-cloud")];
+    assert_eq!(f.call(0, route, json!({"id":"ART-1"}), lan).await.0, 200);
+    let (status, value) = f.call(0, usage, Value::Null, lan).await;
+    assert_eq!(status, 200);
+    assert_eq!(value["summary"]["requests"], 1);
+    assert!(value.get("records").is_none());
+    assert_eq!(
+        f.call(1, usage, Value::Null, cloud).await.1["summary"]["requests"],
+        0
+    );
+    assert_eq!(f.call(1, usage, Value::Null, lan).await.0, 409);
+    assert_eq!(f.call(0, usage, Value::Null, &[]).await.0, 400);
+    assert_eq!(
+        f.call(0, &format!("{usage}?app=cloud"), Value::Null, lan)
+            .await
+            .0,
+        400
+    );
+    assert_eq!(f.state.store.list_usage().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn desktop_search_is_scoped_redacted_and_explicitly_pinned() {
     let mut f = Fixture::new().await;
     let mut config: Value =

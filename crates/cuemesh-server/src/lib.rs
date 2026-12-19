@@ -240,6 +240,13 @@ fn entrypoint_cwd(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
 }
 
 impl AppState {
+    /// Select an operator-owned gateway registry without mutating process-wide
+    /// environment variables in an embedded host.
+    pub fn with_gateway_file(mut self, path: std::path::PathBuf) -> Self {
+        self.gateway.path = Some(path);
+        self
+    }
+
     pub fn with_manifest_directory(mut self, directory: std::path::PathBuf) -> Self {
         self.manifest_dir = Some(directory);
         self
