@@ -8,6 +8,7 @@ mod bots;
 mod codebuddy_acp;
 mod codex_app_server;
 mod collaboration;
+pub mod companion;
 pub use backups::restore_backup;
 mod context_budget;
 mod context_recall;
@@ -149,6 +150,7 @@ pub struct AppState {
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) live_calls: live_call::LiveCallRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
+    companion: Option<companion::Observer>,
     /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
     pub(crate) harness: Arc<harness_runtime::HarnessRuntime>,
     /// Pluggable audit destination for sensitive account operations (ADR 0001).
@@ -476,6 +478,7 @@ impl AppState {
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             live_calls: live_call::LiveCallRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
+            companion: None,
             harness,
             audit,
             accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
