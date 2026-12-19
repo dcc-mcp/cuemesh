@@ -145,6 +145,7 @@ pub struct AppState {
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
     codex_warm: codex_app_server::WarmSessions,
+    wecom_connections: Arc<Mutex<HashMap<String, WecomConnection>>>,
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     sync: sync::SyncRuntime,
@@ -186,6 +187,7 @@ impl std::ops::Deref for AppState {
 
 // A reconnect replaces both the writer and its request/stream IDs together.
 struct WecomConnection {
+    account_id: String,
     sender: mpsc::UnboundedSender<Value>,
     reply: Option<WecomReplyContext>,
 }
@@ -478,6 +480,7 @@ impl AppState {
             ),
             codex_catalogs: codex_app_server::Catalogs::default(),
             codex_warm: codex_app_server::WarmSessions::default(),
+            wecom_connections: Arc::new(Mutex::new(HashMap::new())),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
             sync,
@@ -5346,6 +5349,7 @@ async fn send_channel_message(
         let connections = state.wecom_connections.lock().await;
         let connection = connections
             .get(&id)
+            .filter(|connection| connection.account_id == state.account_id)
             .ok_or_else(|| ServerError::InvalidRequest(format!("channel {id} is not connected")))?;
         let context = connection
             .reply
@@ -5496,6 +5500,7 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
         state.wecom_connections.lock().await.insert(
             channel.id.clone(),
             WecomConnection {
+                account_id: state.account_id.clone(),
                 sender: sender.clone(),
                 reply: None,
             },
@@ -5616,7 +5621,9 @@ async fn handle_wecom_frame(
         .lock()
         .await
         .get_mut(&channel.id)
-        .filter(|connection| connection.sender.same_channel(sender))
+        .filter(|connection| {
+            connection.account_id == state.account_id && connection.sender.same_channel(sender)
+        })
     {
         connection.reply = Some(WecomReplyContext {
             session_id: session.id.clone(),
@@ -6232,7 +6239,10 @@ async fn list_channels(accounts::ScopedState(state): accounts::ScopedState) -> J
                 "status": {
                     "configured": configured,
                     "transport": if websocket { "websocket" } else { "http" },
-                    "connected": websocket && connected_wecom.contains_key(&channel.id)
+                    "connected": websocket
+                        && connected_wecom
+                            .get(&channel.id)
+                            .is_some_and(|connection| connection.account_id == state.account_id)
                 }
             })
         })
