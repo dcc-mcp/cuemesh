@@ -3,6 +3,7 @@ use bytes::BytesMut;
 use postgres::types::{IsNull, ToSql, Type};
 use rusqlite::types::{FromSql, ToSqlOutput, Value, ValueRef};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -165,7 +166,13 @@ impl Row<'_, '_> {
     }
 }
 
-pub(super) enum Connection {
+pub(super) struct Connection {
+    inner: Backend,
+    pub(super) events: crate::live::Topics<()>,
+    pending_events: RefCell<BTreeSet<(String, Option<String>)>>,
+}
+
+pub(super) enum Backend {
     Sqlite(rusqlite::Connection),
     Postgres(PostgresConnection),
 }
@@ -176,29 +183,70 @@ pub(super) struct PostgresConnection {
 }
 
 impl Connection {
+    pub(super) fn sqlite_connection(db: rusqlite::Connection) -> Self {
+        Self {
+            inner: Backend::Sqlite(db),
+            events: Default::default(),
+            pending_events: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    pub(super) fn event_written(&self, event: &cuemesh_core::EventRecord) {
+        let subject = (
+            event.session_id.clone(),
+            event
+                .data
+                .get("run_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        );
+        let in_transaction = match &self.inner {
+            Backend::Sqlite(db) => !db.is_autocommit(),
+            Backend::Postgres(db) => db.in_transaction.get(),
+        };
+        if in_transaction {
+            self.pending_events.borrow_mut().insert(subject);
+        } else {
+            self.publish_event(&subject);
+        }
+    }
+
+    fn publish_event(&self, (session, run): &(String, Option<String>)) {
+        self.events
+            .publish(&crate::live::event_topic(session, None), ());
+        if let Some(run) = run {
+            self.events
+                .publish(&crate::live::event_topic(session, Some(run)), ());
+        }
+    }
+
     pub(super) fn postgres(client: postgres::Client) -> Self {
-        Self::Postgres(PostgresConnection {
-            client: RefCell::new(client),
-            in_transaction: Cell::new(false),
-        })
+        Self {
+            inner: Backend::Postgres(PostgresConnection {
+                client: RefCell::new(client),
+                in_transaction: Cell::new(false),
+            }),
+            events: Default::default(),
+            pending_events: RefCell::new(BTreeSet::new()),
+        }
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        matches!(self, Self::Postgres(connection) if connection.client.borrow().is_closed())
+        matches!(&self.inner, Backend::Postgres(connection) if connection.client.borrow().is_closed())
     }
 
     pub(super) fn sqlite(&self) -> Option<&rusqlite::Connection> {
-        match self {
-            Self::Sqlite(connection) => Some(connection),
-            Self::Postgres(_) => None,
+        match &self.inner {
+            Backend::Sqlite(connection) => Some(connection),
+            Backend::Postgres(_) => None,
         }
     }
 
     pub(super) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
         let values = params.values()?;
-        match self {
-            Self::Sqlite(db) => Ok(db.execute(sql, rusqlite::params_from_iter(values.iter()))?),
-            Self::Postgres(db) => self.write(move || {
+        match &self.inner {
+            Backend::Sqlite(db) => Ok(db.execute(sql, rusqlite::params_from_iter(values.iter()))?),
+            Backend::Postgres(db) => self.write(move || {
                 let bind = pg_parameters(&values);
                 let pg = bind
                     .iter()
@@ -215,9 +263,9 @@ impl Connection {
     }
 
     pub(super) fn execute_batch(&self, sql: &str) -> Result<()> {
-        match self {
-            Self::Sqlite(db) => Ok(db.execute_batch(sql)?),
-            Self::Postgres(db) => db
+        match &self.inner {
+            Backend::Sqlite(db) => Ok(db.execute_batch(sql)?),
+            Backend::Postgres(db) => db
                 .client
                 .borrow_mut()
                 .batch_execute(sql)
@@ -232,13 +280,13 @@ impl Connection {
         callback: impl FnOnce(&Row<'_, '_>) -> RowResult<T>,
     ) -> Result<T> {
         let values = params.values()?;
-        match self {
-            Self::Sqlite(db) => Ok(db.query_row(
+        match &self.inner {
+            Backend::Sqlite(db) => Ok(db.query_row(
                 sql,
                 rusqlite::params_from_iter(values.iter()),
                 |row| callback(&Row::Sqlite(row)),
             )?),
-            Self::Postgres(db) => {
+            Backend::Postgres(db) => {
                 let run = || {
                     let rows = db.query(sql, &values)?;
                     let row = rows.first().ok_or(Error::NoRows)?;
@@ -276,11 +324,11 @@ impl Connection {
     }
 
     pub(super) fn begin(&self, write: bool) -> Result<Transaction<'_>> {
-        match self {
-            Self::Sqlite(db) => {
+        match &self.inner {
+            Backend::Sqlite(db) => {
                 db.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?
             }
-            Self::Postgres(db) => {
+            Backend::Postgres(db) => {
                 db.client
                     .borrow_mut()
                     .batch_execute(if write {
@@ -310,7 +358,7 @@ impl Connection {
     }
 
     fn write<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-        if matches!(self, Self::Postgres(db) if !db.in_transaction.get()) {
+        if matches!(&self.inner, Backend::Postgres(db) if !db.in_transaction.get()) {
             let transaction = self.begin(true)?;
             let result = operation()?;
             transaction.commit()?;
@@ -378,15 +426,15 @@ impl Statement<'_> {
         mut callback: impl FnMut(&Row<'_, '_>) -> RowResult<T>,
     ) -> Result<std::vec::IntoIter<RowResult<T>>> {
         let values = params.values()?;
-        let rows: Vec<_> = match self.db {
-            Connection::Sqlite(db) => {
+        let rows: Vec<_> = match &self.db.inner {
+            Backend::Sqlite(db) => {
                 let mut stmt = db.prepare(&self.sql)?;
                 let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
                     callback(&Row::Sqlite(row))
                 })?;
                 rows.collect()
             }
-            Connection::Postgres(db) => db
+            Backend::Postgres(db) => db
                 .query(&self.sql, &values)?
                 .iter()
                 .map(|row| callback(&Row::Postgres(row)))
@@ -412,6 +460,9 @@ impl Transaction<'_> {
     pub(super) fn commit(mut self) -> Result<()> {
         self.db.execute_batch("COMMIT")?;
         self.active = false;
+        for subject in std::mem::take(&mut *self.db.pending_events.borrow_mut()) {
+            self.db.publish_event(&subject);
+        }
         Ok(())
     }
 }
@@ -420,8 +471,9 @@ impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.active {
             let _ = self.db.execute_batch("ROLLBACK");
+            self.db.pending_events.borrow_mut().clear();
         }
-        if let Connection::Postgres(db) = self.db {
+        if let Backend::Postgres(db) = &self.db.inner {
             db.in_transaction.set(false);
         }
     }

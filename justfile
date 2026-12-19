@@ -37,6 +37,10 @@ install-web:
     vx npm ci --prefix web/chat --install-links --ignore-scripts
 
 [working-directory: "web/chat"]
+test-web:
+    vx node --run test
+
+[working-directory: "web/chat"]
 build-web:
     vx node --run build
 

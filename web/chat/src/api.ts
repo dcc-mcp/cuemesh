@@ -208,10 +208,25 @@ export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "CueMesh 请求失败";
 }
 
-export function watchSession(id: string, after: number, onChange: () => void) {
+export function watchSession(id: string, after: number, onChange: (message?: Message) => void, onPacing?: (interval: number) => void) {
   const stream = new EventSource(`/api/v1${sessionPath(id)}/events?after=${after}`);
-  stream.addEventListener("message.created", onChange);
-  stream.addEventListener("session.imported", onChange);
+  stream.addEventListener("message.created", (event: MessageEvent<string>) => {
+    try {
+      const message = JSON.parse(event.data).message;
+      if (message?.session_id === id && typeof message.id === "string" && typeof message.role === "string"
+        && typeof message.content === "string" && typeof message.created_at === "string") {
+        onChange(message);
+      } else onChange();
+    } catch { onChange(); }
+  });
+  stream.addEventListener("session.imported", () => onChange());
+  stream.addEventListener("live.config", (event: MessageEvent<string>) => {
+    try {
+      const interval = JSON.parse(event.data).keepalive_ms;
+      if (typeof interval === "number" && Number.isFinite(interval)) onPacing?.(Math.max(5000, Math.min(interval, 60000)));
+    } catch { /* Keep the last valid pacing suggestion. */ }
+  });
+  stream.onerror = () => onChange();
   return () => stream.close();
 }
 

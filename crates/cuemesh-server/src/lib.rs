@@ -520,33 +520,30 @@ impl AppState {
     }
 
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
-        let _ = self.artifact_events_tx.send(payload);
+        if let Some(id) = payload.get("artifact_id").and_then(Value::as_str) {
+            self.artifact_topics.publish(id, payload.clone());
+        }
+        // Workspace viewers explicitly subscribe to low-volume catalog changes.
+        self.artifact_topics.publish("", payload);
     }
 
-    pub(crate) fn subscribe_artifact_events(&self) -> tokio::sync::broadcast::Receiver<Value> {
-        self.artifact_events_tx.subscribe()
+    pub(crate) fn subscribe_artifact_events(
+        &self,
+        artifact_id: Option<&str>,
+    ) -> cuemesh_persist::live::Subscription<Value> {
+        self.artifact_topics
+            .subscribe(artifact_id.unwrap_or("").to_owned())
     }
 
     pub(crate) fn broadcast_artifact_runtime_event(&self, artifact_id: &str, payload: Value) {
-        if let Ok(guard) = self.artifact_runtime_txs.lock() {
-            if let Some(tx) = guard.get(artifact_id) {
-                let _ = tx.send(payload);
-            }
-        }
+        self.artifact_topics.publish(artifact_id, payload);
     }
 
     pub(crate) fn subscribe_artifact_runtime_events(
         &self,
         artifact_id: &str,
-    ) -> tokio::sync::broadcast::Receiver<Value> {
-        let mut guard = self
-            .artifact_runtime_txs
-            .lock()
-            .expect("artifact runtime channels lock");
-        let tx = guard
-            .entry(artifact_id.to_string())
-            .or_insert_with(|| tokio::sync::broadcast::channel(128).0);
-        tx.subscribe()
+    ) -> cuemesh_persist::live::Subscription<Value> {
+        self.subscribe_artifact_events(Some(artifact_id))
     }
 
     fn adapter_for(&self, agent_type: AgentType) -> Arc<dyn Adapter> {

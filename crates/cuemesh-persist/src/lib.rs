@@ -2,6 +2,7 @@ pub mod backup;
 mod bots;
 pub mod context_index;
 pub mod history_embeddings;
+pub mod live;
 mod local_model;
 pub use local_model::local_agent_model;
 mod db;
@@ -100,6 +101,11 @@ pub struct RunCheckpoint {
 
 #[async_trait]
 pub trait Store: work::WorkStore + SteerStore + Send + Sync {
+    /// Local write notifications; remote writers are reconciled on a slow idle tick.
+    fn event_topics(&self) -> Option<live::Topics<()>> {
+        None
+    }
+
     /// Optional local derived index. Remote stores keep their native text path.
     fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
         None
@@ -511,7 +517,7 @@ impl ReadPool {
             // borrow them). Open them read-write so WAL/-shm files work normally.
             let connection = rusqlite::Connection::open(path)?;
             connection.busy_timeout(Duration::from_secs(5))?;
-            connections.push(Mutex::new(Connection::Sqlite(connection)));
+            connections.push(Mutex::new(Connection::sqlite_connection(connection)));
         }
         Ok(Self {
             connections: Arc::new(connections),
@@ -570,7 +576,7 @@ impl RelationalStore {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         let reads = ReadPool::open(path)?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            connection: Arc::new(Mutex::new(Connection::sqlite_connection(connection))),
             reads: Some(reads),
         })
     }
@@ -579,7 +585,7 @@ impl RelationalStore {
         let connection = rusqlite::Connection::open_in_memory()?;
         let reads = ReadPool::open_memory(&connection)?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
+            connection: Arc::new(Mutex::new(Connection::sqlite_connection(connection))),
             reads: Some(reads),
         })
     }
@@ -713,6 +719,16 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 
 #[async_trait]
 impl Store for RelationalStore {
+    fn event_topics(&self) -> Option<live::Topics<()>> {
+        Some(
+            self.connection
+                .lock()
+                .expect("store connection lock")
+                .events
+                .clone(),
+        )
+    }
+
     fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
         Some(history_embeddings::HistoryEmbeddings(self.clone()))
     }

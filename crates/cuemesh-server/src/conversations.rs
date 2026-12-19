@@ -982,7 +982,15 @@ pub(super) async fn session_events(
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     ensure_session(&state, &id).await?;
-    Ok(sse(subscribe(state, id, None, cursor(query, &headers)?)))
+    let interval = state
+        .store
+        .event_topics()
+        .map(|topics| topics.keepalive())
+        .unwrap_or(Duration::from_secs(30));
+    Ok(sse(
+        subscribe(state, id, None, cursor(query, &headers)?),
+        interval,
+    ))
 }
 
 pub(super) async fn run_events(
@@ -999,12 +1007,15 @@ pub(super) async fn run_events(
     let session_id = task
         .session_id
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
-    Ok(sse(subscribe(
-        state,
-        session_id,
-        Some(id),
-        cursor(query, &headers)?,
-    )))
+    let interval = state
+        .store
+        .event_topics()
+        .map(|topics| topics.keepalive())
+        .unwrap_or(Duration::from_secs(30));
+    Ok(sse(
+        subscribe(state, session_id, Some(id), cursor(query, &headers)?),
+        interval,
+    ))
 }
 
 pub(super) fn cursor(query: EventQuery, headers: &HeaderMap) -> Result<i64, ServerError> {
@@ -1044,11 +1055,32 @@ pub(super) fn subscribe(
     state: AppState,
     session_id: String,
     run_id: Option<String>,
+    after: i64,
+) -> tokio_stream::wrappers::ReceiverStream<Result<EventRecord, PersistError>> {
+    subscribe_with_reads(state, session_id, run_id, after, || {})
+}
+
+fn subscribe_with_reads(
+    state: AppState,
+    session_id: String,
+    run_id: Option<String>,
     mut after: i64,
+    on_read: impl Fn() + Send + 'static,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<EventRecord, PersistError>> {
     let (send, receive) = mpsc::channel(32);
+    // Register before the first snapshot: a commit during event_page must leave a wake queued.
+    let topics = state.store.event_topics();
+    let mut subscription = topics.as_ref().map(|topics| {
+        topics.subscribe(cuemesh_persist::live::event_topic(
+            &session_id,
+            run_id.as_deref(),
+        ))
+    });
     tokio::spawn(async move {
         loop {
+            if let Some(subscription) = subscription.as_mut() {
+                subscription.drain();
+            }
             let finished = if let Some(id) = &run_id {
                 match state.store.get_task(id).await {
                     Ok(task) => task.is_none_or(|task| terminal(&task.status)),
@@ -1060,6 +1092,7 @@ pub(super) fn subscribe(
             } else {
                 false
             };
+            on_read();
             match state
                 .store
                 .event_page(&session_id, run_id.as_deref(), after)
@@ -1069,7 +1102,16 @@ pub(super) fn subscribe(
                 Ok(events) if events.is_empty() => {
                     tokio::select! {
                         _ = send.closed() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = async {
+                            if let Some(subscription) = subscription.as_mut() {
+                                // A lagged notification still means the durable cursor needs draining.
+                                let _ = subscription.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {},
+                        // Reconcile external-process writes and terminal runs at a slow pace.
+                        _ = tokio::time::sleep(topics.as_ref().map(|topics| topics.keepalive()).unwrap_or(Duration::from_secs(30))) => {}
                     }
                 }
                 Ok(events) => {
@@ -1092,8 +1134,15 @@ pub(super) fn subscribe(
 
 fn sse(
     stream: impl Stream<Item = Result<EventRecord, PersistError>> + Send + 'static,
+    interval: Duration,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    Sse::new(stream.filter_map(|item| async move {
+    let config = futures_util::stream::once(async move {
+        Ok(Event::default()
+            .event("live.config")
+            .retry(interval)
+            .data(json!({"keepalive_ms": interval.as_millis()}).to_string()))
+    });
+    Sse::new(config.chain(stream.filter_map(|item| async move {
         // Closing on a storage error lets the client reconnect from the last delivered ID.
         item.ok().map(|item| {
             Ok(Event::default()
@@ -1101,8 +1150,8 @@ fn sse(
                 .event(item.event_type)
                 .data(item.data.to_string()))
         })
-    }))
-    .keep_alive(KeepAlive::default())
+    })))
+    .keep_alive(KeepAlive::new().interval(interval))
 }
 
 #[cfg(test)]
@@ -1140,3 +1189,6 @@ mod tests {
         assert_eq!(with_dcc_lock(Some(bare.clone())).unwrap(), bare);
     }
 }
+
+#[cfg(test)]
+mod live_tests;

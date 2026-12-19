@@ -76,6 +76,7 @@ pub(super) fn write_event(
             event.created_at
         ],
     )?;
+    connection.event_written(event);
     Ok(())
 }
 
@@ -144,7 +145,7 @@ pub(super) fn write_message(
             "UPDATE sessions SET updated_at = CASE WHEN updated_at >= ?1 THEN updated_at ELSE ?1 END WHERE id = ?2",
             params![message.created_at, message.session_id],
         )?;
-        let mut data = serde_json::json!({ "message_id": message.id, "role": message.role });
+        let mut data = serde_json::json!({ "message_id": message.id, "role": message.role, "message": result });
         if let Some(context) = &message.context {
             data["context"] = context.clone();
         }

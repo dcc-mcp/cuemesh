@@ -100,9 +100,7 @@ pub struct AccountScope {
     pub personal_dir_override: Option<PathBuf>,
     pub artifact_dir_override: Option<PathBuf>,
     pub artifact_store_cache: Arc<OnceLock<artifacts::store::ArtifactStore>>,
-    pub artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
-    pub artifact_runtime_txs:
-        Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
+    pub artifact_topics: cuemesh_persist::live::Topics<Value>,
     pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
     pub(crate) bot_sessions: openmausbot::Sessions,
     pub(crate) runtime_sessions: session_runtime::Sessions,
@@ -130,15 +128,13 @@ impl AccountScope {
         master_key: Uuid,
         account_id: &str,
     ) -> Arc<Self> {
-        let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
         Arc::new(Self {
             account_id: account_id.to_string(),
             store,
             personal_dir_override: None,
             artifact_dir_override: None,
             artifact_store_cache: Arc::new(OnceLock::new()),
-            artifact_events_tx,
-            artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            artifact_topics: Default::default(),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
@@ -576,15 +572,13 @@ impl AccountRegistry {
         relational.migrate().await.map_err(ServerError::Persist)?;
         let store: Arc<dyn Store> = Arc::new(relational);
 
-        let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
         let scope = Arc::new(AccountScope {
             account_id: account_id.to_string(),
             store,
             personal_dir_override: Some(personal_dir),
             artifact_dir_override: Some(artifact_dir),
             artifact_store_cache: Arc::new(OnceLock::new()),
-            artifact_events_tx,
-            artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            artifact_topics: Default::default(),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
