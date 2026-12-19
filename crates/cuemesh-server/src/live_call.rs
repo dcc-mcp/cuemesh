@@ -2028,23 +2028,60 @@ async fn interrupt_active_run(
     call: &Arc<ActiveCall>,
     reason: &'static str,
 ) -> Result<Option<ActiveLiveRun>, LiveCallError> {
-    let candidate = {
-        let active = call.active_run.lock().await.clone();
-        match active {
-            Some(run) => Some(run),
-            None => call.queued_runs.lock().await.front().cloned(),
+    let in_flight = loop {
+        let candidate = {
+            let active = call.active_run.lock().await.clone();
+            match active {
+                Some(run) => Some(run),
+                None => call.queued_runs.lock().await.front().cloned(),
+            }
+        };
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+
+        let still_live = match state.store.get_task(&candidate.run_id).await {
+            Ok(Some(task)) => !terminal(&task.status),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if still_live {
+            let claimed = call
+                .finalized_runs
+                .lock()
+                .await
+                .insert(candidate.run_id.clone());
+            if claimed {
+                break candidate;
+            }
+            return Ok(None);
         }
-    };
-    let Some(in_flight) = candidate else {
-        return Ok(None);
+
+        let mut active = call.active_run.lock().await;
+        if active
+            .as_ref()
+            .is_some_and(|run| run.run_id == candidate.run_id)
+        {
+            *active = None;
+        }
+        call.queued_runs
+            .lock()
+            .await
+            .retain(|run| run.run_id != candidate.run_id);
     };
 
-    let still_live = match state.store.get_task(&in_flight.run_id).await {
-        Ok(Some(task)) => !terminal(&task.status),
-        Ok(None) => false,
-        Err(_) => true,
+    let cancellation = match state.store.cancel_task(&in_flight.run_id, &now()).await {
+        Ok(task) => task,
+        Err(err) => {
+            call.finalized_runs.lock().await.remove(&in_flight.run_id);
+            return Err(err.into());
+        }
     };
-    if !still_live {
+    if !cancellation
+        .as_ref()
+        .is_some_and(|task| matches!(task.status.as_str(), "cancel_requested" | "cancelled"))
+    {
+        call.finalized_runs.lock().await.remove(&in_flight.run_id);
         let mut active = call.active_run.lock().await;
         if active
             .as_ref()
@@ -2059,7 +2096,6 @@ async fn interrupt_active_run(
         return Ok(None);
     }
 
-    state.store.cancel_task(&in_flight.run_id, &now()).await?;
     {
         let mut active = call.active_run.lock().await;
         if active
@@ -2072,10 +2108,6 @@ async fn interrupt_active_run(
             .lock()
             .await
             .retain(|run| run.run_id != in_flight.run_id);
-        call.finalized_runs
-            .lock()
-            .await
-            .insert(in_flight.run_id.clone());
         call.announced_cancelled
             .lock()
             .await
@@ -2397,10 +2429,14 @@ pub(super) async fn post_utterance(
     };
     if let Some(in_flight) = maybe_in_flight {
         if is_live_cancel_intent(text) {
-            let _ = interrupt_active_run(&state, &call, "voice_stop").await?;
+            let interrupted = interrupt_active_run(&state, &call, "voice_stop").await?;
             return Ok((
                 StatusCode::ACCEPTED,
-                Json(json!({ "accepted": true, "cancelledRunId": in_flight.run_id })),
+                Json(json!({
+                    "accepted": true,
+                    "interrupted": interrupted.is_some(),
+                    "cancelledRunId": interrupted.map(|run| run.run_id),
+                })),
             ));
         }
         if is_live_progress_query(text) {

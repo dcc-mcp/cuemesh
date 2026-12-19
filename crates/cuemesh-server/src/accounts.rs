@@ -524,8 +524,16 @@ impl AccountRegistry {
             rec.updated_at = now();
             save_records_to_dir(&base_dir, &guard)?;
         }
-        let mut envs = self.envs.lock().await;
-        envs.remove(id);
+        let account_scope = self
+            .envs
+            .lock()
+            .await
+            .get(id)
+            .map(|env| env.scope.clone());
+        if let Some(scope) = account_scope {
+            scope.live_calls.stop_all().await;
+        }
+        self.envs.lock().await.remove(id);
         if purge {
             let root_dir = base_dir.join(id);
             if root_dir.exists() {
