@@ -409,6 +409,20 @@ fn extract_bracket_directives(text: &str, tag: &str) -> Vec<String> {
     out
 }
 
+fn is_automatic_check_in(task: &TaskRecord) -> bool {
+    task.source == "proactive"
+        && task.context.as_ref().is_some_and(|ctx| {
+            let attrs = &ctx["attrs"];
+            // Older queued turns predate the explicit flag. A manual request's
+            // explicit false always wins, even if the caller chose the same reason.
+            attrs["automatic"].as_bool().unwrap_or_else(|| {
+                attrs["reason"].as_str().is_some_and(|reason| {
+                    reason == "auto_heartbeat" || reason.starts_with("world_delta:")
+                })
+            })
+        })
+}
+
 pub fn record_turn_diary(
     state: &AppState,
     task: &TaskRecord,
@@ -416,6 +430,43 @@ pub fn record_turn_diary(
 ) {
     let root = workspace_root(state, &task.agent_id);
     if ensure_workspace_dirs(&root).is_err() {
+        return;
+    }
+
+    let silent_heartbeat = matches!(task.source.as_str(), "proactive" | "autonomy")
+        && assistant_output.is_some_and(|msg| is_silent_heartbeat_reply(&msg.content));
+    if silent_heartbeat {
+        let _guard = proactive_write_guard();
+        let mut proactive = load_proactive_config(&root);
+        proactive.silent_ok_count += 1;
+        let _ = save_proactive_config(&root, &proactive);
+        let mut sensor = load_sensor_state(&root);
+        sensor.silent_heartbeat_count += 1;
+        let _ = save_sensor_state(&root, &sensor);
+        append_trace_event(
+            &root,
+            "proactive",
+            "proactive.silent_heartbeat_ok",
+            &format!(
+                "Silent [HEARTBEAT_OK] suppressed chat noise for run {}",
+                task.id
+            ),
+            json!({ "run_id": task.id, "source": task.source }),
+        );
+    }
+
+    // A generated snapshot is data, not user instructions. Its reply stays
+    // in the session and must not feed commands or the recallable daily log.
+    if is_automatic_check_in(task) {
+        if !silent_heartbeat {
+            append_trace_event(
+                &root,
+                "run",
+                "personal.turn.completed",
+                &format!("Turn {} finished with status={}", task.id, task.status),
+                json!({ "run_id": task.id, "source": task.source, "status": task.status }),
+            );
+        }
         return;
     }
 
@@ -441,50 +492,13 @@ pub fn record_turn_diary(
     }
 
     let mut created_autonomy_in_turn = false;
-    let mut silent_heartbeat = false;
     if let Some(out_msg) = assistant_output {
-        if (task.source == "proactive" || task.source == "autonomy")
-            && is_silent_heartbeat_reply(&out_msg.content)
-        {
-            silent_heartbeat = true;
-            let _guard = proactive_write_guard();
-            let mut proactive = load_proactive_config(&root);
-            proactive.silent_ok_count += 1;
-            let _ = save_proactive_config(&root, &proactive);
-            let mut sensor = load_sensor_state(&root);
-            sensor.silent_heartbeat_count += 1;
-            let _ = save_sensor_state(&root, &sensor);
-            append_trace_event(
-                &root,
-                "proactive",
-                "proactive.silent_heartbeat_ok",
-                &format!(
-                    "Silent [HEARTBEAT_OK] suppressed chat noise for run {}",
-                    task.id
-                ),
-                json!({ "run_id": task.id, "source": task.source }),
-            );
-        }
-
         for fact in extract_bracket_directives(&out_msg.content, "MEMORY_REMEMBER") {
             let _ = append_memory_fact(&root, &fact, &format!("auto:{}", task.source), None);
         }
 
-        // An automatic check-in is a notification, never authority to schedule or
-        // complete work. Manual check-ins retain the normal diary contract.
-        let automatic = task.source == "proactive"
-            && task
-                .context
-                .as_ref()
-                .is_some_and(|ctx| ctx["attrs"]["automatic"] == true);
-        let (new_task_specs, done_task_specs) = if automatic {
-            (Vec::new(), Vec::new())
-        } else {
-            (
-                extract_bracket_directives(&out_msg.content, "AUTONOMY_TASK"),
-                extract_bracket_directives(&out_msg.content, "AUTONOMY_DONE"),
-            )
-        };
+        let new_task_specs = extract_bracket_directives(&out_msg.content, "AUTONOMY_TASK");
+        let done_task_specs = extract_bracket_directives(&out_msg.content, "AUTONOMY_DONE");
         if !new_task_specs.is_empty() || !done_task_specs.is_empty() || task.source == "autonomy" {
             let (node_id, _) = crate::federation::local_node_identity(state, &task.agent_id);
             let mut items = load_autonomy_tasks(&root);

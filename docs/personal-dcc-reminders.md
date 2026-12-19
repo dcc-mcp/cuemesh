@@ -46,12 +46,20 @@ live hosts and document basenames. It does not inspect scene contents.
 
 ## Execution is separate
 
-A reminder needs no autonomy task. Automatic check-ins use the snapshot
-and pending work. The manual check-in keeps the `HEARTBEAT.md` checklist.
-Automatic check-ins ignore task creation and completion directives in replies.
-They keep the read-only permission request even if the runtime rejects the
-low effort setting. The queue receipt confirms admission, not delivery by
-a model or client.
+A DCC reminder needs no autonomy task. It uses the current snapshot and
+only the pending tasks associated with this change. Regular interval and
+manual check-ins still include up to 3,500 characters of `HEARTBEAT.md`.
+
+Automatic check-ins keep the read-only permission request even if the
+runtime rejects the low effort setting. Their prompts and replies cannot
+issue memory or task directives through the turn diary. Silent replies
+still count. Other replies remain in the session without entering the
+searchable daily memory log. Manual conversations keep their usual commands.
+
+On restart the scheduler checks the session queue for the same change key
+before rebuilding a prompt. This recovers an admitted turn even if the
+workspace receipt was lost and the current snapshot has changed. The queue
+receipt confirms admission, not delivery by a model or client.
 
 Only use `POST /api/v1/personal/{id}/autonomy/tasks` for independently
 authorized work. A task with `trigger_kind` set to `dcc_online` may specify

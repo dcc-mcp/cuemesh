@@ -65,7 +65,7 @@ impl Topology {
     }
 }
 
-pub(super) fn online(apps: &[String], target: Option<&str>) -> bool {
+fn online(apps: &[String], target: Option<&str>) -> bool {
     apps.iter()
         .any(|app| target.is_none_or(|t| app.eq_ignore_ascii_case(t)))
 }
@@ -88,6 +88,17 @@ fn task_key(item: &AutonomousTaskItem) -> String {
 }
 
 impl PendingDccDelta {
+    pub(super) fn matches_task(
+        &self,
+        sensor: &WorldSensorState,
+        task: &AutonomousTaskItem,
+    ) -> bool {
+        task.status == "pending"
+            && (task.trigger_kind != "dcc_online"
+                || online(&sensor.live_dcc_apps, task.target_dcc.as_deref()))
+            && self.task_keys.contains(&task_key(task))
+    }
+
     pub(super) fn relevant(
         &self,
         sensor: &WorldSensorState,
@@ -102,13 +113,7 @@ impl PendingDccDelta {
                 .target_dcc
                 .as_deref()
                 .is_none_or(|target| online(&sensor.live_dcc_apps, Some(target)))
-            && (self.task_keys.is_empty()
-                || tasks.iter().any(|it| {
-                    it.status == "pending"
-                        && (it.trigger_kind != "dcc_online"
-                            || online(&sensor.live_dcc_apps, it.target_dcc.as_deref()))
-                        && self.task_keys.contains(&task_key(it))
-                }))
+            && (self.task_keys.is_empty() || tasks.iter().any(|it| self.matches_task(sensor, it)))
     }
 }
 
