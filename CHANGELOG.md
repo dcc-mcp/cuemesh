@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.13.0](https://github.com/dcc-mcp/cuemesh/compare/v0.12.0...v0.13.0) (2026-12-19)
+
+
+### Features
+
+* accept follow-ups without cancellation and report delegated results ([88a88b2](https://github.com/dcc-mcp/cuemesh/commit/88a88b2b8702eb156aae963803aa296d7a9c5f5b))
+* bridge verified managed delegations to the desktop companion ([d3cf098](https://github.com/dcc-mcp/cuemesh/commit/d3cf0988a470c269bc1be2543dbfdd26767675e7))
+* expose binding-scoped usage to desktop apps ([fce055e](https://github.com/dcc-mcp/cuemesh/commit/fce055e08c9a4bd3cc49085757372a3f98a5053a))
+* harden gateway isolation and package Windows preview ([ada889c](https://github.com/dcc-mcp/cuemesh/commit/ada889c0e5a0d3624a2038720e70d8f1a856b326))
+* integrate scoped service gateway and agent clients ([df0f3db](https://github.com/dcc-mcp/cuemesh/commit/df0f3dbe35fa6ac1db4e95c0b4f9d225d3be3e74))
+* integrate scoped service gateway and desktop extension clients ([#124](https://github.com/dcc-mcp/cuemesh/issues/124)) ([1e99df3](https://github.com/dcc-mcp/cuemesh/commit/1e99df3681deaca7636c6f8b28624764f5de1975))
+* preserve running work and return delegated results to the parent ([ff894b8](https://github.com/dcc-mcp/cuemesh/commit/ff894b895ec933402aad35d0cb7c16bfed0bd8c1))
+
+
+### Bug Fixes
+
+* anchor companion events to the owning workbench ([cf1f432](https://github.com/dcc-mcp/cuemesh/commit/cf1f432386647f130b8e648d18fb8a760c5c2f68))
+* keep idle dispatch queues independent of session table locks ([509b68b](https://github.com/dcc-mcp/cuemesh/commit/509b68b0ae8f30b91c159c4f9c0076abe80377db))
+* reserve gateway metering capacity before dispatch ([074eaf3](https://github.com/dcc-mcp/cuemesh/commit/074eaf3b728d46d97152ae5af37c8fca6b4094ae))
+* skip empty steering queue scans ([453c51b](https://github.com/dcc-mcp/cuemesh/commit/453c51b5ecd77869e35eb9b53b2199ac4decae0e))
+* verify runtime receipts and preserve queued handoff results ([81e7d2e](https://github.com/dcc-mcp/cuemesh/commit/81e7d2e63c8d2cbf7ceca3673692bf1861d68be3))
+
 ## [0.12.0](https://github.com/dcc-mcp/cuemesh/compare/v0.11.1...v0.12.0) (2026-12-18)
 
 
