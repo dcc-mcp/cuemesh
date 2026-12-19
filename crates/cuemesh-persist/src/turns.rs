@@ -210,11 +210,26 @@ pub(super) fn enqueue(
     let parent = admission.and_then(|a| a.parent.as_ref());
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((key, fingerprint)) = idempotency {
-        let existing = transaction.query_row(
-            "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id = ?1 AND key = ?2",
-            params![task.session_id, key],
-            |row| Ok((row.get::< String>(0)?, row.get::< String>(1)?)),
-        ).optional()?;
+        let receipt = |row: &db::Row<'_, '_>| -> rusqlite::Result<(String, String)> {
+            Ok((row.get(0)?, row.get(1)?))
+        };
+        let existing = if let Some(new) = handoff {
+            transaction
+                .query_row(
+                    "SELECT h.target_run_id, s.fingerprint FROM handoffs h
+                 JOIN handoff_senders s ON s.handoff_id=h.handoff_id
+                 WHERE h.source_session_id=?1 AND h.idempotency_key=?2",
+                    params![new.source_session_id, key],
+                    receipt,
+                )
+                .optional()?
+        } else {
+            transaction.query_row(
+                "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id=?1 AND key=?2",
+                params![task.session_id, key],
+                receipt,
+            ).optional()?
+        };
         if let Some((id, previous)) = existing {
             if previous != fingerprint {
                 return Err(PersistError::Conflict(
@@ -260,8 +275,21 @@ pub(super) fn enqueue(
     admit_new(&transaction, task, admission)?;
     if let Some(new) = handoff {
         write_checkpoint(&transaction, &new.checkpoint)?;
-    }
-    if let Some((key, fingerprint)) = idempotency {
+        let (_, fingerprint) = idempotency.ok_or(PersistError::InvalidInput(
+            "managed handoff requires a receipt",
+        ))?;
+        // Under the same write reservation as the pair check, freeze the
+        // sender even for direct assignments with no source run.
+        let written = transaction.execute(
+            "INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint)
+             SELECT h.handoff_id,s.agent_id,?2 FROM handoffs h
+             JOIN sessions s ON s.id=h.source_session_id WHERE h.target_run_id=?1",
+            params![task.id, fingerprint],
+        )?;
+        if written != 1 {
+            return Err(PersistError::Conflict("missing handoff sender"));
+        }
+    } else if let Some((key, fingerprint)) = idempotency {
         transaction.execute(
             "INSERT INTO prompt_requests(session_id, key, fingerprint, task_id) VALUES (?1, ?2, ?3, ?4)",
             params![task.session_id, key, fingerprint, task.id],
@@ -421,7 +449,7 @@ pub(super) fn stop_for_goal(
     Ok(())
 }
 
-fn cancel_one(
+pub(super) fn cancel_one(
     transaction: &Connection,
     id: &str,
     at: &str,

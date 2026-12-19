@@ -96,6 +96,21 @@ async fn contract(db: &dyn Store) {
             .clone()
     );
     let wake = task("handoff-wake", "handoff-parent", "handoff_wake");
+    let mut uncertain = task("uncertain-parent", "handoff-parent", "api");
+    uncertain.status = "failed".into();
+    uncertain.completed_at = Some(END.into());
+    uncertain.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    db.upsert_task(&uncertain).await.unwrap();
+    assert!(db.pending_handoff_sessions().await.unwrap().is_empty());
+    assert!(db.handoff_batch("handoff-parent").await.unwrap().is_empty());
+    assert!(!db
+        .admit_handoff_wake(&wake, &pending, "batch", "digest")
+        .await
+        .unwrap());
+    db.acknowledge_uncertain("handoff-parent", &uncertain.id, "checked")
+        .await
+        .unwrap();
+    assert_eq!(db.handoff_batch("handoff-parent").await.unwrap(), pending);
     assert!(db
         .admit_handoff_wake(&wake, &pending, "batch", "digest")
         .await

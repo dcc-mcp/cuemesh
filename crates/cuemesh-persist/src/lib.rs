@@ -1134,6 +1134,7 @@ impl Store for RelationalStore {
         migration.execute_batch(include_str!("goals.sql"))?;
         migration.execute_batch(include_str!("handoff.sql"))?;
         migration.execute_batch(include_str!("handoff_returns.sql"))?;
+        migration.execute_batch(include_str!("handoff_sender.sql"))?;
         let has_usage_details: bool = migration.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_details')",
             [],

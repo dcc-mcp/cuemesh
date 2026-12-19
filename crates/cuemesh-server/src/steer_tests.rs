@@ -5,6 +5,9 @@ use cuemesh_manifest::ManifestSet;
 use cuemesh_persist::SqliteStore;
 use tower::ServiceExt;
 
+#[path = "dispatcher_tests.rs"]
+mod dispatcher_tests;
+
 struct Fixture {
     state: AppState,
     app: Router,
@@ -289,6 +292,62 @@ async fn queued_inputs_are_fifo_after_reopen_and_idempotent_on_terminal_runs() {
 }
 
 #[tokio::test]
+async fn claude_withdraws_unconfirmed_reply_before_singular_uuid_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::open(dir.path()).await;
+    std::fs::write(
+        dir.path().join("steer_fixture.cjs"),
+        r#"
+const send = value => console.log(JSON.stringify(value))
+const text = text => send({type:'assistant',message:{content:[{type:'text',text}]}})
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const msg = JSON.parse(line)
+  if (!msg.uuid) return text('earlier token=')
+  send({type:'result',result:'earlier'})
+  text('adjusted')
+  send({type:'result',result:'adjusted',user_message_uuid:msg.uuid})
+})
+"#,
+    )
+    .unwrap();
+    let id = f.run("claude", "original").await;
+    let run = f.claim().await;
+    let state = f.state.clone();
+    let task = run.clone();
+    let exec = tokio::spawn(async move { execute_task(&state, task).await });
+    f.wait_event(&run, "prompt.delta").await;
+    f.input(&id, "adjust").await;
+    timeout(Duration::from_secs(12), exec)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.input(&id, "adjust").await["outcome"], "steered");
+    let final_run = f.api(&format!("runs/{id}"), Value::Null).await;
+    assert_eq!(final_run["output"], "adjusted");
+    let events = f
+        .state
+        .store
+        .list_events(run.session_id.as_ref().unwrap(), -1)
+        .await
+        .unwrap();
+    let replies: Vec<_> = events
+        .iter()
+        .filter(|e| e.data["run_id"] == id)
+        .filter(|e| {
+            matches!(
+                e.event_type.as_str(),
+                "prompt.delta" | "prompt.reply.promote_to_thought"
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0].event_type, "prompt.delta");
+    assert_eq!(replies[1].event_type, "prompt.reply.promote_to_thought");
+    // The previous trailing credential marker must not mask the new reply.
+    assert_eq!(replies[2].data["delta"], "adjusted");
+}
+
+#[tokio::test]
 async fn stdio_peers_steer_only_after_tool_completion_and_reject_to_same_lane() {
     for (agent, scenario, capability) in [
         ("codex", "accept-fixture", "native"),
@@ -538,4 +597,24 @@ async fn approval_requires_its_own_route() {
         .unwrap();
     assert_eq!(f.claim().await.prompt, "accept");
     f.state.codex_warm.close_all().await;
+}
+
+#[tokio::test]
+async fn masked_inputs_still_detect_key_reuse_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::open(dir.path()).await;
+    let id = f.run("acp", "background").await;
+    let path = format!("runs/{id}/inputs");
+    let body = |value: &str| json!({"content":format!("token={value}"),"idempotency_key":"same"});
+    let first = f.api(&path, body("alpha")).await;
+    drop(f);
+    let f = Fixture::open(dir.path()).await;
+    let second = f.api(&path, body("alpha")).await;
+    assert_eq!(first["input_id"], second["input_id"]);
+    assert_eq!(
+        f.request(&path, body("bravo")).await.0,
+        StatusCode::CONFLICT
+    );
+    f.finish(f.claim().await).await;
+    assert_eq!(f.claim().await.prompt, "token=[REDACTED]");
 }

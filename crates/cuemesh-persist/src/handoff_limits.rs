@@ -160,7 +160,7 @@ impl Candidate<'_> {
         for level in 0..branch.depth {
             let (previous, session, agent, target) = db.query_row(
                 "SELECT h.parent_handoff_id,h.source_session_id,s.agent_id,h.target_agent_id
-                 FROM handoffs h LEFT JOIN sessions s ON s.id=h.source_session_id
+                 FROM handoffs h LEFT JOIN handoff_senders s ON s.handoff_id=h.handoff_id
                  WHERE h.handoff_id=?1 AND h.root_id=?2",
                 params![cursor, branch.root],
                 |r| {
@@ -189,7 +189,7 @@ impl Candidate<'_> {
             - chrono::Duration::minutes(WINDOW_MINUTES);
         let pair = db.query_row(
             "SELECT COUNT(*)
-             FROM handoffs h LEFT JOIN sessions s ON s.id=h.source_session_id
+             FROM handoffs h LEFT JOIN handoff_senders s ON s.handoff_id=h.handoff_id
              LEFT JOIN handoffs p ON p.handoff_id=h.parent_handoff_id
              WHERE h.root_id=?1 AND h.target_session_id<>'' AND
              ((COALESCE(s.agent_id,p.target_agent_id)=?2 AND h.target_agent_id=?3)
@@ -227,7 +227,8 @@ impl Candidate<'_> {
             .query_row(
                 "SELECT h.handoff_id,r.reason FROM handoffs h JOIN handoff_returns r
                  ON r.handoff_id=h.handoff_id WHERE h.target_session_id='' AND h.idempotency_key=?1
-                 AND (h.source_session_id=?2 OR (h.source_session_id IS NULL AND h.source_run_id=?3))",
+                 AND (h.source_session_id=?2 OR
+                      (?2 IS NULL AND h.source_session_id IS NULL AND h.source_run_id=?3))",
                 params![self.key, self.source, self.run],
                 |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
             )

@@ -7,10 +7,17 @@ pub struct SteerInput {
     pub id: String,
     pub content: String,
     pub state: String,
+    pub fingerprint: Option<String>,
 }
 
 #[async_trait]
 pub trait SteerStore: Send + Sync {
+    async fn dispatcher_snapshot(
+        &self,
+        session: &str,
+        agent: &str,
+    ) -> Result<(Option<TaskRecord>, Vec<Value>), PersistError>;
+
     async fn submit_input(
         &self,
         run: &str,
@@ -32,21 +39,74 @@ fn row(r: &db::Row<'_, '_>) -> rusqlite::Result<SteerInput> {
         id: r.get(0)?,
         content: r.get(1)?,
         state: r.get(2)?,
+        fingerprint: None,
     })
 }
 
 fn lookup(db: &Connection, run: &str, key: &str) -> Result<Option<SteerInput>, PersistError> {
     Ok(db
         .query_row(
-            "SELECT input_id,content,state FROM steer_inputs WHERE run_id=?1 AND key_hash=?2",
+            "SELECT i.input_id,i.content,i.state,r.fingerprint FROM steer_inputs i
+             LEFT JOIN steer_receipts r ON i.input_id=r.input_id WHERE run_id=?1 AND key_hash=?2",
             params![run, key],
-            row,
+            |r| {
+                let mut input = row(r)?;
+                input.fingerprint = r.get(3)?;
+                Ok(input)
+            },
         )
         .optional()?)
 }
 
 #[async_trait]
 impl SteerStore for RelationalStore {
+    async fn dispatcher_snapshot(
+        &self,
+        session: &str,
+        agent: &str,
+    ) -> Result<(Option<TaskRecord>, Vec<Value>), PersistError> {
+        let db = self.read_connection()?;
+        let tx = db.begin(false)?;
+        let dispatcher = format!("{session}:lane:dispatcher");
+        let frontdesk = format!("{session}:lane:frontdesk_");
+        // Match the literal prefix (including underscores) on both backends.
+        // Repeat resume_active_tasks' partial-index predicate before narrowing status.
+        let recipient = tx
+            .query_row(
+                &format!(
+                    "SELECT {TASK_COLUMNS} FROM tasks
+                     WHERE session_id=?1 AND agent_id=?2
+                       AND status IN ('queued','running','retry_wait','cancel_requested')
+                       AND status='running'
+                       AND (thread_id=?3 OR substr(thread_id,1,length(?4))=?4)
+                     ORDER BY (thread_id=?3) DESC, created_at DESC, id DESC LIMIT 1"
+                ),
+                params![session, agent, dispatcher, frontdesk],
+                task_from_row,
+            )
+            .optional()?;
+        let previews = tx
+            .prepare(
+                "SELECT id, COALESCE(thread_id,''), status, substr(prompt,1,88) FROM tasks
+                 WHERE session_id=?1 AND agent_id=?2
+                   AND status IN ('queued','running','retry_wait','cancel_requested')
+                   AND status <> 'cancel_requested'
+                   AND (thread_id IS NULL OR
+                       (thread_id<>?3 AND substr(thread_id,1,length(?4))<>?4))
+                 ORDER BY updated_at DESC, id DESC LIMIT 64",
+            )?
+            .query_map(params![session, agent, dispatcher, frontdesk], |row| {
+                Ok(serde_json::json!({
+                    "run_id": row.get::<String>(0)?,
+                    "lane_id": row.get::<String>(1)?,
+                    "status": row.get::<String>(2)?,
+                    "preview": row.get::<String>(3)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((recipient, previews))
+    }
+
     async fn steer_input(&self, run: &str, key: &str) -> Result<Option<SteerInput>, PersistError> {
         lookup(&*self.read_connection()?, run, key)
     }
@@ -60,7 +120,10 @@ impl SteerStore for RelationalStore {
         let conn = self.connection()?;
         let tx = conn.begin(true)?;
         if let Some(existing) = lookup(&tx, run, key)? {
-            if existing.content != input.content {
+            if existing.fingerprint.as_ref().map_or_else(
+                || existing.content != input.content,
+                |previous| Some(previous) != input.fingerprint.as_ref(),
+            ) {
                 return Err(PersistError::Conflict(
                     "input key reused for different content",
                 ));
@@ -91,6 +154,12 @@ impl SteerStore for RelationalStore {
             SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4,?5,?6 FROM steer_inputs WHERE run_id=?1",
             params![run, input.id, key, input.content, input.state, now()],
         )?;
+        if let Some(fingerprint) = &input.fingerprint {
+            tx.execute(
+                "INSERT INTO steer_receipts(input_id,fingerprint) VALUES(?1,?2)",
+                params![input.id, fingerprint],
+            )?;
+        }
         tx.commit()?;
         Ok(Some(input))
     }
@@ -196,7 +265,7 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
             AND f.last_error=?1 AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=f.id AND r.session_id=f.session_id))
         AND NOT EXISTS (SELECT 1 FROM steer_inputs prev WHERE prev.run_id=i.run_id AND prev.seq<i.seq
             AND (prev.state IN ('queued','sending','next_turn') OR (prev.state='scheduled' AND EXISTS
-               (SELECT 1 FROM tasks child WHERE child.id='run_steer_' || prev.input_id AND child.status NOT IN ('completed','failed')))))
+               (SELECT 1 FROM tasks child WHERE child.id='run_steer_' || prev.input_id AND child.status NOT IN ('completed','failed','cancelled')))))
         ORDER BY i.created_at,i.seq LIMIT 32")?
         .query_map(params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<String>(2)?)))?
         .collect::<Result<Vec<_>,_>>()?;
@@ -248,10 +317,11 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
             tx,
             &task,
             Some(&Admission {
-                parent: Some((parent, REQUEST_CANCEL.into())),
+                parent: Some((parent.clone(), REQUEST_CANCEL.into())),
                 ..Default::default()
             }),
         )?;
+        handoff::inherit(tx, &parent, &task, at)?;
         tx.execute(
             "UPDATE steer_inputs SET state='scheduled' WHERE input_id=?1",
             [id],

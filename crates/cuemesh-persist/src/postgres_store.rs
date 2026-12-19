@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("handoff.sql"),
     include_str!("steer.sql"),
     include_str!("handoff_returns.sql"),
+    include_str!("handoff_sender.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -232,6 +233,15 @@ macro_rules! dispatch {
 
 #[async_trait]
 impl SteerStore for PostgresStore {
+    async fn dispatcher_snapshot(
+        &self,
+        session: &str,
+        agent: &str,
+    ) -> Result<(Option<TaskRecord>, Vec<Value>), PersistError> {
+        let (session, agent) = (session.to_owned(), agent.to_owned());
+        dispatch!(self, SteerStore::dispatcher_snapshot, &session, &agent)
+    }
+
     async fn submit_input(
         &self,
         run: &str,

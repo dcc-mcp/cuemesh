@@ -8,8 +8,24 @@ use tokio::time::Instant;
 const DEFAULT_WARM_IDLE_SECS: u64 = 300;
 const MAX_WARM_SESSIONS: usize = 8;
 
-struct WarmCodexEntry {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WarmLane {
     account_id: String,
+    session_id: String,
+    lane_key: String,
+}
+
+impl WarmLane {
+    fn new(account_id: &str, session_id: &str, lane_key: &str) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            session_id: session_id.to_owned(),
+            lane_key: lane_key.to_owned(),
+        }
+    }
+}
+
+struct WarmCodexEntry {
     process: AcpProcess,
     thread_id: String,
     thread_model: Value,
@@ -24,7 +40,7 @@ struct WarmCodexEntry {
 /// reused across sessions or across changed model/effort/sandbox/cwd/instruction/MCP
 /// contracts.
 #[derive(Clone, Default)]
-pub(super) struct WarmSessions(Arc<Mutex<HashMap<String, WarmCodexEntry>>>);
+pub(super) struct WarmSessions(Arc<Mutex<HashMap<WarmLane, WarmCodexEntry>>>);
 
 impl WarmSessions {
     fn keep_enabled() -> bool {
@@ -45,7 +61,7 @@ impl WarmSessions {
         let limit = Self::idle_limit();
         let expired: Vec<WarmCodexEntry> = {
             let mut guard = self.0.lock().await;
-            let keys: Vec<String> = guard
+            let keys: Vec<WarmLane> = guard
                 .iter()
                 .filter(|(_, e)| e.last_used.elapsed() >= limit)
                 .map(|(k, _)| k.clone())
@@ -69,28 +85,21 @@ impl WarmSessions {
 
     async fn take(
         &self,
-        session_id: &str,
-        account_id: &str,
+        lane: &WarmLane,
         contract_hash: &str,
         expected_thread_id: Option<&str>,
     ) -> Option<WarmCodexEntry> {
-        if !Self::keep_enabled() || session_id.is_empty() {
+        if !Self::keep_enabled() || lane.session_id.is_empty() {
             return None;
         }
         self.reap_expired().await;
-        let removed = {
-            let mut guard = self.0.lock().await;
-            guard.remove(session_id)
-        };
-        let mut entry = removed?;
-        if entry.account_id == account_id
-            && Self::matches_request(
-                &entry.contract_hash,
-                contract_hash,
-                &entry.thread_id,
-                expected_thread_id,
-            )
-            && entry.last_used.elapsed() < Self::idle_limit()
+        let mut entry = self.0.lock().await.remove(lane)?;
+        if Self::matches_request(
+            &entry.contract_hash,
+            contract_hash,
+            &entry.thread_id,
+            expected_thread_id,
+        ) && entry.last_used.elapsed() < Self::idle_limit()
         {
             return Some(entry);
         }
@@ -98,8 +107,8 @@ impl WarmSessions {
         None
     }
 
-    async fn put(&self, session_id: String, mut entry: WarmCodexEntry) {
-        if !Self::keep_enabled() || session_id.is_empty() {
+    async fn put(&self, lane: WarmLane, mut entry: WarmCodexEntry) {
+        if !Self::keep_enabled() || lane.session_id.is_empty() {
             entry.process.terminate().await;
             return;
         }
@@ -107,7 +116,7 @@ impl WarmSessions {
         let mut to_terminate = Vec::new();
         {
             let mut guard = self.0.lock().await;
-            if let Some(prev) = guard.insert(session_id, entry) {
+            if let Some(prev) = guard.insert(lane, entry) {
                 to_terminate.push(prev);
             }
             while guard.len() > MAX_WARM_SESSIONS {
@@ -129,12 +138,23 @@ impl WarmSessions {
         }
     }
 
-    pub(super) async fn close(&self, session_id: &str) {
-        let removed = {
-            let mut guard = self.0.lock().await;
-            guard.remove(session_id)
-        };
+    pub(super) async fn close_lane(&self, account_id: &str, session_id: &str, lane_key: &str) {
+        let lane = WarmLane::new(account_id, session_id, lane_key);
+        let removed = self.0.lock().await.remove(&lane);
         if let Some(mut entry) = removed {
+            entry.process.terminate().await;
+        }
+    }
+
+    pub(super) async fn close_session(&self, account_id: &str, session_id: &str) {
+        let entries: Vec<_> = self
+            .0
+            .lock()
+            .await
+            .extract_if(|key, _| key.account_id == account_id && key.session_id == session_id)
+            .map(|(_, entry)| entry)
+            .collect();
+        for mut entry in entries {
             entry.process.terminate().await;
         }
     }
@@ -154,9 +174,9 @@ impl WarmSessions {
         self.reap_expired().await;
         let guard = self.0.lock().await;
         let active_sessions: Vec<String> = guard
-            .iter()
-            .filter(|(_, entry)| entry.account_id == account_id)
-            .map(|(session_id, _)| session_id.clone())
+            .keys()
+            .filter(|lane| lane.account_id == account_id)
+            .map(|lane| lane.lane_key.clone())
             .collect();
         json!({
             "enabled": Self::keep_enabled(),
@@ -605,16 +625,13 @@ pub(super) async fn prompt(
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
     // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
-    let lane_key = session_runtime::key(&session_id_owned, sink.task).into_owned();
-    let mut warm_candidate = match warm {
-        Some((pool, account_id)) => {
-            pool.take(
-                &lane_key,
-                account_id,
-                &contract_hash,
-                target_resume_id.as_deref(),
-            )
-            .await
+    let warm = warm.map(|(pool, account_id)| {
+        let lane_key = session_runtime::key(&session_id_owned, sink.task);
+        (pool, WarmLane::new(account_id, &session_id_owned, &lane_key))
+    });
+    let mut warm_candidate = match &warm {
+        Some((pool, lane)) => {
+            pool.take(lane, &contract_hash, target_resume_id.as_deref()).await
         }
         None => None,
     };
@@ -1057,11 +1074,10 @@ pub(super) async fn prompt(
 
     match turn_result {
         Ok(output) => {
-            if let Some((pool, account_id)) = warm {
+            if let Some((pool, lane)) = warm {
                 pool.put(
-                    lane_key,
+                    lane,
                     WarmCodexEntry {
-                        account_id: account_id.to_owned(),
                         process,
                         thread_id,
                         thread_model,
@@ -1855,6 +1871,57 @@ pub(super) async fn session_options(
             .await?;
     }
     Ok(json!({"configOptions":projected}))
+}
+
+#[cfg(test)]
+mod warm_steer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_lane_and_fresh_session_have_different_eviction_scopes() {
+        let pool = WarmSessions::default();
+        let peer = serde_json::from_value(json!({
+            "command": ["node", "-e", "process.stdin.resume()"]
+        }))
+        .unwrap();
+        for (account, session, lane) in [
+            ("a", "s", "s"),
+            ("a", "s", "lane:1:s:worker"),
+            ("a", "s", "lane:1:s:failed"),
+            ("b", "s", "lane:1:s:worker"),
+            ("a", "s2", "s2"),
+        ] {
+            let process = spawn_agent_process(&peer, None, None, None, None)
+                .await
+                .unwrap();
+            pool.0.lock().await.insert(
+                WarmLane::new(account, session, lane),
+                WarmCodexEntry {
+                    process,
+                    thread_id: "thread".into(),
+                    thread_model: Value::Null,
+                    thread_effort: Value::Null,
+                    contract_hash: "contract".into(),
+                    next_rpc_id: 4,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        pool.close_lane("a", "s", "lane:1:s:failed").await;
+        {
+            let remaining = pool.0.lock().await;
+            assert_eq!(remaining.len(), 4);
+            assert!(!remaining.contains_key(&WarmLane::new("a", "s", "lane:1:s:failed")));
+        }
+        pool.close_session("a", "s").await;
+        {
+            let remaining = pool.0.lock().await;
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.contains_key(&WarmLane::new("b", "s", "lane:1:s:worker")));
+            assert!(remaining.contains_key(&WarmLane::new("a", "s2", "s2")));
+        }
+        pool.close_all().await;
+    }
 }
 
 #[cfg(test)]

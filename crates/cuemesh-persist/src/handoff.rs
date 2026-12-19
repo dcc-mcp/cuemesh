@@ -146,6 +146,44 @@ fn audit(db: &Connection, run: &str) -> Result<(), PersistError> {
     Ok(())
 }
 
+/// A queued correction runs in the same child session under the original
+/// delegation. Keep the previous run immutable and give the new result its
+/// own receipt, without opening another level of delegation.
+pub(super) fn inherit(
+    db: &Connection,
+    parent: &str,
+    task: &TaskRecord,
+    at: &str,
+) -> Result<(), PersistError> {
+    if !matches!(task.source.as_str(), "subagent" | "subagent_followup") {
+        return Ok(());
+    }
+    let id = format!("handoff_{}", task.id);
+    if db.execute(
+        &format!(
+            "INSERT INTO handoffs({COLUMNS})
+        SELECT ?1,root_id,parent_handoff_id,depth,source_session_id,source_run_id,
+        target_session_id,?2,target_agent_id,target_dcc_instance,?3,'queued',1,NULL,NULL,?4,?4
+        FROM handoffs WHERE target_run_id=?5 AND target_session_id=?6"
+        ),
+        params![
+            id,
+            task.id,
+            format!("steer:{}", task.id),
+            at,
+            parent,
+            task.session_id
+        ],
+    )? != 0
+    {
+        db.execute("INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint)
+            SELECT ?1,s.agent_id,?2 FROM handoff_senders s JOIN handoffs h ON s.handoff_id=h.handoff_id
+            WHERE h.target_run_id=?3", params![id,task.id,parent])?;
+        audit(db, &task.id)?;
+    }
+    Ok(())
+}
+
 pub(super) fn transition(
     db: &Connection,
     task: &TaskRecord,
@@ -158,6 +196,27 @@ pub(super) fn transition(
         "subagent" | "subagent_followup" | "team-workflow"
     ) {
         return Ok(());
+    }
+    // A question can be resolved between admission and claim. Invalidate the
+    // queued snapshot under the same write reservation as the revision change.
+    // Release its other results so the dispatcher builds a fresh batch.
+    if status != "needs_input" {
+        if let Some(wake) = db
+            .query_row(
+                "SELECT t.id FROM handoffs h JOIN tasks t ON t.id=h.wake_run_id
+             WHERE h.target_run_id=?1 AND h.status='needs_input'
+               AND t.source='handoff_wake' AND t.status='queued' AND t.attempts=0",
+                [&task.id],
+                |row| row.get::<String>(0),
+            )
+            .optional()?
+        {
+            turns::cancel_one(db, &wake, at)?;
+            db.execute(
+                "UPDATE handoffs SET wake_run_id=NULL WHERE wake_run_id=?1",
+                [&wake],
+            )?;
+        }
     }
     if db.execute(
         "UPDATE handoffs SET status=?2,revision=revision+1,result_ref=?3,
@@ -214,6 +273,9 @@ pub struct WakeItem {
 const PENDING: &str =
     "wake_run_id IS NULL AND status IN ('completed','failed','cancelled','needs_input')";
 const IDLE: &str = "EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.report_session_id AND s.status='open')
+    AND NOT EXISTS(SELECT 1 FROM tasks f WHERE f.session_id=d.report_session_id
+        AND f.status IN ('failed','cancelled') AND f.last_error=?1
+        AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=f.id AND r.session_id=f.session_id))
     AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=d.report_session_id AND a.status='pending')
     AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.session_id=d.report_session_id
         AND t.status IN ('queued','running','retry_wait','cancel_requested'))";
@@ -233,7 +295,9 @@ pub(super) fn pending(db: &Connection) -> Result<Vec<String>, PersistError> {
         WHERE {PENDING} AND {IDLE} ORDER BY report_session_id"
     ))?;
     let rows = stmt
-        .query_map(params![], |r| r.get(0))?
+        .query_map(params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR], |r| {
+            r.get(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -242,27 +306,30 @@ pub(super) fn batch(db: &Connection, session: &str) -> Result<Vec<WakeItem>, Per
     // Bound the prompt even if a session accumulates many results offline.
     let mut stmt = db.prepare(&format!(
         "SELECT handoff_id, revision, status, result_ref, target_agent_id,
-        target_session_id,target_run_id,return_reason FROM {DELIVERY} WHERE report_session_id=?1 AND {PENDING}
+        target_session_id,target_run_id,return_reason FROM {DELIVERY} WHERE report_session_id=?2 AND {PENDING}
         AND {IDLE} ORDER BY handoff_id LIMIT 128"
     ))?;
     let rows = stmt
-        .query_map([session], |r| {
-            let target_session_id: String = r.get(5)?;
-            Ok(WakeItem {
-                return_reason: r.get(7)?,
-                handoff_id: r.get(0)?,
-                revision: r.get(1)?,
-                status: r.get(2)?,
-                result_ref: r.get(3)?,
-                target_agent_id: r.get(4)?,
-                target_run_id: if target_session_id.is_empty() {
-                    String::new()
-                } else {
-                    r.get(6)?
-                },
-                target_session_id,
-            })
-        })?
+        .query_map(
+            params![cuemesh_core::RECONCILIATION_REQUIRED_ERROR, session],
+            |r| {
+                let target_session_id: String = r.get(5)?;
+                Ok(WakeItem {
+                    return_reason: r.get(7)?,
+                    handoff_id: r.get(0)?,
+                    revision: r.get(1)?,
+                    status: r.get(2)?,
+                    result_ref: r.get(3)?,
+                    target_agent_id: r.get(4)?,
+                    target_run_id: if target_session_id.is_empty() {
+                        String::new()
+                    } else {
+                        r.get(6)?
+                    },
+                    target_session_id,
+                })
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }

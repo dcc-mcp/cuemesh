@@ -3802,6 +3802,40 @@ struct ClaudePromptOutput {
     usage: Value,
 }
 
+fn claude_acknowledges_input(result: &Value, id: &str) -> bool {
+    if result["is_error"] == true {
+        return false;
+    }
+    match result["user_message_uuids"].as_array() {
+        Some(ids) => ids.iter().any(|value| value.as_str() == Some(id)),
+        None => result["user_message_uuid"].as_str() == Some(id),
+    }
+}
+
+#[cfg(test)]
+mod claude_steer_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_successful_uuid_match_acknowledges_input() {
+        for result in [
+            json!({}),
+            json!({"user_message_uuid": "other"}),
+            json!({"user_message_uuids": ["other"], "user_message_uuid": "next"}),
+            json!({"user_message_uuids": ["next"], "is_error": true}),
+            json!({"user_message_uuid": "next", "is_error": true}),
+        ] {
+            assert!(!claude_acknowledges_input(&result, "next"), "{result}");
+        }
+        for result in [
+            json!({"user_message_uuid": "next"}),
+            json!({"user_message_uuids": ["initial", "next"], "is_error": false}),
+        ] {
+            assert!(claude_acknowledges_input(&result, "next"), "{result}");
+        }
+    }
+}
+
 async fn claude_cli_send_prompt(
     process: &mut AcpProcess,
     prompt: &[Value],
@@ -4035,11 +4069,14 @@ async fn claude_cli_send_prompt(
                 continue;
             }
             if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
-                let matched = response["user_message_uuids"].as_array()
-                    .is_none_or(|ids| ids.iter().any(|value| value == id));
+                let matched = claude_acknowledges_input(&response, id);
                 if !matched && response["is_error"] != true {
-                    // The first result belongs only to the initial message.
-                    // Keep the same process open for the buffered next step.
+                    // The result does not confirm the buffered step. Withdraw
+                    // the previous reply before streaming its replacement.
+                    if let Some(media) = sink.media {
+                        media.discard();
+                    }
+                    emit_reply_promote_to_thought(Some(sink), &subturn_text).await?;
                     subturn_text.clear();
                     streamed = false;
                     streamed_thinking = false;

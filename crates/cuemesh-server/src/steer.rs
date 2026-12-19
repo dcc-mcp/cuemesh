@@ -69,9 +69,18 @@ pub(super) async fn submit(
         .iter()
         .any(|a| a.run_id == task.id);
     let live = capability != Capability::None && task.status == "running" && !pending;
+    // The caller supplies a stable request key, of which we store only the
+    // digest. Bind the receipt to the original input before privacy filtering.
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("valid HMAC key");
+    mac.update(b"cuemesh:steer:v1\0");
+    mac.update(task.id.as_bytes());
+    mac.update(&[0]);
+    mac.update(content.as_bytes());
+    let fingerprint = hex::encode(mac.finalize().into_bytes());
     let key = digest(&json!(key));
     let request = SteerInput {
         id: Uuid::new_v4().to_string(),
+        fingerprint: Some(fingerprint),
         content: stream_privacy::Stream::new(state).complete(content),
         state: if live { "queued" } else { "next_turn" }.into(),
     };

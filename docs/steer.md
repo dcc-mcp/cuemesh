@@ -33,7 +33,7 @@ The account database retains FIFO order and delivery state across restarts. An e
 
 ## Offline verification
 
-With the repository Rust toolchain and Node.js on PATH, run the following in PowerShell. The tests use temporary SQLite databases and local stdio peers. They need no provider credentials.
+With `vx`, the repository Rust toolchain and Node.js on PATH, run the following in PowerShell. The tests use temporary SQLite databases and local stdio peers. They need no provider credentials.
 
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target-steer'

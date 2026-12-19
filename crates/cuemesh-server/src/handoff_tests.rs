@@ -596,3 +596,67 @@ async fn nested_failure_goes_to_main_and_preserves_child_event_reference() {
             && report.prompt.contains(item["result_ref"].as_str().unwrap())
     );
 }
+
+#[tokio::test]
+async fn resolved_question_releases_other_queued_results_before_claim() {
+    let dir = fixture().await;
+    let state = open(&dir).await;
+    let parent = open_session_for_agent(&state, "local").await.unwrap().id;
+    assign(&state, &parent, "result").await;
+    finish(&state, claim(&state).await, "completed").await;
+    assign(&state, &parent, "question").await;
+    let child = claim(&state).await;
+    for kind in ["prompt.approval.requested", "prompt.approval.resolved"] {
+        let ev = event(
+            child.session_id.as_deref().unwrap(),
+            kind,
+            json!({"run_id":child.id,"approval_id":"q","outcome":"expired"}),
+        );
+        assert!(state.store.append_prompt_delta(&child, &ev).await.unwrap());
+        dispatch_pending(&state).await.unwrap();
+    }
+    let report = claim(&state).await;
+    assert_eq!(report.source, WAKE_SOURCE);
+    assert!(!report.prompt.contains("needs_input"));
+    assert!(report.prompt.contains("completed"));
+    assert_eq!(
+        reports(&state)
+            .await
+            .iter()
+            .filter(|t| t.status == "cancelled")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancelled_correction_unblocks_next_and_reports_adjusted_result() {
+    let dir = fixture().await;
+    let state = open(&dir).await;
+    let parent = open_session_for_agent(&state, "local").await.unwrap().id;
+    assign(&state, &parent, "adjust").await;
+    let task = claim(&state).await;
+    for key in ["first", "second"] {
+        let receipt = steer::submit(&state, &task, key, key).await.unwrap();
+        assert_eq!(receipt["outcome"], "queued");
+    }
+    finish(&state, task, "completed").await;
+    let first = claim(&state).await;
+    assert_eq!(first.prompt, "first");
+    state.store.cancel_task(&first.id, &now()).await.unwrap();
+    finish(&state, first, "cancelled").await;
+    let second = claim(&state).await;
+    assert_eq!(second.prompt, "second");
+    let id = second.id.clone();
+    conversations::execute_task(&state, second).await;
+    dispatch_pending(&state).await.unwrap();
+    let report = claim(&state).await;
+    assert!(
+        report.prompt.contains(&id) && report.prompt.contains("Worker found 42"),
+        "{}",
+        report.prompt
+    );
+    finish(&state, report, "completed").await;
+    dispatch_pending(&state).await.unwrap();
+    assert_eq!(reports(&state).await.len(), 1);
+}
