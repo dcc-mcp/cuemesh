@@ -21,18 +21,18 @@ use cuemesh_core::work_tracker::{
     IssueComment, IssuePrLink, IssueRecord, IssueSessionBinding, SyncDirection, SyncState,
     WorkFolder, WorkItemKind, WorkStatusState,
 };
-use cuemesh_persist::PersistError;
-use serde::{Deserialize, Serialize};
+use cuemesh_persist::{issues::IssueSelection, PersistError};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const ISSUES_SETTINGS_KEY: &str = "issues:v1:records";
-const MAX_ISSUES: usize = 500;
-
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/issues", get(list_issues_handler).post(create_issue_handler))
+        .route(
+            "/api/v1/issues",
+            get(list_issues_handler).post(create_issue_handler),
+        )
         .route("/api/v1/issues/prs", get(list_prs_handler))
         .route("/api/v1/issues/import", post(import_external_handler))
         .route(
@@ -42,77 +42,53 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/v1/issues/{id}/sync", post(sync_issue_handler))
         .route("/api/v1/issues/{id}/sessions", post(bind_session_handler))
         .route("/api/v1/issues/{id}/prs", post(link_pr_handler))
-        .route(
-            "/api/v1/issues/{id}/prs/{pr_id}",
-            delete(unlink_pr_handler),
-        )
+        .route("/api/v1/issues/{id}/prs/{pr_id}", delete(unlink_pr_handler))
         .route("/api/v1/issues/{id}/comments", post(add_comment_handler))
         .route("/api/v1/issues/{id}/dispatch", post(dispatch_issue_handler))
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct StoredIssuesState {
-    #[serde(default)]
-    next_seq: u64,
-    #[serde(default)]
-    records: BTreeMap<String, IssueRecord>,
-}
+type StoredIssuesState = cuemesh_persist::issues::IssueSnapshot;
 
 async fn load_issues_state(state: &AppState) -> Result<StoredIssuesState, ServerError> {
-    let (_, raw) = state.store.settings(ISSUES_SETTINGS_KEY).await?;
-    if raw.is_null() {
-        return Ok(StoredIssuesState {
-            next_seq: 100,
-            records: BTreeMap::new(),
-        });
-    }
-    let mut parsed = serde_json::from_value::<StoredIssuesState>(raw).unwrap_or_default();
-    if parsed.next_seq < 100 {
-        parsed.next_seq = 100 + parsed.records.len() as u64;
-    }
-    Ok(parsed)
+    Ok(state.store.issue_snapshot(IssueSelection::All).await?)
 }
 
-async fn mutate_issues_state<T, F>(state: &AppState, mutator: F) -> Result<T, ServerError>
+async fn load_selected_issues(
+    state: &AppState,
+    ids: &[&str],
+) -> Result<StoredIssuesState, ServerError> {
+    Ok(state
+        .store
+        .issue_snapshot(IssueSelection::Ids(
+            ids.iter().map(|s| (*s).to_owned()).collect(),
+        ))
+        .await?)
+}
+
+async fn mutate_issues_state<T, F>(
+    state: &AppState,
+    selection: IssueSelection,
+    mutator: F,
+) -> Result<T, ServerError>
 where
     F: Fn(&mut StoredIssuesState) -> Result<T, ServerError>,
 {
     for _ in 0..8 {
-        let (rev, raw) = state.store.settings(ISSUES_SETTINGS_KEY).await?;
-        let mut current = if raw.is_null() {
-            StoredIssuesState {
-                next_seq: 100,
-                records: BTreeMap::new(),
-            }
-        } else {
-            serde_json::from_value::<StoredIssuesState>(raw).unwrap_or(StoredIssuesState {
-                next_seq: 100,
-                records: BTreeMap::new(),
-            })
-        };
-        if current.next_seq < 100 {
-            current.next_seq = 100 + current.records.len() as u64;
-        }
+        let mut current = state.store.issue_snapshot(selection.clone()).await?;
+        let before = current.records.clone();
         let outcome = mutator(&mut current)?;
-        if current.records.len() > MAX_ISSUES {
-            let mut order: Vec<(String, String)> = current
-                .records
-                .iter()
-                .map(|(k, v)| (k.clone(), v.updated_at.clone()))
-                .collect();
-            order.sort_by(|a, b| a.1.cmp(&b.1));
-            let excess = current.records.len() - MAX_ISSUES;
-            for (old_id, _) in order.into_iter().take(excess) {
-                current.records.remove(&old_id);
-            }
-        }
-        let serialized = serde_json::to_value(&current)?;
+        let changes = current
+            .records
+            .values()
+            .filter(|r| before.get(&r.id) != Some(*r))
+            .cloned()
+            .collect();
         match state
             .store
-            .replace_settings(ISSUES_SETTINGS_KEY, rev, serialized)
+            .commit_issues(current.revision, current.next_seq, changes)
             .await
         {
-            Ok(_) => return Ok(outcome),
+            Ok(()) => return Ok(outcome),
             Err(PersistError::StaleRevision) => continue,
             Err(err) => return Err(err.into()),
         }
@@ -147,178 +123,9 @@ fn require_write(principal: Option<&Principal>) -> Result<Principal, ServerError
 fn default_issue_kind() -> WorkItemKind {
     WorkItemKind::Issue
 }
+pub(crate) type ListIssuesQuery = cuemesh_persist::issues::IssueFilter;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-pub(crate) struct ListIssuesQuery {
-    #[serde(default)]
-    pub(crate) source: Option<String>,
-    #[serde(default)]
-    pub(crate) project: Option<String>,
-    #[serde(default)]
-    pub(crate) kind: Option<String>,
-    #[serde(default)]
-    pub(crate) parent_id: Option<String>,
-    #[serde(default)]
-    pub(crate) status: Option<String>,
-    #[serde(default)]
-    pub(crate) priority: Option<String>,
-    #[serde(default)]
-    pub(crate) q: Option<String>,
-    #[serde(default)]
-    pub(crate) session_id: Option<String>,
-    #[serde(default)]
-    pub(crate) has_pr: Option<bool>,
-    #[serde(default)]
-    pub(crate) compact: Option<bool>,
-    #[serde(default)]
-    pub(crate) limit: Option<usize>,
-}
-
-fn issue_project_name(issue: &IssueRecord) -> Option<&str> {
-    issue
-        .folder
-        .as_ref()
-        .map(|f| f.project.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            issue
-                .metadata
-                .get("project")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-}
-
-fn matches_structured_query(issue: &IssueRecord, raw_q: &str) -> bool {
-    for raw_token in raw_q.split_whitespace() {
-        let low = raw_token.to_ascii_lowercase();
-        if let Some(flag) = low.strip_prefix("is:") {
-            let ok = match flag {
-                "pr" => !issue.linked_prs.is_empty(),
-                "issue" => issue.kind == WorkItemKind::Issue,
-                "task" => matches!(issue.kind, WorkItemKind::Task | WorkItemKind::DccTask),
-                "subtask" => issue.kind == WorkItemKind::Subtask || issue.parent_id.is_some(),
-                "top_level" | "root" => issue.parent_id.is_none() && issue.parent_key.is_none(),
-                "open" => issue.status_state != WorkStatusState::Done,
-                "closed" | "done" => issue.status_state == WorkStatusState::Done,
-                "blocked" => issue.status_state == WorkStatusState::Blocked,
-                "review" => issue.status_state == WorkStatusState::Review,
-                "in_progress" | "active" => issue.status_state == WorkStatusState::InProgress,
-                "local" => issue.external_bindings.is_empty(),
-                "synced" => !issue.external_bindings.is_empty(),
-                _ => true,
-            };
-            if !ok {
-                return false;
-            }
-            continue;
-        }
-        if let Some(ty) = low
-            .strip_prefix("type:")
-            .or_else(|| low.strip_prefix("kind:"))
-        {
-            let norm = WorkItemKind::normalize(ty, false);
-            let raw_hit = issue
-                .raw_type
-                .as_deref()
-                .is_some_and(|rt| rt.eq_ignore_ascii_case(ty));
-            if issue.kind != norm && issue.kind.as_str() != ty && !raw_hit {
-                return false;
-            }
-            continue;
-        }
-        if let Some(parent_q) = low.strip_prefix("parent:") {
-            let hit = issue
-                .parent_id
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(parent_q))
-                || issue
-                    .parent_key
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(parent_q));
-            if !hit {
-                return false;
-            }
-            continue;
-        }
-        if let Some(src) = low.strip_prefix("source:") {
-            let ok = if src == "local" || src == "native" {
-                issue.external_bindings.is_empty()
-            } else {
-                issue.external_bindings.iter().any(|b| {
-                    b.tracker_id.eq_ignore_ascii_case(src) || b.driver.eq_ignore_ascii_case(src)
-                })
-            };
-            if !ok {
-                return false;
-            }
-            continue;
-        }
-        if let Some(st) = low.strip_prefix("status:") {
-            let norm = WorkStatusState::normalize(st, None);
-            if issue.status_state != norm && !issue.raw_status.eq_ignore_ascii_case(st) {
-                return false;
-            }
-            continue;
-        }
-        if let Some(prio) = low.strip_prefix("priority:") {
-            if !issue
-                .priority
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(prio))
-            {
-                return false;
-            }
-            continue;
-        }
-        if let Some(proj) = low.strip_prefix("project:") {
-            if !issue_project_name(issue).is_some_and(|p| p.eq_ignore_ascii_case(proj)) {
-                return false;
-            }
-            continue;
-        }
-        if let Some(assignee) = low.strip_prefix("assignee:") {
-            if !issue
-                .assignee
-                .as_deref()
-                .is_some_and(|a| a.to_ascii_lowercase().contains(assignee))
-            {
-                return false;
-            }
-            continue;
-        }
-        if let Some(lbl) = low.strip_prefix("label:") {
-            if !issue.labels.iter().any(|l| l.eq_ignore_ascii_case(lbl)) {
-                return false;
-            }
-            continue;
-        }
-        let text_hit = issue.key.to_ascii_lowercase().contains(&low)
-            || issue.title.to_ascii_lowercase().contains(&low)
-            || issue.description.to_ascii_lowercase().contains(&low)
-            || issue
-                .labels
-                .iter()
-                .any(|l| l.to_ascii_lowercase().contains(&low))
-            || issue_project_name(issue)
-                .is_some_and(|p| p.to_ascii_lowercase().contains(&low))
-            || issue.external_bindings.iter().any(|b| {
-                b.external_id.to_ascii_lowercase().contains(&low)
-                    || b.external_key
-                        .as_deref()
-                        .is_some_and(|k| k.to_ascii_lowercase().contains(&low))
-            })
-            || issue.linked_prs.iter().any(|p| {
-                p.title.to_ascii_lowercase().contains(&low)
-                    || p.repo.to_ascii_lowercase().contains(&low)
-            });
-        if !text_hit {
-            return false;
-        }
-    }
-    true
-}
+use cuemesh_persist::issues::issue_project_name;
 
 async fn list_issues_handler(
     ScopedState(state): ScopedState,
@@ -331,117 +138,12 @@ pub(crate) async fn list_issues(
     state: &AppState,
     query: ListIssuesQuery,
 ) -> Result<Value, ServerError> {
-    let stored = load_issues_state(state).await?;
-    let mut items: Vec<IssueRecord> = stored.records.into_values().collect();
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.key.cmp(&a.key)));
+    let page = state.store.issue_page(query.clone()).await?;
+    let items = page.items;
 
-    let mut counts_by_status = BTreeMap::from([
-        ("not_started".to_owned(), 0usize),
-        ("in_progress".to_owned(), 0usize),
-        ("review".to_owned(), 0usize),
-        ("blocked".to_owned(), 0usize),
-        ("done".to_owned(), 0usize),
-    ]);
-    let mut subtask_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for item in &items {
-        if let Some(pid) = &item.parent_id {
-            *subtask_counts.entry(pid.clone()).or_insert(0) += 1;
-        }
-    }
-
-    let mut project_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for item in &items {
-        let sk = match item.status_state {
-            WorkStatusState::NotStarted => "not_started",
-            WorkStatusState::InProgress => "in_progress",
-            WorkStatusState::Review => "review",
-            WorkStatusState::Blocked => "blocked",
-            WorkStatusState::Done => "done",
-        };
-        *counts_by_status.entry(sk.to_owned()).or_insert(0) += 1;
-        if let Some(proj) = issue_project_name(item) {
-            *project_counts.entry(proj.to_owned()).or_insert(0) += 1;
-        }
-    }
-
-    if let Some(src) = query.source.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
-        let low = src.to_ascii_lowercase();
-        if low == "local" || low == "native" {
-            items.retain(|i| i.external_bindings.is_empty());
-        } else {
-            items.retain(|i| {
-                i.external_bindings.iter().any(|b| {
-                    b.tracker_id.eq_ignore_ascii_case(src)
-                        || b.driver.eq_ignore_ascii_case(src)
-                })
-            });
-        }
-    }
-    if let Some(proj) = query
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-    {
-        items.retain(|i| issue_project_name(i).is_some_and(|p| p.eq_ignore_ascii_case(proj)));
-    }
-    if let Some(kind_q) = query
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-    {
-        let norm = WorkItemKind::normalize(kind_q, false);
-        items.retain(|i| {
-            i.kind == norm
-                || i.kind.as_str().eq_ignore_ascii_case(kind_q)
-                || i.raw_type
-                    .as_deref()
-                    .is_some_and(|rt| rt.eq_ignore_ascii_case(kind_q))
-        });
-    }
-    if let Some(pid_q) = query
-        .parent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        items.retain(|i| {
-            i.parent_id
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(pid_q))
-                || i.parent_key
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(pid_q))
-        });
-    }
-    if let Some(status_q) = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let norm = WorkStatusState::normalize(status_q, None);
-        items.retain(|i| i.status_state == norm || i.raw_status.eq_ignore_ascii_case(status_q));
-    }
-    if let Some(prio) = query.priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        items.retain(|i| {
-            i.priority
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(prio))
-        });
-    }
-    if let Some(sid) = query.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        items.retain(|i| {
-            i.bound_sessions
-                .iter()
-                .any(|b| b.session_id == sid || b.parent_session_id.as_deref() == Some(sid))
-        });
-    }
-    if query.has_pr == Some(true) {
-        items.retain(|i| !i.linked_prs.is_empty());
-    }
-    if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        items.retain(|i| matches_structured_query(i, q));
-    }
-
-    let limit = query.limit.unwrap_or(100).clamp(1, 200);
-    items.truncate(limit);
+    let subtask_counts = page.subtask_counts;
+    let counts_by_status = page.counts.by_status;
+    let project_counts = page.counts.projects;
 
     let compact = query.compact.unwrap_or(false);
     let rendered: Vec<Value> = if compact {
@@ -500,6 +202,8 @@ pub(crate) async fn list_issues(
 
     Ok(json!({
         "count": rendered.len(),
+        "total": page.counts.total,
+        "next_cursor": page.next_cursor,
         "compact": compact,
         "counts_by_status": counts_by_status,
         "sources": sources,
@@ -531,10 +235,7 @@ async fn list_prs_handler(
 
 /// First-class PR index (`GET /api/v1/issues/prs`) powering Orca/Linear-style
 /// `PR | Issues | Projects` tables and headless agent PR status inspection.
-pub(crate) async fn list_prs(
-    state: &AppState,
-    query: ListPrsQuery,
-) -> Result<Value, ServerError> {
+pub(crate) async fn list_prs(state: &AppState, query: ListPrsQuery) -> Result<Value, ServerError> {
     let stored = load_issues_state(state).await?;
     let mut rows: Vec<Value> = Vec::new();
     for issue in stored.records.values() {
@@ -565,7 +266,11 @@ pub(crate) async fn list_prs(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if !pr.repo.to_ascii_lowercase().contains(&repo.to_ascii_lowercase()) {
+                if !pr
+                    .repo
+                    .to_ascii_lowercase()
+                    .contains(&repo.to_ascii_lowercase())
+                {
                     continue;
                 }
             }
@@ -730,7 +435,15 @@ pub(crate) async fn create_issue(
             .or_insert_with(|| json!(surface));
     }
 
-    let created = mutate_issues_state(state, |st| {
+    let selection = IssueSelection::Ids(
+        input
+            .parent_id
+            .iter()
+            .chain(input.parent_key.iter())
+            .cloned()
+            .collect(),
+    );
+    let created = mutate_issues_state(state, selection, |st| {
         st.next_seq += 1;
         let id = format!("iss_{}", Uuid::new_v4().simple());
         let key = format!("CM-{}", st.next_seq);
@@ -768,7 +481,10 @@ pub(crate) async fn create_issue(
                     let pkey = st.records.get(&pid).map(|r| r.key.clone());
                     (Some(pid), pkey)
                 } else {
-                    (input.parent_id.clone(), input.parent_key.clone().or_else(|| Some(pref.to_owned())))
+                    (
+                        input.parent_id.clone(),
+                        input.parent_key.clone().or_else(|| Some(pref.to_owned())),
+                    )
                 }
             }
             None => (None, None),
@@ -848,7 +564,9 @@ async fn import_external_handler(
     principal: Option<Extension<Principal>>,
     Json(input): Json<ImportExternalInput>,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(import_external(&state, principal.as_deref(), input).await?))
+    Ok(Json(
+        import_external(&state, principal.as_deref(), input).await?,
+    ))
 }
 
 fn resolve_local_parent(
@@ -856,11 +574,7 @@ fn resolve_local_parent(
     tracker_id: &str,
     item: &cuemesh_core::work_tracker::WorkItem,
 ) -> (Option<String>, Option<String>) {
-    if let Some(ext_parent) = item
-        .parent_key
-        .as_deref()
-        .or(item.parent_id.as_deref())
-    {
+    if let Some(ext_parent) = item.parent_key.as_deref().or(item.parent_id.as_deref()) {
         if let Some(parent_rec) = st.records.values().find(|rec| {
             rec.external_bindings.iter().any(|b| {
                 b.tracker_id == tracker_id
@@ -930,11 +644,22 @@ pub(crate) async fn import_external(
     let driver = state
         .custom_runtimes
         .get(&input.tracker_id)
-        .and_then(|s| s.config.get("driver").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|s| {
+            s.config
+                .get("driver")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "generic".into());
     let ts = now();
 
-    let (record, existed) = mutate_issues_state(state, |st| {
+    let selection = IssueSelection::External {
+        tracker: input.tracker_id.clone(),
+        keys: std::iter::once(canonical_external_id.clone())
+            .chain(item.parent_key.iter().chain(item.parent_id.iter()).cloned())
+            .collect(),
+    };
+    let (record, existed) = mutate_issues_state(state, selection, |st| {
         let (resolved_parent_id, resolved_parent_key) =
             resolve_local_parent(st, &input.tracker_id, &item);
         if let Some(existing_id) = st
@@ -967,8 +692,7 @@ pub(crate) async fn import_external(
                     existing.metadata.insert(k.clone(), v.clone());
                 }
                 for eb in &mut existing.external_bindings {
-                    if eb.tracker_id == input.tracker_id
-                        && eb.external_id == canonical_external_id
+                    if eb.tracker_id == input.tracker_id && eb.external_id == canonical_external_id
                     {
                         eb.sync_state = SyncState::Synced;
                         eb.last_synced_at = Some(ts.clone());
@@ -1070,26 +794,18 @@ async fn get_issue_handler(
 }
 
 pub(crate) async fn get_issue(state: &AppState, id: &str) -> Result<Value, ServerError> {
-    let stored = load_issues_state(state).await?;
-    let resolved_id = find_issue_id(&stored, id)
-        .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
-    let record = stored
-        .records
-        .get(&resolved_id)
-        .cloned()
-        .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
-
-    let approvals = state.store.list_approvals().await.unwrap_or_default();
-    let related_approvals: Vec<Value> = approvals
+    let detail = state
+        .store
+        .issue_detail(id)
+        .await
+        .map_err(|err| match err {
+            PersistError::NotFound(_) => ServerError::NotFound(format!("issue '{id}'")),
+            err => err.into(),
+        })?;
+    let record = detail.issue;
+    let related_approvals: Vec<Value> = detail
+        .approvals
         .into_iter()
-        .filter(|a| {
-            a.status == "pending"
-                && (record.external_bindings.iter().any(|b| {
-                    a.summary.contains(&format!("{}:{}", b.tracker_id, b.external_id))
-                }) || a.session_id.as_deref().is_some_and(|sid| {
-                    record.bound_sessions.iter().any(|bs| bs.session_id == sid)
-                }))
-        })
         .map(|a| {
             json!({
                 "id": a.id,
@@ -1101,14 +817,9 @@ pub(crate) async fn get_issue(state: &AppState, id: &str) -> Result<Value, Serve
         })
         .collect();
 
-    let subtasks: Vec<Value> = stored
-        .records
-        .values()
-        .filter(|child| {
-            child.id != record.id
-                && (child.parent_id.as_deref() == Some(record.id.as_str())
-                    || child.parent_key.as_deref() == Some(record.key.as_str()))
-        })
+    let subtasks: Vec<Value> = detail
+        .subtasks
+        .iter()
         .map(|child| {
             json!({
                 "id": child.id,
@@ -1162,7 +873,9 @@ async fn patch_issue_handler(
     Path(id): Path<String>,
     Json(input): Json<PatchIssueInput>,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(patch_issue(&state, principal.as_deref(), &id, input).await?))
+    Ok(Json(
+        patch_issue(&state, principal.as_deref(), &id, input).await?,
+    ))
 }
 
 pub(crate) async fn patch_issue(
@@ -1173,9 +886,14 @@ pub(crate) async fn patch_issue(
 ) -> Result<Value, ServerError> {
     let principal = require_write(principal)?;
     let ts = now();
-    let updated = mutate_issues_state(state, |st| {
-        let resolved = find_issue_id(st, id)
-            .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let selection = IssueSelection::Ids(
+        std::iter::once(id.to_owned())
+            .chain(input.parent_id.iter().cloned())
+            .collect(),
+    );
+    let updated = mutate_issues_state(state, selection, |st| {
+        let resolved =
+            find_issue_id(st, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
         let parent_lookup = input.parent_id.as_deref().map(|raw_pid| {
             let trimmed = raw_pid.trim();
             if trimmed.is_empty() {
@@ -1191,7 +909,12 @@ pub(crate) async fn patch_issue(
             .records
             .get_mut(&resolved)
             .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
-        if let Some(t) = input.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(t) = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             rec.title = t.to_owned();
         }
         if let Some(d) = &input.description {
@@ -1213,7 +936,12 @@ pub(crate) async fn patch_issue(
                 rec.parent_key = pkey;
             }
         }
-        if let Some(st_raw) = input.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(st_raw) = input
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             rec.raw_status = st_raw.to_owned();
             rec.status_state = WorkStatusState::normalize(st_raw, None);
             for eb in &mut rec.external_bindings {
@@ -1310,9 +1038,9 @@ pub(crate) async fn sync_issue(
     input: SyncIssueInput,
 ) -> Result<Value, ServerError> {
     let _principal = require_write(principal)?;
-    let stored = load_issues_state(state).await?;
-    let resolved = find_issue_id(&stored, id)
-        .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let stored = load_selected_issues(state, &[id]).await?;
+    let resolved =
+        find_issue_id(&stored, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
     let rec = stored
         .records
         .get(&resolved)
@@ -1355,7 +1083,8 @@ pub(crate) async fn sync_issue(
         .await?;
         pull_result = serde_json::to_value(&remote).unwrap_or(Value::Null);
         if !input.dry_run {
-            mutate_issues_state(state, |st| {
+            let selection = IssueSelection::Ids(vec![resolved.clone()]);
+            mutate_issues_state(state, selection, |st| {
                 if let Some(target) = st.records.get_mut(&resolved) {
                     if effective_direction == SyncDirection::Pull {
                         target.raw_status = remote.raw_status.clone();
@@ -1407,7 +1136,8 @@ pub(crate) async fn sync_issue(
         .await?;
 
         if push_result.get("executed").and_then(Value::as_bool) == Some(true) {
-            match mutate_issues_state(state, |st| {
+            let selection = IssueSelection::Ids(vec![resolved.clone()]);
+            match mutate_issues_state(state, selection, |st| {
                 let mut preserved = false;
                 if let Some(target) = st.records.get_mut(&resolved) {
                     // Preserve any newer local status edit made while the push was
@@ -1453,7 +1183,7 @@ pub(crate) async fn sync_issue(
         }
     }
 
-    let fresh = load_issues_state(state)
+    let fresh = load_selected_issues(state, &[id])
         .await?
         .records
         .remove(&resolved);
@@ -1508,9 +1238,10 @@ pub(crate) async fn bind_session(
 ) -> Result<Value, ServerError> {
     let _principal = require_write(principal)?;
     let ts = now();
-    let updated = mutate_issues_state(state, |st| {
-        let resolved = find_issue_id(st, id)
-            .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let selection = IssueSelection::Ids(vec![id.to_owned()]);
+    let updated = mutate_issues_state(state, selection, |st| {
+        let resolved =
+            find_issue_id(st, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
         let rec = st
             .records
             .get_mut(&resolved)
@@ -1561,7 +1292,9 @@ async fn link_pr_handler(
     Path(id): Path<String>,
     Json(input): Json<LinkPrInput>,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(link_pr(&state, principal.as_deref(), &id, input).await?))
+    Ok(Json(
+        link_pr(&state, principal.as_deref(), &id, input).await?,
+    ))
 }
 
 pub(crate) async fn link_pr(
@@ -1572,9 +1305,10 @@ pub(crate) async fn link_pr(
 ) -> Result<Value, ServerError> {
     let principal = require_write(principal)?;
     let ts = now();
-    let updated = mutate_issues_state(state, |st| {
-        let resolved = find_issue_id(st, id)
-            .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let selection = IssueSelection::Ids(vec![id.to_owned()]);
+    let updated = mutate_issues_state(state, selection, |st| {
+        let resolved =
+            find_issue_id(st, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
         let rec = st
             .records
             .get_mut(&resolved)
@@ -1642,9 +1376,10 @@ pub(crate) async fn unlink_pr(
 ) -> Result<Value, ServerError> {
     let _principal = require_write(principal)?;
     let ts = now();
-    let updated = mutate_issues_state(state, |st| {
-        let resolved = find_issue_id(st, id)
-            .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let selection = IssueSelection::Ids(vec![id.to_owned()]);
+    let updated = mutate_issues_state(state, selection, |st| {
+        let resolved =
+            find_issue_id(st, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
         let rec = st
             .records
             .get_mut(&resolved)
@@ -1692,7 +1427,9 @@ pub(crate) async fn add_comment(
     let p = require_write(principal)?;
     let body = input.body.trim().to_owned();
     if body.is_empty() {
-        return Err(ServerError::InvalidRequest("comment body cannot be empty".into()));
+        return Err(ServerError::InvalidRequest(
+            "comment body cannot be empty".into(),
+        ));
     }
     let ts = now();
     let author = input
@@ -1704,9 +1441,9 @@ pub(crate) async fn add_comment(
         .to_owned();
 
     let mut external_result = Value::Null;
-    let stored = load_issues_state(state).await?;
-    let resolved = find_issue_id(&stored, id)
-        .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let stored = load_selected_issues(state, &[id]).await?;
+    let resolved =
+        find_issue_id(&stored, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
     let rec_opt = stored.records.get(&resolved);
     let first_ext = rec_opt.and_then(|r| {
         r.external_bindings
@@ -1747,7 +1484,8 @@ pub(crate) async fn add_comment(
         }
     }
 
-    let updated = mutate_issues_state(state, |st| {
+    let selection = IssueSelection::Ids(vec![resolved.clone()]);
+    let updated = mutate_issues_state(state, selection, |st| {
         let rec = st
             .records
             .get_mut(&resolved)
@@ -1810,9 +1548,9 @@ pub(crate) async fn dispatch_issue(
     input: DispatchIssueInput,
 ) -> Result<Value, ServerError> {
     let principal = require_write(principal)?;
-    let stored = load_issues_state(state).await?;
-    let resolved = find_issue_id(&stored, id)
-        .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+    let stored = load_selected_issues(state, &[id]).await?;
+    let resolved =
+        find_issue_id(&stored, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
     let rec = stored
         .records
         .get(&resolved)
@@ -1856,7 +1594,7 @@ pub(crate) async fn dispatch_issue(
     )
     .await?;
 
-    let fresh = load_issues_state(state)
+    let fresh = load_selected_issues(state, &[id])
         .await?
         .records
         .remove(&resolved);
@@ -1878,30 +1616,10 @@ pub(crate) async fn dispatch_issue(
 }
 
 pub(crate) async fn counts_summary(state: &AppState) -> Value {
-    let Ok(stored) = load_issues_state(state).await else {
-        return json!({ "total": 0 });
-    };
-    let mut by_status = BTreeMap::from([
-        ("not_started", 0usize),
-        ("in_progress", 0usize),
-        ("review", 0usize),
-        ("blocked", 0usize),
-        ("done", 0usize),
-    ]);
-    for item in stored.records.values() {
-        let sk = match item.status_state {
-            WorkStatusState::NotStarted => "not_started",
-            WorkStatusState::InProgress => "in_progress",
-            WorkStatusState::Review => "review",
-            WorkStatusState::Blocked => "blocked",
-            WorkStatusState::Done => "done",
-        };
-        *by_status.entry(sk).or_insert(0) += 1;
+    match state.store.issue_counts().await {
+        Ok(counts) => json!({"total": counts.total, "counts_by_status": counts.by_status}),
+        Err(_) => json!({ "total": 0 }),
     }
-    json!({
-        "total": stored.records.len(),
-        "counts_by_status": by_status,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1912,7 +1630,7 @@ pub(crate) async fn resolve_issue_key(
     state: &AppState,
     id_or_key: &str,
 ) -> Option<(String, String)> {
-    let stored = load_issues_state(state).await.ok()?;
+    let stored = load_selected_issues(state, &[id_or_key]).await.ok()?;
     let resolved = find_issue_id(&stored, id_or_key)?;
     stored
         .records
@@ -1924,15 +1642,12 @@ pub(crate) async fn find_issue_for_session(
     state: &AppState,
     session_id: &str,
 ) -> Option<(String, String)> {
-    let stored = load_issues_state(state).await.ok()?;
-    stored
-        .records
-        .values()
-        .find(|rec| {
-            rec.bound_sessions.iter().any(|b| {
-                b.session_id == session_id || b.parent_session_id.as_deref() == Some(session_id)
-            })
-        })
+    let stored = state
+        .store
+        .issue_snapshot(IssueSelection::Session(session_id.to_owned()))
+        .await
+        .ok()?;
+    stored.records.values().next()
         .map(|rec| (rec.id.clone(), rec.key.clone()))
 }
 
@@ -1946,7 +1661,7 @@ pub(crate) async fn validate_issue_exists(
             "issue_id cannot be empty".into(),
         ));
     }
-    let stored = load_issues_state(state).await?;
+    let stored = load_selected_issues(state, &[id_or_key]).await?;
     let resolved = find_issue_id(&stored, trimmed)
         .ok_or_else(|| ServerError::NotFound(format!("issue '{trimmed}'")))?;
     let rec = stored
@@ -1996,11 +1711,16 @@ pub(crate) async fn bind_or_create_for_subagent(
         bound_at: ts.clone(),
     };
 
-    mutate_issues_state(state, |st| {
+    let selection = IssueSelection::Ids(target_id.iter().cloned().collect());
+    mutate_issues_state(state, selection, |st| {
         if let Some(tid) = &target_id {
             if let Some(resolved) = find_issue_id(st, tid) {
                 if let Some(rec) = st.records.get_mut(&resolved) {
-                    if !rec.bound_sessions.iter().any(|b| b.session_id == child_session_id) {
+                    if !rec
+                        .bound_sessions
+                        .iter()
+                        .any(|b| b.session_id == child_session_id)
+                    {
                         rec.bound_sessions.push(binding.clone());
                     }
                     if rec.status_state == WorkStatusState::NotStarted {
@@ -2021,7 +1741,14 @@ pub(crate) async fn bind_or_create_for_subagent(
         st.next_seq += 1;
         let id = format!("iss_{}", Uuid::new_v4().simple());
         let key = format!("CM-{}", st.next_seq);
-        let clean_title: String = task_title.lines().next().unwrap_or(label).trim().chars().take(120).collect();
+        let clean_title: String = task_title
+            .lines()
+            .next()
+            .unwrap_or(label)
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
         let rec = IssueRecord {
             id: id.clone(),
             key: key.clone(),
@@ -2064,7 +1791,8 @@ pub(crate) async fn attach_output_asset(
     link: IssueArtifactLink,
 ) {
     let ts = now();
-    let _ = mutate_issues_state(state, |st| {
+    let selection = IssueSelection::Ids(vec![issue_id_or_key.to_owned()]);
+    let _ = mutate_issues_state(state, selection, |st| {
         if let Some(resolved) = find_issue_id(st, issue_id_or_key) {
             if let Some(rec) = st.records.get_mut(&resolved) {
                 if !rec

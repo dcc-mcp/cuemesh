@@ -23,4 +23,5 @@ tokio.workspace = true
 url = "2"
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["trace"] }
 tempfile = "3"

@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("steer.sql"),
     include_str!("handoff_returns.sql"),
     include_str!("handoff_sender.sql"),
+    include_str!("issues.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -222,6 +223,7 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
         )?;
     }
     transaction.commit()?;
+    issues::migrate(connection)?;
     Ok(())
 }
 
@@ -272,6 +274,33 @@ impl SteerStore for PostgresStore {
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn issue_snapshot(
+        &self,
+        selection: issues::IssueSelection,
+    ) -> Result<issues::IssueSnapshot, PersistError> {
+        dispatch!(self, Store::issue_snapshot, selection)
+    }
+    async fn commit_issues(
+        &self,
+        revision: i64,
+        next_seq: u64,
+        changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
+    ) -> Result<(), PersistError> {
+        dispatch!(self, Store::commit_issues, revision, next_seq, changes)
+    }
+    async fn issue_page(
+        &self,
+        filter: issues::IssueFilter,
+    ) -> Result<issues::IssuePage, PersistError> {
+        dispatch!(self, Store::issue_page, filter)
+    }
+    async fn issue_detail(&self, id: &str) -> Result<issues::IssueDetail, PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, Store::issue_detail, &id)
+    }
+    async fn issue_counts(&self) -> Result<issues::IssueCounts, PersistError> {
+        dispatch!(self, Store::issue_counts)
+    }
     async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError> {
         dispatch!(self, Store::subscriptions)
     }
