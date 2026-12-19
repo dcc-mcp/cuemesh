@@ -8,8 +8,24 @@ use tokio::time::Instant;
 const DEFAULT_WARM_IDLE_SECS: u64 = 300;
 const MAX_WARM_SESSIONS: usize = 8;
 
-struct WarmCodexEntry {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WarmLane {
     account_id: String,
+    session_id: String,
+    lane_key: String,
+}
+
+impl WarmLane {
+    fn new(account_id: &str, session_id: &str, lane_key: &str) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            session_id: session_id.to_owned(),
+            lane_key: lane_key.to_owned(),
+        }
+    }
+}
+
+struct WarmCodexEntry {
     process: AcpProcess,
     thread_id: String,
     thread_model: Value,
@@ -24,7 +40,7 @@ struct WarmCodexEntry {
 /// reused across sessions or across changed model/effort/sandbox/cwd/instruction/MCP
 /// contracts.
 #[derive(Clone, Default)]
-pub(super) struct WarmSessions(Arc<Mutex<HashMap<String, WarmCodexEntry>>>);
+pub(super) struct WarmSessions(Arc<Mutex<HashMap<WarmLane, WarmCodexEntry>>>);
 
 impl WarmSessions {
     fn keep_enabled() -> bool {
@@ -45,7 +61,7 @@ impl WarmSessions {
         let limit = Self::idle_limit();
         let expired: Vec<WarmCodexEntry> = {
             let mut guard = self.0.lock().await;
-            let keys: Vec<String> = guard
+            let keys: Vec<WarmLane> = guard
                 .iter()
                 .filter(|(_, e)| e.last_used.elapsed() >= limit)
                 .map(|(k, _)| k.clone())
@@ -69,19 +85,15 @@ impl WarmSessions {
 
     async fn take(
         &self,
-        session_id: &str,
+        lane: &WarmLane,
         contract_hash: &str,
         expected_thread_id: Option<&str>,
     ) -> Option<WarmCodexEntry> {
-        if !Self::keep_enabled() || session_id.is_empty() {
+        if !Self::keep_enabled() || lane.session_id.is_empty() {
             return None;
         }
         self.reap_expired().await;
-        let removed = {
-            let mut guard = self.0.lock().await;
-            guard.remove(session_id)
-        };
-        let mut entry = removed?;
+        let mut entry = self.0.lock().await.remove(lane)?;
         if Self::matches_request(
             &entry.contract_hash,
             contract_hash,
@@ -95,8 +107,8 @@ impl WarmSessions {
         None
     }
 
-    async fn put(&self, session_id: String, mut entry: WarmCodexEntry) {
-        if !Self::keep_enabled() || session_id.is_empty() {
+    async fn put(&self, lane: WarmLane, mut entry: WarmCodexEntry) {
+        if !Self::keep_enabled() || lane.session_id.is_empty() {
             entry.process.terminate().await;
             return;
         }
@@ -104,7 +116,7 @@ impl WarmSessions {
         let mut to_terminate = Vec::new();
         {
             let mut guard = self.0.lock().await;
-            if let Some(prev) = guard.insert(session_id, entry) {
+            if let Some(prev) = guard.insert(lane, entry) {
                 to_terminate.push(prev);
             }
             while guard.len() > MAX_WARM_SESSIONS {
@@ -126,12 +138,23 @@ impl WarmSessions {
         }
     }
 
-    pub(super) async fn close(&self, session_id: &str) {
-        let removed = {
-            let mut guard = self.0.lock().await;
-            guard.remove(session_id)
-        };
+    pub(super) async fn close_lane(&self, account_id: &str, session_id: &str, lane_key: &str) {
+        let lane = WarmLane::new(account_id, session_id, lane_key);
+        let removed = self.0.lock().await.remove(&lane);
         if let Some(mut entry) = removed {
+            entry.process.terminate().await;
+        }
+    }
+
+    pub(super) async fn close_session(&self, account_id: &str, session_id: &str) {
+        let entries: Vec<_> = self
+            .0
+            .lock()
+            .await
+            .extract_if(|key, _| key.account_id == account_id && key.session_id == session_id)
+            .map(|(_, entry)| entry)
+            .collect();
+        for mut entry in entries {
             entry.process.terminate().await;
         }
     }
@@ -151,9 +174,9 @@ impl WarmSessions {
         self.reap_expired().await;
         let guard = self.0.lock().await;
         let active_sessions: Vec<String> = guard
-            .iter()
-            .filter(|(_, entry)| entry.account_id == account_id)
-            .map(|(session_id, _)| session_id.clone())
+            .keys()
+            .filter(|lane| lane.account_id == account_id)
+            .map(|lane| lane.lane_key.clone())
             .collect();
         json!({
             "enabled": Self::keep_enabled(),
@@ -602,14 +625,13 @@ pub(super) async fn prompt(
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
     // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
-    let mut warm_candidate = match warm {
-        Some((pool, _)) => {
-            pool.take(
-                &session_id_owned,
-                &contract_hash,
-                target_resume_id.as_deref(),
-            )
-            .await
+    let warm = warm.map(|(pool, account_id)| {
+        let lane_key = session_runtime::key(&session_id_owned, sink.task);
+        (pool, WarmLane::new(account_id, &session_id_owned, &lane_key))
+    });
+    let mut warm_candidate = match &warm {
+        Some((pool, lane)) => {
+            pool.take(lane, &contract_hash, target_resume_id.as_deref()).await
         }
         None => None,
     };
@@ -784,9 +806,40 @@ pub(super) async fn prompt(
             let mut last_turn_error: Option<String> = None;
             let mut last_error_info: Value = Value::Null;
             let mut retry_error: Option<String> = None;
+            let mut inbox = steer::Inbox::new();
+            let mut pending: Option<(u32, String)> = None;
             loop {
-                let value = receive_with_approvals(
+                let ready =
+                    pending.is_none() && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0;
+                let value = match inbox.read(&mut process, Some(sink), ready).await? {
+                    steer::Frame::Input(input) => {
+                        let rpc = next_rpc_id;
+                        next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
+                        send(&mut process, json!({
+                            "id":rpc, "method":"turn/steer",
+                            "params":{"threadId":thread_id, "expectedTurnId":turn_id,
+                                "input":[{"type":"text","text":input.content,"text_elements":[]}]}
+                        })).await?;
+                        pending = Some((rpc, input.id));
+                        continue;
+                    }
+                    steer::Frame::Provider(value) => value,
+                };
+                // Keep consuming deltas, tool events and approval requests while
+                // waiting for the RPC response; exchange() would discard them.
+                if let Some((rpc, id)) = &pending {
+                    if value["id"] == *rpc && value.get("method").is_none() {
+                        let accepted = value["error"].is_null()
+                            && value["result"].is_object()
+                            && value["result"].get("turnId").is_none_or(|v| v == &turn_id);
+                        sink.store.resolve_input(sink.task, id, accepted).await?;
+                        pending = None;
+                        continue;
+                    }
+                }
+                handle_approval(
                     &mut process,
+                    &value,
                     Some(sink),
                     Some(&open_tools),
                     Some(&progress),
@@ -962,6 +1015,9 @@ pub(super) async fn prompt(
                         }
                     }
                     Some("turn/completed") if event["turn"]["id"] == turn_id => {
+                        if let Some((_, id)) = pending.take() {
+                            sink.store.resolve_input(sink.task, &id, false).await?;
+                        }
                         let status = event["turn"]["status"].as_str().unwrap_or("failed");
                         if status == "completed" {
                             return Ok(output);
@@ -1018,11 +1074,10 @@ pub(super) async fn prompt(
 
     match turn_result {
         Ok(output) => {
-            if let Some((pool, account_id)) = warm {
+            if let Some((pool, lane)) = warm {
                 pool.put(
-                    session_id_owned,
+                    lane,
                     WarmCodexEntry {
-                        account_id: account_id.to_owned(),
                         process,
                         thread_id,
                         thread_model,
@@ -1409,15 +1464,6 @@ fn format_codex_approval_reply(
 }
 
 async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
-    receive_with_approvals(process, None, None, None).await
-}
-
-async fn receive_with_approvals(
-    process: &mut AcpProcess,
-    sink: Option<DeltaSink<'_>>,
-    open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
-    progress: Option<&Arc<tokio::sync::Notify>>,
-) -> Result<Value, ServerError> {
     let mut line = String::new();
     if process
         .stdout
@@ -1429,6 +1475,17 @@ async fn receive_with_approvals(
         return Err(invalid_response());
     }
     let value: Value = serde_json::from_str(&line)?;
+    handle_approval(process, &value, None, None, None).await?;
+    Ok(value)
+}
+
+async fn handle_approval(
+    process: &mut AcpProcess,
+    value: &Value,
+    sink: Option<DeltaSink<'_>>,
+    open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    progress: Option<&Arc<tokio::sync::Notify>>,
+) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
         let reply = if let (Some(delta_sink), Some(approval_req)) =
@@ -1462,7 +1519,7 @@ async fn receive_with_approvals(
         };
         send(process, reply).await?;
     }
-    Ok(value)
+    Ok(())
 }
 
 async fn initialize(entry: &cuemesh_manifest::Entrypoint) -> Result<AcpProcess, ServerError> {
@@ -1814,6 +1871,57 @@ pub(super) async fn session_options(
             .await?;
     }
     Ok(json!({"configOptions":projected}))
+}
+
+#[cfg(test)]
+mod warm_steer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_lane_and_fresh_session_have_different_eviction_scopes() {
+        let pool = WarmSessions::default();
+        let peer = serde_json::from_value(json!({
+            "command": ["node", "-e", "process.stdin.resume()"]
+        }))
+        .unwrap();
+        for (account, session, lane) in [
+            ("a", "s", "s"),
+            ("a", "s", "lane:1:s:worker"),
+            ("a", "s", "lane:1:s:failed"),
+            ("b", "s", "lane:1:s:worker"),
+            ("a", "s2", "s2"),
+        ] {
+            let process = spawn_agent_process(&peer, None, None, None, None)
+                .await
+                .unwrap();
+            pool.0.lock().await.insert(
+                WarmLane::new(account, session, lane),
+                WarmCodexEntry {
+                    process,
+                    thread_id: "thread".into(),
+                    thread_model: Value::Null,
+                    thread_effort: Value::Null,
+                    contract_hash: "contract".into(),
+                    next_rpc_id: 4,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        pool.close_lane("a", "s", "lane:1:s:failed").await;
+        {
+            let remaining = pool.0.lock().await;
+            assert_eq!(remaining.len(), 4);
+            assert!(!remaining.contains_key(&WarmLane::new("a", "s", "lane:1:s:failed")));
+        }
+        pool.close_session("a", "s").await;
+        {
+            let remaining = pool.0.lock().await;
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.contains_key(&WarmLane::new("b", "s", "lane:1:s:worker")));
+            assert!(remaining.contains_key(&WarmLane::new("a", "s2", "s2")));
+        }
+        pool.close_all().await;
+    }
 }
 
 #[cfg(test)]

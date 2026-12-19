@@ -192,7 +192,11 @@ pub fn admit_turn(
         AdmissionSurface::RoomSteer => {
             let has_running_target =
                 state.thread_running || state.thread_working.unwrap_or(state.room_working);
-            if !has_running_target || !message.speaker_present || !message.engine_can_steer {
+            if !has_running_target
+                || !message.speaker_present
+                || !message.engine_can_steer
+                || message.pending_approval
+            {
                 return AdmissionDecision::Queue {
                     reason: None,
                     blocked_by: None,
@@ -437,7 +441,16 @@ pub(super) async fn evaluate_admission_handler(
         session_fenced: fenced,
     };
 
-    let decision = admit_turn(effective_surface, &body.message, &live_state);
+    let mut message = body.message;
+    message.engine_can_steer =
+        super::steer::capability(&state, &session.agent_id).await != super::steer::Capability::None;
+    message.engine_can_steer_images = false;
+    message.pending_approval |= !state
+        .pending_run_approvals
+        .for_session(&session.id)
+        .await
+        .is_empty();
+    let decision = admit_turn(effective_surface, &message, &live_state);
     Ok(Json(json!({
         "session_id": session.id,
         "mode": "live",
@@ -511,6 +524,35 @@ mod tests {
                 blocked_by: None,
                 chose: None,
             }
+        );
+    }
+
+    #[test]
+    fn room_steer_queues_addressed_head_only_while_approval_is_pending() {
+        let state = AdmissionState {
+            thread_running: true,
+            ..Default::default()
+        };
+        let mut message = AdmissionMessage {
+            speaker_present: true,
+            speaker_addressed: Some(true),
+            engine_can_steer: true,
+            is_queue_head: true,
+            pending_approval: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            admit_turn(AdmissionSurface::RoomSteer, &message, &state),
+            AdmissionDecision::Queue {
+                reason: None,
+                blocked_by: None,
+                chose: None,
+            }
+        );
+        message.pending_approval = false;
+        assert_eq!(
+            admit_turn(AdmissionSurface::RoomSteer, &message, &state),
+            AdmissionDecision::Steer
         );
     }
 

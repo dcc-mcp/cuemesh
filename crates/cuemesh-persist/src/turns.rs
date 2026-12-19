@@ -79,6 +79,10 @@ pub(super) fn write_event(
     Ok(())
 }
 
+fn task_event_id(task: &TaskRecord, kind: &str) -> String {
+    format!("evt_{}_{kind}_{}", task.id, task.attempts)
+}
+
 fn task_event(
     connection: &Connection,
     task: &TaskRecord,
@@ -99,7 +103,7 @@ fn task_event(
         write_event(
             connection,
             &EventRecord {
-                id: format!("evt_{}_{kind}_{}", task.id, task.attempts),
+                id: task_event_id(task, kind),
                 session_id: session_id.clone(),
                 seq: 0,
                 event_type: kind.to_string(),
@@ -201,15 +205,31 @@ pub(super) fn enqueue(
     task: &TaskRecord,
     idempotency: Option<(&str, &str)>,
     admission: Option<&crate::goals::Admission>,
+    handoff: Option<&NewHandoff>,
 ) -> Result<(TaskRecord, bool), PersistError> {
     let parent = admission.and_then(|a| a.parent.as_ref());
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((key, fingerprint)) = idempotency {
-        let existing = transaction.query_row(
-            "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id = ?1 AND key = ?2",
-            params![task.session_id, key],
-            |row| Ok((row.get::< String>(0)?, row.get::< String>(1)?)),
-        ).optional()?;
+        let receipt = |row: &db::Row<'_, '_>| -> rusqlite::Result<(String, String)> {
+            Ok((row.get(0)?, row.get(1)?))
+        };
+        let existing = if let Some(new) = handoff {
+            transaction
+                .query_row(
+                    "SELECT h.target_run_id, s.fingerprint FROM handoffs h
+                 JOIN handoff_senders s ON s.handoff_id=h.handoff_id
+                 WHERE h.source_session_id=?1 AND h.idempotency_key=?2",
+                    params![new.source_session_id, key],
+                    receipt,
+                )
+                .optional()?
+        } else {
+            transaction.query_row(
+                "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id=?1 AND key=?2",
+                params![task.session_id, key],
+                receipt,
+            ).optional()?
+        };
         if let Some((id, previous)) = existing {
             if previous != fingerprint {
                 return Err(PersistError::Conflict(
@@ -227,8 +247,49 @@ pub(super) fn enqueue(
             return Ok((existing, false));
         }
     }
+    // Refusals commit only their audit and return note. No runnable task,
+    // checkpoint, goal or cancellation link exists at that point.
+    let decision = if let Some(new) = handoff {
+        handoff::insert(
+            &transaction,
+            task,
+            Some(&new.source_session_id),
+            new.source_run_id.as_deref(),
+            &new.key,
+        )
+    } else if task.source == "team-workflow" && task.kind == "prompt" {
+        if let (Some((run, _)), Some((key, _))) = (parent, idempotency) {
+            handoff::insert(&transaction, task, None, Some(run), key)
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+    if let Err(error) = decision {
+        if matches!(error, PersistError::HandoffReturned { .. }) {
+            transaction.commit()?;
+        }
+        return Err(error);
+    }
     admit_new(&transaction, task, admission)?;
-    if let Some((key, fingerprint)) = idempotency {
+    if let Some(new) = handoff {
+        write_checkpoint(&transaction, &new.checkpoint)?;
+        let (_, fingerprint) = idempotency.ok_or(PersistError::InvalidInput(
+            "managed handoff requires a receipt",
+        ))?;
+        // Under the same write reservation as the pair check, freeze the
+        // sender even for direct assignments with no source run.
+        let written = transaction.execute(
+            "INSERT INTO handoff_senders(handoff_id,agent_id,fingerprint)
+             SELECT h.handoff_id,s.agent_id,?2 FROM handoffs h
+             JOIN sessions s ON s.id=h.source_session_id WHERE h.target_run_id=?1",
+            params![task.id, fingerprint],
+        )?;
+        if written != 1 {
+            return Err(PersistError::Conflict("missing handoff sender"));
+        }
+    } else if let Some((key, fingerprint)) = idempotency {
         transaction.execute(
             "INSERT INTO prompt_requests(session_id, key, fingerprint, task_id) VALUES (?1, ?2, ?3, ?4)",
             params![task.session_id, key, fingerprint, task.id],
@@ -257,7 +318,7 @@ pub(super) fn admit_new(
     task_event(transaction, task, "prompt.queued", &task.created_at)
 }
 
-fn session_fenced(connection: &Connection, session: &str) -> Result<bool, PersistError> {
+pub(super) fn session_fenced(connection: &Connection, session: &str) -> Result<bool, PersistError> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.session_id=?1\n         AND t.status IN ('failed','cancelled') AND t.last_error=?2\n         AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))",
         params![session, cuemesh_core::RECONCILIATION_REQUIRED_ERROR],
@@ -334,7 +395,7 @@ pub(super) fn finish(
             )?;
         }
     }
-    settle(&transaction, &task)?;
+    settle(&transaction, &task, output.map(|m| m.id.as_str()))?;
     transaction.commit()?;
     Ok(true)
 }
@@ -375,7 +436,7 @@ pub(super) fn stop_for_goal(
     refused.completed_at = Some(at.into());
     refused.lease_until = None;
     refused.lease_owner = None;
-    settle(transaction, &refused)?;
+    settle(transaction, &refused, None)?;
     let root = crate::goals::root_of(transaction, &task.id)?;
     let descendants = crate::lineage::cancellable_descendants(transaction, &root)?;
     for id in std::iter::once(root).chain(descendants) {
@@ -388,7 +449,7 @@ pub(super) fn stop_for_goal(
     Ok(())
 }
 
-fn cancel_one(
+pub(super) fn cancel_one(
     transaction: &Connection,
     id: &str,
     at: &str,
@@ -396,6 +457,11 @@ fn cancel_one(
     let Some(mut task) = task_by_id(transaction, id)? else {
         return Ok(None);
     };
+    // A stop can arrive after completion but before promotion of the next input.
+    transaction.execute(
+        "UPDATE steer_inputs SET state='stopped' WHERE run_id=?1 AND state IN ('queued','next_turn')",
+        [id],
+    )?;
     match task.status.as_str() {
         "running" => {
             task.status = "cancel_requested".into();
@@ -416,7 +482,7 @@ fn cancel_one(
             if started(transaction, &task)? {
                 mark_uncertain(&mut task);
             }
-            settle(transaction, &task)?;
+            settle(transaction, &task, None)?;
         }
         _ => {}
     }
@@ -477,7 +543,7 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
             task.last_error = Some("task worker lease expired".into());
         }
         task.completed_at = (task.status != "retry_wait").then(|| at.to_string());
-        settle(connection, &task)?;
+        settle(connection, &task, None)?;
     }
     Ok(count)
 }
@@ -511,8 +577,20 @@ fn mark_uncertain(task: &mut TaskRecord) {
     task.completed_at = Some(task.updated_at.clone());
 }
 
-fn settle(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
-    update_finished(connection, task)?;
+fn settle(
+    connection: &Connection,
+    task: &TaskRecord,
+    message_id: Option<&str>,
+) -> Result<(), PersistError> {
+    update_finished(connection, task, message_id)?;
+    if task.completed_at.is_some() {
+        // An in-flight provider write may have landed. Never replay it, but
+        // allow later untouched inputs to resume after reconciliation.
+        connection.execute(
+            "UPDATE steer_inputs SET state='unconfirmed' WHERE run_id=?1 AND state='sending'",
+            params![task.id],
+        )?;
+    }
     task_event(
         connection,
         task,
@@ -536,7 +614,7 @@ fn settle(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError
                 dependent.last_error = Some(BLOCKED_BY_PREDECESSOR.into());
                 dependent.updated_at = task.updated_at.clone();
                 dependent.completed_at = Some(task.updated_at.clone());
-                update_finished(connection, &dependent)?;
+                update_finished(connection, &dependent, None)?;
                 task_event(connection, &dependent, "prompt.cancelled", &task.updated_at)?;
             }
         }
@@ -544,7 +622,11 @@ fn settle(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError
     Ok(())
 }
 
-fn update_finished(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
+fn update_finished(
+    connection: &Connection,
+    task: &TaskRecord,
+    message_id: Option<&str>,
+) -> Result<(), PersistError> {
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7 WHERE id = ?6",
@@ -558,7 +640,23 @@ fn update_finished(connection: &Connection, task: &TaskRecord) -> Result<(), Per
             task.attempts
         ],
     )?;
+    if task.status == "retry_wait" {
+        handoff::transition(connection, task, "waiting", None, &task.updated_at)?;
+    }
     if task.completed_at.is_some() {
+        let event_id = task_event_id(task, terminal_event(&task.status));
+        let result = if task.status == "completed" {
+            message_id.unwrap_or(&event_id)
+        } else {
+            &event_id
+        };
+        handoff::transition(
+            connection,
+            task,
+            &task.status,
+            Some(result),
+            &task.updated_at,
+        )?;
         work::finish_run(connection, task)?;
         crate::feed::project_terminal(connection, task)?;
         crate::sync::capture_run(connection, &task.id)?;

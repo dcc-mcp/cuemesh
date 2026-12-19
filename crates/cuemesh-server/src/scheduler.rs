@@ -173,6 +173,9 @@ pub(super) fn start(
                     if *stopping.borrow() {
                         break;
                     }
+                    if handoff::dispatch_pending(&scoped).await.is_err() {
+                        fault = Some(Fault::ScheduleDispatch);
+                    }
                     let account_lanes = scoped.lanes.clone();
                     while !*stopping.borrow()
                         && lanes.available_permits() > 0

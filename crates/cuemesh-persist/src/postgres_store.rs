@@ -19,6 +19,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("goals.sql"),
     include_str!("postgres/008_inbox_counters.sql"),
     include_str!("usage.sql"),
+    include_str!("handoff.sql"),
+    include_str!("steer.sql"),
+    include_str!("handoff_returns.sql"),
+    include_str!("handoff_sender.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -225,6 +229,45 @@ macro_rules! dispatch {
     ($store:ident, $operation:path $(, $arg:expr)*) => {
         $store.execute(move |engine| futures_executor::block_on($operation(engine $(, $arg)*))).await
     };
+}
+
+#[async_trait]
+impl SteerStore for PostgresStore {
+    async fn dispatcher_snapshot(
+        &self,
+        session: &str,
+        agent: &str,
+    ) -> Result<(Option<TaskRecord>, Vec<Value>), PersistError> {
+        let (session, agent) = (session.to_owned(), agent.to_owned());
+        dispatch!(self, SteerStore::dispatcher_snapshot, &session, &agent)
+    }
+
+    async fn submit_input(
+        &self,
+        run: &str,
+        key: &str,
+        input: SteerInput,
+    ) -> Result<Option<SteerInput>, PersistError> {
+        let (run, key) = (run.to_owned(), key.to_owned());
+        dispatch!(self, SteerStore::submit_input, &run, &key, input)
+    }
+    async fn steer_input(&self, run: &str, key: &str) -> Result<Option<SteerInput>, PersistError> {
+        let (run, key) = (run.to_owned(), key.to_owned());
+        dispatch!(self, SteerStore::steer_input, &run, &key)
+    }
+    async fn reserve_input(&self, task: &TaskRecord) -> Result<Option<SteerInput>, PersistError> {
+        let task = task.clone();
+        dispatch!(self, SteerStore::reserve_input, &task)
+    }
+    async fn resolve_input(
+        &self,
+        task: &TaskRecord,
+        id: &str,
+        accepted: bool,
+    ) -> Result<(), PersistError> {
+        let (task, id) = (task.clone(), id.to_owned());
+        dispatch!(self, SteerStore::resolve_input, &task, &id, accepted)
+    }
 }
 
 #[async_trait]
@@ -571,6 +614,72 @@ impl Store for PostgresStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let task = task.to_owned();
         dispatch!(self, Store::upsert_task, &task)
+    }
+
+    async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError> {
+        let request = request.clone();
+        dispatch!(self, Store::check_handoff, &request)
+    }
+
+    async fn admit_handoff(
+        &self,
+        task: &TaskRecord,
+        admission: &Admission,
+        new: &NewHandoff,
+        fingerprint: &str,
+    ) -> Result<(), PersistError> {
+        let task = task.to_owned();
+        let admission = admission.to_owned();
+        let new = new.to_owned();
+        let fingerprint = fingerprint.to_owned();
+        dispatch!(
+            self,
+            Store::admit_handoff,
+            &task,
+            &admission,
+            &new,
+            &fingerprint
+        )
+    }
+
+    async fn handoffs(&self, session: &str) -> Result<Vec<Handoff>, PersistError> {
+        let session = session.to_owned();
+        dispatch!(self, Store::handoffs, &session)
+    }
+
+    async fn handoff(&self, id: &str) -> Result<Option<Handoff>, PersistError> {
+        let id = id.to_owned();
+        dispatch!(self, Store::handoff, &id)
+    }
+
+    async fn pending_handoff_sessions(&self) -> Result<Vec<String>, PersistError> {
+        dispatch!(self, Store::pending_handoff_sessions)
+    }
+
+    async fn handoff_batch(&self, session: &str) -> Result<Vec<WakeItem>, PersistError> {
+        let session = session.to_owned();
+        dispatch!(self, Store::handoff_batch, &session)
+    }
+
+    async fn admit_handoff_wake(
+        &self,
+        task: &TaskRecord,
+        items: &[WakeItem],
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<bool, PersistError> {
+        let task = task.to_owned();
+        let items = items.to_owned();
+        let key = key.to_owned();
+        let fingerprint = fingerprint.to_owned();
+        dispatch!(
+            self,
+            Store::admit_handoff_wake,
+            &task,
+            &items,
+            &key,
+            &fingerprint
+        )
     }
 
     async fn enqueue_task(

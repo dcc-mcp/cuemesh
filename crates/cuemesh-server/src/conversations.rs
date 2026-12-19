@@ -754,7 +754,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         Err(error) => {
             if let Some(session_id) = task.session_id.as_deref() {
                 let key = session_runtime::key(session_id, &task);
-                discard_upstream(state, &task.agent_id, &key).await;
+                discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
             }
             let error_text = stream_privacy::Stream::new(state).complete(&error.to_string());
             // Retry policy branches on the structured error, never on message text.
@@ -813,25 +813,37 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     if matches!(committed, Ok(true)) && terminal(&task.status) {
         super::superagent::on_task_finished(state, &task).await;
     }
-    if completed {
+    // A report is a leaf even if the model echoes a delegation plan.
+    if completed && task.source != handoff::WAKE_SOURCE {
         subagents::on_task_completed(state, &task, output.as_ref()).await;
     }
     if usage.is_some() && !completed {
         if let Some(session) = task.session_id.as_deref() {
             let key = session_runtime::key(session, &task);
-            discard_upstream(state, &task.agent_id, &key).await;
+            discard_upstream(state, &task.agent_id, session, Some(&key)).await;
         }
     }
 }
 
-pub(super) async fn discard_upstream(state: &AppState, agent_id: &str, session_id: &str) {
-    state.codex_warm.close(session_id).await;
-    let runtime = state.runtime_sessions.get(session_id).await;
+/// Failed turns discard one lane. Start Fresh discards every warm Codex lane.
+pub(super) async fn discard_upstream(
+    state: &AppState,
+    agent_id: &str,
+    session_id: &str,
+    lane: Option<&str>,
+) {
+    let account_id = &state.scope.account_id;
+    match lane {
+        Some(key) => state.codex_warm.close_lane(account_id, session_id, key).await,
+        None => state.codex_warm.close_session(account_id, session_id).await,
+    }
+    let key = lane.unwrap_or(session_id);
+    let runtime = state.runtime_sessions.get(key).await;
     runtime
         .session
         .lock()
         .await
-        .disconnect(state, agent_id, session_id)
+        .disconnect(state, agent_id, key)
         .await;
 }
 

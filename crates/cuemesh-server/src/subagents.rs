@@ -5,8 +5,10 @@ const MODE_MANAGED: &str = "cuemesh-managed";
 const MAX_SUBAGENT_CHILDREN: usize = 8;
 const MAX_FORK_MESSAGES: usize = 1000;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub(super) struct SubagentRecipient {
+    #[serde(default, deserialize_with = "deserialize_owner")]
     pub(super) agent_id: String,
     pub(super) label: String,
     pub(super) task: String,
@@ -16,6 +18,10 @@ pub(super) struct SubagentRecipient {
     pub(super) instructions: String,
     #[serde(default)]
     pub(super) skill_ids: Vec<String>,
+}
+
+fn deserialize_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -39,7 +45,7 @@ pub(super) struct StartProposalInput {
 #[serde(deny_unknown_fields)]
 pub(super) struct AssignSubagentInput {
     key: String,
-    recipient: SubagentRecipient,
+    recipient: Option<SubagentRecipient>,
     #[serde(default)]
     options: Option<SubagentAssignmentOptions>,
     #[serde(default)]
@@ -339,6 +345,7 @@ struct SpawnChildParams<'a> {
     dcc_read_scope: Option<Value>,
     idempotency_seed: &'a str,
     parent_run: Option<&'a str>,
+    source_run: Option<&'a str>,
     allow_any_promptable: bool,
 }
 
@@ -356,9 +363,34 @@ async fn spawn_managed_child(
         dcc_read_scope,
         idempotency_seed,
         parent_run,
+        source_run,
         allow_any_promptable,
     } = params;
-    conversations::identifier(&recipient.agent_id, "recipient.agent_id")?;
+    if let Some(run) = source_run {
+        if state
+            .store
+            .get_task(run)
+            .await?
+            .is_some_and(|task| task.source == handoff::WAKE_SOURCE)
+        {
+            return Err(ServerError::InvalidRequest(
+                "a handoff report cannot delegate work".into(),
+            ));
+        }
+    }
+    if !recipient.agent_id.trim().is_empty() {
+        conversations::identifier(&recipient.agent_id, "recipient.agent_id")?;
+    }
+    state
+        .store
+        .check_handoff(&cuemesh_persist::HandoffRequest {
+            attempt_id: Uuid::new_v4().simple().to_string(),
+            source_session_id: parent_session_id.to_owned(),
+            source_run_id: source_run.map(str::to_owned),
+            key: idempotency_seed.to_owned(),
+            target_agent_id: recipient.agent_id.trim().to_owned(),
+        })
+        .await?;
     conversations::identifier(&recipient.label, "recipient.label")?;
     conversations::validate_prompt(&recipient.task)?;
     let target = directory.agent(&recipient.agent_id)?;
@@ -453,7 +485,11 @@ async fn spawn_managed_child(
 
     // ADR 0006: linked to the parent run in the transaction that makes it
     // claimable, so it is never briefly an unbounded root.
-    let child_task = conversations::enqueue_admitted_turn(
+    let admission = cuemesh_persist::Admission {
+        goal: None,
+        parent: parent_run.map(|run| (run.to_owned(), cuemesh_persist::REQUEST_CANCEL.to_owned())),
+    };
+    let prepared = conversations::prepare_turn(
         state,
         &child_session,
         conversations::TurnRequest {
@@ -466,10 +502,40 @@ async fn spawn_managed_child(
             max_attempts: 1,
             run_after: None,
         },
-        &cuemesh_persist::Admission {
-            goal: None,
-            parent: parent_run
-                .map(|run| (run.to_owned(), cuemesh_persist::REQUEST_CANCEL.to_owned())),
+        &admission,
+    )
+    .await?;
+    let record = StoredChildRecord {
+        proposal_id: proposal_id.to_owned(),
+        assign_key,
+        agent_id: recipient.agent_id.clone(),
+        session_id: child_session.id.clone(),
+        run_id: prepared.task.id.clone(),
+        label: recipient.label.clone(),
+        role: role.clone(),
+        requested_model: requested_model.clone(),
+        requested_effort: requested_effort.clone(),
+        strict_model,
+        effective_skill_ids: recipient.skill_ids.clone(),
+        dcc_read_scope,
+    };
+    let key = parent_settings_key(parent_session_id);
+    let (revision, raw) = state.store.settings(&key).await?;
+    let mut stored = serde_json::from_value::<StoredParentSubagents>(raw)?;
+    stored.children.push(record.clone());
+    let child_task = handoff::admit(
+        state,
+        prepared,
+        &admission,
+        cuemesh_persist::NewHandoff {
+            source_session_id: parent_session_id.to_owned(),
+            source_run_id: source_run.map(str::to_owned),
+            key: idempotency_seed.to_owned(),
+            checkpoint: cuemesh_persist::RunCheckpoint {
+                key,
+                revision,
+                value: serde_json::to_value(stored)?,
+            },
         },
     )
     .await?;
@@ -519,20 +585,7 @@ async fn spawn_managed_child(
             .await;
     }
 
-    Ok(StoredChildRecord {
-        proposal_id: proposal_id.to_owned(),
-        assign_key,
-        agent_id: recipient.agent_id.clone(),
-        session_id: child_session.id,
-        run_id: child_task.id,
-        label: recipient.label.clone(),
-        role,
-        requested_model,
-        requested_effort,
-        strict_model,
-        effective_skill_ids: recipient.skill_ids.clone(),
-        dcc_read_scope,
-    })
+    Ok(record)
 }
 
 pub(super) async fn on_task_completed(
@@ -586,7 +639,7 @@ pub(super) async fn on_task_completed(
     let Ok((_, current)) = state.store.settings(&key).await else {
         return;
     };
-    let mut stored = serde_json::from_value::<StoredParentSubagents>(current).unwrap_or_default();
+    let stored = serde_json::from_value::<StoredParentSubagents>(current).unwrap_or_default();
     if stored
         .children
         .iter()
@@ -595,10 +648,9 @@ pub(super) async fn on_task_completed(
         return;
     }
 
-    let mut spawned = Vec::with_capacity(plan.children.len());
     for (idx, recipient) in plan.children.iter().enumerate() {
         let seed = format!("{proposal_id}:{idx}");
-        match spawn_managed_child(
+        if let Err(err) = spawn_managed_child(
             state,
             &directory,
             SpawnChildParams {
@@ -610,27 +662,18 @@ pub(super) async fn on_task_completed(
                 dcc_read_scope: None,
                 idempotency_seed: &seed,
                 parent_run: None,
+                source_run: Some(&task.id),
                 allow_any_promptable: false,
             },
         )
         .await
         {
-            Ok(record) => spawned.push(record),
-            Err(err) => {
-                eprintln!(
-                    "CueMesh subagent dispatch skipped recipient '{}': {}",
-                    recipient.label,
-                    redact_secrets(&err.to_string())
-                );
-            }
+            eprintln!(
+                "CueMesh subagent dispatch skipped recipient '{}': {}",
+                recipient.label,
+                redact_secrets(&err.to_string())
+            );
         }
-    }
-    if spawned.is_empty() {
-        return;
-    }
-    stored.children.extend(spawned);
-    if let Ok(serialized) = serde_json::to_value(&stored) {
-        let _ = save_settings_with_retry(state, &key, |_| Ok(serialized.clone())).await;
     }
 }
 
@@ -877,8 +920,7 @@ pub(super) async fn assign(
     let _guard = state.subagent_lock.lock().await;
     let key = parent_settings_key(&id);
     let (_, raw_parent) = state.store.settings(&key).await?;
-    let mut stored =
-        serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    let stored = serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
     if let Some(existing) = stored
         .children
         .iter()
@@ -909,6 +951,7 @@ pub(super) async fn assign(
     let directory = custom_agents::directory(&state).await?;
     let proposal_id = format!("prop_assign_{}", Uuid::new_v4().simple());
     let seed = format!("assign:{}", input.key);
+    let recipient = input.recipient.unwrap_or_default();
     let record = spawn_managed_child(
         &state,
         &directory,
@@ -916,11 +959,12 @@ pub(super) async fn assign(
             parent_session_id: &id,
             proposal_id: &proposal_id,
             assign_key: Some(input.key),
-            recipient: &input.recipient,
+            recipient: &recipient,
             options: input.options.as_ref(),
             dcc_read_scope,
             idempotency_seed: &seed,
             parent_run: parent_run.as_deref(),
+            source_run: parent_run.as_deref().or(input.dcc_source_run_id.as_deref()),
             allow_any_promptable: true,
         },
     )
@@ -935,16 +979,13 @@ pub(super) async fn assign(
         &record.agent_id,
         &record.label,
         record.role.as_deref(),
-        &input.recipient.task,
+        &recipient.task,
     )
     .await
     {
         Ok(bound) => (bound, None),
         Err(err) => (None, Some(err.to_string())),
     };
-    stored.children.push(record);
-    let serialized = serde_json::to_value(&stored)?;
-    save_settings_with_retry(&state, &key, |_| Ok(serialized.clone())).await?;
     let mut payload = json!({
         "children": [hydrated],
         "issue": bound_issue.map(|(issue_id, issue_key)| json!({ "id": issue_id, "key": issue_key })),
@@ -995,11 +1036,21 @@ pub(crate) async fn spawn_named_subagent(
     req: SpawnNamedSubagentRequest,
 ) -> Result<Value, ServerError> {
     let directory = custom_agents::directory(state).await?;
-    let resolved_agent_id = if req.agent_id.trim().is_empty() || req.agent_id == "auto" {
+    let resolved_agent_id = if req.agent_id == "auto" {
         superagent::route_agent(state, &req.task, &[], None, None, None).await?
     } else {
         req.agent_id.trim().to_owned()
     };
+    if resolved_agent_id.is_empty()
+        && req
+            .parent_session_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ServerError::InvalidRequest(
+            "missing_owner: provide a parent session or name the worker (or 'auto')".into(),
+        ));
+    }
 
     let explicit_key = req
         .key
@@ -1057,8 +1108,7 @@ pub(crate) async fn spawn_named_subagent(
 
     let key = parent_settings_key(&parent_session_id);
     let (_, raw_parent) = state.store.settings(&key).await?;
-    let mut stored =
-        serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    let stored = serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
     if let Some(existing) = stored
         .children
         .iter()
@@ -1112,6 +1162,7 @@ pub(crate) async fn spawn_named_subagent(
             dcc_read_scope: None,
             idempotency_seed: &seed,
             parent_run: req.parent_run_id.as_deref(),
+            source_run: req.parent_run_id.as_deref(),
             allow_any_promptable: true,
         },
     )
@@ -1133,9 +1184,6 @@ pub(crate) async fn spawn_named_subagent(
         Ok(bound) => (bound, None),
         Err(err) => (None, Some(err.to_string())),
     };
-    stored.children.push(record);
-    let serialized = serde_json::to_value(&stored)?;
-    save_settings_with_retry(state, &key, |_| Ok(serialized.clone())).await?;
     if req.parent_session_id.is_none() {
         if let Some(ref ikey) = implicit_key_setting {
             let mapping = json!({ "parent_session_id": parent_session_id });
@@ -1244,7 +1292,7 @@ pub(crate) async fn send_subagent_followup(
             .then(|| meta.effective_skill_ids.clone()),
     };
 
-    let task = conversations::enqueue_admitted_turn(
+    let prepared = conversations::prepare_turn(
         state,
         &child_session,
         conversations::TurnRequest {
@@ -1266,13 +1314,12 @@ pub(crate) async fn send_subagent_followup(
 
     let _guard = state.subagent_lock.lock().await;
     let pkey = parent_settings_key(&meta.parent_session_id);
-    let (_, raw_parent) = state.store.settings(&pkey).await?;
-    let mut stored =
-        serde_json::from_value::<StoredParentSubagents>(raw_parent).unwrap_or_default();
+    let (revision, raw_parent) = state.store.settings(&pkey).await?;
+    let mut stored = serde_json::from_value::<StoredParentSubagents>(raw_parent)?;
     let mut updated_child = None;
     for child in &mut stored.children {
         if child.session_id == child_session_id {
-            child.run_id = task.id.clone();
+            child.run_id = prepared.task.id.clone();
             if effective_model.is_some() {
                 child.requested_model = effective_model.clone();
             }
@@ -1283,9 +1330,18 @@ pub(crate) async fn send_subagent_followup(
             break;
         }
     }
+    let new = cuemesh_persist::NewHandoff {
+        source_session_id: meta.parent_session_id.clone(),
+        source_run_id: None,
+        key: format!("followup:{}", prepared.task.id),
+        checkpoint: cuemesh_persist::RunCheckpoint {
+            key: pkey,
+            revision,
+            value: serde_json::to_value(stored)?,
+        },
+    };
+    let task = handoff::admit(state, prepared, &Default::default(), new).await?;
     if let Some(child) = updated_child {
-        let serialized = serde_json::to_value(&stored)?;
-        save_settings_with_retry(state, &pkey, |_| Ok(serialized.clone())).await?;
         let hydrated = hydrate_child(state, &child).await?;
         return Ok(json!({
             "parent_session_id": meta.parent_session_id,

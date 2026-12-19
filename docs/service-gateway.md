@@ -2,6 +2,8 @@
 
 An app key selects one account, tenant and workspace. Bind the names an app uses to concrete service connections. Both native routes and capability calls use the same authorization, session pins, audit and attempt accounting. This feature requires a build containing the gateway changes. The original 0.12.0 binary only has the earlier catalog and runtime paths.
 
+[中文接入手册与回环测试](extension-cookbook.zh-CN.md)
+
 ## Configure once
 
 Start from [routes.json](../examples/gateway/routes.json). Keep a private copy outside the checkout. Set `CUEMESH_GATEWAY_FILE` to its absolute path **before starting CueMesh**. Generate a different key for every app. A local client shell can prepare one with the following PowerShell 7 commands.

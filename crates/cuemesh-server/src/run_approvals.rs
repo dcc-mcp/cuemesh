@@ -373,7 +373,18 @@ pub(super) async fn request_acp_permission(
             "optionId": selected,
         }))),
         Ok(Err(_)) => Err(ServerError::InvalidRequest("run stopped".into())),
-        Err(_) => Ok(Some(json!({ "outcome": "cancelled" }))),
+        Err(_) => {
+            let expired = event(
+                session_id,
+                "prompt.approval.resolved",
+                json!({"run_id":sink.task.id,"attempt":sink.task.attempts,
+                    "approval_id":approval_id,"outcome":"expired"}),
+            );
+            if !sink.store.append_prompt_delta(sink.task, &expired).await? {
+                return Err(ServerError::InvalidRequest("run stopped".into()));
+            }
+            Ok(Some(json!({ "outcome": "cancelled" })))
+        }
     }
 }
 

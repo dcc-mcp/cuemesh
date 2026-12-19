@@ -51,9 +51,13 @@ mod scheduler;
 mod session_provenance;
 mod session_runtime;
 mod settings;
+mod steer;
+#[cfg(test)]
+mod steer_tests;
 mod stream_privacy;
 mod studio;
 mod studio_mcp;
+mod handoff;
 mod subagents;
 mod subscriptions;
 mod super_agent_mcp;
@@ -722,6 +726,8 @@ pub fn router(state: AppState) -> Router {
             get(dcc_context::skills).post(dcc_context::load_skill),
         )
         .route("/api/v1/sessions/{id}/runs", post(create_session_run))
+        .route("/api/v1/sessions/{id}/handoffs", get(handoff::list))
+        .route("/api/v1/handoffs/{handoff_id}", get(handoff::get))
         .route("/api/v1/sessions/{id}/fork", post(subagents::fork_session))
         .route(
             "/api/v1/sessions/{id}/subagents",
@@ -834,6 +840,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/inputs", post(steer::post_input))
         .route("/api/v1/runs/{id}/events", get(run_events))
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
@@ -1280,13 +1287,20 @@ impl IntoResponse for ServerError {
                 _ => StatusCode::BAD_GATEWAY,
             },
             Self::ProviderTurnFailed(_) | Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
-            Self::Persist(PersistError::Conflict(_)) => StatusCode::CONFLICT,
+            Self::Persist(PersistError::Conflict(_) | PersistError::HandoffReturned { .. }) => {
+                StatusCode::CONFLICT
+            }
             Self::Persist(PersistError::BackupBackend) => StatusCode::NOT_IMPLEMENTED,
             Self::Persist(_) | Self::Adapter(_) | Self::Serialization(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
         let mut body = json!({ "error": self.to_string() });
+        if let Self::Persist(PersistError::HandoffReturned { handoff_id, reason }) = &self {
+            body["code"] = json!("handoff_returned");
+            body["handoff_id"] = json!(handoff_id);
+            body["return_reason"] = json!(reason);
+        }
         if let Self::ReconciliationRequired(run_id) = &self {
             // A caller must be able to tell "retry the request" from "inspect the
             // original run first", without parsing the message text.
@@ -2917,6 +2931,11 @@ async fn get_run(
 ) -> Result<Json<Value>, ServerError> {
     if let Some(task) = state.store.get_task(&id).await? {
         let mut run = prompt_run(&task);
+        run["steer"] = json!(if task.kind == "prompt" {
+            steer::capability(&state, &task.agent_id).await
+        } else {
+            steer::Capability::None
+        });
         if task.status == "completed" {
             run["output"] = json!(run_output(&state, &task).await?);
         }
@@ -3783,6 +3802,40 @@ struct ClaudePromptOutput {
     usage: Value,
 }
 
+fn claude_acknowledges_input(result: &Value, id: &str) -> bool {
+    if result["is_error"] == true {
+        return false;
+    }
+    match result["user_message_uuids"].as_array() {
+        Some(ids) => ids.iter().any(|value| value.as_str() == Some(id)),
+        None => result["user_message_uuid"].as_str() == Some(id),
+    }
+}
+
+#[cfg(test)]
+mod claude_steer_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_successful_uuid_match_acknowledges_input() {
+        for result in [
+            json!({}),
+            json!({"user_message_uuid": "other"}),
+            json!({"user_message_uuids": ["other"], "user_message_uuid": "next"}),
+            json!({"user_message_uuids": ["next"], "is_error": true}),
+            json!({"user_message_uuid": "next", "is_error": true}),
+        ] {
+            assert!(!claude_acknowledges_input(&result, "next"), "{result}");
+        }
+        for result in [
+            json!({"user_message_uuid": "next"}),
+            json!({"user_message_uuids": ["initial", "next"], "is_error": false}),
+        ] {
+            assert!(claude_acknowledges_input(&result, "next"), "{result}");
+        }
+    }
+}
+
 async fn claude_cli_send_prompt(
     process: &mut AcpProcess,
     prompt: &[Value],
@@ -3801,9 +3854,11 @@ async fn claude_cli_send_prompt(
     process.stdin.flush().await.map_err(|error| {
         ServerError::InvalidRequest(format!("Claude CLI request flush failed: {error}"))
     })?;
-    process.stdin.shutdown().await.map_err(|error| {
-        ServerError::InvalidRequest(format!("Claude CLI stdin close failed: {error}"))
-    })?;
+    if delta_sink.is_none() {
+        process.stdin.shutdown().await.map_err(|error| {
+            ServerError::InvalidRequest(format!("Claude CLI stdin close failed: {error}"))
+        })?;
+    }
 
     timeout(Duration::from_millis(timeout_ms), async {
         let mut subturn_text = String::new();
@@ -3811,24 +3866,28 @@ async fn claude_cli_send_prompt(
         let mut streamed = false;
         let mut streamed_thinking = false;
         let mut active_tool_ids: Vec<String> = Vec::new();
+        let mut inbox = steer::Inbox::new();
+        let mut awaiting: Option<String> = None;
         loop {
-            let mut response_line = String::new();
-            let read = process
-                .stdout
-                .read_line(&mut response_line)
-                .await
-                .map_err(|error| {
-                    ServerError::InvalidRequest(format!("Claude CLI response read failed: {error}"))
-                })?;
-            if read == 0 {
-                return Err(ServerError::InvalidRequest(
-                    "Claude CLI process closed stdout before returning a result".to_string(),
-                ));
-            }
-            let response =
-                serde_json::from_str::<Value>(response_line.trim()).map_err(|error| {
-                    ServerError::InvalidRequest(format!("Claude CLI response is not JSON: {error}"))
-                })?;
+            let ready = active_tool_ids.is_empty() && awaiting.is_none();
+            let response = match inbox.read(process, delta_sink, ready).await? {
+                steer::Frame::Provider(value) => value,
+                steer::Frame::Input(input) => {
+                    let mut line = serde_json::to_vec(&json!({
+                        "type":"user","priority":"next","uuid":input.id,
+                        "message":{"role":"user","content":[{"type":"text","text":input.content}]}
+                    }))?;
+                    line.push(b'\n');
+                    process.stdin.write_all(&line).await.map_err(|_| {
+                        ServerError::BadGateway("Claude input write failed".into())
+                    })?;
+                    process.stdin.flush().await.map_err(|_| {
+                        ServerError::BadGateway("Claude input flush failed".into())
+                    })?;
+                    awaiting = Some(input.id);
+                    continue;
+                }
+            };
 
             // Child messages never own the parent response or its media.
             if !response["parent_tool_use_id"].is_null() {
@@ -3958,6 +4017,7 @@ async fn claude_cli_send_prompt(
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool");
+                            active_tool_ids.retain(|id| id != tid);
                             let is_err =
                                 it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             emit_tool_event(
@@ -4007,6 +4067,25 @@ async fn claude_cli_send_prompt(
 
             if kind != Some("result") {
                 continue;
+            }
+            if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
+                let matched = claude_acknowledges_input(&response, id);
+                if !matched && response["is_error"] != true {
+                    // The result does not confirm the buffered step. Withdraw
+                    // the previous reply before streaming its replacement.
+                    if let Some(media) = sink.media {
+                        media.discard();
+                    }
+                    emit_reply_promote_to_thought(Some(sink), &subturn_text).await?;
+                    subturn_text.clear();
+                    streamed = false;
+                    streamed_thinking = false;
+                    continue;
+                }
+                sink.store.resolve_input(sink.task, id, matched).await?;
+            }
+            if delta_sink.is_some() {
+                let _ = process.stdin.shutdown().await;
             }
             if let Some(media) = delta_sink.and_then(|sink| sink.media) {
                 media.finish_claude(&response);
