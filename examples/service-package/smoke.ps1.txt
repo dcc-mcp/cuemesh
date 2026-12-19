@@ -1,5 +1,5 @@
 # PowerShell 7.3+. Only the harness uses PowerShell. All targets are loopback fixtures.
-param([Parameter(Mandatory)][string]$Binary)
+param([Parameter(Mandatory)][string]$Binary, [switch]$TestGitHub)
 $ErrorActionPreference = 'Stop'
 $sourceBinary = (Resolve-Path -LiteralPath $Binary).Path
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
@@ -29,6 +29,7 @@ function Start-TestCueMesh([string[]]$Arguments) {
     if ($Arguments[0] -eq 'serve') {
         $info.Environment['CUEMESH_TOKEN'] = $owner
         $info.Environment['SAMPLE_PLUGIN_KEY'] = $secret
+        if ($TestGitHub) { $info.Environment['GH_TOKEN'] = [Guid]::NewGuid().ToString('N') }
     } else { $info.Environment['CUEMESH_APP_KEY'] = $key }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     [Diagnostics.Process]::Start($info)
@@ -105,6 +106,11 @@ try {
     $report = Read-TestResult (Start-TestCueMesh @('service-package','doctor'))
     if ($report.gh_on_path -or ($report.builtins | Where-Object protocol -eq 'github').state -ne 'dependency_missing') { throw 'expected missing gh' }
     Write-Output 'verified missing gh on isolated PATH'
+    if ($TestGitHub) {
+        $fixture = Join-Path $root $(if ($IsWindows) { 'gh.exe' } else { 'gh' })
+        vx rustc --edition 2021 "$PSScriptRoot/gh_fixture.rs" -o $fixture
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $fixture)) { throw 'gh fixture build failed' }
+    }
     $r = Get-Content -Raw $routes | ConvertFrom-Json
     $r.apps[0].bindings += @{alias='echo';connection='example-echo';capabilities=@('echo.read')}
     $r | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $routes
@@ -121,6 +127,11 @@ try {
     $tasks = '{"data":[{"id":7,"relationships":{"project":{"data":{"id":42}}}}]}'
     Test-Read fpt work.list '{}' 'GET /api/v1/entity/tasks?' $tasks
     Test-Read fpt work.get '{"id":"7"}' 'GET /api/v1/entity/tasks?' $tasks
+    if ($TestGitHub) {
+        $report = Read-TestResult (Start-TestCueMesh @('service-package','doctor','--probe',$gateway,'--alias','github','--read','github.pulls.list'))
+        if (!$report.gh_on_path -or $report.verified_read.operation -ne 'github.pulls.list') { throw 'GitHub fixture read unverified' }
+        Write-Output 'verified github github.pulls.list via offline gh fixture'
+    }
 } finally {
     $listener.Stop()
     if ($server -and !$server.HasExited) { $server.Kill(); $server.WaitForExit() }

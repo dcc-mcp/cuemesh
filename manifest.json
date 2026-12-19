@@ -64,7 +64,7 @@
     {
       "title": "Install and verify packages",
       "path": "markdown/plugin-packages.md",
-      "sha256": "5c113dfa8ca45dca9d2555b102a5526e096e6d297195aa02946654dac9540772"
+      "sha256": "11ff6141ab7a7b7822f255e88cbdcd1298be1b9369e169b0be9639688eeb53d0"
     },
     {
       "title": "Troubleshooting",
@@ -131,7 +131,12 @@
     {
       "title": "service-package/smoke.ps1",
       "path": "examples/service-package/smoke.ps1.txt",
-      "sha256": "a8a4749ca42ca856b9a0ef6ebdedac261017f9e19a9c51a5369a48637eece53a"
+      "sha256": "fabf7c8014e2ee0eea99d912eaae2029c8e474976a296565c58ab8331cc3f0af"
+    },
+    {
+      "title": "service-package/gh_fixture.rs",
+      "path": "examples/service-package/gh_fixture.rs.txt",
+      "sha256": "cbe5929d916e73fabc898c75742044fa10ad221c81e5c9852484b3d1685ebd30"
     },
     {
       "title": "memory/bindings.json",

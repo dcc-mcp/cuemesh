@@ -24,11 +24,13 @@ Both paths are required. Alternatively pass `--gateway FILE --trust FILE` immedi
 ```powershell
 vx cargo build -p cuemesh-cli
 ./examples/service-package/smoke.ps1 -Binary ./target/debug/cuemesh.exe
+# Optional extended smoke run. Requires vx and a local Rust toolchain for the test fixture.
+./examples/service-package/smoke.ps1 -Binary ./target/debug/cuemesh.exe -TestGitHub
 vx cargo test -p cuemesh-cli --bin cuemesh service_package
 vx cargo test -p cuemesh-server --lib gateway::tests
 ```
 
-The harness clears child environments and points PATH to a fresh temporary directory. It exercises an offline install and checks the GitHub dependency diagnostic without contacting GitHub. It probes Echo, Magpie, Multica and ShotGrid through the real gateway against loopback HTTP fixtures. Rust tests cover package download, tampering, redirects, size limits, incompatibility, concurrent activation and rollback.
+The harness clears child environments and points PATH to a fresh temporary directory. It exercises an offline install and checks the GitHub dependency diagnostic without contacting GitHub. It probes Echo, Magpie, Multica and ShotGrid through the real gateway against loopback HTTP fixtures. With `-TestGitHub` it also compiles the [local gh fixture](../examples/service-package/gh_fixture.rs.txt) in that directory and verifies the GitHub read with a throwaway credential. The fixture checks the exact read command and has no network implementation. Rust tests cover package download, tampering, redirects, size limits, incompatibility, concurrent activation and rollback.
 
 ## Publish and approve a descriptor
 
@@ -42,6 +44,8 @@ The harness clears child environments and points PATH to a fresh temporary direc
 ## Verify a read
 
 Offline doctor lists the host, package schema, gateway format, `gh_on_path`, built-ins and approved releases. `declared` means a pin exists, `installed` means the staged bytes passed verification, and `enabled` indicates the matching registry receipt. A digest failure or incompatible host/platform is reported instead of installed. A conflicting or unmanaged connection cannot be overwritten. `bound` means at least one app has a binding. `authorization_required` indicates no binding. Neither state verifies credentials. GitHub reports `dependency_missing` when the CLI finds no gh executable file on an absolute PATH entry. Service and CLI environments may differ. Check live authorization through the app directory.
+
+Review `unverified_connections` before enabling any upgrade. An active plugin with no matching receipt is `unmanaged`. An active receipt without its operator pin is `untrusted`. Neither can be probed by doctor. Keep each release pin immutable, including its secret reference. Publish a new release and unbind before changing that reference.
 
 Set `CUEMESH_APP_KEY` securely in the client environment. Use only a trusted local CueMesh listener and explicitly opt into one read. Supply a JSON object via `--input FILE`, defaulting to `{}`. The CLI checks the local app digest, alias, capability and connection, sends the app key and `X-CueMesh-Connection`, and reports `verified_read` only on HTTP 200 with JSON. Failures return nonzero. No response body is printed. A successful probe is a point-in-time observation.
 

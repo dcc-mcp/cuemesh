@@ -33,6 +33,7 @@
 - [service-package/gateway.json](examples/service-package/gateway.json.txt)
 - [service-package/trust.json](examples/service-package/trust.json.txt)
 - [service-package/smoke.ps1](examples/service-package/smoke.ps1.txt)
+- [service-package/gh_fixture.rs](examples/service-package/gh_fixture.rs.txt)
 - [memory/bindings.json](examples/memory/bindings.json.txt)
 - [memory/bridge.py](examples/memory/bridge.py.txt)
 - [super-agent/super-agent.json](examples/super-agent/super-agent.json.txt)
