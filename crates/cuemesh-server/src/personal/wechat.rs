@@ -9,16 +9,20 @@
 //! 4. Background owner-only long-polling loop (`msg/notifystart` -> `getupdates` -> Personal Agent lane -> `sendmessage`)
 //!    with encrypted at-rest `bot_token` (`personal::vault`).
 
+mod pairing;
+
 use super::lanes::ensure_personal_session;
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
-    append_trace_event, ensure_workspace_dirs, personal_base_dir, workspace_root,
+    append_trace_event, atomic_write_raw, ensure_workspace_dirs, personal_base_dir, workspace_root,
 };
 use crate::{await_output, enqueue_prompt, now, AppState, ServerError};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+pub use pairing::WechatInstallation;
+use pairing::{BindingMismatch, ConfirmationFailure, WechatScanSession};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -33,28 +37,6 @@ const ILINK_CHANNEL_VERSION: &str = "3.0.0";
 const ILINK_CLIENT_VERSION: &str = "196608"; // 3 << 16
 const WECHAT_QR_TTL_SECONDS: i64 = 300;
 const MAX_INBOUND_BYTES: usize = 256 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WechatInstallation {
-    pub id: String,
-    pub agent_id: String,
-    pub bot_id: String,
-    pub bot_name: String,
-    pub owner_id: String,
-    pub owner_id_masked: String,
-    pub base_url: String,
-    /// Reversible encrypted iLink `bot_token` — persisted on disk, explicitly stripped from
-    /// all HTTP JSON responses in `enrich_installation_json`!
-    #[serde(default)]
-    pub encrypted_token: String,
-    #[serde(default)]
-    pub token_masked: String,
-    #[serde(default)]
-    pub cursor: String,
-    pub status: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WechatRuntimeStatus {
@@ -80,28 +62,6 @@ impl Default for WechatRuntimeStatus {
     }
 }
 
-#[derive(Debug, Clone)]
-struct WechatScanSession {
-    #[allow(dead_code)]
-    session_id: String,
-    agent_id: String,
-    bot_name: String,
-    base_url: String,
-    qr_id: String,
-    qr_code_url: String,
-    pending_verify_code: Option<String>,
-    /// `"pending" | "scanned" | "needs_verify_code" | "success" | "error"`
-    status: String,
-    created_epoch: i64,
-    expires_epoch: i64,
-    installation_id: Option<String>,
-    error_reason: Option<String>,
-    error_detail: Option<String>,
-    /// Incremented on every terminal transition so a stale poll or a duplicate
-    /// confirmation cannot overwrite a completed pairing.
-    generation: u64,
-}
-
 struct LiveWechatEntry {
     handle: tokio::task::JoinHandle<()>,
     status: WechatRuntimeStatus,
@@ -121,8 +81,11 @@ fn scan_sessions() -> &'static Mutex<HashMap<String, WechatScanSession>> {
     WECHAT_SCAN_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn installations_write_lock() -> &'static Mutex<()> {
-    INSTALLATIONS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+fn installations_write_lock() -> Result<std::sync::MutexGuard<'static, ()>, ServerError> {
+    INSTALLATIONS_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wechat write lock poisoned".into()))
 }
 
 /// Build a status response from a session value without taking any lock.
@@ -131,10 +94,7 @@ fn installations_write_lock() -> &'static Mutex<()> {
 /// instead of `poll_result_from_session`, which re-locks the same
 /// non-reentrant mutex and would deadlock.
 fn wechat_session_status_json(snap: &WechatScanSession) -> Json<serde_json::Value> {
-    let active = matches!(
-        snap.status.as_str(),
-        "pending" | "scanned" | "needs_verify_code" | "confirming"
-    );
+    let active = snap.can_poll();
     Json(json!({
         "status": snap.status,
         "qr_code_url": if active { Some(snap.qr_code_url.clone()) } else { None },
@@ -149,20 +109,17 @@ fn wechat_session_status_json(snap: &WechatScanSession) -> Json<serde_json::Valu
 /// Build a status response from the current persisted session (used when a
 /// concurrent caller already completed a pairing).
 fn poll_result_from_session(session_id: &str) -> Result<Json<serde_json::Value>, ServerError> {
-    let snap = {
-        scan_sessions()
-            .lock()
-            .map_err(|_| ServerError::InvalidRequest("wechat session lock poisoned".into()))?
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?
-    };
-    Ok(wechat_session_status_json(&snap))
+    let mut map = scan_sessions()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wechat session lock poisoned".into()))?;
+    let session = map
+        .get_mut(session_id)
+        .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+    session.expire_if_due(current_epoch_secs());
+    Ok(wechat_session_status_json(session))
 }
 
-/// Apply a session update only if no terminal transition happened since the
-/// snapshot was taken. Bumps `generation` when the update makes the session
-/// terminal so concurrent/older replies are rejected.
+/// Validate and apply the receipt under the same lock.
 fn update_session_if_current(
     session_id: &str,
     snapshot_generation: u64,
@@ -174,17 +131,25 @@ fn update_session_if_current(
     let Some(sess) = map.get_mut(session_id) else {
         return false;
     };
-    if sess.generation != snapshot_generation {
-        return false;
+    sess.apply_poll(snapshot_generation, current_epoch_secs(), apply)
+}
+
+fn confirmation_failed(session_id: &str, err: ServerError) -> Result<Json<Value>, ServerError> {
+    let mut map = scan_sessions()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wechat session lock poisoned".into()))?;
+    let Some(session) = map.get_mut(session_id).filter(|s| s.status == "confirming") else {
+        return Err(err);
+    };
+    let failure = match &err {
+        ServerError::Conflict(_) => ConfirmationFailure::IdentityMismatch,
+        _ => ConfirmationFailure::Retryable,
+    };
+    session.fail_confirmation(failure);
+    match failure {
+        ConfirmationFailure::IdentityMismatch => Ok(wechat_session_status_json(session)),
+        ConfirmationFailure::Retryable => Err(err),
     }
-    apply(sess);
-    if !matches!(
-        sess.status.as_str(),
-        "pending" | "scanned" | "needs_verify_code" | "confirming"
-    ) {
-        sess.generation = sess.generation.saturating_add(1);
-    }
-    true
 }
 
 fn live_registry() -> &'static Mutex<HashMap<String, LiveWechatEntry>> {
@@ -379,21 +344,15 @@ async fn ilink_post_with_base_info(
     .await
 }
 
-fn load_installations(root: &FsPath) -> Vec<WechatInstallation> {
-    let p = root.join("wechat_installations.json");
-    fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<WechatInstallation>>(&s).ok())
-        .unwrap_or_default()
+fn load_installations(root: &FsPath) -> Result<Vec<WechatInstallation>, ServerError> {
+    super::installation_store::load(&root.join("wechat_installations.json"))
+        .map_err(|_| ServerError::InvalidRequest("Cannot read WeChat installations".into()))
 }
 
 fn save_installations(root: &FsPath, items: &[WechatInstallation]) -> Result<(), ServerError> {
     let p = root.join("wechat_installations.json");
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let body = serde_json::to_string_pretty(items)?;
-    fs::write(&p, body).map_err(|e| ServerError::InvalidRequest(format!("wechat save failed: {e}")))
+    atomic_write_raw(&p, &body)
 }
 
 fn update_cursor_on_disk(
@@ -408,10 +367,12 @@ fn update_cursor_on_disk(
     }
     // Hold the write lock across the whole read-modify-write so a concurrent
     // delete cannot be undone by this cursor update.
-    let Ok(_guard) = installations_write_lock().lock() else {
+    let Ok(_guard) = installations_write_lock() else {
         return;
     };
-    let mut items = load_installations(root);
+    let Ok(mut items) = load_installations(root) else {
+        return;
+    };
     let mut changed = false;
     for item in &mut items {
         if item.id != install_id || item.cursor == new_cursor {
@@ -475,7 +436,7 @@ pub(crate) fn start_personal_wechat_connectors(state: &AppState) {
         let Some(agent_id) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        for inst in load_installations(&path) {
+        for inst in load_installations(&path).unwrap_or_default() {
             if inst.status == "active" {
                 spawn_wechat_connector(state, agent_id, &inst);
             }
@@ -828,7 +789,7 @@ pub(crate) async fn list_wechat_installations(
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
-    let installations = load_installations(&root);
+    let installations = load_installations(&root).unwrap_or_default();
     let enriched: Vec<Value> = installations
         .iter()
         .map(|inst| enrich_installation_json(&agent_id, inst))
@@ -973,7 +934,6 @@ async fn poll_and_advance_wechat_session(
     agent_id: &str,
     session_id: &str,
 ) -> Result<Json<Value>, ServerError> {
-    let now_ep = current_epoch_secs();
     let snapshot = {
         let mut map = scan_sessions().lock().unwrap();
         let Some(sess) = map.get_mut(session_id) else {
@@ -982,27 +942,11 @@ async fn poll_and_advance_wechat_session(
         if sess.agent_id != agent_id {
             return Err(ServerError::NotFound(session_id.to_string()));
         }
-        if matches!(
-            sess.status.as_str(),
-            "pending" | "scanned" | "needs_verify_code" | "confirming"
-        ) && now_ep >= sess.expires_epoch
-        {
-            sess.status = "error".to_string();
-            sess.error_reason = Some("expired".to_string());
-            sess.error_detail = Some("微信扫码二维码已过期，请刷新重试。".to_string());
-            // Bump the generation on expiry so an in-flight poll that captured
-            // the older generation cannot apply a late `confirmed` result and
-            // overwrite the expired terminal state with an installation.
-            sess.generation = sess.generation.saturating_add(1);
-        }
+        sess.expire_if_due(current_epoch_secs());
         sess.clone()
     };
 
-    if matches!(
-        snapshot.status.as_str(),
-        "pending" | "scanned" | "needs_verify_code"
-    ) && !snapshot.qr_id.is_empty()
-    {
+    if snapshot.can_poll() && !snapshot.qr_id.is_empty() {
         let mut query: Vec<(&str, &str)> = vec![("qrcode", snapshot.qr_id.as_str())];
         if let Some(ref vc) = snapshot.pending_verify_code {
             query.push(("verify_code", vc.as_str()));
@@ -1041,13 +985,18 @@ async fn poll_and_advance_wechat_session(
                     let verified_base =
                         trusted_ilink_base(raw_base).unwrap_or_else(|_| snapshot.base_url.clone());
 
-                    if !bot_id.is_empty() && !owner_id.is_empty() && !bot_token.is_empty() {
-                        // Single-flight: only one caller may claim this session
-                        // for finalization; a stale poll from an earlier GET
-                        // must not persist a second installation.
-                        if !update_session_if_current(session_id, snapshot.generation, |s| {
-                            s.status = "confirming".to_string();
-                        }) {
+                    if !bot_id.trim().is_empty()
+                        && !owner_id.trim().is_empty()
+                        && !bot_token.trim().is_empty()
+                    {
+                        // Serialize the claim, save and connector swap with delete/reconnect.
+                        // No network I/O runs under this lock.
+                        let _guard = installations_write_lock()?;
+                        if !update_session_if_current(
+                            session_id,
+                            snapshot.generation,
+                            WechatScanSession::claim_confirmation,
+                        ) {
                             return poll_result_from_session(session_id);
                         }
                         let inst = match finalize_wechat_installation(
@@ -1060,20 +1009,7 @@ async fn poll_and_advance_wechat_session(
                             bot_token,
                         ) {
                             Ok(inst) => inst,
-                            Err(err) => {
-                                // A transient save failure must not strand the
-                                // session in `confirming` forever. Return it to
-                                // a retryable state so the next poll can finish
-                                // the pairing once storage recovers.
-                                let mut map = scan_sessions().lock().unwrap();
-                                if let Some(s) = map.get_mut(session_id) {
-                                    if s.status == "confirming" {
-                                        s.status = "needs_verify_code".to_string();
-                                        s.pending_verify_code = None;
-                                    }
-                                }
-                                return Err(err);
-                            }
+                            Err(err) => return confirmation_failed(session_id, err),
                         };
                         spawn_wechat_connector(state, agent_id, &inst);
 
@@ -1139,26 +1075,7 @@ async fn poll_and_advance_wechat_session(
         }
     }
 
-    let updated = {
-        let map = scan_sessions().lock().unwrap();
-        map.get(session_id)
-            .cloned()
-            .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?
-    };
-    let remaining = (updated.expires_epoch - now_ep).max(0);
-    let active = matches!(
-        updated.status.as_str(),
-        "pending" | "scanned" | "needs_verify_code" | "confirming"
-    );
-    Ok(Json(json!({
-        "status": updated.status,
-        "qr_code_url": if active { Some(updated.qr_code_url) } else { None },
-        "expires_in_seconds": if active { Some(remaining) } else { None },
-        "poll_interval_seconds": 2,
-        "installation_id": updated.installation_id,
-        "error_reason": updated.error_reason,
-        "error_detail": updated.error_detail,
-    })))
+    poll_result_from_session(session_id)
 }
 
 pub(crate) async fn get_wechat_scan_status(
@@ -1184,7 +1101,6 @@ pub(crate) async fn verify_wechat_scan_pin(
             "请输入微信手机端显示的纯数字配对验证码".into(),
         ));
     }
-    let now_ep = current_epoch_secs();
     {
         let mut map = scan_sessions().lock().unwrap();
         let Some(sess) = map.get_mut(&session_id) else {
@@ -1193,18 +1109,8 @@ pub(crate) async fn verify_wechat_scan_pin(
         if sess.agent_id != agent_id {
             return Err(ServerError::NotFound(session_id));
         }
-        // A confirmation arriving after the QR TTL has elapsed must not revive
-        // an expired pairing; force the session into its terminal state first.
-        if now_ep >= sess.expires_epoch {
-            if matches!(
-                sess.status.as_str(),
-                "pending" | "scanned" | "needs_verify_code" | "confirming"
-            ) {
-                sess.status = "error".to_string();
-                sess.error_reason = Some("expired".to_string());
-                sess.error_detail = Some("微信扫码二维码已过期，请刷新重试。".to_string());
-                sess.generation = sess.generation.saturating_add(1);
-            }
+        sess.expire_if_due(current_epoch_secs());
+        if !sess.can_poll() {
             // Build the response from the session we already hold. Calling
             // `poll_result_from_session` here would re-lock the non-reentrant
             // `scan_sessions` mutex and deadlock every WeChat pairing request.
@@ -1213,8 +1119,7 @@ pub(crate) async fn verify_wechat_scan_pin(
         // Bump the generation when a PIN is submitted so any in-flight poll
         // that snapshotted the older view is rejected by
         // `update_session_if_current` and cannot clear the freshly stored PIN.
-        sess.pending_verify_code = Some(code.to_string());
-        sess.generation = sess.generation.saturating_add(1);
+        sess.submit_pin(code);
     }
     poll_and_advance_wechat_session(&state, &agent_id, &session_id).await
 }
@@ -1223,9 +1128,13 @@ pub(crate) async fn reconnect_wechat_installation(
     State(state): State<AppState>,
     Path((agent_id, install_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
+    let _guard = installations_write_lock()?;
     let root = workspace_root(&state, &agent_id);
-    let items = load_installations(&root);
-    let Some(inst) = items.into_iter().find(|i| i.id == install_id) else {
+    let items = load_installations(&root)?;
+    let Some(inst) = items
+        .into_iter()
+        .find(|i| i.id == install_id && i.agent_id == agent_id)
+    else {
         return Err(ServerError::NotFound(install_id));
     };
     spawn_wechat_connector(&state, &agent_id, &inst);
@@ -1239,13 +1148,11 @@ pub(crate) async fn delete_wechat_installation(
     State(state): State<AppState>,
     Path((agent_id, install_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
+    let _guard = installations_write_lock()?;
     stop_wechat_connector(&agent_id, &install_id);
     let root = workspace_root(&state, &agent_id);
-    let _guard = installations_write_lock()
-        .lock()
-        .map_err(|_| ServerError::InvalidRequest("wechat write lock poisoned".into()))?;
-    let mut items = load_installations(&root);
-    items.retain(|i| i.id != install_id);
+    let mut items = load_installations(&root)?;
+    items.retain(|i| i.id != install_id || i.agent_id != agent_id);
     save_installations(&root, &items)?;
     append_trace_event(
         &root,
@@ -1261,6 +1168,7 @@ pub(crate) async fn delete_wechat_installation(
     Ok(Json(json!({ "ok": true, "installations": enriched })))
 }
 
+/// The caller holds the installation lock until the connector has been replaced.
 fn finalize_wechat_installation(
     state: &AppState,
     agent_id: &str,
@@ -1273,19 +1181,19 @@ fn finalize_wechat_installation(
     let root = workspace_root(state, agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(state);
-    let _guard = installations_write_lock()
-        .lock()
-        .map_err(|_| ServerError::InvalidRequest("wechat write lock poisoned".into()))?;
-    let mut items = load_installations(&root);
+    let mut items = load_installations(&root)?;
+    let existing = WechatInstallation::for_renewal(&mut items, agent_id, bot_id, owner_id)
+        .map_err(|BindingMismatch| {
+            ServerError::Conflict("WeChat pairing identity mismatch".into())
+        })?;
     let ts = now();
     let encrypted = encrypt_secret(&base_dir, token)
         .map_err(|e| ServerError::InvalidRequest(format!("wechat vault error: {e}")))?;
 
-    let inst = if let Some(existing) = items.iter_mut().find(|i| i.bot_id == bot_id) {
+    let inst = if let Some(existing) = existing {
         if !bot_name.trim().is_empty() {
             existing.bot_name = bot_name.trim().to_string();
         }
-        existing.owner_id = owner_id.to_string();
         existing.owner_id_masked = mask_secret(owner_id);
         existing.base_url = base_url.to_string();
         existing.encrypted_token = encrypted;
