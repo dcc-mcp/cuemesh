@@ -13,7 +13,9 @@ Use `POST /api/v1/personal/{agent_id}/runs/{run_id}/steer` for an owner message 
 
 The response and `personal.run.steered` trace report `dispatcher_turn`, `steered_dispatcher`, `forwarded_to_run`, `queued`, `refused`, `stopped_run` or `preempt`. A stop is a request. Check the run status for final confirmation. The standard `POST /api/v1/runs/{id}/cancel` remains available.
 
-To create an independent worker use `POST /api/v1/personal/{agent_id}/runs` with `{"lane":"worker","content":"Check the sample","parent_run_id":"<dispatcher-run-id>"}`. Personal parent links use `abandon` and are committed with admission. Managed subagents and workflow policies are separate. An ordinary message grants no permission to perform a stop, forward, or approval. Clients select those actions explicitly.
+To create an independent worker use `POST /api/v1/personal/{agent_id}/runs` with `{"lane":"worker","content":"Check the sample","parent_run_id":"<dispatcher-run-id>"}`. Personal parent links use `abandon` and are committed with admission.
+
+Managed subagents assigned with a personal dispatcher or frontdesk turn as `parent_run_id` also use `abandon`. Stopping that turn leaves the children running and preserves their result routing. To stop one child, cancel its run or use `POST /api/v1/sessions/{id}/subagents/{child_id}/cancel`. Other managed parent links and team workflow steps keep `request_cancel`. An ordinary message grants no permission to perform a stop, forward, or approval. Clients select those actions explicitly.
 
 ## Run input
 
