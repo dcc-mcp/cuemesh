@@ -81,6 +81,7 @@ jobs:
           vx python tests/e2e/fanout-lineage.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Check dispatcher, parent wake and extension routing with offline fixtures
         run: |
+          vx node tests/e2e/dispatcher/parallel.mjs --exe "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx node tests/e2e/dispatcher/proof.mjs --fast --exe "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -B tests/e2e/buddy-voice.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -B examples/gateway/cookbook_smoke.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
