@@ -5398,27 +5398,13 @@ async fn send_channel_message(
 
 fn start_wecom_connectors(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
-    let mut account_ids = vec![accounts::DEFAULT_ACCOUNT_ID.to_string()];
-    account_ids.extend(
-        state
-            .accounts
-            .active_account_ids()
-            .into_iter()
-            .filter(|account_id| account_id != accounts::DEFAULT_ACCOUNT_ID),
-    );
-    for account_id in account_ids {
-        for channel in &state.directory.team().channels {
-            if channel_uses_wecom_websocket(channel) {
-                let state = state.clone();
-                let channel_id = channel.id.clone();
-                let account_id = account_id.clone();
-                handles.push(tokio::spawn(async move {
-                    let Ok(state) = state.for_account_id(&account_id).await else {
-                        return;
-                    };
-                    run_wecom_connector(state, channel_id).await;
-                }));
-            }
+    for channel in &state.directory.team().channels {
+        if channel_uses_wecom_websocket(channel) {
+            let state = state.clone();
+            let channel_id = channel.id.clone();
+            handles.push(tokio::spawn(async move {
+                run_wecom_connector(state, channel_id).await;
+            }));
         }
     }
     handles
@@ -6424,6 +6410,7 @@ mod tests {
     use cuemesh_core::Directory;
     use cuemesh_manifest::ManifestSet;
     use cuemesh_persist::SqliteStore;
+    use std::collections::BTreeMap;
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
@@ -6499,6 +6486,65 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("cannot configure sync"));
+    }
+
+    #[tokio::test]
+    async fn wecom_manifest_connector_stays_default_owned_with_existing_account() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: local }
+channels:
+  - id: wecom
+    type: wecom
+    route:
+      transport: websocket
+      bot_id_env: CUEMESH_TEST_WECOM_BOT_ID
+      secret_env: CUEMESH_TEST_WECOM_SECRET
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap();
+        state.accounts.set_base_dir(dir.path().join("accounts"));
+        state
+            .accounts
+            .create_account("guest", None, BTreeMap::new(), false)
+            .unwrap();
+
+        let handles = start_wecom_connectors(&state);
+        assert_eq!(handles.len(), 1, "only the default-owned connector may start");
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        state.wecom_connections.lock().await.insert(
+            wecom_connection_key(accounts::DEFAULT_ACCOUNT_ID, "wecom"),
+            WecomConnection {
+                sender,
+                reply: None,
+            },
+        );
+        let guest_state = state.for_account_id("guest").await.unwrap();
+        let guest_channels = list_channels(accounts::ScopedState(guest_state.clone())).await.0;
+        assert_eq!(guest_channels["channels"][0]["status"]["connected"], false);
+        let error = send_channel_message(
+            accounts::ScopedState(guest_state),
+            Path("wecom".to_string()),
+            Json(OutboundChannelMessage {
+                text: "cross-account reply".to_string(),
+                session_id: Some("session".to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ServerError::InvalidRequest(message) if message.contains("not connected")));
     }
 
     /// Agents with a local command or endpoint must report availability on the
