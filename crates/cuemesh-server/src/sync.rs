@@ -50,21 +50,27 @@ pub(super) async fn no_store(mut response: Response) -> Response {
     response
 }
 
-/// Persist the configured role and start the role's background work. Called
-/// once before the listener serves; never sits on a request path.
-pub(crate) async fn start(
-    state: &AppState,
-) -> Result<Option<tokio::task::JoinHandle<()>>, PersistError> {
+/// Persist the configured role before the service advertises readiness.
+pub(crate) async fn configure(state: &AppState) -> Result<(), PersistError> {
     let (role, origin) = state.sync.store_role();
     state.store.set_sync_role(role, origin).await?;
-    let handle = match &state.sync.role {
+    Ok(())
+}
+
+pub(crate) fn spawn(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    match &state.sync.role {
         config::Role::Node { hub, token } => {
             Some(node::spawn(state.clone(), hub.clone(), token.clone()))
         }
         config::Role::Hub { .. } => Some(spawn_hub_backfill(state.clone())),
         config::Role::Off => None,
-    };
-    Ok(handle)
+    }
+}
+
+#[cfg(test)]
+async fn start(state: &AppState) -> Result<Option<tokio::task::JoinHandle<()>>, PersistError> {
+    configure(state).await?;
+    Ok(spawn(state))
 }
 
 /// Pre-existing hub feed, memories and subscriptions enter the change feed.

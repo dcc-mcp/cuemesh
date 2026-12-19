@@ -563,6 +563,8 @@ impl AppState {
     }
 }
 
+/// Hosts serving this router directly must first await `store.migrate()`.
+/// The asynchronous [`serve`] and [`serve_until`] entry points do this automatically.
 pub fn router(state: AppState) -> Router {
     let origins = admission::Origins::from_env();
     let admission =
@@ -1018,11 +1020,56 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_until_ready(std::future::ready(Ok(listener)), state, shutdown, |_, _| {
+        Ok(())
+    })
+    .await
+}
+
+/// Migrate before polling the listener future. Publish discovery only after
+/// binding and configuring sync, and hold its guard until shutdown.
+pub async fn serve_until_ready<F, G>(
+    bind: impl std::future::Future<Output = std::io::Result<tokio::net::TcpListener>>,
+    mut state: AppState,
+    shutdown: F,
+    publish: impl FnOnce(&AppState, SocketAddr) -> std::io::Result<G>,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut shutdown = Box::pin(shutdown);
+    if futures_util::poll!(&mut shutdown).is_ready() {
+        return Ok(());
+    }
+    // Dispatched database work may outlive its future. Finish the transaction
+    // before honoring shutdown, without advertising a service or starting jobs.
+    state
+        .store
+        .migrate()
+        .await
+        .map_err(|error| std::io::Error::other(format!("cannot migrate store: {error}")))?;
+    if futures_util::poll!(&mut shutdown).is_ready() {
+        return Ok(());
+    }
+    let listener = bind.await?;
+    let address = listener.local_addr()?;
+    if state
+        .bind
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.port() == 0)
+    {
+        state.bind = address.to_string();
+    }
     let state_for_shutdown = state.clone();
     let (stop, stopping) = tokio::sync::watch::channel(false);
-    let sync_handle = sync::start(&state)
+    sync::configure(&state)
         .await
         .map_err(|error| std::io::Error::other(format!("cannot configure sync: {error}")))?;
+    if futures_util::poll!(&mut shutdown).is_ready() {
+        return Ok(());
+    }
+    let _publication = publish(&state, address)?;
+    let sync_handle = sync::spawn(&state);
     let scheduler_handle = scheduler::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
     personal::wecom::start_personal_wecom_connectors(&state);
@@ -6347,6 +6394,79 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn embedded_startup_migrates_before_sync_and_rejects_a_newer_schema() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
+        )
+        .unwrap();
+        let path = dir.path().join("embedded.db");
+        let store = Arc::new(SqliteStore::open(&path).unwrap());
+        let state = || {
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            AppState::new(directory, store.clone(), "local", "127.0.0.1:0", None)
+                .unwrap()
+                .with_manifest_directory(dir.path().to_owned())
+        };
+        let listener = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        // Shutdown already requested: don't dispatch any migration.
+        serve_until(listener().await.unwrap(), state(), async {})
+            .await
+            .unwrap();
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let version = || {
+            raw.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap()
+        };
+        assert_eq!(version(), 0);
+
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_until(
+            listener().await.unwrap(),
+            state(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while version() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert!(store.list_tasks().await.unwrap().is_empty());
+
+        let supported = version();
+        raw.execute_batch("PRAGMA user_version=2147483647").unwrap();
+        let error = serve_until_ready(
+            async { panic!("bound before migration") },
+            state(),
+            std::future::pending(),
+            |_, _| -> std::io::Result<()> { panic!("published an unready service") },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("newer CueMesh"));
+
+        // Successful migration is insufficient if sync cannot start.
+        raw.pragma_update(None, "user_version", supported).unwrap();
+        raw.execute_batch("DELETE FROM sync_identity").unwrap();
+        let error = serve_until_ready(
+            listener(),
+            state(),
+            std::future::pending(),
+            |_, _| -> std::io::Result<()> { panic!("published an unready service") },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot configure sync"));
+    }
 
     /// Agents with a local command or endpoint must report availability on the
     /// agents list, consistent with the runtimes list, without repurposing

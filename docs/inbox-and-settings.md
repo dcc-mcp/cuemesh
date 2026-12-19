@@ -115,7 +115,9 @@ upstream CLI sign-ins and external workspace files on the destination host
 through their original configuration mechanisms.
 
 Download the file to restore it on another machine. Restore into a new
-directory and start an instance against that home when ready.
+directory and start an instance against that home when ready. For a version
+rollback, follow the [isolated recovery steps](postgresql.md#rollback-and-recovery)
+before starting the restored service.
 
 ```sh
 cuemesh backup restore --from snapshot.cuemesh.sqlite --home ./restored-home
