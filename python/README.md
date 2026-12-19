@@ -14,6 +14,34 @@ The repository pins the development line in `vx.toml`. Run the SDK tests with
 `vx just test-python` from the repository root. `vx` supplies the selected Python and `uv` creates or
 reuses the environment without depending on the system Python shim.
 
+## One app, multiple services
+
+Use the SDK from this checkout with a gateway v1 server. Configure an explicit
+app key and approved connection IDs. Discovery lists grants without probing
+the providers. A configured service may still be unreachable.
+
+```python
+import os
+from cuemesh import ServiceGateway
+
+gateway = ServiceGateway("http://127.0.0.1:7474", app_key=os.environ["CUEMESH_APP_KEY"])
+for row in gateway.search("Multica"):
+    print(row["alias"], row["connection"], row["status"])
+
+issue = gateway.read("issues", "work.get", connection="multica-lan",
+                     session="task-17", body={"id": "ART-1"})
+models = gateway.read("magpie", "models.list", connection="magpie-primary")
+usage = gateway.usage("issues", "work.get", connection="multica-lan")
+```
+
+These names match [the Desktop registry](../examples/gateway/desktop.json).
+Each read checks the current directory and pins the connection on the actual
+request. The optional session also pins the connection configuration on the
+server. Treat a conflict as a reason to review the binding. The client never
+retries against another connection. Use HTTPS outside loopback. The synchronous
+JSON helper excludes declared writes, agent prompts and model generation.
+For approvals or streaming use the [gateway protocols](../docs/service-gateway.md).
+
 ## Basic usage
 
 Use `CueMeshClient.discover(home=..., token=...)` to verify the running service
