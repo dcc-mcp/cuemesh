@@ -193,12 +193,13 @@ class CueMeshClient:
         query: Mapping[str, Any] | None = None, accept: str = "application/json",
         if_match: int | None = None, if_none_match: str | None = None, idempotency_key: str | None = None,
         max_bytes: int | None = None, for_cache: bool = False,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> tuple[Any, int, str | None]:
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
             raise ValueError("max_bytes must be non-negative")
         url = self._url(path, query)
         payload = None
-        headers = {"Accept": accept}
+        headers = {"Accept": accept, **(extra_headers or {})}
         if if_match is not None:
             headers["If-Match"] = f'"{if_match}"'
         if if_none_match is not None:

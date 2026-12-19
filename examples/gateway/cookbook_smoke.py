@@ -139,6 +139,33 @@ def check_mcp(port, owner):
     print("MCP: initialize, notifications/initialized, tools/list -> sa_discover")
 
 
+def check_sdk(port, key, routes):
+    with patch.object(sys, "path", [str(HERE.parents[1] / "python"), *sys.path]):
+        from cuemesh import CueMeshError, ServiceGateway
+
+    gateway = ServiceGateway(f"http://127.0.0.1:{port}", app_key=key)
+    assert {r["connection"] for r in gateway.search("Multica")} == {"multica-lan", "multica-cloud"}
+    assert gateway.read("echo", "echo.read", connection="example-echo", body={"text": "hello"})["echo"] == "hello"
+
+    def read(connection):
+        return gateway.read("issues", "work.get", connection=connection, session="sdk-1", body={"id": "ART-1"})
+
+    assert read("multica-lan")["connection"] == "multica-lan"
+    assert gateway.usage("issues", "work.get", connection="multica-lan")["requests"] >= 2
+    changed = load(routes)
+    binding = next(b for b in changed["apps"][0]["bindings"] if b["alias"] == "issues")
+    binding.update(connection="multica-cloud", capabilities=["work.get"])
+    save(routes, changed)
+    try:
+        read("multica-cloud")
+    except CueMeshError as exc:
+        assert exc.status == 409
+    else:
+        raise AssertionError("session followed a rebind")
+    assert gateway.usage("issues", "work.get", connection="multica-cloud")["requests"] == 0
+    print("Python SDK: app discovery, plugin read, scoped usage, session rebind 409")
+
+
 def run(root, binary, github, vendor, echo):
     key, owner = "cmgw_" + secrets.token_hex(32), secrets.token_hex(32)
     routes, trust, bundle = root / "gateway.json", root / "trust.json", root / "echo.json"
@@ -235,6 +262,7 @@ def run(root, binary, github, vendor, echo):
                          "--alias", "echo", "--read", "echo.read", "--input", probe)
         assert report["verified_read"]["connection"] == "example-echo"
         assert check("read", "echo") == {"matched": True}
+        check_sdk(port, key, routes)
         grants.pop()
         save(routes, config)
         request(port, key, "/v1/services/echo/echo.read", {"text": "hello"},
