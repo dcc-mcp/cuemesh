@@ -514,6 +514,111 @@ async fn missing_owner_and_ancestor_are_reported_once_to_main_after_approval() {
 }
 
 #[tokio::test]
+async fn replay_after_followup_keeps_the_original_cancel_target_across_restart() {
+    let dir = fixture().await;
+    let state = open(&dir).await;
+    let parent = open_session_for_agent(&state, "local").await.unwrap().id;
+    let child = assign(&state, &parent, "stable").await;
+    let session = child["session_id"].as_str().unwrap();
+    let original = claim(&state).await;
+    let next = api(
+        &state,
+        &format!("sessions/{parent}/subagents/{session}/messages"),
+        Some(json!({"message":"next request"})),
+    )
+    .await;
+    assert_ne!(next["run_id"], original.id);
+    drop(state);
+
+    let state = open(&dir).await;
+    let replay = assign(&state, &parent, "stable").await;
+    assert_eq!(replay["run_id"], original.id);
+    let named = subagents::spawn_named_subagent(
+        &state,
+        subagents::SpawnNamedSubagentRequest {
+            parent_session_id: Some(parent.clone()),
+            key: Some("stable".into()),
+            agent_id: "local".into(),
+            label: "stable".into(),
+            task: "Count the samples".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(named["subagent"]["run_id"], original.id);
+    let list = api(&state, &format!("sessions/{parent}/subagents"), None).await;
+    assert_eq!(list["children"][0]["run_id"], next["run_id"]);
+    assert_eq!(state.store.handoffs(&parent).await.unwrap().len(), 2);
+    let stop = replay["run_id"].as_str().unwrap();
+    let cancelled = api(&state, &format!("runs/{stop}/cancel"), Some(json!({}))).await;
+    assert_eq!(cancelled["status"], "cancel_requested");
+    let followup = next["run_id"].as_str().unwrap();
+    assert_eq!(
+        state
+            .store
+            .get_task(followup)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+}
+
+#[tokio::test]
+async fn legacy_assignment_replay_requires_a_matching_receipt_and_identity() {
+    let dir = fixture().await;
+    let state = open(&dir).await;
+    let parent = open_session_for_agent(&state, "local").await.unwrap().id;
+    let child = assign(&state, &parent, "stable").await;
+    let session = child["session_id"].as_str().unwrap();
+    let key = format!("session:{parent}:subagents");
+    let (revision, mut snapshot) = state.store.settings(&key).await.unwrap();
+    let record = snapshot["children"][0].as_object_mut().unwrap();
+    assert_eq!(record.remove("assigned_run_id").unwrap(), child["run_id"]);
+    state
+        .store
+        .replace_settings(&key, revision, snapshot)
+        .await
+        .unwrap();
+    assert_eq!(
+        assign(&state, &parent, "stable").await["run_id"],
+        child["run_id"]
+    );
+
+    let next = api(
+        &state,
+        &format!("sessions/{parent}/subagents/{session}/messages"),
+        Some(json!({"message":"second turn"})),
+    )
+    .await;
+    assert_ne!(next["run_id"], child["run_id"]);
+    assert_eq!(
+        assign(&state, &parent, "stable").await["run_id"],
+        child["run_id"]
+    );
+
+    // A key left in an old index without a corresponding handoff cannot
+    // safely identify a target. Never substitute the more recent run.
+    let (revision, mut snapshot) = state.store.settings(&key).await.unwrap();
+    snapshot["children"][0]["assign_key"] = json!("legacy");
+    state
+        .store
+        .replace_settings(&key, revision, snapshot)
+        .await
+        .unwrap();
+    request_json(
+        &state,
+        &format!("sessions/{parent}/subagents/assign"),
+        Some(json!({"key":"legacy","recipient":{"agent_id":"local","label":"stable","task":"Count the samples"}})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(state.store.handoffs(&parent).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn followup_limit_preserves_the_last_dispatched_run_and_root() {
     let dir = fixture().await;
     let state = open(&dir).await;

@@ -27,8 +27,11 @@ in `CUEMESH_TEST_POSTGRES_DSN`.
 
 On a running server, an ordinary assignment uses
 `POST /api/v1/sessions/{id}/subagents/assign`. Reuse the same key within
-the parent session when retrying. An assignment may run a real model and
-a second parent turn.
+the parent session when retrying. Replaying an assignment returns its original
+run ID even after a follow-up. The subagent list still shows the latest run.
+If a follow-up replaced an older assignment and the original receipt cannot
+be verified, replay returns 409. An assignment may run a real model and a
+second parent turn.
 
 ```json
 {

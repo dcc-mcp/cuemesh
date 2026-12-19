@@ -70,6 +70,9 @@ struct StoredChildRecord {
     proposal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assign_key: Option<String>,
+    /// The initial run for keyed assignments. Follow-ups only change run_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assigned_run_id: Option<String>,
     agent_id: String,
     session_id: String,
     run_id: String,
@@ -507,6 +510,7 @@ async fn spawn_managed_child(
     .await?;
     let record = StoredChildRecord {
         proposal_id: proposal_id.to_owned(),
+        assigned_run_id: assign_key.as_ref().map(|_| prepared.task.id.clone()),
         assign_key,
         agent_id: recipient.agent_id.clone(),
         session_id: child_session.id.clone(),
@@ -727,18 +731,95 @@ async fn read_accepted_model_receipt(
     (None, None)
 }
 
+/// The child index follows the latest conversation turn. A replay of an
+/// assignment key must continue to identify the originally assigned run.
+async fn replay_assignment(
+    state: &AppState,
+    parent: &str,
+    key: &str,
+    child: &StoredChildRecord,
+) -> Result<Value, ServerError> {
+    let conflict =
+        || ServerError::Conflict("Cannot verify the original subagent assignment".into());
+    let matches_child = |task: &TaskRecord| {
+        task.session_id.as_deref() == Some(&child.session_id) && task.agent_id == child.agent_id
+    };
+    let id = child.assigned_run_id.as_ref().unwrap_or(&child.run_id);
+    let mut task = state
+        .store
+        .get_task(id)
+        .await?
+        .filter(matches_child)
+        .ok_or_else(conflict)?;
+    // Only legacy indexes overwritten by a follow-up require a ledger lookup.
+    if child.assigned_run_id.is_none() && task.source == "subagent_followup" {
+        let assignment_key = format!("assign:{key}");
+        let receipt = state
+            .store
+            .handoffs(&child.session_id)
+            .await?
+            .into_iter()
+            .find(|row| {
+                row.source_session_id.as_deref() == Some(parent)
+                    && row.idempotency_key == assignment_key
+                    && row.target_session_id == child.session_id
+                    && row.target_agent_id == child.agent_id
+            })
+            .ok_or_else(conflict)?;
+        task = state
+            .store
+            .get_task(&receipt.target_run_id)
+            .await?
+            .filter(matches_child)
+            .ok_or_else(conflict)?;
+    }
+    if task.source != "subagent" {
+        return Err(conflict());
+    }
+    let mut original = child.clone();
+    let mut approvals = state
+        .pending_run_approvals
+        .for_session(&child.session_id)
+        .await;
+    if task.id != child.run_id {
+        let meta = load_child_metadata(state, &child.session_id)
+            .await?
+            .filter(|m| m.parent_session_id == parent && m.proposal_id == child.proposal_id)
+            .ok_or_else(conflict)?;
+        original.run_id = task.id;
+        original.requested_model = meta.requested_model;
+        original.requested_effort = meta.requested_effort;
+        approvals.retain(|approval| approval.run_id == original.run_id);
+    }
+    child_view(state, &original, Some(task.status), approvals).await
+}
+
 async fn hydrate_child(state: &AppState, child: &StoredChildRecord) -> Result<Value, ServerError> {
-    let status = state.store.get_task(&child.run_id).await?.map(|task| {
-        if task.status == "cancel_requested" {
-            "running".to_owned()
-        } else {
-            task.status
-        }
-    });
+    let status = state
+        .store
+        .get_task(&child.run_id)
+        .await?
+        .map(|task| task.status);
     let approvals = state
         .pending_run_approvals
         .for_session(&child.session_id)
         .await;
+    child_view(state, child, status, approvals).await
+}
+
+async fn child_view(
+    state: &AppState,
+    child: &StoredChildRecord,
+    status: Option<String>,
+    approvals: Vec<run_approvals::PendingApprovalSummary>,
+) -> Result<Value, ServerError> {
+    let status = status.map(|value| {
+        if value == "cancel_requested" {
+            "running".to_owned()
+        } else {
+            value
+        }
+    });
     let (actual_model, actual_effort) =
         read_accepted_model_receipt(state, &child.session_id, &child.run_id).await;
     let model_verified = match (child.requested_model.as_deref(), actual_model.as_deref()) {
@@ -927,7 +1008,7 @@ pub(super) async fn assign(
         .find(|item| item.assign_key.as_deref() == Some(input.key.as_str()))
     {
         return Ok(Json(json!({
-            "children": [hydrate_child(&state, existing).await?],
+            "children": [replay_assignment(&state, &id, &input.key, existing).await?],
         })));
     }
 
@@ -1117,7 +1198,7 @@ pub(crate) async fn spawn_named_subagent(
         return Ok(json!({
             "parent_session_id": parent_session_id,
             "reused": true,
-            "subagent": hydrate_child(state, existing).await?,
+            "subagent": replay_assignment(state, &parent_session_id, &assign_key, existing).await?,
         }));
     }
 
