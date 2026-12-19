@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS issue_records (
     assignee TEXT,
     has_pr INTEGER NOT NULL,
     has_external INTEGER NOT NULL,
+    search_text TEXT,
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issue_lookup ON issue_records(lookup_key);

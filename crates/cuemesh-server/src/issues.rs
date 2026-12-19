@@ -1661,7 +1661,7 @@ pub(crate) async fn validate_issue_exists(
             "issue_id cannot be empty".into(),
         ));
     }
-    let stored = load_selected_issues(state, &[id_or_key]).await?;
+    let stored = load_selected_issues(state, &[trimmed]).await?;
     let resolved = find_issue_id(&stored, trimmed)
         .ok_or_else(|| ServerError::NotFound(format!("issue '{trimmed}'")))?;
     let rec = stored

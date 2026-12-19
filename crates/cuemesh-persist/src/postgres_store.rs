@@ -222,8 +222,8 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
             [(index + 1) as i64],
         )?;
     }
+    issues::migrate_in(&transaction)?;
     transaction.commit()?;
-    issues::migrate(connection)?;
     Ok(())
 }
 

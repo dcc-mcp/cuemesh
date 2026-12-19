@@ -1887,11 +1887,23 @@ impl Store for RelationalStore {
         Ok(())
     }
 
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
-        let changed = self.connection()?.execute(
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let changed = transaction.execute(
             "UPDATE approvals SET status=?1, decided_at=?2, decided_by=?3 WHERE id=?4 AND status='pending'",
             params![approval.status, approval.decided_at, approval.decided_by, approval.id],
         )?;
+        if changed == 1 {
+            transaction.execute(
+                "DELETE FROM issue_approval_links WHERE approval_id=?1",
+                [&approval.id],
+            )?;
+        }
+        transaction.commit()?;
         Ok(changed == 1)
     }
 

@@ -96,8 +96,20 @@ fn escaped(value: &str) -> String {
 
 pub(crate) fn migrate(connection: &Connection) -> Result<(), PersistError> {
     let tx = connection.begin(true)?;
-    tx.execute_batch(include_str!("issues.sql"))?;
-    if tx
+    migrate_in(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn migrate_in(connection: &Connection) -> Result<(), PersistError> {
+    connection.execute_batch(include_str!("issues.sql"))?;
+    if ensure_search_text_column(connection)? {
+        let records = records(connection, "SELECT payload FROM issue_records", &[])?;
+        for record in &records {
+            put(connection, record)?;
+        }
+    }
+    if connection
         .query_row(
             "SELECT revision FROM issue_state WHERE singleton=1",
             params![],
@@ -106,7 +118,7 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), PersistError> {
         .optional()?
         .is_none()
     {
-        let (_, raw) = crate::read_settings(&tx, "issues:v1:records")?;
+        let (_, raw) = crate::read_settings(connection, "issues:v1:records")?;
         // Fail atomically on malformed historical data instead of silently losing it.
         let mut legacy: IssueSnapshot = if raw.is_null() {
             IssueSnapshot::default()
@@ -116,16 +128,35 @@ pub(crate) fn migrate(connection: &Connection) -> Result<(), PersistError> {
         if legacy.next_seq < 100 {
             legacy.next_seq = 100 + legacy.records.len() as u64;
         }
-        tx.execute(
+        connection.execute(
             "INSERT INTO issue_state(singleton, revision, next_seq) VALUES (1, 0, ?1)",
             [legacy.next_seq as i64],
         )?;
         for record in legacy.records.values() {
-            put(&tx, record)?;
+            put(connection, record)?;
         }
     }
-    tx.commit()?;
     Ok(())
+}
+
+fn ensure_search_text_column(connection: &Connection) -> Result<bool, PersistError> {
+    let exists = match connection {
+        Connection::Sqlite(_) => connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('issue_records') WHERE name='search_text'",
+            params![], |row| row.get::<i64>(0),
+        )? > 0,
+        Connection::Postgres(_) => connection.query_row(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_name='issue_records' AND column_name='search_text'",
+            params![], |row| row.get::<i64>(0),
+        )? > 0,
+    };
+    if !exists {
+        connection.execute(
+            "ALTER TABLE issue_records ADD COLUMN search_text TEXT",
+            params![],
+        )?;
+    }
+    Ok(!exists)
 }
 
 fn records(
@@ -169,9 +200,10 @@ pub(crate) fn snapshot(
             let mut args = Vec::new();
             let mut clauses = Vec::new();
             for id in ids {
-                args.push(id.clone());
+                let trimmed = id.trim().to_owned();
+                args.push(trimmed.clone());
                 let exact = args.len();
-                args.push(id.trim().to_ascii_lowercase());
+                args.push(trimmed.to_ascii_lowercase());
                 clauses.push(format!("id=?{exact} OR lookup_key=?{}", args.len()));
             }
             (
@@ -191,11 +223,18 @@ pub(crate) fn snapshot(
                 .iter()
                 .map(|key| serde_json::to_string(&(tracker, key)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let placeholders = (1..=args.len())
-                .map(|n| format!("?{n}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            (format!("SELECT payload FROM issue_records WHERE id IN (SELECT issue_id FROM issue_terms WHERE kind='external' AND value IN ({placeholders}))"), args)
+            if args.is_empty() {
+                (
+                    "SELECT payload FROM issue_records WHERE 0=1".to_owned(),
+                    args,
+                )
+            } else {
+                let placeholders = (1..=args.len())
+                    .map(|n| format!("?{n}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (format!("SELECT payload FROM issue_records WHERE id IN (SELECT issue_id FROM issue_terms WHERE kind='external' AND value IN ({placeholders}))"), args)
+            }
         }
     };
     let records = records(&tx, &sql, &args)?
@@ -244,13 +283,28 @@ fn put(connection: &Connection, r: &IssueRecord) -> Result<(), PersistError> {
         .map(|b| format!("{}:{}", b.tracker_id, b.external_id))
         .collect();
     let project = issue_project_name(r);
-    connection.execute("INSERT INTO issue_records(id, issue_key, lookup_key, updated_at, status, raw_status, project, project_lookup, kind, raw_type, parent_id, parent_key, priority, assignee, has_pr, has_external, payload)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-        ON CONFLICT(id) DO UPDATE SET issue_key=excluded.issue_key, lookup_key=excluded.lookup_key, updated_at=excluded.updated_at, status=excluded.status, raw_status=excluded.raw_status, project=excluded.project, project_lookup=excluded.project_lookup, kind=excluded.kind, raw_type=excluded.raw_type, parent_id=excluded.parent_id, parent_key=excluded.parent_key, priority=excluded.priority, assignee=excluded.assignee, has_pr=excluded.has_pr, has_external=excluded.has_external, payload=excluded.payload",
-        params![r.id,r.key,r.key.to_ascii_lowercase(),r.updated_at,status_name(r.status_state),r.raw_status.to_ascii_lowercase(),project,project.map(str::to_ascii_lowercase),r.kind.as_str(),r.raw_type.as_ref().map(|s| s.to_ascii_lowercase()),r.parent_id,r.parent_key,r.priority.as_ref().map(|s| s.to_ascii_lowercase()),r.assignee.as_ref().map(|s| s.to_ascii_lowercase()),i64::from(!r.linked_prs.is_empty()),i64::from(!r.external_bindings.is_empty()),serde_json::to_string(r)?])?;
+    let mut search_text = format!("{} {} {}", r.key, r.title, r.description);
+    if let Some(project) = project {
+        search_text.push(' ');
+        search_text.push_str(project);
+    }
+    for label in &r.labels {
+        search_text.push(' ');
+        search_text.push_str(label);
+    }
+    for pr in &r.linked_prs {
+        search_text.push(' ');
+        search_text.push_str(&pr.title);
+        search_text.push(' ');
+        search_text.push_str(&pr.repo);
+    }
+    connection.execute("INSERT INTO issue_records(id, issue_key, lookup_key, updated_at, status, raw_status, project, project_lookup, kind, raw_type, parent_id, parent_key, priority, assignee, has_pr, has_external, search_text, payload)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+        ON CONFLICT(id) DO UPDATE SET issue_key=excluded.issue_key, lookup_key=excluded.lookup_key, updated_at=excluded.updated_at, status=excluded.status, raw_status=excluded.raw_status, project=excluded.project, project_lookup=excluded.project_lookup, kind=excluded.kind, raw_type=excluded.raw_type, parent_id=excluded.parent_id, parent_key=excluded.parent_key, priority=excluded.priority, assignee=excluded.assignee, has_pr=excluded.has_pr, has_external=excluded.has_external, search_text=excluded.search_text, payload=excluded.payload",
+        params![r.id,r.key,r.key.to_ascii_lowercase(),r.updated_at,status_name(r.status_state),r.raw_status.to_ascii_lowercase(),project,project.map(str::to_ascii_lowercase),r.kind.as_str(),r.raw_type.as_ref().map(|s| s.to_ascii_lowercase()),r.parent_id,r.parent_key,r.priority.as_ref().map(|s| s.to_ascii_lowercase()),r.assignee.as_ref().map(|s| s.to_ascii_lowercase()),i64::from(!r.linked_prs.is_empty()),i64::from(!r.external_bindings.is_empty()),search_text.to_ascii_lowercase(),serde_json::to_string(r)?])?;
     connection.execute("DELETE FROM issue_terms WHERE issue_id=?1", [&r.id])?;
     let mut terms = std::collections::BTreeSet::new();
-    for s in [&r.key, &r.title, &r.description] {
+    for s in [&r.key, &r.title] {
         terms.insert(("text", s.to_ascii_lowercase()));
     }
     if let Some(p) = project {
@@ -387,7 +441,7 @@ fn nonempty(value: &Option<String>, all: bool) -> Option<&str> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && (!all || !s.eq_ignore_ascii_case("all")))
 }
-fn predicate(filter: &IssueFilter) -> Predicate {
+fn predicate(filter: &IssueFilter) -> Result<Predicate, PersistError> {
     let mut p = Predicate::default();
     if let Some(v) = nonempty(&filter.source, true) {
         p.source(v);
@@ -414,7 +468,11 @@ fn predicate(filter: &IssueFilter) -> Predicate {
         p.clauses.push("i.has_pr=1".into());
     }
     if let Some(q) = nonempty(&filter.q, false) {
-        for token in q.split_whitespace() {
+        let tokens = q.split_whitespace().collect::<Vec<_>>();
+        if tokens.len() > 64 {
+            return Err(PersistError::InvalidInput("issue query has too many terms"));
+        }
+        for token in tokens {
             let low = token.to_ascii_lowercase();
             if let Some((key, value)) = low.split_once(':') {
                 match key {
@@ -475,10 +533,12 @@ fn predicate(filter: &IssueFilter) -> Predicate {
                     _ => {}
                 }
             }
-            p.term("text", &low, true);
+            let value = p.bind(format!("%{}%", escaped(&low)));
+            p.clauses
+                .push(format!("LOWER(i.search_text) LIKE {value} ESCAPE '!'"));
         }
     }
-    p
+    Ok(p)
 }
 
 fn aggregate(connection: &Connection, p: &Predicate) -> Result<IssueCounts, PersistError> {
@@ -530,7 +590,7 @@ pub(crate) fn page(
     filter: &IssueFilter,
 ) -> Result<IssuePage, PersistError> {
     let tx = connection.begin(false)?;
-    let mut p = predicate(filter);
+    let mut p = predicate(filter)?;
     let counts = aggregate(&tx, &p)?;
     if let Some(cursor) = &filter.cursor {
         let (at, key): (String, String) = serde_json::from_str(cursor)
@@ -591,6 +651,7 @@ pub(crate) fn page(
 }
 
 pub(crate) fn detail(connection: &Connection, id: &str) -> Result<IssueDetail, PersistError> {
+    let id = id.trim();
     let tx = connection.begin(false)?;
     let issue = records(
         &tx,

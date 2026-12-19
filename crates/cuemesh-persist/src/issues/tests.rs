@@ -181,6 +181,53 @@ fn detail_scopes_approvals_deduplicates_and_caps_results() {
         .unwrap()
         .records
         .is_empty());
+    assert!(snapshot(
+        &db,
+        &IssueSelection::External {
+            tracker: "tracker".into(),
+            keys: vec![],
+        }
+    )
+    .unwrap()
+    .records
+    .is_empty());
+}
+
+#[test]
+fn long_descriptions_are_stored_outside_indexed_terms_and_searchable() {
+    let db = setup();
+    let mut item = record(1);
+    item.description = "x".repeat(16 * 1024);
+    put(&db, &item).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM issue_terms WHERE issue_id=?1 AND value=?2",
+            params![item.id, item.description.to_ascii_lowercase()],
+            |row| row.get::<i64>(0),
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        page(&db, &IssueFilter {
+            q: Some("xxxx".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn issue_query_rejects_unbounded_term_lists() {
+    let db = setup();
+    let query = std::iter::repeat("term").take(65).collect::<Vec<_>>().join(" ");
+    assert!(matches!(
+        page(&db, &IssueFilter { q: Some(query), ..Default::default() }),
+        Err(PersistError::InvalidInput("issue query has too many terms"))
+    ));
 }
 
 fn traced<T>(db: &mut Connection, operation: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
