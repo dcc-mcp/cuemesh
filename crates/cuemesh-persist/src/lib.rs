@@ -24,6 +24,7 @@ mod goals;
 mod handoff;
 pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};
 mod inbox;
+pub mod issues;
 mod lineage;
 pub mod memory_fts;
 mod postgres_store;
@@ -112,6 +113,23 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     fn supports_local_backups(&self) -> bool {
         true
     }
+
+    async fn issue_snapshot(
+        &self,
+        selection: issues::IssueSelection,
+    ) -> Result<issues::IssueSnapshot, PersistError>;
+    async fn commit_issues(
+        &self,
+        revision: i64,
+        next_seq: u64,
+        changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
+    ) -> Result<(), PersistError>;
+    async fn issue_page(
+        &self,
+        filter: issues::IssueFilter,
+    ) -> Result<issues::IssuePage, PersistError>;
+    async fn issue_detail(&self, id: &str) -> Result<issues::IssueDetail, PersistError>;
+    async fn issue_counts(&self) -> Result<issues::IssueCounts, PersistError>;
 
     async fn migrate(&self) -> Result<(), PersistError>;
     async fn subscriptions(&self) -> Result<Vec<Subscription>, PersistError>;
@@ -401,7 +419,10 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError>;
     async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError>;
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError>;
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError>;
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError>;
     async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError>;
     async fn remember_channel_event(
@@ -656,10 +677,8 @@ fn read_settings_many(
     let sql = format!(
         "SELECT key, revision, value FROM workspace_settings WHERE key IN ({placeholders})"
     );
-    let params: Vec<&dyn rusqlite::ToSql> = keys
-        .iter()
-        .map(|key| key as &dyn rusqlite::ToSql)
-        .collect();
+    let params: Vec<&dyn rusqlite::ToSql> =
+        keys.iter().map(|key| key as &dyn rusqlite::ToSql).collect();
     let mut found: std::collections::HashMap<String, (i64, Value)> =
         std::collections::HashMap::new();
     let mut statement = connection.prepare(&sql)?;
@@ -675,11 +694,7 @@ fn read_settings_many(
     }
     Ok(keys
         .iter()
-        .map(|key| {
-            found
-                .remove(*key)
-                .unwrap_or((0, serde_json::json!({})))
-        })
+        .map(|key| found.remove(*key).unwrap_or((0, serde_json::json!({}))))
         .collect())
 }
 
@@ -713,6 +728,32 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 
 #[async_trait]
 impl Store for RelationalStore {
+    async fn issue_snapshot(
+        &self,
+        selection: issues::IssueSelection,
+    ) -> Result<issues::IssueSnapshot, PersistError> {
+        issues::snapshot(&*self.read_connection()?, &selection)
+    }
+    async fn commit_issues(
+        &self,
+        revision: i64,
+        next_seq: u64,
+        changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
+    ) -> Result<(), PersistError> {
+        issues::commit(&*self.connection()?, revision, next_seq, &changes)
+    }
+    async fn issue_page(
+        &self,
+        filter: issues::IssueFilter,
+    ) -> Result<issues::IssuePage, PersistError> {
+        issues::page(&*self.read_connection()?, &filter)
+    }
+    async fn issue_detail(&self, id: &str) -> Result<issues::IssueDetail, PersistError> {
+        issues::detail(&*self.read_connection()?, id)
+    }
+    async fn issue_counts(&self) -> Result<issues::IssueCounts, PersistError> {
+        issues::counts(&*self.read_connection()?)
+    }
     fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
         Some(history_embeddings::HistoryEmbeddings(self.clone()))
     }
@@ -1147,6 +1188,7 @@ impl Store for RelationalStore {
         memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
         subscription_migration::sqlite(&db)?;
+        issues::migrate(&db)?;
         Ok(())
     }
 
@@ -1837,16 +1879,31 @@ impl Store for RelationalStore {
     }
 
     async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError> {
-        let connection = self.connection()?;
+        let db = self.connection()?;
+        let connection = db.begin(true)?;
         connection.execute("INSERT INTO approvals(id, session_id, run_id, status, summary, created_at, decided_at, decided_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET status=excluded.status, decided_at=excluded.decided_at, decided_by=excluded.decided_by", params![approval.id, approval.session_id, approval.run_id, approval.status, approval.summary, approval.created_at, approval.decided_at, approval.decided_by])?;
+        issues::approval_links(&connection, &approval.id)?;
+        connection.commit()?;
         Ok(())
     }
 
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
-        let changed = self.connection()?.execute(
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let changed = transaction.execute(
             "UPDATE approvals SET status=?1, decided_at=?2, decided_by=?3 WHERE id=?4 AND status='pending'",
             params![approval.status, approval.decided_at, approval.decided_by, approval.id],
         )?;
+        if changed == 1 {
+            transaction.execute(
+                "DELETE FROM issue_approval_links WHERE approval_id=?1",
+                [&approval.id],
+            )?;
+        }
+        transaction.commit()?;
         Ok(changed == 1)
     }
 
