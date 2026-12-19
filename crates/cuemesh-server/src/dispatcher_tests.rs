@@ -1,6 +1,52 @@
 use super::*;
 
 #[tokio::test]
+async fn a_source_label_cannot_claim_the_dispatcher_cancellation_policy() {
+    for (lane, source, expected) in [
+        ("serial", "frontdesk_report", "source:frontdesk_report"),
+        ("serial", "dispatcher", "source:dispatcher"),
+        ("auto", "frontdesk_abcdef01", "source:frontdesk_abcdef01"),
+        ("auto", "dispat!cher", "source:dispatcher"),
+        ("auto", "desktop", "desktop"),
+        ("serial", "frontdesk", "frontdesk"),
+        ("serial", "dispatcher_extra", "dispatcher_extra"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fixture::open(dir.path()).await;
+        let parent = f
+            .api(
+                "personal/acp/runs",
+                json!({"lane":lane,"content":"execute","source":source}),
+            )
+            .await;
+        let active = f.claim().await;
+        assert_eq!(parent["id"], active.id);
+        let session = active.session_id.as_deref().unwrap();
+        assert_eq!(parent["lane_id"], format!("{session}:lane:{expected}"));
+        let result = f
+            .api(
+                &format!("sessions/{session}/subagents/assign"),
+                json!({"key":"sample","parent_run_id":active.id,
+                "recipient":{"agent_id":"acp","task":"check","label":"child"}}),
+            )
+            .await;
+        let child = result["children"][0]["run_id"].as_str().unwrap();
+        let links = f.state.store.run_children(&active.id).await.unwrap();
+        assert_eq!(
+            links[0].on_parent_cancel, "request_cancel",
+            "{lane} {source}"
+        );
+        f.api(
+            &format!("personal/acp/runs/{}/steer", active.id),
+            json!({"mode":"stop"}),
+        )
+        .await;
+        let run = f.state.store.get_task(child).await.unwrap().unwrap();
+        assert_eq!(run.status, "cancelled");
+    }
+}
+
+#[tokio::test]
 async fn stopping_a_personal_dispatcher_spares_managed_children_and_their_reports() {
     for lane in ["dispatcher", "frontdesk", "worker"] {
         let dir = tempfile::tempdir().unwrap();

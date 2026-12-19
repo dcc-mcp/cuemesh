@@ -364,9 +364,8 @@ fn managed_parent_link(
                 .thread_id
                 .as_deref()
                 .and_then(|thread| thread.strip_prefix(session))
-                .is_some_and(|lane| {
-                    lane == ":lane:dispatcher" || lane.starts_with(":lane:frontdesk_")
-                })
+                .and_then(|suffix| suffix.strip_prefix(":lane:"))
+                .is_some_and(personal::lanes::is_dispatcher_lane_name)
     });
     let policy = if dispatcher {
         cuemesh_persist::ABANDON
