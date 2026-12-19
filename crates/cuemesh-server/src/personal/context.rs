@@ -447,6 +447,7 @@ pub fn record_turn_diary(
             && is_silent_heartbeat_reply(&out_msg.content)
         {
             silent_heartbeat = true;
+            let _guard = proactive_write_guard();
             let mut proactive = load_proactive_config(&root);
             proactive.silent_ok_count += 1;
             let _ = save_proactive_config(&root, &proactive);
@@ -469,8 +470,21 @@ pub fn record_turn_diary(
             let _ = append_memory_fact(&root, &fact, &format!("auto:{}", task.source), None);
         }
 
-        let new_task_specs = extract_bracket_directives(&out_msg.content, "AUTONOMY_TASK");
-        let done_task_specs = extract_bracket_directives(&out_msg.content, "AUTONOMY_DONE");
+        // An automatic check-in is a notification, never authority to schedule or
+        // complete work. Manual check-ins retain the normal diary contract.
+        let automatic = task.source == "proactive"
+            && task
+                .context
+                .as_ref()
+                .is_some_and(|ctx| ctx["attrs"]["automatic"] == true);
+        let (new_task_specs, done_task_specs) = if automatic {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                extract_bracket_directives(&out_msg.content, "AUTONOMY_TASK"),
+                extract_bracket_directives(&out_msg.content, "AUTONOMY_DONE"),
+            )
+        };
         if !new_task_specs.is_empty() || !done_task_specs.is_empty() || task.source == "autonomy" {
             let (node_id, _) = crate::federation::local_node_identity(state, &task.agent_id);
             let mut items = load_autonomy_tasks(&root);
@@ -496,6 +510,7 @@ pub fn record_turn_diary(
                             title: title.chars().take(120).collect(),
                             goal: goal.chars().take(500).collect(),
                             trigger_kind: "idle".to_string(),
+                            target_dcc: None,
                             status: "pending".to_string(),
                             priority: "normal".to_string(),
                             origin_node_id: node_id.clone(),
@@ -598,6 +613,7 @@ pub fn record_turn_diary(
                         title: title.clone(),
                         goal: clean_line.chars().take(360).collect(),
                         trigger_kind: "follow_up".to_string(),
+                        target_dcc: None,
                         status: "pending".to_string(),
                         priority: "normal".to_string(),
                         origin_node_id: node_id,
