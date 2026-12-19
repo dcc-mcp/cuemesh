@@ -111,7 +111,7 @@ fn missing() -> ServerError {
     ServerError::NotFound("context record".into())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     identifier(id, "id").is_ok()
         && id == id.trim()
         && !matches!(id, "." | "..")
@@ -126,7 +126,7 @@ fn public_message(id: &str, role: &str) -> bool {
 pub(super) struct Recall<'a>(&'a AppState);
 
 impl<'a> Recall<'a> {
-    fn http(
+    pub(crate) fn http(
         state: &'a AppState,
         principal: Option<Extension<Principal>>,
         headers: &HeaderMap,

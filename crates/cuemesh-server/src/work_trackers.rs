@@ -1182,23 +1182,46 @@ fn normalize_generic_issue(
     }
 }
 
-fn extract_rows(body: &Value) -> Vec<Value> {
+async fn read_list_response(mut resp: reqwest::Response) -> Result<Value, ServerError> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| ServerError::BadGateway("tracker list read failed".into()))?
+    {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(ServerError::BadGateway("tracker list exceeds 2 MiB".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ServerError::BadGateway("invalid tracker list JSON".into()))
+}
+
+fn http_list_rows(body: &Value) -> Result<&[Value], ServerError> {
+    extract_rows(body)
+        .filter(|rows| rows.iter().all(Value::is_object))
+        .ok_or_else(|| ServerError::BadGateway("invalid tracker list format".into()))
+}
+
+fn extract_rows(body: &Value) -> Option<&[Value]> {
     if let Some(arr) = body.as_array() {
-        return arr.clone();
+        return Some(arr);
     }
     for key in ["items", "tasks", "issues", "entities", "data", "result"] {
         if let Some(arr) = body.get(key).and_then(Value::as_array) {
-            return arr.clone();
+            return Some(arr);
         }
         if let Some(arr) = body
             .get(key)
             .and_then(|v| v.get("entities").or_else(|| v.get("items")).or_else(|| v.get("tasks")))
             .and_then(Value::as_array)
         {
-            return arr.clone();
+            return Some(arr);
         }
     }
-    Vec::new()
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,6 +1302,7 @@ pub(crate) async fn list_items(
             )
             .await?;
             extract_rows(&body)
+                .unwrap_or_default()
                 .iter()
                 .map(|row| normalize_shotgrid_task(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1307,6 +1331,7 @@ pub(crate) async fn list_items(
             }
             let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| json!([]));
             extract_rows(&parsed)
+                .unwrap_or_default()
                 .iter()
                 .map(|row| normalize_shotgrid_task(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1338,8 +1363,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_kitsu_task(&spec.id, base, row, custom_map.as_ref()))
                 .collect()
@@ -1373,8 +1398,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_ayon_task(&spec.id, project, row, custom_map.as_ref()))
                 .collect()
@@ -1406,8 +1431,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_jira_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1439,8 +1464,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1465,8 +1490,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1494,8 +1519,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1526,8 +1551,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()
@@ -1551,8 +1576,8 @@ pub(crate) async fn list_items(
                     resp.status().as_u16()
                 )));
             }
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!([]));
-            extract_rows(&body)
+            let body = read_list_response(resp).await?;
+            http_list_rows(&body)?
                 .iter()
                 .map(|row| normalize_generic_issue(&spec.id, row, custom_map.as_ref()))
                 .collect()

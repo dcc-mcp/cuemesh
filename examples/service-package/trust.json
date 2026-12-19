@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "pins": [
+    {
+      "id": "example-echo",
+      "version": "1.0.0",
+      "source": "https://packages.example.invalid/echo/1.0.0.json",
+      "sha256": "5278b9b9baa2d75041860963d1fc14644b371d19dd7fb48953ca9d762b4cb48a",
+      "origin": "http://127.0.0.1:8717",
+      "secret_ref": "env:SAMPLE_PLUGIN_KEY"
+    }
+  ]
+}

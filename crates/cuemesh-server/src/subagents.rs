@@ -419,6 +419,9 @@ async fn spawn_managed_child(
         ));
     }
 
+    // Bind a presentation-only observation before admission. Missing lineage
+    // never changes cancellation, approval or execution permissions.
+    let observation = companion::prepare(state, parent_session_id, parent_run).await;
     let child_session = open_session_for_agent(state, &recipient.agent_id).await?;
     let meta = StoredChildMetadata {
         parent_session_id: parent_session_id.to_owned(),
@@ -491,6 +494,9 @@ async fn spawn_managed_child(
         ))
         .await?;
 
+    if let Some(observation) = observation {
+        observation.follow(state, &child_task);
+    }
     if open_in_pane {
         let _ = state
             .surface_bridge

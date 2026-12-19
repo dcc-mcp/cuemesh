@@ -63,6 +63,7 @@ async fn run_one(store: &SqliteStore, tokens: i64) -> Option<String> {
     claimed.updated_at = LATER.into();
     claimed.completed_at = Some(LATER.into());
     let usage = UsageRecord {
+        measurement: Default::default(),
         id: format!("usage_{}", claimed.id),
         session_id: claimed.session_id.clone(),
         agent_id: "goal-agent".into(),
@@ -215,6 +216,7 @@ async fn a_running_run_is_never_killed_by_a_limit() {
     done.updated_at = LATER.into();
     done.completed_at = Some(LATER.into());
     let usage = UsageRecord {
+        measurement: Default::default(),
         id: "usage_running".into(),
         session_id: done.session_id.clone(),
         agent_id: "goal-agent".into(),

@@ -167,6 +167,10 @@ fn personal_routes(state: &AppState) -> Router<AppState> {
             get(memory_api::read_memory_window),
         )
         .route(
+            "/api/v1/personal/{id}/memory/records",
+            post(memory_api::memory_records),
+        )
+        .route(
             "/api/v1/personal/{id}/memory/query",
             post(memory_api::query_memory_sql),
         )

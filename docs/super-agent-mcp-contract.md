@@ -4,7 +4,7 @@ This document is the normative contract for CueMesh's dedicated **`super-agent`*
 
 It is designed for **headless external agent platforms** — Codex CLI, Claude Code, WorkBuddy, Cursor, DeepSeek, Kimi, or custom MCP hosts — operating with **no CueMesh frontend running**.
 
-> **Backward compatibility**: The legacy `/mcp` endpoint (`serverInfo.name: "cuemesh-artifacts"` or `"cuemesh"`) and default `cuemesh mcp` (equivalent to `--mode legacy`) remain unchanged. New integrations SHOULD connect to `/mcp/super-agent` (`--mode super-agent`).
+> **Backward compatibility**: The legacy `/mcp` endpoint (`serverInfo.name: "cuemesh-artifacts"` or `"cuemesh"`) and default `cuemesh mcp` (equivalent to `--mode legacy`) retain their existing calls and add the scoped `memory_records` tool. New integrations SHOULD connect to `/mcp/super-agent` (`--mode super-agent`).
 
 ---
 
@@ -16,9 +16,9 @@ Measured `tools/list` schema budgets (verified by `crates/cuemesh-server/tests/s
 
 | Harness Profile | Legacy `/mcp` | `/mcp/super-agent` | Reduction | Headless Capability Coverage |
 | --- | --- | --- | --- | --- |
-| `default` | 25 tools (`19,684 B`) | **7 tools (`9,104 B`)** | **-72.0% tools / -53.7% bytes** | Full parity + Issues/Subtasks, PR Index, Library, Runtime probe/handshake |
-| `superagent` | 17 tools (`15,577 B`) | **7 tools (`9,104 B`)** | **-58.8% tools / -41.6% bytes** | Full parity (legacy `superagent` omits Spaces, Issues, Library) |
-| `headless` | 15 tools | **6 tools (`8,142 B`)** | Omits `sa_dcc` | Full headless orchestration without DCC/Desktop UI |
+| `default` | 26 tools (`20,318 B`) | **7 tools (`9,104 B`)** | **-73.1% tools / -55.2% bytes** | Full parity + Issues/Subtasks, PR Index, Library, Runtime probe/handshake |
+| `superagent` | 18 tools (`16,211 B`) | **7 tools (`9,104 B`)** | **-61.1% tools / -43.8% bytes** | Full parity (legacy `superagent` omits Spaces, Issues, Library) |
+| `headless` | 13 tools | **6 tools (`8,142 B`)** | Omits `sa_dcc` | Full headless orchestration without DCC/Desktop UI |
 
 ---
 

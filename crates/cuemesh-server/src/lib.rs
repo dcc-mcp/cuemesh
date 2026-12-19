@@ -8,6 +8,7 @@ mod bots;
 mod codebuddy_acp;
 mod codex_app_server;
 mod collaboration;
+pub mod companion;
 pub use backups::restore_backup;
 mod context_budget;
 mod context_recall;
@@ -19,6 +20,10 @@ mod external_import;
 mod external_sessions;
 mod federation;
 mod feishu;
+mod gateway;
+pub use gateway::validate_gateway_registry;
+mod memory_provider;
+mod super_agent;
 mod harness_runtime;
 mod images;
 mod inbox;
@@ -127,6 +132,7 @@ pub struct AppState {
     pub(crate) web_dir: Option<std::path::PathBuf>,
     pub(crate) web_enabled_override: Option<bool>,
     registry_client: reqwest::Client,
+    gateway: gateway::Gateway,
     mcp_apps: Arc<mcp_apps::Apps>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
     runtime_options: runtime_options::Registry,
@@ -144,6 +150,7 @@ pub struct AppState {
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
     pub(crate) live_calls: live_call::LiveCallRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
+    companion: Option<companion::Observer>,
     /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
     pub(crate) harness: Arc<harness_runtime::HarnessRuntime>,
     /// Pluggable audit destination for sensitive account operations (ADR 0001).
@@ -235,6 +242,13 @@ fn entrypoint_cwd(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
 }
 
 impl AppState {
+    /// Select an operator-owned gateway registry without mutating process-wide
+    /// environment variables in an embedded host.
+    pub fn with_gateway_file(mut self, path: std::path::PathBuf) -> Self {
+        self.gateway.path = Some(path);
+        self
+    }
+
     pub fn with_manifest_directory(mut self, directory: std::path::PathBuf) -> Self {
         self.manifest_dir = Some(directory);
         self
@@ -361,7 +375,7 @@ impl AppState {
     /// loopback-only (see [`validate_bind`]). A request forwarded by Cloud Relay
     /// reaches the same router for a remote caller, so it never gets that trust.
     pub(crate) fn allows_anonymous_owner(&self) -> bool {
-        self.token.is_none() && self.ingress == Ingress::Listener
+        self.token.is_none() && self.ingress == Ingress::Listener && !self.gateway.configured()
     }
 
     /// Record the process whose exit ends this service, for status reports.
@@ -444,6 +458,7 @@ impl AppState {
             web_dir: None,
             web_enabled_override: web_chat::parse_web_enabled_env(),
             registry_client: reqwest::Client::new(),
+            gateway: gateway::Gateway::from_env(),
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             local_discovery: None,
             runtime_options: runtime_options::Registry::default(),
@@ -463,6 +478,7 @@ impl AppState {
             relay_runtime: relay::connector::RelayRuntimeState::default(),
             live_calls: live_call::LiveCallRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
+            companion: None,
             harness,
             audit,
             accounts: Arc::new(accounts::AccountRegistry::new(None, web_session_key)),
@@ -679,6 +695,7 @@ pub fn router(state: AppState) -> Router {
         .merge(issues::routes())
         .merge(library::routes())
         .merge(superagent::routes())
+        .merge(super_agent::router())
         .route(
             "/api/v1/contexts/{client_id}/{context_id}/records/{record_id}",
             get(context_recall::read_handler),
@@ -899,6 +916,7 @@ pub fn router(state: AppState) -> Router {
         .merge(artifacts::sandbox_and_viewer_routes(&state))
         .merge(relay::public_routes())
         .merge(work::router())
+        .merge(gateway::router())
         .fallback(get(web_chat::static_file))
         // A relay credential must never fall through to a tokenless local owner
         // or a browser session on an unrelated route (including work/web-auth).
@@ -1034,6 +1052,7 @@ where
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.codex_warm.close_all().await;
 
+    state_for_shutdown.gateway.journal.shutdown().await?;
     serve_result
 }
 
@@ -1043,6 +1062,12 @@ async fn authenticate(
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    // Never promote an app key to the implicit loopback owner.
+    if headers.get("authorization").is_some_and(|h|h.as_bytes().starts_with(b"Bearer cmgw_"))
+        || headers.get("x-api-key").is_some_and(|h|h.as_bytes().starts_with(b"cmgw_"))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if request.method() == http::Method::POST
         && (request.uri().path() == "/api/v1/channels/feishu/events"
             || (request.uri().path().contains("/sync/replica/")
@@ -1083,7 +1108,14 @@ async fn authenticate(
             && web_chat::browser_authorized(&state, &headers))
     {
         Some(cuemesh_core::platform::AuthMethod::StaticToken)
-    } else if state.allows_anonymous_owner() {
+    } else if state.allows_anonymous_owner()
+        || (state.token.is_none()
+            && state.ingress == Ingress::Listener
+            && matches!(
+                request.uri().path(),
+                "/api/v1/super-agent/turns" | "/api/v1/super-agent/events"
+            ))
+    {
         Some(cuemesh_core::platform::AuthMethod::Loopback)
     } else {
         None
@@ -1293,74 +1325,7 @@ struct RuntimeResponse {
     features: Value,
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct UsageQuery {
-    agent_id: Option<String>,
-    source: Option<String>,
-    from: Option<String>,
-    until: Option<String>,
-    group_by: Option<UsageGroup>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum UsageGroup {
-    Agent,
-    Provider,
-    Model,
-}
-
-#[derive(Default, Serialize)]
-struct UsageTotals {
-    requests: i64,
-    input_tokens: i64,
-    output_tokens: i64,
-    total_tokens: i64,
-    input_bytes: i64,
-    output_bytes: i64,
-    total_bytes: i64,
-    cost_micros: i64,
-}
-
-impl UsageTotals {
-    fn add(&mut self, record: &UsageRecord) {
-        self.requests = self.requests.saturating_add(1);
-        self.input_tokens = self.input_tokens.saturating_add(record.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(record.output_tokens);
-        self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
-        self.input_bytes = self.input_bytes.saturating_add(record.input_bytes);
-        self.output_bytes = self.output_bytes.saturating_add(record.output_bytes);
-        self.total_bytes = self.input_bytes.saturating_add(self.output_bytes);
-        self.cost_micros = self.cost_micros.saturating_add(record.cost_micros);
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageIngestRequest {
-    agent_id: String,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default = "default_usage_source")]
-    source: String,
-    #[serde(default)]
-    input_tokens: i64,
-    #[serde(default)]
-    output_tokens: i64,
-    #[serde(default)]
-    input_bytes: i64,
-    #[serde(default)]
-    output_bytes: i64,
-    #[serde(default)]
-    cost_micros: i64,
-}
-
-fn default_usage_source() -> String {
-    "upstream".to_string()
-}
+use gateway::usage::{get_usage, ingest_usage};
 
 async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     let database = state.store.database_backend();
@@ -1425,6 +1390,12 @@ async fn get_gateway(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "product": "CueMesh",
         "gateway": "magpie-style",
+        "service_gateway": {
+            "configured": state.gateway.configured(),
+            "catalog": "/v1/services",
+            "models": "/v1/models",
+            "auth": "app-key"
+        },
         "control_plane": {
             "manifests": "/api/v1/manifests",
             "agents": "/api/v1/agents",
@@ -1674,104 +1645,6 @@ async fn list_runtimes(
         "local_discovery": discovery,
         "default_agent_id": default
     })))
-}
-
-async fn get_usage(
-    accounts::ScopedState(state): accounts::ScopedState,
-    Query(query): Query<UsageQuery>,
-) -> Result<Json<Value>, ServerError> {
-    let parse = |value: Option<&str>| {
-        value
-            .map(chrono::DateTime::parse_from_rfc3339)
-            .transpose()
-            .map_err(|_| {
-                ServerError::InvalidRequest("usage bounds must be RFC3339 timestamps".into())
-            })
-    };
-    let from = parse(query.from.as_deref())?;
-    let until = parse(query.until.as_deref())?;
-    if matches!((from, until), (Some(from), Some(until)) if from >= until) {
-        return Err(ServerError::InvalidRequest(
-            "usage from must be before until".into(),
-        ));
-    }
-    let mut records = state.store.list_usage().await?;
-    records.retain(|record| {
-        query
-            .agent_id
-            .as_deref()
-            .is_none_or(|agent| record.agent_id == agent)
-            && query
-                .source
-                .as_deref()
-                .is_none_or(|source| record.source == source)
-            && ((from.is_none() && until.is_none())
-                || chrono::DateTime::parse_from_rfc3339(&record.created_at).is_ok_and(|at| {
-                    from.is_none_or(|min| at >= min) && until.is_none_or(|max| at < max)
-                }))
-    });
-    let mut summary = UsageTotals::default();
-    let mut groups: std::collections::BTreeMap<&str, UsageTotals> = Default::default();
-    for record in &records {
-        summary.add(record);
-        let value = match query.group_by {
-            Some(UsageGroup::Agent) => Some(&record.agent_id),
-            Some(UsageGroup::Provider) => Some(&record.provider),
-            Some(UsageGroup::Model) => Some(&record.model),
-            None => None,
-        };
-        if let Some(value) = value {
-            groups.entry(value).or_default().add(record);
-        }
-    }
-    Ok(Json(
-        json!({"summary": summary, "records": records, "groups": groups}),
-    ))
-}
-
-async fn ingest_usage(
-    State(state): State<AppState>,
-    Json(request): Json<UsageIngestRequest>,
-) -> Result<(StatusCode, Json<UsageRecord>), ServerError> {
-    custom_agents::for_agent(&state, &request.agent_id)
-        .await?
-        .agent(&request.agent_id)?;
-    let values = [
-        request.input_tokens,
-        request.output_tokens,
-        request.input_bytes,
-        request.output_bytes,
-        request.cost_micros,
-    ];
-    if values.iter().any(|value| *value < 0) {
-        return Err(ServerError::InvalidRequest(
-            "usage counters must not be negative".to_string(),
-        ));
-    }
-    let record = UsageRecord {
-        id: format!("usage_{}", Uuid::new_v4().simple()),
-        session_id: request.session_id,
-        agent_id: request.agent_id,
-        provider: if request.provider.trim().is_empty() {
-            "unknown".to_string()
-        } else {
-            request.provider
-        },
-        model: if request.model.trim().is_empty() {
-            "unknown".to_string()
-        } else {
-            request.model
-        },
-        source: request.source,
-        input_tokens: request.input_tokens,
-        output_tokens: request.output_tokens,
-        input_bytes: request.input_bytes,
-        output_bytes: request.output_bytes,
-        cost_micros: request.cost_micros,
-        created_at: now(),
-    };
-    state.store.append_usage(&record).await?;
-    Ok((StatusCode::CREATED, Json(record)))
 }
 
 #[derive(Serialize)]
@@ -3180,7 +3053,9 @@ async fn decide_approval(
     approval.status = request.decision;
     approval.decided_at = Some(now());
     approval.decided_by = Some(request.decided_by);
-    state.store.upsert_approval(&approval).await?;
+    if !state.store.decide_pending_approval(&approval).await? {
+        return Err(ServerError::Conflict("approval already decided".into()));
+    }
     Ok(Json(approval))
 }
 
@@ -5571,6 +5446,9 @@ async fn handle_wecom_frame(
     else {
         return;
     };
+    if super_agent::handle_wecom(state, channel, sender, &frame).await {
+        return;
+    }
     let Ok(is_new) = state
         .store
         .remember_channel_event(&channel.id, event_id)
@@ -6311,6 +6189,7 @@ fn prompt_usage(
         input_bytes: input.len() as i64,
         output_bytes: output.len() as i64,
         cost_micros: reported("cost_micros").unwrap_or_default(),
+        measurement: gateway::usage::prompt_measurement(usage),
         created_at: now(),
     }
 }

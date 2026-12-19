@@ -94,6 +94,7 @@ pub(super) async fn for_agent<'a>(
     if runtime_registry::augment_set(state, &mut set) {
         mutated = true;
     }
+    mutated |= crate::gateway::local::project(state, id, &mut set).await?;
     if !mutated {
         return Ok(Cow::Borrowed(&state.directory));
     }

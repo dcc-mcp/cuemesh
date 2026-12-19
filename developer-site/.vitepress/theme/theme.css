@@ -1,0 +1,61 @@
+/* VitePress signals dark mode on the root element using the dark class. */
+@import '../../generated/tokens.css';
+
+:root, :root.dark {
+  --vp-font-family-base: system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --vp-font-family-mono: ui-monospace, Consolas, monospace;
+  --vp-c-bg: var(--dcc-panel);
+  --vp-c-bg-alt: var(--dcc-canvas);
+  --vp-c-bg-elv: var(--dcc-panel);
+  --vp-c-bg-soft: var(--dcc-inset);
+  --vp-c-divider: var(--dcc-line);
+  --vp-c-text-1: var(--dcc-text);
+  --vp-c-text-2: var(--dcc-secondary);
+  --vp-c-text-3: var(--dcc-secondary);
+  --vp-c-brand-1: var(--dcc-action);
+  --vp-c-brand-2: var(--dcc-hover);
+  --vp-c-brand-3: var(--dcc-pressed);
+  --vp-c-warning-1: var(--dcc-warning);
+  --vp-c-danger-1: var(--dcc-danger);
+  --vp-code-color: var(--dcc-text);
+  --vp-sidebar-bg-color: var(--dcc-canvas);
+}
+
+.vp-doc h1 {
+  font-size: var(--dcc-type-28);
+  line-height: var(--dcc-leading-28);
+}
+.vp-doc h2, .VPNavBarTitle .title {
+  font-size: var(--dcc-type-20);
+  line-height: var(--dcc-leading-20);
+}
+.vp-doc p, .vp-doc li {
+  font-size: var(--dcc-type-16);
+  line-height: var(--dcc-leading-16);
+  overflow-wrap: anywhere;
+}
+.vp-doc p { max-width: 76ch; }
+.vp-doc :not(pre) > code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  box-decoration-break: clone;
+}
+.vp-doc th { background: var(--dcc-inset); }
+.vp-doc td, .vp-doc th { vertical-align: top; }
+:focus-visible {
+  outline: var(--dcc-focus-width) solid var(--dcc-focus) !important;
+  outline-offset: var(--dcc-focus-offset) !important;
+}
+@media (pointer: coarse) {
+  .VPSidebar a, .VPNav button, .VPLocalNav button, .vp-doc button.copy {
+    min-height: var(--dcc-target);
+    min-width: var(--dcc-target);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

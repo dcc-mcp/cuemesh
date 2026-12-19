@@ -6,6 +6,7 @@ mod failure;
 mod home;
 mod mcp_stdio;
 mod service;
+mod service_package;
 mod shutdown;
 mod supervisor;
 mod upgrade;
@@ -40,6 +41,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Verify, stage and enable remote gateway plugin descriptors.
+    ServicePackage(service_package::Args),
     /// Review, test and activate scoped recall or skill recommendations.
     Evolution {
         #[command(subcommand)]
@@ -140,6 +143,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), Failure> {
     match cli.command {
+        Command::ServicePackage(args) => service_package::run(args).await?,
         Command::Evolution { command } => {
             control::execute(command.operation()?, cli.url, cli.output).await?;
         }

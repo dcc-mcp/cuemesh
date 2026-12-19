@@ -99,6 +99,7 @@ fn message(id: &str, session: &str, content: &str) -> MessageRecord {
 
 fn usage(id: &str, session: &str, agent: &str) -> UsageRecord {
     UsageRecord {
+        measurement: Default::default(),
         id: id.into(),
         session_id: Some(session.into()),
         agent_id: agent.into(),

@@ -619,7 +619,7 @@ async fn super_agent_mcp_cuts_schema_bloat_and_drives_full_headless_workflow() {
 
 #[tokio::test]
 async fn super_agent_mcp_profile_tool_gating_and_default_profile_budget() {
-    // Default profile: 25 legacy tools vs 7 super-agent tools (>50% schema byte reduction).
+    // Default profile: 26 legacy tools vs 7 super-agent tools (>50% schema byte reduction).
     let (default_app, _dir1) = build_app_with_profile("default").await;
     let sa_default = rpc_call(&default_app, "/mcp/super-agent", "tools/list", json!({})).await;
     let leg_default = rpc_call(&default_app, "/mcp", "tools/list", json!({})).await;
@@ -632,12 +632,28 @@ async fn super_agent_mcp_profile_tool_gating_and_default_profile_budget() {
         (1.0 - (sa_bytes as f64 / leg_bytes as f64)) * 100.0
     );
     assert_eq!(sa_len, 7);
-    assert_eq!(leg_len, 25);
+    assert_eq!(leg_len, 26);
+    let retained = leg_default["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "memory_records")
+        .expect("the legacy profile includes the scoped retained-memory tool");
+    assert_eq!(retained["annotations"]["readOnlyHint"], false);
+    assert_eq!(retained["annotations"]["destructiveHint"], true);
+    assert_eq!(retained["inputSchema"]["required"], json!(["agent_id", "op"]));
+    assert!(!sa_default["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "memory_records"));
     assert!(sa_bytes * 2 < leg_bytes, "expected >50% schema byte savings vs default /mcp");
 
     // Headless profile: omits `sa_dcc` -> strictly 6 tools.
     let (headless_app, _dir2) = build_app_with_profile("headless").await;
     let sa_headless = rpc_call(&headless_app, "/mcp/super-agent", "tools/list", json!({})).await;
+    let headless_legacy = rpc_call(&headless_app, "/mcp", "tools/list", json!({})).await;
+    assert_eq!(headless_legacy["tools"].as_array().unwrap().len(), 13);
     let headless_tools = sa_headless["tools"].as_array().unwrap();
     let headless_bytes = serde_json::to_vec(headless_tools).unwrap().len();
     eprintln!(

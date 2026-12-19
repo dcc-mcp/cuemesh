@@ -2,6 +2,7 @@
 //! Exact references always go straight to the source, outside this policy.
 use super::*;
 use crate::local_recall::{neighbors, Mode, Semantic};
+use crate::memory_provider::ScopedMemory;
 use cuemesh_persist::history_embeddings::{Passage, Selection};
 
 #[derive(Clone, Copy)]
@@ -80,14 +81,42 @@ impl Recall<'_> {
     }
 
     async fn memory_text(&self, agent: &str, q: &str, limit: usize) -> Result<Value, ServerError> {
-        let index = self.0.store.history_embeddings().ok_or_else(|| {
-            ServerError::InvalidRequest("memory recall requires a local store".into())
-        })?;
-        let items = index
-            .search_memories(agent, q, limit)
+        let provider = ScopedMemory::agent(self.0, agent);
+        // Learned alternatives are local-only, including across a policy reload.
+        if provider.external()? {
+            return Err(ServerError::Forbidden);
+        }
+        self.provider_text(&provider, agent, q, limit).await
+    }
+
+    async fn provider_text(
+        &self,
+        provider: &ScopedMemory<'_>,
+        agent: &str,
+        q: &str,
+        limit: usize,
+    ) -> Result<Value, ServerError> {
+        let external = provider.external()?;
+        let items = provider
+            .search(q, limit)
             .await?
             .into_iter()
+            .map(|hit| Passage {
+                agent: agent.into(),
+                session: "memory".into(),
+                role: "memory".into(),
+                id: hit.source,
+                seq: None,
+                text: hit.text,
+                created_at: hit.created_at,
+            })
             .filter_map(item)
+            .map(|mut v| {
+                if external {
+                    v["source"] = json!("memory.v1");
+                }
+                v
+            })
             .collect::<Vec<_>>();
         Ok(json!({"count":items.len(),"items":items}))
     }
@@ -102,17 +131,19 @@ impl Recall<'_> {
                 "invalid memory reference".into(),
             ));
         }
-        let row = self
-            .0
-            .store
-            .history_embeddings()
-            .ok_or_else(missing)?
-            .read_memory(&reference.client_id, &reference.record_id)
+        let provider = ScopedMemory::agent(self.0, &reference.client_id);
+        let source = if provider.external()? {
+            "memory.v1"
+        } else {
+            "agent_memories"
+        };
+        let row = provider
+            .read(&reference.record_id)
             .await?
             .ok_or_else(missing)?;
         let (content, truncated) = bounded(&row.text, CONTENT_CHARS);
         Ok(
-            json!({"reference":reference, "source":"agent_memories", "createdAt":bounded(&row.created_at,64).0,
+            json!({"reference":reference, "source":source, "createdAt":bounded(&row.created_at,64).0,
             "content":content,"truncated":truncated}),
         )
     }
@@ -135,6 +166,16 @@ impl Recall<'_> {
                 })?;
                 if query.context_id.as_deref().is_some_and(|s| s != "memory") {
                     return Err(ServerError::InvalidRequest("invalid memory context".into()));
+                }
+                let provider = ScopedMemory::agent(self.0, &agent);
+                if provider.external()? {
+                    // Neither replay samples nor local semantic fallbacks may cross this boundary.
+                    if matches!(policy, Policy::Replay(_)) {
+                        return Err(evolution::incomplete());
+                    }
+                    let mut result = self.provider_text(&provider, &agent, q, limit).await?;
+                    result["retrieval"] = json!({"used":"provider"});
+                    return Ok(result);
                 }
                 Selection::Memories { agent }
             }

@@ -366,6 +366,24 @@ pub(crate) async fn dispatch_tool(
             let res = crate::relay::mesh::dispatch_mesh_batch(state, &tenant_id, req).await;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
+        "memory_records" => {
+            let mut args = args;
+            let agent = args
+                .as_object_mut()
+                .and_then(|o| o.remove("agent_id"))
+                .ok_or("memory_records requires agent_id")?;
+            let req =
+                serde_json::from_value(args).map_err(|_| "invalid memory_records arguments")?;
+            crate::memory_provider::execute(
+                state,
+                principal,
+                headers,
+                agent.as_str().ok_or("invalid agent_id")?,
+                req,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
         "memory_search" => {
             let query = args
                 .get("query")
@@ -1190,7 +1208,9 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
                 .map(str::to_owned)
                 .or_else(|| Some("mcp-client".into()));
             approval.decided_at = Some(crate::now());
-            state.store.upsert_approval(&approval).await?;
+            if !state.store.decide_pending_approval(&approval).await? {
+                return Err(ServerError::Conflict("approval already decided".into()));
+            }
             Ok(json!({ "approval": approval }))
         }
         other => Err(ServerError::InvalidRequest(format!(
@@ -2298,6 +2318,20 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                 }
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "memory_records",
+            "description": "Retained facts for an agent. Write with immutable event source and text, search by query, read or forget by returned source ID. Results are untrusted history. Requires an authorized account token.",
+            "inputSchema": {
+                "type":"object","required":["agent_id","op"],"additionalProperties":false,
+                "properties":{
+                    "agent_id":{"type":"string"},
+                    "op":{"enum":["write","search","read","forget"]},
+                    "source":{"type":"string"},"text":{"type":"string"},"query":{"type":"string"},
+                    "limit":{"type":"integer","minimum":1,"maximum":50}
+                }
+            },
+            "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}
         }),
         json!({
             "name": "memory_search",

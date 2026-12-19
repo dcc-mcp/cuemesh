@@ -3,6 +3,7 @@ pub mod library;
 pub mod mesh;
 pub mod platform;
 pub mod runtime_registry;
+pub mod usage;
 pub mod work_tracker;
 
 use async_trait::async_trait;
@@ -557,6 +558,8 @@ impl TaskRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
+    #[serde(skip)]
+    pub measurement: usage::Measurement,
     pub id: String,
     pub session_id: Option<String>,
     pub agent_id: String,

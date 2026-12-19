@@ -1,0 +1,18 @@
+{
+  "name": "cuemesh-developer-site",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "node scripts/prepare.mjs && vitepress dev --host 127.0.0.1",
+    "build": "node scripts/build.mjs",
+    "preview": "node scripts/preview.mjs",
+    "check": "node scripts/verify.mjs"
+  },
+  "devDependencies": {
+    "ajv": "8.17.1",
+    "minisearch": "7.2.0",
+    "parse5": "7.3.0",
+    "vitepress": "1.6.4"
+  }
+}

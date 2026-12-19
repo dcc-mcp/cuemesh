@@ -276,6 +276,7 @@ const USAGE: &str = "id, session_id, agent_id, provider, model, source, input_to
 
 fn usage_row(r: &Row<'_, '_>) -> rusqlite::Result<UsageRecord> {
     Ok(UsageRecord {
+        measurement: Default::default(),
         id: r.get(0)?,
         session_id: r.get(1)?,
         agent_id: r.get(2)?,
@@ -1367,7 +1368,7 @@ fn hub_apply(db: &Connection, node: &str, record: &SyncRecord) -> Result<SyncRes
                 }
                 Some(_) => mismatch,
                 None => {
-                    super::write_usage(db, &usage)?;
+                    super::usage::legacy(db, &usage, "historical")?;
                     result(seq, APPLIED, None)
                 }
             })

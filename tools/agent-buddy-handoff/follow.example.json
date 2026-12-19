@@ -1,0 +1,7 @@
+{
+  "account": "default",
+  "port": 7474,
+  "session": "replace_with_an_authorized_session_id",
+  "worker": "worker",
+  "tool": "inspect_scene"
+}

@@ -27,6 +27,18 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod gateway;
+
+/// Offline dependency check only. Does not probe credentials or contact GitHub.
+pub(crate) fn gateway_gh_installed() -> bool {
+    gateway::gh_path().is_some()
+}
+
+/// The gateway authorizes the exact repository before invoking this read.
+pub(crate) async fn gateway_pulls(state: &AppState, repo: &str) -> Result<Value, StatusCode> {
+    gateway::pulls(&personal_base_dir(state), repo).await
+}
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
@@ -419,14 +431,20 @@ fn vault_token_matches_origin(cfg: &GitHubConfigFile, api_base: &str) -> bool {
     };
     let current_origin = origin_of(&current);
     match cfg.token_api_base.as_deref() {
-        Some(saved) if !saved.trim().is_empty() => {
-            reqwest::Url::parse(saved.trim())
-                .map(|u| origin_of(&u) == current_origin)
-                .unwrap_or(false)
-        }
+        Some(saved) if !saved.trim().is_empty() => reqwest::Url::parse(saved.trim())
+            .map(|u| origin_of(&u) == current_origin)
+            .unwrap_or(false),
         // Legacy/empty binding: safe to use only on the default public origin.
         _ => is_default_origin(&current_origin),
     }
+}
+
+fn github_env_token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GH_TOKEN"))
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
 }
 
 fn resolve_github_auth(base_dir: &FsPath, cfg: &GitHubConfigFile) -> Option<ResolvedGitHubAuth> {
@@ -457,15 +475,12 @@ fn resolve_github_auth(base_dir: &FsPath, cfg: &GitHubConfigFile) -> Option<Reso
     //    origin so a custom origin cannot receive a credential through an env
     //    override.
     if is_default_origin(&api_origin) {
-        if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
-            let t = tok.trim().to_string();
-            if !t.is_empty() {
-                return Some(ResolvedGitHubAuth {
-                    source: "env_token",
-                    token: t,
-                    api_base,
-                });
-            }
+        if let Some(token) = github_env_token() {
+            return Some(ResolvedGitHubAuth {
+                source: "env_token",
+                token,
+                api_base,
+            });
         }
     }
     // 3. Local `gh` CLI token fallback is also unqualified. For a custom host,
@@ -514,10 +529,7 @@ async fn refresh_github_app_token(
     // exchange it under a different GitHub App's identity, and never refresh a
     // legacy config that has no recorded binding.
     let current_client = effective_client_id(cfg);
-    match (
-        cfg.refresh_client_id.as_deref(),
-        current_client.as_deref(),
-    ) {
+    match (cfg.refresh_client_id.as_deref(), current_client.as_deref()) {
         (Some(saved), Some(current)) if saved == current => {}
         _ => return,
     }
@@ -538,7 +550,10 @@ async fn refresh_github_app_token(
     let Ok(app_url) = reqwest::Url::parse(&auth.api_base) else {
         return;
     };
-    let refresh_url = format!("{}/login/oauth/access_token", app_url.origin().ascii_serialization());
+    let refresh_url = format!(
+        "{}/login/oauth/access_token",
+        app_url.origin().ascii_serialization()
+    );
     let client_id = current_client.clone().unwrap_or_default();
     // Snapshot the exact credential identity this refresh is based on. Only a
     // credential change (disconnect / replacement) invalidates the refresh; a

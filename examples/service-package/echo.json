@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "source": "https://packages.example.invalid/echo/1.0.0.json",
+  "host_min": "0.12.0",
+  "host_before": "1.0.0",
+  "platforms": ["windows-x86_64", "windows-aarch64", "macos-x86_64", "macos-aarch64", "linux-x86_64", "linux-aarch64"],
+  "launch": "remote",
+  "connection": {
+    "id": "example-echo",
+    "name": "Echo",
+    "aliases": ["Sample"],
+    "protocol": "plugin",
+    "version": "1",
+    "origin": "http://127.0.0.1:8717",
+    "operations": ["echo.read"],
+    "writes": []
+  }
+}
