@@ -153,7 +153,7 @@ impl Binding {
         run: &str,
         route: &str,
         service: &str,
-    ) -> Attempt {
+    ) -> Result<Attempt, ServerError> {
         Attempt::start(
             state,
             AttemptMeta {
@@ -173,6 +173,7 @@ impl Binding {
                 ..Default::default()
             },
         )
+        .map_err(|_| unavailable())
     }
 }
 

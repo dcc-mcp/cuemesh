@@ -269,11 +269,23 @@ async fn dispatch(
 }
 
 fn attempt_id(response: &Response) -> Option<String> {
-    response.headers().get("x-cuemesh-attempt")?.to_str().ok().map(str::to_owned)
+    response
+        .headers()
+        .get("x-cuemesh-attempt")?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
 }
 
 // Streaming admission and the eventual outcome in usage share the attempt ID.
-async fn audit(state: &AppState, app: &App, connection: &str, op: &str, status: StatusCode, request_id: Option<String>) {
+async fn audit(
+    state: &AppState,
+    app: &App,
+    connection: &str,
+    op: &str,
+    status: StatusCode,
+    request_id: Option<String>,
+) {
     use cuemesh_core::platform::{AuditEvent, AuditOutcome};
     state
         .audit
@@ -325,8 +337,14 @@ impl<'a> Call<'a> {
         let fingerprint = hash(json!(conn).to_string());
         let session = header(h, "x-cuemesh-session")?;
         Ok(Self {
-            state, app, conn, alias, op, scope,
-            session: session.map(str::to_owned), fingerprint,
+            state,
+            app,
+            conn,
+            alias,
+            op,
+            scope,
+            session: session.map(str::to_owned),
+            fingerprint,
         })
     }
     async fn pin(&self) -> Result<(), StatusCode> {
@@ -401,10 +419,13 @@ impl<'a> Call<'a> {
             capability: self.op.into(),
         };
         self.pin().await?;
-        Ok(model::forward(route, h.clone(), body, self.attempt()).await)
+        Ok(model::forward(route, h.clone(), body, self.attempt()?).await)
     }
-    fn attempt(&self) -> Attempt {
-        Attempt::start(
+    fn attempt(&self) -> Result<Attempt, StatusCode> {
+        self.admit(self.state.gateway.journal.reserve()?)
+    }
+    fn admit(&self, reservation: usage::Reservation) -> Result<Attempt, StatusCode> {
+        Attempt::admit(
             self.state,
             AttemptMeta {
                 app: self.app.id.clone(),
@@ -418,6 +439,7 @@ impl<'a> Call<'a> {
                 agent_id: self.alias.into(),
                 ..Default::default()
             },
+            reservation,
         )
     }
 }
@@ -459,7 +481,15 @@ pub(crate) async fn chat(
             json!({"model":alias,"messages":[{"role":"user","content":text}]}),
         )
         .await?;
-    audit(state,a,&call.conn.id,call.op,resp.status(),attempt_id(&resp)).await;
+    audit(
+        state,
+        a,
+        &call.conn.id,
+        call.op,
+        resp.status(),
+        attempt_id(&resp),
+    )
+    .await;
     if !resp.status().is_success() {
         return Err(resp.status());
     }

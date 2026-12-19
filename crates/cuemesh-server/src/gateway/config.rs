@@ -6,6 +6,7 @@ use tokio::io::AsyncReadExt;
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
+    pub(crate) journal: usage::Journal,
     pub(super) path: Option<PathBuf>,
     pub(super) client: Option<reqwest::Client>,
 }
@@ -17,6 +18,7 @@ impl Gateway {
 
     pub(crate) fn from_env() -> Self {
         Self {
+            journal: usage::Journal::default(),
             path: std::env::var_os("CUEMESH_GATEWAY_FILE").map(PathBuf::from),
             client: reqwest::Client::builder()
                 .no_proxy()

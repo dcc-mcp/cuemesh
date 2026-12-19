@@ -163,7 +163,7 @@ async fn process(
         &content.chars().take(600).collect::<String>(),
         true,
     );
-    let mut attempt = b.attempt(state, &sid, &run, "wecom.reply", channel);
+    let mut attempt = b.attempt(state, &sid, &run, "wecom.reply", channel)?;
     attempt.output_bytes(response.to_string().len());
     let sent = sender.send(response).is_ok();
     attempt.finish(sent).await;

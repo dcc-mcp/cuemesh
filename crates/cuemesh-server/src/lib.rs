@@ -1042,6 +1042,7 @@ where
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.codex_warm.close_all().await;
 
+    state_for_shutdown.gateway.journal.shutdown().await?;
     serve_result
 }
 

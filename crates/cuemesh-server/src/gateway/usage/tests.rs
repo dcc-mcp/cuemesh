@@ -1,3 +1,4 @@
+mod pressure;
 use super::*;
 use axum::{
     body::{to_bytes, Body},
@@ -6,7 +7,8 @@ use axum::{
 };
 use cuemesh_core::Directory;
 use cuemesh_manifest::ManifestSet;
-use cuemesh_persist::SqliteStore;
+use cuemesh_persist::{SqliteStore, Store};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 async fn fixture() -> AppState {
@@ -148,7 +150,7 @@ async fn partial_stream_cancellation_errors_and_success_have_one_record_each() {
             },
         )
     };
-    let mut a = attempt();
+    let mut a = attempt().unwrap();
     let id = a.id().to_string();
     a.input_bytes(7);
     a.output_bytes(3);
@@ -156,8 +158,8 @@ async fn partial_stream_cancellation_errors_and_success_have_one_record_each() {
     a.usage(2, 0, None);
     a.usage(2, 5, Some(10));
     a.finish(true).await;
-    attempt().finish(false).await;
-    let mut abandoned = attempt();
+    attempt().unwrap().finish(false).await;
+    let mut abandoned = attempt().unwrap();
     abandoned.output_bytes(4);
     abandoned.usage(2, 0, None);
     drop(abandoned);
@@ -195,62 +197,4 @@ async fn partial_stream_cancellation_errors_and_success_have_one_record_each() {
     assert_eq!(other["summary"]["requests"], 0);
     let (_, other) = call(&crate::router(fixture().await), "/api/v1/usage", None).await;
     assert_eq!(other["summary"]["requests"], 0);
-}
-
-#[tokio::test]
-async fn interrupted_finish_preserves_terminal_outcome_under_write_pressure() {
-    static PAUSED: Semaphore = Semaphore::const_new(0);
-    let state = fixture().await;
-    for (success, expected) in [(true, "success"), (false, "error")] {
-        let (tx, mut rx) = mpsc::channel(1);
-        let mut attempt = Attempt::start(&state, AttemptMeta::default());
-        attempt.fallback = tx.clone();
-        let id = attempt.id().to_owned();
-        attempt.output_bytes(17);
-        let mut persist = Box::pin(attempt.finish_with(success, &PAUSED));
-        assert!(futures_util::poll!(&mut persist).is_pending());
-        assert_eq!(tx.capacity(), 0);
-        let mut disconnect = Attempt::start(&state, AttemptMeta::default());
-        disconnect.fallback = tx;
-        drop(disconnect);
-        drop(persist);
-        let (_, entry) = rx.try_recv().unwrap();
-        assert_eq!(entry.record.id, id);
-        assert_eq!(entry.record.output_bytes, 17);
-        assert_eq!(entry.details.outcome, expected);
-        assert!(entry.details.latency_ms.is_some());
-        assert!(rx.try_recv().is_err());
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn stalled_fallback_cannot_park_health_requests_or_grow_the_queue() {
-    let state = fixture().await;
-    let (tx, mut rx) = mpsc::channel(1);
-    let app = Router::new().route("/health", axum::routing::get(|| async { StatusCode::OK }));
-    // Leave the receiver unpolled to simulate a stalled storage worker.
-    for _ in 0..32 {
-        let mut attempt = Attempt::start(&state, AttemptMeta::default());
-        attempt.fallback = tx.clone();
-        drop(attempt);
-    }
-    assert_eq!(tx.capacity(), 0);
-    assert_eq!(call(&app, "/health", None).await.0, StatusCode::OK);
-    assert_eq!(rx.try_recv().unwrap().1.details.outcome, "cancelled");
-    assert!(rx.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn unpolled_finish_keeps_success_and_discard_stays_unmetered() {
-    let state = fixture().await;
-    let (tx, mut rx) = mpsc::channel(2);
-    let mut attempt = Attempt::start(&state, AttemptMeta::default());
-    attempt.fallback = tx.clone();
-    drop(attempt.finish(true));
-    let mut replay = Attempt::start(&state, AttemptMeta::default());
-    replay.fallback = tx;
-    replay.discard();
-    drop(replay);
-    assert_eq!(rx.try_recv().unwrap().1.details.outcome, "success");
-    assert!(rx.try_recv().is_err());
 }

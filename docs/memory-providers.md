@@ -68,7 +68,9 @@ The optional [offline SDK tests](../examples/memory/test_offline_sdk.py) exercis
 Mem0 2.2.1 and Hy-Memory 2.0.17 across process restarts with local Qdrant
 and simulated embeddings. Both SDKs can retain text in their native history
 after deletion. Forgetting prevents retrieval through CueMesh and its bridge.
-It does not certify physical deletion of provider history, logs or backups.
+In these tests, `history()` still returned the original text after forget even when
+exact read and search no longer returned the record after a restart. This does
+not certify physical deletion of provider history, logs or backups.
 Keep each bridge's receipt database, vector store and history private.
 The Mem0 sample uses a sibling directory named after the receipt database
 with a `.mem0` suffix. Migrate existing SDK data explicitly before switching paths.

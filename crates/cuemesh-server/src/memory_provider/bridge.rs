@@ -51,7 +51,8 @@ impl ScopedMemory<'_> {
                 route: format!("memory.{}", json!(op).as_str().unwrap_or_default()),
                 ..Default::default()
             },
-        );
+        )
+        .map_err(|_| unavailable())?;
         attempt.input_bytes(payload.len());
         let result = async {
             let mut response = request

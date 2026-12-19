@@ -38,6 +38,7 @@ fn attempt(state: &AppState) -> Attempt {
             ..Default::default()
         },
     )
+    .unwrap()
 }
 
 async fn mock(api: Api, app: Router) -> Route {

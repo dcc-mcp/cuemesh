@@ -34,7 +34,7 @@ impl Execution<'_> {
             self.run,
             "dcc.instances",
             &target.instance,
-        );
+        )?;
         let list = timeout(
             Duration::from_secs(4),
             self.state.dcc_mcp_adapter.live_instances(),

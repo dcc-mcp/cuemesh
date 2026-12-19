@@ -31,7 +31,7 @@ export const samples = [
   'gateway/sdk_smoke.py',
   'service-package/echo.json', 'service-package/gateway.json', 'service-package/trust.json',
   'service-package/smoke.ps1', 'service-package/gh_fixture.rs',
-  'memory/bindings.json', 'memory/bridge.py',
+  'memory/bindings.json', 'memory/bridge.py', 'memory/test_offline_sdk.py', 'memory/test_bridge.py',
   'super-agent/super-agent.json', 'super-agent/client.py', 'super-agent/chatbot.py',
   'super-agent/dcc.py', 'super-agent/browser/worker.js', 'super-agent/browser/manifest.json',
 ]

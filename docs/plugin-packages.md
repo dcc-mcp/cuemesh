@@ -4,6 +4,8 @@ Use a build with `cuemesh service-package --help`. The package manager is an ope
 
 ## Isolated quick start
 
+Use the same gateway-enabled host build for installation and serving. The CLI validates the current registry and the proposed registry using the server's validation rules. An ambiguous alias, unknown grant or invalid origin stops activation. Keep a separate owner token for management. Enabling the gateway disables anonymous loopback owner access. Never give an application the owner token.
+
 Run from the checkout root with a newly created directory. The example trust file pins the exact checked-in bytes and a loopback service. Its distribution hostname is deliberately inert.
 
 ```powershell

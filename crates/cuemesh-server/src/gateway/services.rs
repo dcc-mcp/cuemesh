@@ -31,7 +31,7 @@ pub(super) async fn invoke(
                 return Err(DOWN);
             }
             c.pin().await?;
-            let mut attempt = c.attempt();
+            let mut attempt = c.attempt()?;
             let result = crate::personal::github::gateway_pulls(c.state, &c.conn.target).await;
             if let Ok(v) = &result {
                 attempt.output_bytes(v.to_string().len());
@@ -43,9 +43,20 @@ pub(super) async fn invoke(
         "local" => {
             c.pin().await?;
             if c.op == "external.providers" {
-                return Ok(Json(local::invoke_metered(c.state, &c.conn.target, c.op, &c.scope, input.clone(), None).await?).into_response());
+                return Ok(Json(
+                    local::invoke_metered(
+                        c.state,
+                        &c.conn.target,
+                        c.op,
+                        &c.scope,
+                        input.clone(),
+                        None,
+                    )
+                    .await?,
+                )
+                .into_response());
             }
-            let mut a = c.attempt();
+            let mut a = c.attempt()?;
             a.input_bytes(input.to_string().len());
             let scope = c.scope.clone();
             let result = tokio::time::timeout(
@@ -71,6 +82,7 @@ pub(super) async fn invoke(
             result?
         }
         "plugin" => {
+            let slot = c.state.gateway.journal.reserve()?;
             let mut envelope = json!({"version":1,"capability":c.op,"scope":hash(format!("{}:{}",c.scope,c.fingerprint)),"session":c.session,"input":input});
             if c.conn.writes.iter().any(|op| op == c.op) {
                 let key = header(h, "idempotency-key")?.ok_or(BAD)?;
@@ -86,7 +98,7 @@ pub(super) async fn invoke(
                 .client()?
                 .post(format!("{}/v1/invoke", c.conn.origin))
                 .json(&envelope);
-            exchange(c, req, |v| {
+            exchange_reserved(c, req, slot, |v| {
                 if v["version"] != 1 {
                     return Err(UPSTREAM);
                 }
@@ -106,6 +118,15 @@ async fn exchange(
     builder: RequestBuilder,
     decode: impl FnOnce(Value) -> Result<Value, StatusCode>,
 ) -> Result<Value, StatusCode> {
+    exchange_reserved(c, builder, c.state.gateway.journal.reserve()?, decode).await
+}
+
+async fn exchange_reserved(
+    c: &Call<'_>,
+    builder: RequestBuilder,
+    slot: usage::Reservation,
+    decode: impl FnOnce(Value) -> Result<Value, StatusCode>,
+) -> Result<Value, StatusCode> {
     let secret = c.secret()?;
     let request = builder
         .timeout(Duration::from_secs(20))
@@ -115,7 +136,7 @@ async fn exchange(
         .map_err(|_| DOWN)?;
     let client = c.client()?;
     c.pin().await?;
-    let mut attempt = c.attempt();
+    let mut attempt = c.admit(slot)?;
     attempt.input_bytes(
         request
             .body()
@@ -211,6 +232,9 @@ async fn multica(
     native: bool,
 ) -> Result<Response, StatusCode> {
     let write = c.op == "work.comment";
+    // Both the workspace check and the mutation need their own slot. Never
+    // consume an approval if accounting pressure could prevent the second call.
+    let lookup_slot = c.state.gateway.journal.reserve()?;
     let (id, comment) = if write {
         let body: Comment = serde_json::from_value(input.clone()).map_err(|_| BAD)?;
         if body.connection != c.conn.id
@@ -219,10 +243,11 @@ async fn multica(
         {
             return Err(BAD);
         }
+        let slot = c.state.gateway.journal.reserve()?;
         if let Some(pending) = approval(c, headers, input).await? {
             return Ok(pending);
         }
-        (body.id, Some(body.content))
+        (body.id, Some((body.content, slot)))
     } else {
         let query: Lookup = serde_json::from_value(input.clone()).map_err(|_| BAD)?;
         (query.id, None)
@@ -232,7 +257,7 @@ async fn multica(
     }
     let url = format!("{}/v1/issues", c.conn.origin);
     let req = c.client()?.get(format!("{url}/{id}"));
-    let row = exchange(c, req, |row| {
+    let row = exchange_reserved(c, req, lookup_slot, |row| {
         if row["workspace_id"] != c.conn.target
             || (row["identifier"] != id && row["id"] != id)
             || !row["id"]
@@ -244,13 +269,13 @@ async fn multica(
         Ok(row)
     })
     .await?;
-    if let Some(content) = comment {
+    if let Some((content, slot)) = comment {
         let uuid = row["id"].as_str().ok_or(UPSTREAM)?;
         let req = c
             .client()?
             .post(format!("{url}/{uuid}/comments"))
             .json(&json!({"content":content}));
-        let result=exchange(c,req,|v|Ok(json!({"connection":c.conn.id,"id":uuid,"comment_id":v["id"].as_str().ok_or(UPSTREAM)?}))).await?;
+        let result=exchange_reserved(c,req,slot,|v|Ok(json!({"connection":c.conn.id,"id":uuid,"comment_id":v["id"].as_str().ok_or(UPSTREAM)?}))).await?;
         return Ok(Json(result).into_response());
     }
     if native {
