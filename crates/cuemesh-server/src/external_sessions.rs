@@ -3733,6 +3733,132 @@ mod tests {
         assert_eq!(hits[0]["external_id"], "search-00");
     }
 
+    #[test]
+    fn six_provider_matrix_keeps_external_identity_and_cursor_gap_honest() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let project = home.join("AuroraView");
+        fs::create_dir_all(&project).unwrap();
+        let project_json = project.to_string_lossy().replace('\\', "/");
+
+        let codex_path = home.join(".codex/sessions/2026/12/rollout-codex-thread.jsonl");
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::write(
+            &codex_path,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"codex-thread\",\"cwd\":\"{}\",\"git\":{{\"branch\":\"main\"}}}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":\"Inspect AuroraView\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Progress recorded\"}}}}\n",
+                project_json
+            ),
+        )
+        .unwrap();
+
+        let claude_path = home.join(".claude/projects/aurora/opaque-claude.jsonl");
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        fs::write(
+            &claude_path,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"claude-thread\",\"cwd\":\"{}\",\"gitBranch\":\"main\",\"message\":{{\"content\":\"Inspect AuroraView\"}}}}\n{{\"type\":\"assistant\",\"sessionId\":\"claude-thread\",\"message\":{{\"content\":\"Progress recorded\",\"model\":\"fixture\"}}}}\n",
+                project_json
+            ),
+        )
+        .unwrap();
+
+        let antigravity_path = home
+            .join(".gemini/antigravity/brain/agy-thread/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(antigravity_path.parent().unwrap()).unwrap();
+        fs::write(
+            &antigravity_path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Inspect AuroraView</USER_REQUEST>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Progress recorded\",\"model\":\"fixture\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let codebuddy_path = home.join(".codebuddy/projects/aurora/codebuddy-thread.jsonl");
+        fs::create_dir_all(codebuddy_path.parent().unwrap()).unwrap();
+        fs::write(
+            &codebuddy_path,
+            format!(
+                "{{\"type\":\"session-meta\",\"sessionId\":\"codebuddy-thread\"}}\n{{\"type\":\"file-history-snapshot\",\"cwd\":\"{}\"}}\n{{\"type\":\"message\",\"role\":\"user\",\"content\":\"Inspect AuroraView\"}}\n{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Progress recorded\"}}\n",
+                project_json
+            ),
+        )
+        .unwrap();
+
+        let workbuddy_path = home.join(".workbuddy/projects/aurora/workbuddy-thread.jsonl");
+        fs::create_dir_all(workbuddy_path.parent().unwrap()).unwrap();
+        fs::write(
+            &workbuddy_path,
+            format!(
+                "{{\"type\":\"session-meta\",\"sessionId\":\"workbuddy-thread\"}}\n{{\"type\":\"file-history-snapshot\",\"cwd\":\"{}\"}}\n{{\"type\":\"message\",\"role\":\"user\",\"content\":\"Inspect AuroraView\"}}\n{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Progress recorded\"}}\n",
+                project_json
+            ),
+        )
+        .unwrap();
+
+        let paths = [
+            codex_path,
+            claude_path,
+            antigravity_path,
+            codebuddy_path,
+            workbuddy_path,
+        ];
+        let before: Vec<Vec<u8>> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+        let cases = [
+            ("codex", "codex-thread"),
+            ("claude-code", "claude-thread"),
+            ("antigravity", "agy-thread"),
+            ("codebuddy", "codebuddy-thread"),
+            ("workbuddy", "workbuddy-thread"),
+        ];
+        let registry = ExternalProviderRegistry::default_registry();
+
+        for (source, external_id) in cases {
+            let provider = registry.resolve(source).expect("provider in matrix");
+            let listed = provider.list_sessions(home, 10);
+            assert_eq!(listed.len(), 1, "{source} discovery");
+            assert_eq!(listed[0].external_id, external_id, "{source} listed ID");
+
+            let (summary, messages) = provider
+                .read_session(home, external_id, None)
+                .expect("exact external identity");
+            assert_eq!(summary.source, source);
+            assert_eq!(summary.external_id, external_id);
+            assert_eq!(messages.len(), 2, "{source} normalized turns");
+            assert!(messages
+                .iter()
+                .any(|message| message.text == "Inspect AuroraView"));
+
+            let digest = provider.build_digest(&summary, &messages, 1200);
+            assert_eq!(digest.external_id, external_id);
+            assert!(digest.prompt_context.contains("AuroraView"));
+
+            let plan = registry.resolve_continue_plan(source, source, None, &summary);
+            if source == "codex" {
+                assert_eq!(plan.mode, ContinueMode::Resume);
+                assert!(plan.bidirectional);
+                assert!(plan.resume_spec.is_some());
+            } else {
+                assert_eq!(plan.mode, ContinueMode::Fork);
+                assert!(!plan.bidirectional);
+                assert!(plan.resume_spec.is_none());
+            }
+        }
+
+        // Cursor is an installed/runtime integration surface in this repository,
+        // but has no verified external transcript storage contract yet. Keep it
+        // out of the external-session registry instead of guessing a directory.
+        assert!(registry.resolve("cursor").is_none());
+        assert_eq!(
+            before,
+            paths
+                .iter()
+                .map(|path| fs::read(path).unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn continue_resolves_agent_backend_rejects_conflicts_and_executes_session_and_run() {
         use cuemesh_manifest::ManifestSet;
