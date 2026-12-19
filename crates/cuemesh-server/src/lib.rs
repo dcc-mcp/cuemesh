@@ -2,6 +2,7 @@ pub mod accounts;
 mod admission;
 mod agent_env;
 pub mod artifacts;
+pub mod audio;
 mod automation_mcp;
 mod backups;
 mod bots;
@@ -131,6 +132,7 @@ pub struct AppState {
     pub generic_adapter: Arc<dyn Adapter>,
     pub dcc_mcp_adapter: Arc<DccMcpAdapter>,
     pub monica_adapter: Arc<dyn Adapter>,
+    audio: Arc<audio::Registry>,
     backup_dir: Option<std::path::PathBuf>,
     manifest_dir: Option<std::path::PathBuf>,
     pub(crate) web_dir: Option<std::path::PathBuf>,
@@ -457,6 +459,7 @@ impl AppState {
             generic_adapter: Arc::new(GenericAdapter),
             dcc_mcp_adapter: Arc::new(dcc_mcp_adapter),
             monica_adapter: Arc::new(MonicaAdapter::from_env()),
+            audio: Arc::default(),
             backup_dir: None,
             manifest_dir: None,
             web_dir: None,
@@ -809,6 +812,7 @@ pub fn router(state: AppState) -> Router {
         .merge(federation::routes())
         .merge(artifacts::protected_routes())
         .merge(relay::protected_routes())
+        .merge(audio::routes(&state))
         .route("/api/v1/web-auth/pair", post(web_chat::create_mobile_pair))
         .route("/api/v1/web-auth/network", get(web_chat::network_status))
         .route("/api/v1/sessions/{id}/images", post(images::upload))
