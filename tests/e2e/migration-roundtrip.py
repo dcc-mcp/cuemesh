@@ -84,7 +84,13 @@ def verify(client, sessions):
         assert [m["content"] for m in client.messages(sid)["messages"]] == [content]
 
 
-def roundtrip(root, legacy, current):
+def verify_issue(client, issue, comments):
+    restored = client.request("GET", f"/api/v1/issues/{issue['key']}")["issue"]
+    assert restored["id"] == issue["id"]
+    assert [comment["body"] for comment in restored["comments"]] == comments
+
+
+def roundtrip(root, legacy, current, with_issues):
     home = root / "active"
     (home / "manifests").mkdir(parents=True)
     (home / "manifests/cuemesh.json").write_text(json.dumps({
@@ -93,9 +99,16 @@ def roundtrip(root, legacy, current):
     }), encoding="utf-8")
     with serve(legacy, home) as client:
         original = add_session(client, "before upgrade")
+        if with_issues:
+            issue = client.request("POST", "/api/v1/issues", body={"title": "Legacy issue"})["issue"]
+            comments = f"/api/v1/issues/{issue['key']}/comments"
+            client.request("POST", comments, body={"body": "original"})
         before = snapshot(client, home)
     with serve(current, home) as client:
         verify(client, original)
+        if with_issues:
+            verify_issue(client, issue, ["original"])
+            client.request("POST", comments, body={"body": "after upgrade"})
         upgraded = {**original, **add_session(client, "after upgrade")}
         after = snapshot(client, home)
     active = (home / DB).read_bytes()
@@ -105,6 +118,8 @@ def roundtrip(root, legacy, current):
     restore(current, before[0], recovered)
     with serve(legacy, recovered) as client:
         verify(client, original)
+        if with_issues:
+            verify_issue(client, issue, ["original"])
 
     # Unguarded binaries may write to a newer database. Test only on a copy.
     probe = root / "rollback-probe"
@@ -114,6 +129,9 @@ def roundtrip(root, legacy, current):
         extra = add_session(client, "legacy write on copy")
     with serve(current, probe) as client:
         verify(client, {**upgraded, **extra})
+        if with_issues:
+            # Reopening must not replace newer comments with the legacy document.
+            verify_issue(client, issue, ["original", "after upgrade"])
 
     with closing(sqlite3.connect(probe / DB)) as db:
         db.execute("PRAGMA user_version=2147483647")
@@ -131,7 +149,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy", required=True, type=Path, help="pre-guard CLI, e.g. v0.8.0")
     parser.add_argument("--current", required=True, type=Path)
+    parser.add_argument("--with-issues", action="store_true", help="exercise a legacy CLI with Issues (v0.12.0)")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        roundtrip(Path(temp), args.legacy.resolve(strict=True), args.current.resolve(strict=True))
+        roundtrip(Path(temp), args.legacy.resolve(strict=True), args.current.resolve(strict=True),
+                  args.with_issues)
     print("SQLite upgrade, isolated rollback and future-schema rejection passed")

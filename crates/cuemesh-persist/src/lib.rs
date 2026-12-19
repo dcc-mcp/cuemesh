@@ -953,7 +953,10 @@ impl Store for RelationalStore {
         let Some(connection) = db.sqlite() else {
             return postgres_store::migrate(&db);
         };
-        sqlite_migration::migrate(&db, connection)
+        sqlite_migration::migrate(&db, connection)?;
+        // Run feature checks even when the versioned schema was already current.
+        subscription_migration::sqlite(&db)?;
+        Ok(())
     }
 
     async fn plugin_overrides(

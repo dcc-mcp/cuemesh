@@ -44,6 +44,12 @@ failure, correct the cause and restart. A newer schema or a gap in PostgreSQL
 history stops startup. Use a compatible binary or restore a consistent backup.
 Older SQLite builds without this check cannot enforce downgrade protection.
 
+SQLite completes its versioned steps before feature migrations run. On every
+start it verifies that the subscription revision counter covers all active
+subscriptions. If the counter is missing or behind after a partial restore,
+recover a consistent snapshot instead of resetting the counter or editing
+the schema version.
+
 The CLI migrates before binding. Embedded `serve` and `serve_until` migrate
 before starting sync and workers. Hosts using the synchronous `router` alone
 must await `store.migrate()` first. Isolated account databases upgrade on
@@ -72,6 +78,10 @@ To exercise the SQLite boundary with synthetic data, run
 `python tests/e2e/migration-roundtrip.py --legacy <v0.8.0-cli> --current <new-cli>`.
 It tests session and message retention on separate restores, including a
 legacy write on a disposable copy and byte-for-byte rejection of a future schema.
+With a v0.12.0 legacy CLI, add `--with-issues` to verify the original issue ID
+and comments after upgrade, separate restore and reopening with the new CLI.
+Older clients reading the original settings document can miss later issue
+edits once issue storage has moved to indexed tables.
 
 ## Connection budget
 

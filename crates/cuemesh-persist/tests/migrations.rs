@@ -88,6 +88,45 @@ async fn sqlite_rejects_a_future_schema_before_wal_and_rechecks_under_lock() {
     assert_eq!(number(&raw, "PRAGMA user_version"), i32::MAX as i64);
 }
 
+#[tokio::test]
+async fn sqlite_checks_subscription_state_on_current_schema_without_resetting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("subscriptions.db");
+    let store = SqliteStore::open(&path).unwrap();
+    store.migrate().await.unwrap();
+    let raw = Connection::open(&path).unwrap();
+    let version = number(&raw, "PRAGMA user_version");
+    raw.execute_batch(
+        "INSERT INTO feed_subscriptions(id, revision, config) VALUES ('existing', 7, '{}');
+         UPDATE feed_subscription_clock SET revision=6;",
+    )
+    .unwrap();
+    assert!(matches!(
+        store.migrate().await,
+        Err(PersistError::Conflict(_))
+    ));
+    raw.execute_batch("DELETE FROM feed_subscription_clock")
+        .unwrap();
+    assert!(matches!(
+        store.migrate().await,
+        Err(PersistError::Conflict(_))
+    ));
+    assert_eq!(
+        number(&raw, "SELECT count(*) FROM feed_subscription_clock"),
+        0
+    );
+    assert_eq!(number(&raw, "PRAGMA user_version"), version);
+
+    raw.execute_batch("INSERT INTO feed_subscription_clock VALUES(1, 9)")
+        .unwrap();
+    store.migrate().await.unwrap();
+    assert_eq!(
+        number(&raw, "SELECT revision FROM feed_subscription_clock"),
+        9
+    );
+    assert_eq!(number(&raw, "SELECT revision FROM feed_subscriptions"), 7);
+}
+
 #[test]
 fn sqlite_concurrent_startup_serializes_migrations() {
     let dir = tempfile::tempdir().unwrap();

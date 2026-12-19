@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 // Append only. The two existing phases adopt every unversioned database,
 // including files left between phases by an earlier binary.
 type Step = fn(&Connection) -> Result<(), PersistError>;
-const STEPS: &[Step] = &[baseline, subscription_migration::sqlite];
+const STEPS: &[Step] = &[baseline, subscription_migration::upgrade_sqlite];
 
 fn version(connection: &rusqlite::Connection) -> Result<usize, PersistError> {
     let version: i32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
