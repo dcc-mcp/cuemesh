@@ -1,0 +1,1 @@
+import{_ as i,o as s,c as t,a2 as e}from"./chunks/framework.BFavhR7Z.js";const c=JSON.parse('{"title":"中文快速接入","description":"","frontmatter":{},"headers":[],"relativePath":"zh.md","filePath":"zh.md"}'),h={name:"zh.md"};function l(n,a,r,p,o,d){return s(),t("div",null,[...a[0]||(a[0]=[e("",9)])])}const u=i(h,[["render",l]]);export{c as __pageData,u as default};

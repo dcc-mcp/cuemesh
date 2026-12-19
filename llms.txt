@@ -1,0 +1,43 @@
+# CueMesh developers
+
+> App gateway, service adapters and Super Agent. Verify grants at runtime.
+
+## Guides
+
+- [First request](markdown/index.md)
+- [Compatibility matrix](markdown/compatibility.md)
+- [Chat, DCC and browser](markdown/clients.md)
+- [中文快速接入](markdown/zh.md)
+- [Three tracker connections](markdown/connections.md)
+- [Service gateway](markdown/service-gateway.md)
+- [Local runtimes](markdown/local-services.md)
+- [Model protocols](markdown/model-gateway.md)
+- [Memory providers](markdown/memory-providers.md)
+- [Super Agent](markdown/super-agent.md)
+- [Usage and reporting](markdown/usage-analytics.md)
+- [Write a service plugin](markdown/plugin.md)
+- [Install and verify packages](markdown/plugin-packages.md)
+- [Troubleshooting](markdown/troubleshooting.md)
+- [Contracts and Agent index](markdown/contracts.md)
+
+## Contracts and examples
+
+- [Rust client](gateway_client.rs.txt)
+- [gateway.openapi.json](gateway.openapi.json)
+- [plugin.schema.json](plugin.schema.json)
+- [routes.json](routes.json)
+- [plugin.py](plugin.py.txt)
+- [gateway/smoke.py](examples/gateway/smoke.py.txt)
+- [gateway/sdk_smoke.py](examples/gateway/sdk_smoke.py.txt)
+- [service-package/echo.json](examples/service-package/echo.json.txt)
+- [service-package/gateway.json](examples/service-package/gateway.json.txt)
+- [service-package/trust.json](examples/service-package/trust.json.txt)
+- [service-package/smoke.ps1](examples/service-package/smoke.ps1.txt)
+- [memory/bindings.json](examples/memory/bindings.json.txt)
+- [memory/bridge.py](examples/memory/bridge.py.txt)
+- [super-agent/super-agent.json](examples/super-agent/super-agent.json.txt)
+- [super-agent/client.py](examples/super-agent/client.py.txt)
+- [super-agent/chatbot.py](examples/super-agent/chatbot.py.txt)
+- [super-agent/dcc.py](examples/super-agent/dcc.py.txt)
+- [super-agent/browser/worker.js](examples/super-agent/browser/worker.js.txt)
+- [super-agent/browser/manifest.json](examples/super-agent/browser/manifest.json.txt)

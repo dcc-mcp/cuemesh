@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "guides": [
+    {
+      "title": "First request",
+      "path": "markdown/index.md",
+      "sha256": "fe5748d99e72191c56f845bb91fa975b0724b7042673d5ebc3f3fa4485d144da"
+    },
+    {
+      "title": "Compatibility matrix",
+      "path": "markdown/compatibility.md",
+      "sha256": "9c29363936aa51086f38ff1cbf1f8b43f6c013f102ddeb27d26320cd54f1130c"
+    },
+    {
+      "title": "Chat, DCC and browser",
+      "path": "markdown/clients.md",
+      "sha256": "5545762e3ec30dbfcc29c7d5555637452237351ed127866c7b8d077b44badfd9"
+    },
+    {
+      "title": "中文快速接入",
+      "path": "markdown/zh.md",
+      "sha256": "4dfd4d1fbf43c1d77604b192afb9d42d8faafa70926006c56e7b52d0b510d4bb"
+    },
+    {
+      "title": "Three tracker connections",
+      "path": "markdown/connections.md",
+      "sha256": "c7c5e1da88e7d02c8e9ec807ed6150177fd3ff83166d459bb509301753c0cb29"
+    },
+    {
+      "title": "Service gateway",
+      "path": "markdown/service-gateway.md",
+      "sha256": "3dba678bde15c4e42a33f658e836d0c152482e01dfe855b026b35f1c20070cac"
+    },
+    {
+      "title": "Local runtimes",
+      "path": "markdown/local-services.md",
+      "sha256": "7b7d2769409768dee2c8c6f6655cf26e438fd49fd9e2f45e1ebb39691a0636cc"
+    },
+    {
+      "title": "Model protocols",
+      "path": "markdown/model-gateway.md",
+      "sha256": "dbfef9a9aa57dd25e636f2e1700d37c3244559d2125e8a3e756b387f817e9138"
+    },
+    {
+      "title": "Memory providers",
+      "path": "markdown/memory-providers.md",
+      "sha256": "c2aab72b2ccd5affe07f616a17ebcbb73d1a4ee34458d3df99619ce3d23cd264"
+    },
+    {
+      "title": "Super Agent",
+      "path": "markdown/super-agent.md",
+      "sha256": "913931843dcc47bca84d677bdc35e6a72da378e2becd95af61c3cd3217ca5b54"
+    },
+    {
+      "title": "Usage and reporting",
+      "path": "markdown/usage-analytics.md",
+      "sha256": "ff599686038a92bd9704952d1dcd57683fc7528bbf6dda38e4fb36188e75c5bb"
+    },
+    {
+      "title": "Write a service plugin",
+      "path": "markdown/plugin.md",
+      "sha256": "5b6549aa422bc829fc9a7ab81d0f99f6ecc6efc7edeb35398c5267c103013c2f"
+    },
+    {
+      "title": "Install and verify packages",
+      "path": "markdown/plugin-packages.md",
+      "sha256": "5c113dfa8ca45dca9d2555b102a5526e096e6d297195aa02946654dac9540772"
+    },
+    {
+      "title": "Troubleshooting",
+      "path": "markdown/troubleshooting.md",
+      "sha256": "a435b160fcdff62c01b12e4754125e3692de10aafda9d239f5d36436a859f3af"
+    },
+    {
+      "title": "Contracts and Agent index",
+      "path": "markdown/contracts.md",
+      "sha256": "e9337363c0fe5dbafef0278ef7f8377d512fa0d11897909e4429fa089c0dd85e"
+    }
+  ],
+  "downloads": [
+    {
+      "title": "Rust client",
+      "path": "gateway_client.rs.txt",
+      "sha256": "f3d1a0e82c858498838417412c738920194fb4f8dadfec6c4474eaf983058d20"
+    },
+    {
+      "title": "gateway.openapi.json",
+      "path": "gateway.openapi.json",
+      "sha256": "20373a08ad3756fa6bb7f8d55f6d5d9021ef5db31bf20603b862765464e096d6"
+    },
+    {
+      "title": "plugin.schema.json",
+      "path": "plugin.schema.json",
+      "sha256": "0c105b228cad50cc3af5b2a3ca2276eee3c531368b342b5e56089a3f06f1bcb6"
+    },
+    {
+      "title": "routes.json",
+      "path": "routes.json",
+      "sha256": "c82d3d6b8b06e62e41f0576deb698d6f17643f972e095700b4b210f511072d72"
+    },
+    {
+      "title": "plugin.py",
+      "path": "plugin.py.txt",
+      "sha256": "135c68b8586f96eea157490db0dd143623319e1493496d51c52a92366497ead5"
+    },
+    {
+      "title": "gateway/smoke.py",
+      "path": "examples/gateway/smoke.py.txt",
+      "sha256": "c3ef22c22f4ad52653f717b083ed9cd95c036c20712e3f5cb0104fc7212de58c"
+    },
+    {
+      "title": "gateway/sdk_smoke.py",
+      "path": "examples/gateway/sdk_smoke.py.txt",
+      "sha256": "842e8f04d5073ea6798198eefa72caaf0110c73364ac9009e0d0a6ed551e4409"
+    },
+    {
+      "title": "service-package/echo.json",
+      "path": "examples/service-package/echo.json.txt",
+      "sha256": "5278b9b9baa2d75041860963d1fc14644b371d19dd7fb48953ca9d762b4cb48a"
+    },
+    {
+      "title": "service-package/gateway.json",
+      "path": "examples/service-package/gateway.json.txt",
+      "sha256": "22e8b9eb23669289e4d7afc9f5cd25091743be7dfb98f886d4608bc991b68458"
+    },
+    {
+      "title": "service-package/trust.json",
+      "path": "examples/service-package/trust.json.txt",
+      "sha256": "b95262445c02347b333bb513d2feb14ab56e795de324f63ee2e6f832989d78da"
+    },
+    {
+      "title": "service-package/smoke.ps1",
+      "path": "examples/service-package/smoke.ps1.txt",
+      "sha256": "a8a4749ca42ca856b9a0ef6ebdedac261017f9e19a9c51a5369a48637eece53a"
+    },
+    {
+      "title": "memory/bindings.json",
+      "path": "examples/memory/bindings.json.txt",
+      "sha256": "a59c05cba46f041ae8d92cc75dd1855b2f74d6ff52c9ad80fb6047006339acdc"
+    },
+    {
+      "title": "memory/bridge.py",
+      "path": "examples/memory/bridge.py.txt",
+      "sha256": "3eefdb1c0657113d5dea89df7a16039799144c30180d70d5b4998e5a0c452096"
+    },
+    {
+      "title": "super-agent/super-agent.json",
+      "path": "examples/super-agent/super-agent.json.txt",
+      "sha256": "89078e4d742e186ffc94db3139fa3e59282c53cbc370fff589504bd3486acab8"
+    },
+    {
+      "title": "super-agent/client.py",
+      "path": "examples/super-agent/client.py.txt",
+      "sha256": "4937460d13753a461630df2489114958db0293b156824f74da249fed46179f86"
+    },
+    {
+      "title": "super-agent/chatbot.py",
+      "path": "examples/super-agent/chatbot.py.txt",
+      "sha256": "e47b98a85edd25f61dc120257972966c16edaeb634b0680d1ac68bef0c1cbaa7"
+    },
+    {
+      "title": "super-agent/dcc.py",
+      "path": "examples/super-agent/dcc.py.txt",
+      "sha256": "d41bc2db2af9f1a9c6becfcec6b2055590a50165f0131ff3701f1428c29d1924"
+    },
+    {
+      "title": "super-agent/browser/worker.js",
+      "path": "examples/super-agent/browser/worker.js.txt",
+      "sha256": "f7c0a6d5c2077547cd26bde1c18141ae24b19516193ae6cbced8dee2aff5fd88"
+    },
+    {
+      "title": "super-agent/browser/manifest.json",
+      "path": "examples/super-agent/browser/manifest.json.txt",
+      "sha256": "8439a368566ea3b3fd2baca4e44eb657e0a919063634d8c165e5771fdfb3f2fa"
+    }
+  ]
+}

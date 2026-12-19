@@ -1,0 +1,22 @@
+[
+  {
+    "kind": "agent",
+    "scope": "maya",
+    "instance": "studio-hy",
+    "port": 8129,
+    "token_env": "CUEMESH_MEMORY_TOKEN",
+    "capabilities": ["write", "read", "search", "forget"],
+    "allow": ["write", "read", "search", "forget"],
+    "allow_egress": false
+  },
+  {
+    "kind": "agent",
+    "scope": "blender",
+    "instance": "studio-mem0",
+    "port": 8130,
+    "token_env": "CUEMESH_MEM0_TOKEN",
+    "capabilities": ["write", "read", "search", "forget"],
+    "allow": ["write", "read", "search", "forget"],
+    "allow_egress": false
+  }
+]
