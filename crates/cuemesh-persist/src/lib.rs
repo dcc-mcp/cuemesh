@@ -21,12 +21,16 @@ pub use sync::{
 
 use rusqlite::OptionalExtension as _;
 mod goals;
+mod handoff;
+pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};
 mod inbox;
 mod lineage;
 pub mod memory_fts;
 mod postgres_store;
 mod reconciliation;
 mod resume;
+mod steer;
+pub use steer::{SteerInput, SteerStore};
 mod turns;
 mod usage;
 pub mod work;
@@ -56,6 +60,11 @@ use turns::TASK_COLUMNS;
 pub enum PersistError {
     #[error("revision is stale")]
     StaleRevision,
+    #[error("Handoff {handoff_id} returned to the main agent: {reason}")]
+    HandoffReturned {
+        handoff_id: String,
+        reason: ReturnReason,
+    },
     #[error("file operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("database error: {0}")]
@@ -90,7 +99,7 @@ pub struct RunCheckpoint {
 }
 
 #[async_trait]
-pub trait Store: work::WorkStore + Send + Sync {
+pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     /// Optional local derived index. Remote stores keep their native text path.
     fn history_embeddings(&self) -> Option<history_embeddings::HistoryEmbeddings> {
         None
@@ -232,6 +241,36 @@ pub trait Store: work::WorkStore + Send + Sync {
         session: &SessionRecord,
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError>;
+
+    /// Record an early refusal without opening a child session. Admission rechecks.
+    async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError>;
+
+    /// Admit a managed child with its parent index and handoff in one transaction.
+    async fn admit_handoff(
+        &self,
+        task: &TaskRecord,
+        admission: &Admission,
+        new: &NewHandoff,
+        fingerprint: &str,
+    ) -> Result<(), PersistError>;
+
+    async fn handoffs(&self, session: &str) -> Result<Vec<Handoff>, PersistError>;
+
+    async fn handoff(&self, id: &str) -> Result<Option<Handoff>, PersistError>;
+
+    async fn pending_handoff_sessions(&self) -> Result<Vec<String>, PersistError>;
+
+    async fn handoff_batch(&self, session: &str) -> Result<Vec<WakeItem>, PersistError>;
+
+    /// Returns false if the pending revisions changed or the parent became busy.
+    async fn admit_handoff_wake(
+        &self,
+        task: &TaskRecord,
+        items: &[WakeItem],
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<bool, PersistError>;
+
     async fn enqueue_task(
         &self,
         task: &TaskRecord,
@@ -559,6 +598,30 @@ impl RelationalStore {
         }
         self.connection()
     }
+}
+
+fn write_checkpoint(
+    transaction: &Connection,
+    checkpoint: &RunCheckpoint,
+) -> Result<(), PersistError> {
+    let value = checkpoint.value.to_string();
+    let changed = if checkpoint.revision == 0 {
+        transaction.execute(
+            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+                     ON CONFLICT(key) DO NOTHING",
+            params![checkpoint.key, value],
+        )?
+    } else {
+        transaction.execute(
+            "UPDATE workspace_settings SET revision = revision + 1, value = ?2
+                     WHERE key = ?1 AND revision = ?3",
+            params![checkpoint.key, value, checkpoint.revision],
+        )?
+    };
+    if changed != 1 {
+        return Err(PersistError::StaleRevision);
+    }
+    Ok(())
 }
 
 fn read_settings(connection: &Connection, key: &str) -> Result<(i64, Value), PersistError> {
@@ -1067,7 +1130,10 @@ impl Store for RelationalStore {
         migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
         migration.execute_batch(include_str!("sync.sql"))?;
         migration.execute_batch(include_str!("lineage.sql"))?;
+        migration.execute_batch(include_str!("steer.sql"))?;
         migration.execute_batch(include_str!("goals.sql"))?;
+        migration.execute_batch(include_str!("handoff.sql"))?;
+        migration.execute_batch(include_str!("handoff_returns.sql"))?;
         let has_usage_details: bool = migration.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_details')",
             [],
@@ -1222,12 +1288,59 @@ impl Store for RelationalStore {
         Ok((session.clone(), true))
     }
 
+    async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError> {
+        handoff::check(&*self.connection()?, request)
+    }
+
+    async fn admit_handoff(
+        &self,
+        task: &TaskRecord,
+        admission: &Admission,
+        new: &NewHandoff,
+        fingerprint: &str,
+    ) -> Result<(), PersistError> {
+        turns::enqueue(
+            &mut *self.connection()?,
+            task,
+            Some((&new.key, fingerprint)),
+            Some(admission),
+            Some(new),
+        )
+        .map(|_| ())
+    }
+
+    async fn handoffs(&self, session: &str) -> Result<Vec<Handoff>, PersistError> {
+        handoff::list(&*self.read_connection()?, session)
+    }
+
+    async fn handoff(&self, id: &str) -> Result<Option<Handoff>, PersistError> {
+        handoff::get(&*self.read_connection()?, id)
+    }
+
+    async fn pending_handoff_sessions(&self) -> Result<Vec<String>, PersistError> {
+        handoff::pending(&*self.read_connection()?)
+    }
+
+    async fn handoff_batch(&self, session: &str) -> Result<Vec<WakeItem>, PersistError> {
+        handoff::batch(&*self.read_connection()?, session)
+    }
+
+    async fn admit_handoff_wake(
+        &self,
+        task: &TaskRecord,
+        items: &[WakeItem],
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<bool, PersistError> {
+        handoff::wake(&*self.connection()?, task, items, key, fingerprint)
+    }
+
     async fn enqueue_task(
         &self,
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError> {
-        turns::enqueue(&mut *self.connection()?, task, idempotency, None)
+        turns::enqueue(&mut *self.connection()?, task, idempotency, None, None)
     }
 
     async fn admit_task(
@@ -1236,7 +1349,13 @@ impl Store for RelationalStore {
         idempotency: Option<(&str, &str)>,
         admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError> {
-        turns::enqueue(&mut *self.connection()?, task, idempotency, Some(admission))
+        turns::enqueue(
+            &mut *self.connection()?,
+            task,
+            idempotency,
+            Some(admission),
+            None,
+        )
     }
 
     async fn commit_run_batch(
@@ -1247,23 +1366,7 @@ impl Store for RelationalStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for checkpoint in checkpoints {
-            let value = checkpoint.value.to_string();
-            let changed = if checkpoint.revision == 0 {
-                transaction.execute(
-                    "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-                     ON CONFLICT(key) DO NOTHING",
-                    params![checkpoint.key, value],
-                )?
-            } else {
-                transaction.execute(
-                    "UPDATE workspace_settings SET revision = revision + 1, value = ?2
-                     WHERE key = ?1 AND revision = ?3",
-                    params![checkpoint.key, value, checkpoint.revision],
-                )?
-            };
-            if changed != 1 {
-                return Err(PersistError::StaleRevision);
-            }
+            write_checkpoint(&transaction, checkpoint)?;
         }
         for (task, admission) in runs {
             turns::admit_new(&transaction, task, Some(admission))?;
@@ -1300,6 +1403,19 @@ impl Store for RelationalStore {
             return Ok(false);
         }
         turns::write_event(&transaction, event)?;
+        match event.event_type.as_str() {
+            "prompt.approval.requested" => handoff::transition(
+                &transaction,
+                task,
+                "needs_input",
+                Some(&event.id),
+                &event.created_at,
+            )?,
+            "prompt.approval.resolved" => {
+                handoff::transition(&transaction, task, "running", None, &event.created_at)?
+            }
+            _ => {}
+        }
         transaction.commit()?;
         Ok(true)
     }
@@ -1427,12 +1543,17 @@ impl Store for RelationalStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         turns::recover_expired(&transaction, now)?;
+        steer::schedule_followups(&transaction, now)?;
         let task = transaction
             .query_row(
                 &format!("SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
                     AND t.status IN ('failed','cancelled') AND t.last_error=?2
                     AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
+                AND (ready.source<>'handoff_wake' OR (
+                    NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
+                    AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
+                        AND b.status IN ('running','cancel_requested'))))
                 AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
                     AND (blocker.status IN ('running', 'cancel_requested') OR
                         (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
@@ -1475,6 +1596,7 @@ impl Store for RelationalStore {
              lease_owner = ?3, worker_id = ?3, updated_at = ?4, lease_generation = ?5 WHERE id = ?6",
             params![attempts, lease_until, lease_owner, now, generation, task.id],
         )?;
+        handoff::transition(&transaction, &task, "running", None, now)?;
         transaction.commit()?;
         task.status = "running".to_string();
         task.attempts = attempts;

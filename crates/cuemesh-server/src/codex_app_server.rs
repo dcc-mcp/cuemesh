@@ -70,6 +70,7 @@ impl WarmSessions {
     async fn take(
         &self,
         session_id: &str,
+        account_id: &str,
         contract_hash: &str,
         expected_thread_id: Option<&str>,
     ) -> Option<WarmCodexEntry> {
@@ -82,12 +83,14 @@ impl WarmSessions {
             guard.remove(session_id)
         };
         let mut entry = removed?;
-        if Self::matches_request(
-            &entry.contract_hash,
-            contract_hash,
-            &entry.thread_id,
-            expected_thread_id,
-        ) && entry.last_used.elapsed() < Self::idle_limit()
+        if entry.account_id == account_id
+            && Self::matches_request(
+                &entry.contract_hash,
+                contract_hash,
+                &entry.thread_id,
+                expected_thread_id,
+            )
+            && entry.last_used.elapsed() < Self::idle_limit()
         {
             return Some(entry);
         }
@@ -602,10 +605,12 @@ pub(super) async fn prompt(
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
     // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
+    let lane_key = session_runtime::key(&session_id_owned, sink.task).into_owned();
     let mut warm_candidate = match warm {
-        Some((pool, _)) => {
+        Some((pool, account_id)) => {
             pool.take(
-                &session_id_owned,
+                &lane_key,
+                account_id,
                 &contract_hash,
                 target_resume_id.as_deref(),
             )
@@ -784,9 +789,40 @@ pub(super) async fn prompt(
             let mut last_turn_error: Option<String> = None;
             let mut last_error_info: Value = Value::Null;
             let mut retry_error: Option<String> = None;
+            let mut inbox = steer::Inbox::new();
+            let mut pending: Option<(u32, String)> = None;
             loop {
-                let value = receive_with_approvals(
+                let ready =
+                    pending.is_none() && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0;
+                let value = match inbox.read(&mut process, Some(sink), ready).await? {
+                    steer::Frame::Input(input) => {
+                        let rpc = next_rpc_id;
+                        next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
+                        send(&mut process, json!({
+                            "id":rpc, "method":"turn/steer",
+                            "params":{"threadId":thread_id, "expectedTurnId":turn_id,
+                                "input":[{"type":"text","text":input.content,"text_elements":[]}]}
+                        })).await?;
+                        pending = Some((rpc, input.id));
+                        continue;
+                    }
+                    steer::Frame::Provider(value) => value,
+                };
+                // Keep consuming deltas, tool events and approval requests while
+                // waiting for the RPC response; exchange() would discard them.
+                if let Some((rpc, id)) = &pending {
+                    if value["id"] == *rpc && value.get("method").is_none() {
+                        let accepted = value["error"].is_null()
+                            && value["result"].is_object()
+                            && value["result"].get("turnId").is_none_or(|v| v == &turn_id);
+                        sink.store.resolve_input(sink.task, id, accepted).await?;
+                        pending = None;
+                        continue;
+                    }
+                }
+                handle_approval(
                     &mut process,
+                    &value,
                     Some(sink),
                     Some(&open_tools),
                     Some(&progress),
@@ -962,6 +998,9 @@ pub(super) async fn prompt(
                         }
                     }
                     Some("turn/completed") if event["turn"]["id"] == turn_id => {
+                        if let Some((_, id)) = pending.take() {
+                            sink.store.resolve_input(sink.task, &id, false).await?;
+                        }
                         let status = event["turn"]["status"].as_str().unwrap_or("failed");
                         if status == "completed" {
                             return Ok(output);
@@ -1020,7 +1059,7 @@ pub(super) async fn prompt(
         Ok(output) => {
             if let Some((pool, account_id)) = warm {
                 pool.put(
-                    session_id_owned,
+                    lane_key,
                     WarmCodexEntry {
                         account_id: account_id.to_owned(),
                         process,
@@ -1409,15 +1448,6 @@ fn format_codex_approval_reply(
 }
 
 async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
-    receive_with_approvals(process, None, None, None).await
-}
-
-async fn receive_with_approvals(
-    process: &mut AcpProcess,
-    sink: Option<DeltaSink<'_>>,
-    open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
-    progress: Option<&Arc<tokio::sync::Notify>>,
-) -> Result<Value, ServerError> {
     let mut line = String::new();
     if process
         .stdout
@@ -1429,6 +1459,17 @@ async fn receive_with_approvals(
         return Err(invalid_response());
     }
     let value: Value = serde_json::from_str(&line)?;
+    handle_approval(process, &value, None, None, None).await?;
+    Ok(value)
+}
+
+async fn handle_approval(
+    process: &mut AcpProcess,
+    value: &Value,
+    sink: Option<DeltaSink<'_>>,
+    open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    progress: Option<&Arc<tokio::sync::Notify>>,
+) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
         let reply = if let (Some(delta_sink), Some(approval_req)) =
@@ -1462,7 +1503,7 @@ async fn receive_with_approvals(
         };
         send(process, reply).await?;
     }
-    Ok(value)
+    Ok(())
 }
 
 async fn initialize(entry: &cuemesh_manifest::Entrypoint) -> Result<AcpProcess, ServerError> {

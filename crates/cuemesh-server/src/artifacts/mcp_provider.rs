@@ -780,11 +780,15 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Worker")
                 .to_owned();
-            let agent_id = args
-                .get("agent_id")
-                .and_then(Value::as_str)
-                .unwrap_or("auto")
-                .to_owned();
+            // Legacy standalone spawn creates its own root and historically
+            // selects a worker automatically. An existing parent must still
+            // identify the next owner so missing ownership is audited.
+            let agent_id = match args.get("agent_id") {
+                None if args.get("parent_session_id").is_none()
+                    && args.get("parent_run_id").is_none() => "auto",
+                other => other.and_then(Value::as_str).unwrap_or_default(),
+            }
+            .to_owned();
             let skill_ids: Vec<String> = args
                 .get("skill_ids")
                 .cloned()
@@ -2572,7 +2576,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "child_session_id": { "type": "string", "description": "Subagent session ID for inspect, send, or cancel." },
                     "label": { "type": "string", "description": "Human-readable worker name (e.g. 'Laplace', 'Reviewer')." },
                     "role": { "type": "string", "description": "Optional role label (e.g. 'vision-tester', 'worker')." },
-                    "agent_id": { "type": "string", "description": "Target agent or custom runtime ID, or 'auto'." },
+                    "agent_id": { "type": "string", "description": "For spawn, supply a target agent or custom runtime ID, or explicitly request 'auto' routing." },
                     "task": { "type": "string", "description": "Subagent task instruction for action='spawn'." },
                     "message": { "type": "string", "description": "Follow-up prompt for action='send'." },
                     "instructions": { "type": "string", "description": "Optional scoped system instructions for the subagent." },

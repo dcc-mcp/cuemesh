@@ -813,7 +813,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     if matches!(committed, Ok(true)) && terminal(&task.status) {
         super::superagent::on_task_finished(state, &task).await;
     }
-    if completed {
+    // A report is a leaf even if the model echoes a delegation plan.
+    if completed && task.source != handoff::WAKE_SOURCE {
         subagents::on_task_completed(state, &task, output.as_ref()).await;
     }
     if usage.is_some() && !completed {

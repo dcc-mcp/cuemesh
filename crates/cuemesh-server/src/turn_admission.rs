@@ -437,7 +437,16 @@ pub(super) async fn evaluate_admission_handler(
         session_fenced: fenced,
     };
 
-    let decision = admit_turn(effective_surface, &body.message, &live_state);
+    let mut message = body.message;
+    message.engine_can_steer =
+        super::steer::capability(&state, &session.agent_id).await != super::steer::Capability::None;
+    message.engine_can_steer_images = false;
+    message.pending_approval |= !state
+        .pending_run_approvals
+        .for_session(&session.id)
+        .await
+        .is_empty();
+    let decision = admit_turn(effective_surface, &message, &live_state);
     Ok(Json(json!({
         "session_id": session.id,
         "mode": "live",
