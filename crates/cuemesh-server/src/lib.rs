@@ -154,7 +154,6 @@ pub struct AppState {
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
     pub(crate) relay_hub: relay::hub::RelayHub,
     pub(crate) relay_runtime: relay::connector::RelayRuntimeState,
-    pub(crate) live_calls: live_call::LiveCallRegistry,
     pub(crate) subagent_lock: Arc<Mutex<()>>,
     companion: Option<companion::Observer>,
     /// DSH/Hunyuan Harness runtime (layered profile seams, PolicyEngine, DCC capability registry, audit buffer).
@@ -483,7 +482,6 @@ impl AppState {
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
             relay_hub: relay::hub::RelayHub::default(),
             relay_runtime: relay::connector::RelayRuntimeState::default(),
-            live_calls: live_call::LiveCallRegistry::default(),
             subagent_lock: Arc::new(Mutex::new(())),
             companion: None,
             harness,
@@ -894,6 +892,10 @@ pub fn router(state: AppState) -> Router {
             post(live_call::post_utterance),
         )
         .route(
+            "/api/v1/live/sessions/{call_id}/interrupt",
+            post(live_call::interrupt),
+        )
+        .route(
             "/api/v1/live/sessions/{call_id}/events",
             get(live_call::events),
         )
@@ -1108,6 +1110,7 @@ where
     personal::wechat::stop_all_personal_wechat_connectors();
     scheduler_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
+    state_for_shutdown.accounts.stop_all_live_calls().await;
     state_for_shutdown.codex_warm.close_all().await;
 
     state_for_shutdown.gateway.journal.shutdown().await?;
