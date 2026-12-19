@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "connections": [
+    {
+      "id": "fpt-studio",
+      "protocol": "shotgrid",
+      "version": "v1",
+      "origin": "https://studio.shotgrid.autodesk.com",
+      "target": "42",
+      "secret_ref": "env:FPT_ACCESS_TOKEN"
+    },
+    {
+      "id": "multica-lan",
+      "protocol": "multica",
+      "version": "v1",
+      "origin": "https://multica.internal.example",
+      "target": "11111111-1111-4111-8111-111111111111",
+      "secret_ref": "env:MULTICA_INTERNAL_TOKEN"
+    },
+    {
+      "id": "multica-cloud",
+      "protocol": "multica",
+      "version": "v1",
+      "origin": "https://plugin-api.multica.ai",
+      "target": "22222222-2222-4222-8222-222222222222",
+      "secret_ref": "env:MULTICA_CLOUD_TOKEN"
+    },
+    {
+      "id": "openai-studio",
+      "protocol": "openai",
+      "version": "v1",
+      "origin": "https://api.openai.com",
+      "model": "gpt-4.1-mini",
+      "secret_ref": "env:STUDIO_OPENAI"
+    },
+    {
+      "id": "anthropic-studio",
+      "protocol": "anthropic",
+      "version": "v1",
+      "origin": "https://api.anthropic.com",
+      "model": "claude-sonnet-4-5",
+      "secret_ref": "env:STUDIO_ANTHROPIC"
+    },
+    {
+      "id": "sample",
+      "protocol": "plugin",
+      "version": "1",
+      "origin": "http://127.0.0.1:8717",
+      "secret_ref": "env:SAMPLE_PLUGIN_KEY",
+      "operations": [
+        "echo.read"
+      ]
+    },
+    {
+      "id": "federation",
+      "protocol": "local",
+      "version": "1",
+      "target": "generic-agent"
+    }
+  ],
+  "apps": [
+    {
+      "id": "studio-bot",
+      "tenant": "company",
+      "account": "default",
+      "workspace": "studio",
+      "key_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "bindings": [
+        {
+          "alias": "production",
+          "connection": "fpt-studio",
+          "capabilities": [
+            "work.list",
+            "work.get"
+          ]
+        },
+        {
+          "alias": "issues",
+          "connection": "multica-lan",
+          "capabilities": [
+            "work.get",
+            "work.comment"
+          ]
+        },
+        {
+          "alias": "writer",
+          "connection": "openai-studio",
+          "capabilities": [
+            "chat.completions",
+            "responses"
+          ]
+        },
+        {
+          "alias": "assistant",
+          "connection": "anthropic-studio",
+          "capabilities": [
+            "messages"
+          ]
+        },
+        {
+          "alias": "sample",
+          "connection": "sample",
+          "capabilities": [
+            "echo.read"
+          ]
+        },
+        {
+          "alias": "catalog",
+          "connection": "federation",
+          "capabilities": [
+            "external.providers"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cloud-bot",
+      "tenant": "company",
+      "account": "default",
+      "workspace": "cloud",
+      "key_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "bindings": [
+        {
+          "alias": "issues",
+          "connection": "multica-cloud",
+          "capabilities": [
+            "work.get"
+          ]
+        }
+      ]
+    }
+  ]
+}

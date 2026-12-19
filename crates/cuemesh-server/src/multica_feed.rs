@@ -147,7 +147,7 @@ fn identifier(s: &str) -> bool {
     })
 }
 
-fn issue_ref(s: &str) -> bool {
+pub(crate) fn issue_ref(s: &str) -> bool {
     identifier(s) || (s.len() == 36 && Uuid::parse_str(s).is_ok())
 }
 

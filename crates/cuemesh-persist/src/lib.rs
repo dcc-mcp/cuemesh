@@ -28,6 +28,7 @@ mod postgres_store;
 mod reconciliation;
 mod resume;
 mod turns;
+mod usage;
 pub mod work;
 pub use bots::{Bot, BotConfig, BotSchedule, ScheduleConfig};
 pub use goals::{Admission, Goal, GoalLimits, GoalUsage, GOAL_LIMIT_ERROR};
@@ -37,6 +38,7 @@ pub use postgres_store::PostgresStore;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use cuemesh_core::usage::{UsageEntry, UsageFilter, UsagePage};
 use cuemesh_core::{
     ApprovalRecord, EventRecord, MessageRecord, RunRecord, SessionRecord, TaskRecord, UsageRecord,
 };
@@ -295,6 +297,8 @@ pub trait Store: work::WorkStore + Send + Sync {
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError>;
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError>;
+    async fn record_usage(&self, entry: UsageEntry) -> Result<(UsageRecord, bool), PersistError>;
+    async fn usage_page(&self, filter: UsageFilter) -> Result<UsagePage, PersistError>;
     async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError>;
     async fn claim_next_task(
         &self,
@@ -1063,6 +1067,15 @@ impl Store for RelationalStore {
         migration.execute_batch(include_str!("sync.sql"))?;
         migration.execute_batch(include_str!("lineage.sql"))?;
         migration.execute_batch(include_str!("goals.sql"))?;
+        let has_usage_details: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_details')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_usage_details {
+            migration.execute_batch(include_str!("usage.sql"))?;
+            usage::backfill(&db)?;
+        }
         memory_fts::migrate_sqlite_fts(&migration)?;
         migration.commit()?;
         subscription_migration::sqlite(&db)?;
@@ -1394,28 +1407,14 @@ impl Store for RelationalStore {
         transaction.commit()?;
         Ok(())
     }
+    async fn record_usage(&self, entry: UsageEntry) -> Result<(UsageRecord, bool), PersistError> {
+        usage::record(&*self.connection()?, entry)
+    }
+    async fn usage_page(&self, filter: UsageFilter) -> Result<UsagePage, PersistError> {
+        usage::page(&*self.read_connection()?, filter)
+    }
     async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError> {
-        let connection = self.read_connection()?;
-        let mut statement = connection.prepare("SELECT id, session_id, agent_id, provider, model, source, input_tokens, output_tokens, input_bytes, output_bytes, cost_micros, created_at FROM usage_records ORDER BY created_at DESC")?;
-        let rows = statement
-            .query_map(params![], |row| {
-                Ok(UsageRecord {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    agent_id: row.get(2)?,
-                    provider: row.get(3)?,
-                    model: row.get(4)?,
-                    source: row.get(5)?,
-                    input_tokens: row.get(6)?,
-                    output_tokens: row.get(7)?,
-                    input_bytes: row.get(8)?,
-                    output_bytes: row.get(9)?,
-                    cost_micros: row.get(10)?,
-                    created_at: row.get(11)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        usage::list(&*self.read_connection()?)
     }
 
     async fn claim_next_task(
@@ -1922,6 +1921,10 @@ pub fn now() -> String {
 }
 
 fn write_usage(connection: &Connection, usage: &UsageRecord) -> Result<(), PersistError> {
+    usage::legacy(connection, usage, "runtime")
+}
+
+fn insert_counters(connection: &Connection, usage: &UsageRecord) -> Result<(), PersistError> {
     connection.execute(
             "INSERT INTO usage_records(id, session_id, agent_id, provider, model, source, input_tokens, output_tokens, input_bytes, output_bytes, cost_micros, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![

@@ -1,0 +1,14 @@
+{
+  "repository": "dcc-mcp/artwork",
+  "revision": "29a830a3b32e3745afbcadd706adbb9e85d6ba18",
+  "version": "0.2.0-rc.1",
+  "sha256": {
+    "README.md": "8eccf122f4645cc92f6100d7028b0c6386e68a5e1eead85608a1ebe7831e2480",
+    "studio/system.json": "61b17ee077983f508677704f4c7c2b9d21bb7b165eb5ef31b9f7512eafbc52d6",
+    "studio/ui/README.md": "af7547950ba44119ef2a4a95c30fc68d6cd6df18fae7edb6c9f5711c252827cf",
+    "studio/ui/tokens.css": "e7608365c29d3410247bbb59c4cf671ce18bda3542c6b9a8ecee434884bc0649",
+    "studio/brand/README.md": "8a04db19a3d92adbe4cfe5d6483110d2ba9fab3a2e081490bf52005d25ca5081",
+    "studio/ui/reading/README.md": "fa8ad0eae112cbc0538769601d941630263f45d95e8d43c14ae762d0c7b85904",
+    "studio/font/README.md": "81b1be95c5124396dea307c5cf9f408e6a9d276c5ce8e1961adc37adde6c3f45"
+  }
+}

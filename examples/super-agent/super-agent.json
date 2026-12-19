@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "account": "default",
+      "tenant": "company",
+      "workspace": "studio",
+      "agent": "maya",
+      "app": "studio-bot",
+      "speaker": "alice",
+      "thread": "root",
+      "memory": true,
+      "surface": "chatbot",
+      "token_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "model": "writer",
+      "model_context": true,
+      "share": "project"
+    },
+    {
+      "account": "default",
+      "tenant": "company",
+      "workspace": "studio",
+      "agent": "maya",
+      "app": "studio-bot",
+      "speaker": "alice",
+      "thread": "root",
+      "memory": true,
+      "surface": "dcc",
+      "token_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "model": "writer",
+      "model_context": true,
+      "share": "project",
+      "target": {
+        "host": "maya",
+        "instance": "maya-run",
+        "pid": 123,
+        "scene": true
+      }
+    },
+    {
+      "account": "default",
+      "tenant": "company",
+      "workspace": "studio",
+      "agent": "maya",
+      "app": "studio-bot",
+      "speaker": "alice",
+      "thread": "root",
+      "memory": false,
+      "surface": "browser",
+      "token_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "model": "writer",
+      "model_context": true
+    },
+    {
+      "account": "default",
+      "tenant": "company",
+      "workspace": "studio",
+      "agent": "maya",
+      "app": "studio-bot",
+      "speaker": "alice",
+      "thread": "root",
+      "memory": false,
+      "surface": "wecom_group",
+      "channel": "bot",
+      "room": "artists",
+      "mention": "@Buddy",
+      "target": {
+        "host": "maya",
+        "instance": "maya-run",
+        "pid": 123
+      }
+    }
+  ]
+}

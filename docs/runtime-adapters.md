@@ -1,5 +1,26 @@
 # Runtime adapter boundaries
 
+## Service ingress
+
+The optional [service gateway](service-gateway.md) resolves an app credential
+to one account, tenant and workspace. A connection owns the protocol version,
+origin or local runtime ID, target and secret reference. A binding grants an
+alias a subset of operations. Native and common routes share this resolver.
+The [Desktop directory](desktop-integrations.md) projects only those grants.
+
+Use [local services](local-services.md) for managed ACP and model sessions,
+registered work trackers, tool metadata and external client descriptors.
+Only the local adapter projects an isolated runtime identity into the regular
+session scheduler. Native model HTTP calls have separate request lifetimes.
+An external service can implement the [plugin protocol](plugin-packages.md).
+
+The [Super Agent](super-agent.md) validates each endpoint independently
+and may delegate only under a matching internal chat grant. It references
+[retained facts](memory-providers.md) separately from transcript history.
+The [usage ledger](usage-analytics.md) differentiates dispatch from runtime
+counters, external reports and historical imports. ADR 0003 remains a proposal
+for broader delegation semantics.
+
 CueMesh keeps runtime protocols behind server adapters. The first extraction
 is deliberately limited to managed session options; it is not a dynamic
 plugin loader or a new worker protocol.

@@ -70,7 +70,7 @@ seconds, capped at 1 MiB, with redirects disabled and a 10 s timeout. Errors:
 | 502 | The gateway is unreachable, returned a non-2xx status, or sent a body that is not a catalog |
 | 404 | No such integration |
 
-`chat.completions` is deliberately **not** proxied. CueMesh admits work to a
-runtime and records where the tokens went; a generic completion proxy would be
-a second, unaudited model path. When a runtime needs gateway models, the runtime
-calls the gateway with its own credential, and CueMesh still owns the run.
+This integration endpoint remains catalog-only. The optional
+[service gateway](service-gateway.md) exposes scoped app routes under
+`/v1` and `/native`. Model clients use an app key and a bound model alias.
+See [model protocols](model-gateway.md) for streaming, tool and storage limits.

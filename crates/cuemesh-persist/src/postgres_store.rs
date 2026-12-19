@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("lineage.sql"),
     include_str!("goals.sql"),
     include_str!("postgres/008_inbox_counters.sql"),
+    include_str!("usage.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -208,6 +209,9 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
             subscription_migration::postgres(&transaction)?;
         }
         transaction.execute_batch(migration)?;
+        if index + 1 == 11 {
+            usage::backfill(&transaction)?;
+        }
         transaction.execute(
             "INSERT INTO cuemesh_schema_migrations(version) VALUES (?1)",
             [(index + 1) as i64],
@@ -733,6 +737,12 @@ impl Store for PostgresStore {
 
     async fn list_usage(&self) -> Result<Vec<UsageRecord>, PersistError> {
         dispatch!(self, Store::list_usage)
+    }
+    async fn record_usage(&self, entry: UsageEntry) -> Result<(UsageRecord, bool), PersistError> {
+        dispatch!(self, Store::record_usage, entry)
+    }
+    async fn usage_page(&self, filter: UsageFilter) -> Result<UsagePage, PersistError> {
+        dispatch!(self, Store::usage_page, filter)
     }
 
     async fn claim_next_task(

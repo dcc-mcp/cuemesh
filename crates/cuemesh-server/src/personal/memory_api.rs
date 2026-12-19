@@ -11,6 +11,22 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
 
+pub(crate) async fn memory_records(
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    principal: Option<axum::Extension<cuemesh_core::platform::Principal>>,
+    headers: axum::http::HeaderMap,
+    Path(agent): Path<String>,
+    Json(req): Json<crate::memory_provider::Request>,
+) -> Result<impl axum::response::IntoResponse, ServerError> {
+    let result =
+        crate::memory_provider::execute(&state, principal.as_deref(), &headers, &agent, req)
+            .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(result),
+    ))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct PutPersonalIdentityRequest {
     name: String,
