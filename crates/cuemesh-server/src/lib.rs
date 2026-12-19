@@ -187,7 +187,6 @@ impl std::ops::Deref for AppState {
 
 // A reconnect replaces both the writer and its request/stream IDs together.
 struct WecomConnection {
-    account_id: String,
     sender: mpsc::UnboundedSender<Value>,
     reply: Option<WecomReplyContext>,
 }
@@ -196,6 +195,10 @@ struct WecomReplyContext {
     session_id: String,
     request_id: String,
     stream_id: String,
+}
+
+fn wecom_connection_key(account_id: &str, channel_id: &str) -> String {
+    format!("{account_id}:{channel_id}")
 }
 
 struct AcpProcess {
@@ -5348,8 +5351,7 @@ async fn send_channel_message(
         })?;
         let connections = state.wecom_connections.lock().await;
         let connection = connections
-            .get(&id)
-            .filter(|connection| connection.account_id == state.account_id)
+            .get(&wecom_connection_key(&state.account_id, &id))
             .ok_or_else(|| ServerError::InvalidRequest(format!("channel {id} is not connected")))?;
         let context = connection
             .reply
@@ -5396,13 +5398,27 @@ async fn send_channel_message(
 
 fn start_wecom_connectors(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
-    for channel in &state.directory.team().channels {
-        if channel_uses_wecom_websocket(channel) {
-            let state = state.clone();
-            let channel_id = channel.id.clone();
-            handles.push(tokio::spawn(async move {
-                run_wecom_connector(state, channel_id).await;
-            }));
+    let mut account_ids = vec![accounts::DEFAULT_ACCOUNT_ID.to_string()];
+    account_ids.extend(
+        state
+            .accounts
+            .active_account_ids()
+            .into_iter()
+            .filter(|account_id| account_id != accounts::DEFAULT_ACCOUNT_ID),
+    );
+    for account_id in account_ids {
+        for channel in &state.directory.team().channels {
+            if channel_uses_wecom_websocket(channel) {
+                let state = state.clone();
+                let channel_id = channel.id.clone();
+                let account_id = account_id.clone();
+                handles.push(tokio::spawn(async move {
+                    let Ok(state) = state.for_account_id(&account_id).await else {
+                        return;
+                    };
+                    run_wecom_connector(state, channel_id).await;
+                }));
+            }
         }
     }
     handles
@@ -5498,9 +5514,8 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
         retry_delay = Duration::from_secs(1);
         let (sender, mut outbound) = mpsc::unbounded_channel::<Value>();
         state.wecom_connections.lock().await.insert(
-            channel.id.clone(),
+            wecom_connection_key(&state.account_id, &channel.id),
             WecomConnection {
-                account_id: state.account_id.clone(),
                 sender: sender.clone(),
                 reply: None,
             },
@@ -5538,7 +5553,11 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                 }
             }
         }
-        state.wecom_connections.lock().await.remove(&channel.id);
+        state
+            .wecom_connections
+            .lock()
+            .await
+            .remove(&wecom_connection_key(&state.account_id, &channel.id));
         tokio::time::sleep(retry_delay).await;
     }
 }
@@ -5620,10 +5639,8 @@ async fn handle_wecom_frame(
         .wecom_connections
         .lock()
         .await
-        .get_mut(&channel.id)
-        .filter(|connection| {
-            connection.account_id == state.account_id && connection.sender.same_channel(sender)
-        })
+        .get_mut(&wecom_connection_key(&state.account_id, &channel.id))
+        .filter(|connection| connection.sender.same_channel(sender))
     {
         connection.reply = Some(WecomReplyContext {
             session_id: session.id.clone(),
@@ -6241,8 +6258,8 @@ async fn list_channels(accounts::ScopedState(state): accounts::ScopedState) -> J
                     "transport": if websocket { "websocket" } else { "http" },
                     "connected": websocket
                         && connected_wecom
-                            .get(&channel.id)
-                            .is_some_and(|connection| connection.account_id == state.account_id)
+                            .get(&wecom_connection_key(&state.account_id, &channel.id))
+                            .is_some()
                 }
             })
         })
