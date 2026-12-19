@@ -29,17 +29,11 @@ impl WecomScanSession {
         }
     }
 
-    /// The writer runs at most once, only for the current challenge. A failed
-    /// write leaves the pending scan available until its original deadline.
-    pub(super) fn confirm<T, E>(
-        &mut self,
-        receipt: Receipt<'_>,
-        now: i64,
-        persist: impl FnOnce() -> Result<(String, T), E>,
-    ) -> Result<Option<T>, E> {
+    /// Reserve the current challenge before releasing the session mutex for I/O.
+    pub(super) fn claim_confirmation(&mut self, receipt: Receipt<'_>, now: i64) -> bool {
         self.expire_if_due(now);
         if self.status != "pending" {
-            return Ok(None);
+            return false;
         }
         if let Receipt::Poll(sent) = receipt {
             if sent.status != "pending"
@@ -50,14 +44,22 @@ impl WecomScanSession {
                 || self.source_id.is_none()
                 || self.source_id != sent.source_id
             {
-                return Ok(None);
+                return false;
             }
         }
-        let (id, installation) = persist()?;
+        self.status = "confirming".into();
+        true
+    }
+
+    pub(super) fn complete_confirmation(&mut self, id: String) {
         self.status = "success".into();
         self.installation_id = Some(id);
         self.scode = None;
-        Ok(Some(installation))
+    }
+
+    pub(super) fn fail_confirmation(&mut self, now: i64) {
+        self.status = "pending".into();
+        self.expire_if_due(now);
     }
 }
 

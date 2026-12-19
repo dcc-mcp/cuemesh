@@ -21,6 +21,66 @@ fn test_workspace(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, root)
 }
 
+pub(super) async fn pairing_test_state() -> (tempfile::TempDir, crate::AppState) {
+    use cuemesh_core::Directory;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::{SqliteStore, Store};
+    use std::sync::Arc;
+    let tmp = tempfile::tempdir().unwrap();
+    let manifests = tmp.path().join("manifests");
+    fs::create_dir(&manifests).unwrap();
+    fs::write(manifests.join("team.cuemesh.yaml"),
+        "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: pairing-test\nagents:\n  - id: lead\n    type: generic\n    entrypoints:\n      acp:\n        command: [echo, ok]\n").unwrap();
+    let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+    let state = crate::AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+        .unwrap()
+        .with_personal_directory(tmp.path().join("personal"));
+    (tmp, state)
+}
+
+#[test]
+fn atomic_write_replacement_cleans_up_on_success_and_rename_failure() {
+    use super::workspace::atomic_write_raw;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("installations.json");
+    atomic_write_raw(&path, "original").unwrap();
+    atomic_write_raw(&path, "replacement").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+    let blocked = tmp.path().join("directory");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("keep"), "original").unwrap();
+    assert!(atomic_write_raw(&blocked, "replacement").is_err());
+    assert_eq!(
+        fs::read_to_string(blocked.join("keep")).unwrap(),
+        "original"
+    );
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_keeps_private_installation_permissions() {
+    use super::workspace::atomic_write_raw;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("installations.json");
+    atomic_write_raw(&path, "original").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for mode in [0o600, 0o640] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        atomic_write_raw(&path, "replacement").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+}
+
 #[test]
 fn memory_budget_archives_oldest_and_recalls_from_archive() {
     let dir =

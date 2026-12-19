@@ -68,7 +68,7 @@ pub(super) struct WechatScanSession {
     pub(super) installation_id: Option<String>,
     pub(super) error_reason: Option<String>,
     pub(super) error_detail: Option<String>,
-    /// A new PIN, expiry or confirmation claim invalidates earlier polls.
+    /// A new PIN, redirect, expiry or confirmation claim invalidates earlier polls.
     pub(super) generation: u64,
 }
 
@@ -117,6 +117,12 @@ impl WechatScanSession {
 
     pub(super) fn claim_confirmation(&mut self) {
         self.status = "confirming".into();
+    }
+
+    pub(super) fn redirect(&mut self, base_url: String) {
+        self.base_url = base_url;
+        self.status = "scanned".into();
+        self.generation = self.generation.saturating_add(1);
     }
 
     pub(super) fn fail_confirmation(&mut self, failure: ConfirmationFailure) {

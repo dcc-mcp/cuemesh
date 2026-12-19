@@ -10,6 +10,9 @@
 
 mod pairing;
 
+#[cfg(test)]
+mod tests;
+
 use super::lanes::ensure_personal_session;
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
@@ -1103,17 +1106,35 @@ fn commit_wecom_scan(
     receipt: Receipt<'_>,
     persist: impl FnOnce() -> Result<WecomInstallation, ServerError>,
 ) -> Result<(WecomScanSession, Option<WecomInstallation>), ServerError> {
-    let mut current = wecom_scan_snapshot(agent_id, session_id)?;
-    let result = current.confirm(receipt, current_epoch_secs(), || {
-        persist().map(|installation| (installation.id.clone(), installation))
-    })?;
-    if result.is_some() {
-        let mut map = scan_sessions().lock().unwrap();
-        if let Some(session) = map.get_mut(session_id) {
-            *session = current.clone();
+    {
+        let mut map = scan_sessions()
+            .lock()
+            .map_err(|_| ServerError::InvalidRequest("wecom session lock poisoned".into()))?;
+        let current = map
+            .get_mut(session_id)
+            .filter(|s| s.agent_id == agent_id && s.session_id == session_id)
+            .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+        if !current.claim_confirmation(receipt, current_epoch_secs()) {
+            return Ok((current.clone(), None));
         }
     }
-    Ok((current, result))
+    let result = persist();
+    let mut map = scan_sessions()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wecom session lock poisoned".into()))?;
+    let current = map
+        .get_mut(session_id)
+        .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+    match result {
+        Ok(installation) => {
+            current.complete_confirmation(installation.id.clone());
+            Ok((current.clone(), Some(installation)))
+        }
+        Err(err) => {
+            current.fail_confirmation(current_epoch_secs());
+            Err(err)
+        }
+    }
 }
 
 pub(crate) async fn get_wecom_scan_status(
@@ -1471,11 +1492,11 @@ pub(crate) async fn delete_wecom_installation(
             "wecom lifecycle lock poisoned".into(),
         ));
     };
-    stop_installation_connector(&agent_id, &install_id);
     let root = workspace_root(&state, &agent_id);
     let mut items = load_installations(&root)?;
     items.retain(|i| i.id != install_id);
     save_installations(&root, &items)?;
+    stop_installation_connector(&agent_id, &install_id);
     append_trace_event(
         &root,
         "wecom",

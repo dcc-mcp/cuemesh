@@ -19,6 +19,18 @@ fn pending() -> WechatScanSession {
     }
 }
 
+#[test]
+fn redirect_rejects_prior_confirmation_and_allows_a_fresh_poll() {
+    let mut scan = pending();
+    let sent = scan.generation;
+    assert!(scan.apply_poll(sent, 95, |s| s
+        .redirect("https://next.weixin.qq.com".into())));
+    assert!(!scan.apply_poll(sent, 96, WechatScanSession::claim_confirmation));
+    assert_eq!(scan.status, "scanned");
+    assert_eq!(scan.base_url, "https://next.weixin.qq.com");
+    assert!(scan.apply_poll(scan.generation, 97, WechatScanSession::claim_confirmation));
+}
+
 fn saved_bindings() -> Vec<WechatInstallation> {
     // Older records can lack the optional credential fields.
     serde_json::from_value(serde_json::json!([{

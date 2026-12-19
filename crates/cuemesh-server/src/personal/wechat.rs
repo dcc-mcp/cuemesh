@@ -1034,8 +1034,7 @@ async fn poll_and_advance_wechat_session(
                     if let Some(host) = resp.get("redirect_host").and_then(Value::as_str) {
                         if let Ok(next_base) = trusted_ilink_base(&format!("https://{host}")) {
                             update_session_if_current(session_id, snapshot.generation, |s| {
-                                s.base_url = next_base;
-                                s.status = "scanned".to_string();
+                                s.redirect(next_base);
                             });
                         }
                     }
@@ -1149,11 +1148,11 @@ pub(crate) async fn delete_wechat_installation(
     Path((agent_id, install_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let _guard = installations_write_lock()?;
-    stop_wechat_connector(&agent_id, &install_id);
     let root = workspace_root(&state, &agent_id);
     let mut items = load_installations(&root)?;
     items.retain(|i| i.id != install_id || i.agent_id != agent_id);
     save_installations(&root, &items)?;
+    stop_wechat_connector(&agent_id, &install_id);
     append_trace_event(
         &root,
         "wechat",
@@ -1238,6 +1237,35 @@ fn finalize_wechat_installation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_deletion_keeps_wechat_connector_running() {
+        let (_tmp, state) = crate::personal::tests::pairing_test_state().await;
+        let root = workspace_root(&state, "lead");
+        ensure_workspace_dirs(&root).unwrap();
+        fs::write(root.join("wechat_installations.json"), "[").unwrap();
+        let id = Uuid::new_v4().to_string();
+        let key = runtime_key("lead", &id);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        live_registry().lock().unwrap().insert(
+            key.clone(),
+            LiveWechatEntry {
+                handle: tokio::spawn(std::future::pending()),
+                status: WechatRuntimeStatus::default(),
+                shutdown_tx,
+            },
+        );
+        let result = delete_wechat_installation(State(state), Path(("lead".into(), id))).await;
+        let entry = live_registry().lock().unwrap().remove(&key).unwrap();
+        assert!(result.is_err());
+        assert!(!entry.handle.is_finished());
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(
+            fs::read_to_string(root.join("wechat_installations.json")).unwrap(),
+            "["
+        );
+        entry.handle.abort();
+    }
 
     #[test]
     fn trusted_ilink_base_enforces_weixin_domain() {
