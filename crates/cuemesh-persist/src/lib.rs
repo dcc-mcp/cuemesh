@@ -19,7 +19,6 @@ pub use sync::{
     SyncRecord, SyncResult, SyncRole, SyncStatus, MAX_CHANGE_PAGE_BYTES,
 };
 
-use rusqlite::OptionalExtension as _;
 mod goals;
 mod handoff;
 pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};
@@ -29,6 +28,7 @@ pub mod memory_fts;
 mod postgres_store;
 mod reconciliation;
 mod resume;
+mod sqlite_migration;
 mod steer;
 pub use steer::{SteerInput, SteerStore};
 mod turns;
@@ -564,10 +564,7 @@ impl RelationalStore {
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         }
         let connection = rusqlite::Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        // A committed dispatch receipt must survive loss of power, not just a process
-        // crash. NORMAL can lose a WAL commit after the runtime has already acted.
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        sqlite_migration::configure(&connection)?;
         let reads = ReadPool::open(path)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(Connection::Sqlite(connection))),
@@ -956,196 +953,8 @@ impl Store for RelationalStore {
         let Some(connection) = db.sqlite() else {
             return postgres_store::migrate(&db);
         };
-        connection.execute_batch(
-            r#"
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                agent_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                closed_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                agent_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'api',
-                thread_id TEXT,
-                worker_id TEXT,
-                execution_dir TEXT,
-                prompt TEXT NOT NULL,
-                status TEXT NOT NULL,
-                attempts INTEGER NOT NULL,
-                max_attempts INTEGER NOT NULL,
-                run_after TEXT NOT NULL,
-                lease_until TEXT,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                completed_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS tasks_due_idx ON tasks(status, run_after, lease_until);
-            CREATE TABLE IF NOT EXISTS usage_records (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                agent_id TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL,
-                source TEXT NOT NULL,
-                input_tokens INTEGER NOT NULL,
-                output_tokens INTEGER NOT NULL,
-                input_bytes INTEGER NOT NULL,
-                output_bytes INTEGER NOT NULL,
-                cost_micros INTEGER NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS usage_created_idx ON usage_records(created_at);
-            CREATE INDEX IF NOT EXISTS usage_agent_idx ON usage_records(agent_id, created_at);
-            CREATE TABLE IF NOT EXISTS runs (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                agent_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                status TEXT NOT NULL,
-                skill_id TEXT,
-                server_id TEXT,
-                tool TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                finished_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                seq INTEGER NOT NULL,
-                event_type TEXT NOT NULL,
-                data_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(session_id, seq)
-            );
-            CREATE TABLE IF NOT EXISTS approvals (
-                id TEXT PRIMARY KEY,
-                session_id TEXT REFERENCES sessions(id),
-                run_id TEXT REFERENCES runs(id),
-                status TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                decided_at TEXT,
-                decided_by TEXT
-            );
-            CREATE TABLE IF NOT EXISTS prompt_requests (
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                key TEXT NOT NULL,
-                fingerprint TEXT NOT NULL,
-                task_id TEXT NOT NULL REFERENCES tasks(id),
-                PRIMARY KEY(session_id, key)
-            );
-            CREATE TABLE IF NOT EXISTS session_imports (
-                agent_id TEXT NOT NULL,
-                source TEXT NOT NULL,
-                external_id TEXT NOT NULL,
-                digest TEXT NOT NULL,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                PRIMARY KEY(agent_id, source, external_id)
-            );
-            CREATE INDEX IF NOT EXISTS tasks_session_status ON tasks(session_id, status);
-            CREATE TABLE IF NOT EXISTS agent_plugin_overrides (
-                agent_id TEXT NOT NULL,
-                plugin_id TEXT NOT NULL,
-                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                PRIMARY KEY(agent_id, plugin_id)
-            );
-            CREATE TABLE IF NOT EXISTS channel_inbox (
-                channel_id TEXT NOT NULL,
-                platform_event_id TEXT NOT NULL,
-                processed_at TEXT NOT NULL,
-                PRIMARY KEY(channel_id, platform_event_id)
-            );
-            CREATE TABLE IF NOT EXISTS channel_sessions (
-                channel_id TEXT NOT NULL,
-                conversation_id TEXT NOT NULL,
-                agent_id TEXT NOT NULL,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                PRIMARY KEY(channel_id, conversation_id, agent_id)
-            );
-            "#,
-        )?;
-        // Earlier local databases could contain tied message sequences.
-        connection.execute_batch(
-            "BEGIN IMMEDIATE;
-             WITH ranked AS (
-                SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq, created_at, id) - 1 AS next_seq
-                FROM messages
-                WHERE session_id IN (SELECT session_id FROM messages GROUP BY session_id, seq HAVING COUNT(*) > 1)
-             )
-             UPDATE messages SET seq = (SELECT next_seq FROM ranked WHERE ranked.id = messages.id)
-             WHERE id IN (SELECT id FROM ranked);
-             CREATE UNIQUE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
-             COMMIT;"
-        )?;
-        let migration =
-            rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-        for (table, name, definition) in [
-            ("tasks", "lease_owner", "TEXT"),
-            ("tasks", "lease_generation", "INTEGER NOT NULL DEFAULT 0"),
-            ("tasks", "source", "TEXT NOT NULL DEFAULT 'api'"),
-            ("tasks", "thread_id", "TEXT"),
-            ("tasks", "worker_id", "TEXT"),
-            ("tasks", "execution_dir", "TEXT"),
-            ("tasks", "options_json", "TEXT"),
-            ("tasks", "context_json", "TEXT"),
-            ("messages", "context_json", "TEXT"),
-        ] {
-            let present = migration
-                .query_row(
-                    "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1",
-                    [table, name],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if !present {
-                migration.execute(
-                    &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
-                    params![],
-                )?;
-            }
-        }
-        inbox::migrate(&migration)?;
-        bots::migrate(&migration)?;
-        migration.execute_batch(include_str!("work.sql"))?;
-        migration.execute_batch(include_str!("feed.sql"))?;
-        migration.execute_batch(include_str!("resume.sql"))?;
-        migration.execute_batch(include_str!("prompt_dispatch.sql"))?;
-        migration.execute_batch(include_str!("sync.sql"))?;
-        migration.execute_batch(include_str!("lineage.sql"))?;
-        migration.execute_batch(include_str!("steer.sql"))?;
-        migration.execute_batch(include_str!("goals.sql"))?;
-        migration.execute_batch(include_str!("handoff.sql"))?;
-        migration.execute_batch(include_str!("handoff_returns.sql"))?;
-        migration.execute_batch(include_str!("handoff_sender.sql"))?;
-        let has_usage_details: bool = migration.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_details')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_usage_details {
-            migration.execute_batch(include_str!("usage.sql"))?;
-            usage::backfill(&db)?;
-        }
-        memory_fts::migrate_sqlite_fts(&migration)?;
-        migration.commit()?;
+        sqlite_migration::migrate(&db, connection)?;
+        // Run feature checks even when the versioned schema was already current.
         subscription_migration::sqlite(&db)?;
         Ok(())
     }

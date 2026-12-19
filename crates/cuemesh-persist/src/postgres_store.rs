@@ -198,14 +198,22 @@ pub(super) fn migrate(connection: &db::Connection) -> Result<(), PersistError> {
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS cuemesh_schema_migrations (version BIGINT PRIMARY KEY)",
     )?;
-    let present: i64 = transaction.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM cuemesh_schema_migrations",
+    let (first, present, count): (i64, i64, i64) = transaction.query_row(
+        "SELECT COALESCE(MIN(version), 1), COALESCE(MAX(version), 0), COUNT(*)
+         FROM cuemesh_schema_migrations",
         params![],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if present > MIGRATIONS.len() as i64 {
         return Err(PersistError::Conflict(
             "PostgreSQL schema requires a newer CueMesh version",
+        ));
+    }
+    // The primary key makes 1..=present the only valid nonempty prefix.
+    // Replaying an unknown subset of ALTERs could corrupt an edited history.
+    if first != 1 || count != present {
+        return Err(PersistError::Conflict(
+            "PostgreSQL migration history is not contiguous",
         ));
     }
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(present as usize) {
