@@ -180,6 +180,16 @@ impl SteerStore for RelationalStore {
 /// Promote untouched or explicitly rejected inputs under the scheduler's claim
 /// transaction. Never resend an ambiguous provider write or revive a stopped run.
 pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), PersistError> {
+    // Claims run frequently, including while another request may hold a lock on
+    // sessions. Avoid touching that table when the durable input queue is empty.
+    let has_pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM steer_inputs WHERE state IN ('queued','next_turn'))",
+        params![],
+        |r| r.get(0),
+    )?;
+    if !has_pending {
+        return Ok(());
+    }
     let pending = tx.prepare("SELECT i.run_id,i.input_id,i.content FROM steer_inputs i
         JOIN tasks t ON t.id=i.run_id JOIN sessions s ON s.id=t.session_id
         WHERE i.state IN ('queued','next_turn') AND t.status IN ('completed','failed') AND s.status='open'
