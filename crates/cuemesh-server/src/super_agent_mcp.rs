@@ -584,6 +584,7 @@ async fn handle_sa_issue(
         "list" => issues::list_issues(
             state,
             issues::ListIssuesQuery {
+                cursor: opt_str(&args, "cursor"),
                 source: opt_str(&args, "source"),
                 project: opt_str(&args, "project"),
                 kind: opt_str(&args, "kind"),
@@ -1367,6 +1368,7 @@ pub(crate) fn super_agent_tool_descriptors_for(state: &AppState) -> Vec<Value> {
                     ], Some("list"))),
                     ("id", s_str()),
                     ("source", s_str()),
+                    ("cursor", s_str()),
                     ("status", s_str()),
                     ("priority", s_str()),
                     ("q", s_str()),

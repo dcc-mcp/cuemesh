@@ -125,8 +125,8 @@ const terminal = (run) => ["completed", "failed", "cancelled"].includes(run.stat
 const psql = (sql) => cli(["exec", database, "psql", "-XAt", "--no-password", "-U", "cuemesh", "-d", "cuemesh", "-c", sql]);
 
 function assertSchemaMigrations() {
-  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}");
-  for (const table of ["usage_details", "handoffs", "steer_inputs", "handoff_returns", "handoff_senders", "steer_receipts"]) {
+  assert.equal(psql("SELECT array_agg(version ORDER BY version) FROM cuemesh_schema_migrations"), "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}");
+  for (const table of ["usage_details", "handoffs", "steer_inputs", "handoff_returns", "handoff_senders", "steer_receipts", "issue_records", "issue_terms", "issue_approval_links"]) {
     assert.equal(psql("SELECT to_regclass('" + table + "')::text"), table);
   }
 }
@@ -219,6 +219,33 @@ async function checkWork(a, b) {
   return { item, version, payload };
 }
 
+async function checkIssues(base) {
+  const description = Array.from({ length: 16_384 }, (_, index) =>
+    String.fromCharCode(97 + ((index * 31 + Math.floor(index / 7)) % 26))).join("");
+  const created = await request(base, "/issues", {
+    method: "POST",
+    status: 201,
+    body: {
+      title: "PostgreSQL indexed issue",
+      description,
+      external_binding: {
+        tracker_id: "jira",
+        driver: "generic",
+        external_id: "JIRA-402",
+        external_key: "402",
+        sync_direction: "bidirectional",
+        sync_state: "synced",
+      },
+    },
+  });
+  assert.equal(created.issue.title, "PostgreSQL indexed issue");
+  for (const term of ["JIRA-402", "402"]) {
+    const result = await request(base, "/issues?q=" + encodeURIComponent(term));
+    assert(result.items.some((item) => item.id === created.issue.id), "missing external search term " + term);
+  }
+  console.log("PostgreSQL issue write and external ID/key search passed");
+}
+
 try {
   cli(["network", "create", runId]);
   networkCreated = true;
@@ -308,6 +335,7 @@ try {
   assert.equal(pinned.pinned, true);
   await request(b, inboxItem, { ...edit, status: 412 });
   const work = await checkWork(a, b);
+  await checkIssues(a);
   await checkGoal(a, b);
   console.log("Inbox, signed webhook deduplication, and Work revision checks passed");
 

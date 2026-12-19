@@ -93,6 +93,83 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn projected_issue_reads_preserve_detail_and_filter_shapes() {
+    let (app, _dir) = build_app().await;
+    let (status, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({
+            "title": "Indexed issue", "description": "Original body",
+            "metadata": {"project": "Engine"}, "labels": ["storage"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let key = created["issue"]["key"].as_str().unwrap();
+    let id = created["issue"]["id"].as_str().unwrap();
+    let (status, child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({
+            "title": "Child", "parent_id": key
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(child["issue"]["parent_id"], id);
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/issues/{key}"),
+        Some(json!({"status": "done"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/issues/{key}/comments"),
+        Some(json!({"body": "Saved comment"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{}", key.to_ascii_lowercase()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["issue"]["description"], "Original body");
+    assert_eq!(detail["issue"]["comments"][0]["body"], "Saved comment");
+    assert_eq!(detail["subtasks"][0]["id"], child["issue"]["id"]);
+    assert_eq!(detail["pending_approvals"], json!([]));
+    let (status, list) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/issues?project=engine&status=closed&compact=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["counts_by_status"]["done"], 1);
+    assert_eq!(list["items"][0]["subtask_count"], 1);
+    for field in [
+        "items",
+        "projects",
+        "sources",
+        "compact",
+        "counts_by_status",
+    ] {
+        assert!(list.get(field).is_some(), "missing {field}");
+    }
+}
+
+#[tokio::test]
 async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat() {
     // 1. Mock external Jira + TAPD + OpenAI-compatible runtime server
     let mock_router = axum::Router::new()
