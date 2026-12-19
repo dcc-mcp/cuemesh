@@ -1179,6 +1179,11 @@ struct ActiveCall {
     /// Run IDs that already emitted their terminal `live.reply.done` so delayed status
     /// snapshots or duplicate events never overtake a completed reply.
     finalized_runs: Mutex<std::collections::HashSet<String>>,
+    /// Serialize interrupt requests and cancellation announcements, independently
+    /// of normal success and failure finalization.
+    interrupt_lock: Mutex<()>,
+    #[cfg(test)]
+    before_cancel: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
     /// follower cancellation events do not speak a duplicate announcement.
     announced_cancelled: Mutex<std::collections::HashSet<String>>,
@@ -1795,6 +1800,9 @@ pub(super) async fn create_session(
         active_run: Mutex::new(None),
         queued_runs: Mutex::new(std::collections::VecDeque::new()),
         finalized_runs: Mutex::new(std::collections::HashSet::new()),
+        interrupt_lock: Mutex::new(()),
+        #[cfg(test)]
+        before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2028,116 +2036,87 @@ async fn interrupt_active_run(
     call: &Arc<ActiveCall>,
     reason: &'static str,
 ) -> Result<Option<ActiveLiveRun>, LiveCallError> {
-    let in_flight = loop {
-        let candidate = {
-            let active = call.active_run.lock().await.clone();
-            match active {
-                Some(run) => Some(run),
-                None => call.queued_runs.lock().await.front().cloned(),
-            }
+    let _interrupt = call.interrupt_lock.lock().await;
+    loop {
+        let candidate = call.active_run.lock().await.clone();
+        let candidate = match candidate {
+            Some(run) => Some(run),
+            None => call.queued_runs.lock().await.front().cloned(),
         };
-        let Some(candidate) = candidate else {
+        let Some(in_flight) = candidate else {
             return Ok(None);
         };
 
-        let still_live = match state.store.get_task(&candidate.run_id).await {
-            Ok(Some(task)) => !terminal(&task.status),
-            Ok(None) => false,
-            Err(_) => true,
-        };
-        if still_live {
-            let claimed = call
-                .finalized_runs
+        #[cfg(test)]
+        if let Some((entered, resume)) = call.before_cancel.lock().await.take() {
+            entered.notify_one();
+            resume.notified().await;
+        }
+
+        // A terminal task is returned unchanged. Do not claim finalization until
+        // the store confirms cancellation; its follower may be publishing success.
+        let cancellation = state.store.cancel_task(&in_flight.run_id, &now()).await?;
+        let cancelled = cancellation
+            .as_ref()
+            .is_some_and(|task| matches!(task.status.as_str(), "cancel_requested" | "cancelled"));
+        let should_announce = {
+            let mut active = call.active_run.lock().await;
+            if active
+                .as_ref()
+                .is_some_and(|run| run.run_id == in_flight.run_id)
+            {
+                *active = None;
+            }
+            call.queued_runs
                 .lock()
                 .await
-                .insert(candidate.run_id.clone());
-            if claimed {
-                break candidate;
+                .retain(|run| run.run_id != in_flight.run_id);
+            if cancelled
+                && call
+                    .finalized_runs
+                    .lock()
+                    .await
+                    .insert(in_flight.run_id.clone())
+            {
+                call.announced_cancelled
+                    .lock()
+                    .await
+                    .insert(in_flight.run_id.clone());
+                true
+            } else {
+                false
             }
-            return Ok(None);
+        };
+        if !should_announce {
+            continue;
         }
 
-        let mut active = call.active_run.lock().await;
-        if active
-            .as_ref()
-            .is_some_and(|run| run.run_id == candidate.run_id)
-        {
-            *active = None;
-        }
-        call.queued_runs
-            .lock()
-            .await
-            .retain(|run| run.run_id != candidate.run_id);
-    };
-
-    let cancellation = match state.store.cancel_task(&in_flight.run_id, &now()).await {
-        Ok(task) => task,
-        Err(err) => {
-            call.finalized_runs.lock().await.remove(&in_flight.run_id);
-            return Err(err.into());
-        }
-    };
-    if !cancellation
-        .as_ref()
-        .is_some_and(|task| matches!(task.status.as_str(), "cancel_requested" | "cancelled"))
-    {
-        call.finalized_runs.lock().await.remove(&in_flight.run_id);
-        let mut active = call.active_run.lock().await;
-        if active
-            .as_ref()
-            .is_some_and(|run| run.run_id == in_flight.run_id)
-        {
-            *active = None;
-        }
-        call.queued_runs
-            .lock()
-            .await
-            .retain(|run| run.run_id != in_flight.run_id);
-        return Ok(None);
-    }
-
-    {
-        let mut active = call.active_run.lock().await;
-        if active
-            .as_ref()
-            .is_some_and(|run| run.run_id == in_flight.run_id)
-        {
-            *active = None;
-        }
-        call.queued_runs
-            .lock()
-            .await
-            .retain(|run| run.run_id != in_flight.run_id);
-        call.announced_cancelled
-            .lock()
-            .await
-            .insert(in_flight.run_id.clone());
-    }
-    let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
-    call.emit(
-        "live.interrupted",
-        json!({
-            "runId": in_flight.run_id,
-            "reason": reason,
-            "transport": "client_managed",
-        }),
-    )
-    .await;
-    call.emit(
-        "live.reply.done",
-        json!({
-            "role": "assistant",
-            "runId": in_flight.run_id,
-            "text": reply,
-            "cancelled": true,
-        }),
-    )
-    .await;
-    call.upstream
-        .append_text(format!("[CueMesh Agent Interrupted] {reply}"))
+        let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
+        call.emit(
+            "live.interrupted",
+            json!({
+                "runId": in_flight.run_id,
+                "reason": reason,
+                "transport": "client_managed",
+            }),
+        )
         .await;
-    call.upstream.append_speech(reply).await;
-    Ok(Some(in_flight))
+        call.emit(
+            "live.reply.done",
+            json!({
+                "role": "assistant",
+                "runId": in_flight.run_id,
+                "text": reply,
+                "cancelled": true,
+            }),
+        )
+        .await;
+        call.upstream
+            .append_text(format!("[CueMesh Agent Interrupted] {reply}"))
+            .await;
+        call.upstream.append_speech(reply).await;
+        return Ok(Some(in_flight));
+    }
 }
 
 pub(super) async fn post_utterance(
@@ -2399,6 +2378,18 @@ pub(super) async fn post_utterance(
     // Handle live progress queries and cancel/stop commands immediately when a
     // backend run is already in flight or queued on this session (prevents
     // head-of-line queue deadlock while a long tool task is executing).
+    if is_live_cancel_intent(text) {
+        let interrupted = interrupt_active_run(&state, &call, "voice_stop").await?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted": true,
+                "interrupted": interrupted.is_some(),
+                "cancelledRunId": interrupted.map(|run| run.run_id),
+            })),
+        ));
+    }
+
     let maybe_in_flight = {
         let mut candidate = call.active_run.lock().await.clone();
         if candidate.is_none() {
@@ -2428,17 +2419,6 @@ pub(super) async fn post_utterance(
         }
     };
     if let Some(in_flight) = maybe_in_flight {
-        if is_live_cancel_intent(text) {
-            let interrupted = interrupt_active_run(&state, &call, "voice_stop").await?;
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "accepted": true,
-                    "interrupted": interrupted.is_some(),
-                    "cancelledRunId": interrupted.map(|run| run.run_id),
-                })),
-            ));
-        }
         if is_live_progress_query(text) {
             let emitted_snapshot = {
                 let active = call.active_run.lock().await;
@@ -3133,6 +3113,7 @@ async fn finalize_live_run_failure(call: &Arc<ActiveCall>, run_id: &str, raw_msg
 }
 
 async fn finalize_live_run_cancelled(call: &Arc<ActiveCall>, run_id: &str) {
+    let _interrupt = call.interrupt_lock.lock().await;
     let should_announce = {
         let mut active = call.active_run.lock().await;
         if active.as_ref().is_some_and(|r| r.run_id == run_id) {
@@ -3642,6 +3623,7 @@ pub(super) async fn delete_session(
 
 #[cfg(test)]
 mod tests {
+    mod interruption;
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
