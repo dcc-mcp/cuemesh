@@ -263,11 +263,11 @@ pub(crate) fn commit(
     {
         return Err(PersistError::StaleRevision);
     }
+    // Preserve the existing retention policy without hydrating old payloads.
+    tx.execute("DELETE FROM issue_records WHERE id IN (SELECT id FROM issue_records ORDER BY updated_at DESC, id DESC LIMIT 2147483647 OFFSET 500)", params![])?;
     for record in changes {
         put(&tx, record)?;
     }
-    // Preserve the existing retention policy without hydrating old payloads.
-    tx.execute("DELETE FROM issue_records WHERE id IN (SELECT id FROM issue_records ORDER BY updated_at DESC, issue_key DESC LIMIT 2147483647 OFFSET 500)", params![])?;
     tx.commit()?;
     Ok(())
 }

@@ -230,6 +230,36 @@ fn issue_query_rejects_unbounded_term_lists() {
     ));
 }
 
+#[test]
+fn retention_preserves_newest_ids_for_tied_timestamps() {
+    let db = setup();
+    let mut records = (1..=499).map(record).collect::<Vec<_>>();
+    for (index, item) in records.iter_mut().enumerate() {
+        item.id = format!("issue-m{index:03}");
+    }
+    let mut low_id = record(500);
+    low_id.id = "issue-aa".into();
+    low_id.key = "CM-999".into();
+    let mut high_id = record(501);
+    high_id.id = "issue-zz".into();
+    high_id.key = "CM-001".into();
+    records.extend([low_id, high_id]);
+    commit(&db, 0, 601, &records).unwrap();
+    commit(&db, 1, 601, &[]).unwrap();
+    assert_eq!(counts(&db).unwrap().total, 500);
+    assert!(snapshot(&db, &IssueSelection::Ids(vec!["issue-aa".into()]))
+        .unwrap()
+        .records
+        .is_empty());
+    assert_eq!(
+        snapshot(&db, &IssueSelection::Ids(vec!["issue-zz".into()]))
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}
+
 fn traced<T>(db: &mut Connection, operation: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
     STATEMENTS.with(|v| v.borrow_mut().clear());
     if let Connection::Sqlite(sqlite) = db {
@@ -305,8 +335,16 @@ async fn verify_store_contract(store: &dyn crate::Store) {
         .unwrap();
     let first = record(1);
     let second = record(2);
+    let mut long = record(3);
+    long.description = (0..16_384)
+        .map(|i| char::from(b'a' + ((i * 31 + i / 7) % 26) as u8))
+        .collect();
     store
-        .commit_issues(empty.revision, 102, vec![first.clone(), second.clone()])
+        .commit_issues(
+            empty.revision,
+            103,
+            vec![first.clone(), second.clone(), long],
+        )
         .await
         .unwrap();
     let snapshot = store
@@ -346,7 +384,7 @@ async fn verify_store_contract(store: &dyn crate::Store) {
         current.revision
     );
     assert_eq!(store.issue_detail(&first.id).await.unwrap().issue, changed);
-    assert_eq!(store.issue_counts().await.unwrap().total, 2);
+    assert_eq!(store.issue_counts().await.unwrap().total, 3);
     assert_eq!(
         store
             .issue_page(IssueFilter::default())
@@ -354,7 +392,7 @@ async fn verify_store_contract(store: &dyn crate::Store) {
             .unwrap()
             .items
             .len(),
-        2
+        3
     );
 }
 
@@ -369,7 +407,7 @@ async fn sqlite_store_revisions_and_restart_preserve_independent_records() {
     drop(store);
     let reopened = crate::SqliteStore::open(&path).unwrap();
     reopened.migrate().await.unwrap();
-    assert_eq!(reopened.issue_counts().await.unwrap().total, 2);
+    assert_eq!(reopened.issue_counts().await.unwrap().total, 3);
     assert_eq!(
         reopened.issue_detail("CM-101").await.unwrap().issue.title,
         "Updated independently"
