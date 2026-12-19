@@ -116,4 +116,3 @@ unset ECHO_SECRET CUEMESH_APP_KEY CUEMESH_GATEWAY_FILE
 Use HTTPS for remote services. Validate each operation's input, authorize the resolved scope, limit response size and never echo authorization headers or raw exceptions. Static connection configuration controls destinations. Keep any vendor access token inside the plugin. This example has no mutation approvals or deduplication. Keep operations read-only until your integration enforces those controls and handles uncertain outcomes.
 
 Declare a mutation only in `writes`. The client must pin the intended instance with `X-CueMesh-Connection`, supply an `Idempotency-Key` and follow the [gateway approval process](./service-gateway.md). Before applying the effect, the plugin must durably claim the scoped `idempotency_key` sent in the envelope. Reconcile ambiguous outcomes instead of executing them again.
-

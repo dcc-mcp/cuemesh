@@ -36,6 +36,8 @@
 - [service-package/gh_fixture.rs](examples/service-package/gh_fixture.rs.txt)
 - [memory/bindings.json](examples/memory/bindings.json.txt)
 - [memory/bridge.py](examples/memory/bridge.py.txt)
+- [memory/test_offline_sdk.py](examples/memory/test_offline_sdk.py.txt)
+- [memory/test_bridge.py](examples/memory/test_bridge.py.txt)
 - [super-agent/super-agent.json](examples/super-agent/super-agent.json.txt)
 - [super-agent/client.py](examples/super-agent/client.py.txt)
 - [super-agent/chatbot.py](examples/super-agent/chatbot.py.txt)

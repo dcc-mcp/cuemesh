@@ -73,14 +73,19 @@ config:
   workspace_id: "123"
 ```
 
-The adapter allows the existing HTTP drivers for TAPD, Multica, Jira, GitHub,
+The adapter allows the existing HTTP drivers for TAPD, Jira, GitHub,
 Kitsu, AYON, ftrack and generic items. Configure a fixed base URL. Only loopback
 IP literals may use HTTP without credentials. Credential references require HTTPS
 and a resolvable environment variable. Restrict the upstream identity to the
-intended workspace and project. The legacy normalizers and response buffering
-still apply. Use the separate [versioned vendor routes](./service-gateway.md)
-for native Multica and ShotGrid operations. Dynamic first-instance FPT lookup,
-CLI execution and unknown tracker drivers are excluded.
+intended workspace and project. HTTP list reads enforce a 2 MiB limit while
+streaming. Oversized bodies, invalid JSON and unrecognized list shapes return
+502 before normalization or session lookup. Empty arrays are valid.
+
+Local `work.list` rejects Multica (501). Use the workspace-scoped
+[Multica connection](./service-gateway.md) with `work.get` or native
+`GET /native/{alias}/v1/issues/{issue_ref}`. The plugin API has no issue list
+route. Use the versioned ShotGrid connection for native ShotGrid operations.
+Dynamic first-instance FPT lookup, CLI execution and unknown drivers are excluded.
 
 ## Isolation, changes and failure
 

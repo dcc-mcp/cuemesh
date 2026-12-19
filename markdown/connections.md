@@ -46,4 +46,3 @@ Compare the normalized fields in the [service guide](./service-gateway.md) befor
 4. Revoke the grant. The old session must lose access. Disconnect the self-hosted fixture and check that the hosted fixture receives no fallback traffic.
 
 Scope any local cache, cursor and object reference to the app, workspace and resolved connection. Discard them when the target changes. Reconcile an uncertain write at the original target before attempting another change.
-

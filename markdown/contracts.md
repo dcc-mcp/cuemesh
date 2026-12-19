@@ -20,6 +20,7 @@ Download the plain text files and remove the final `.txt` extension. Keep the br
 - [Super Agent bindings](../examples/super-agent/super-agent.json.txt), [Python transport](../examples/super-agent/client.py.txt), [chatbot](../examples/super-agent/chatbot.py.txt) and [Maya client](../examples/super-agent/dcc.py.txt)
 - [Browser manifest](../examples/super-agent/browser/manifest.json.txt) and [browser worker](../examples/super-agent/browser/worker.js.txt)
 - [Memory bindings](../examples/memory/bindings.json.txt) and [memory bridge](../examples/memory/bridge.py.txt)
+- [Offline SDK tests](../examples/memory/test_offline_sdk.py.txt) and [bridge contract tests](../examples/memory/test_bridge.py.txt). Run with isolated SDK storage. Review the [retention limits](./memory-providers.md#verification) before enabling a provider.
 
 ## Read offline
 

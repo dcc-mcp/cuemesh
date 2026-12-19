@@ -30,7 +30,17 @@ curl -G "$CUEMESH_URL/api/v1/usage" \
 | `input_bytes`, `output_bytes` | Payload bytes observed by the adapter. Excludes HTTP framing. Unread error bodies and missing counters contribute zero. |
 | `cost_micros`, `cost_known` | Reported micro-units only. Unknown costs contribute zero. Use `cost_known_requests` to check coverage. CueMesh supplies no prices or currency conversion. |
 
-Totals include requests, input/output/total bytes and tokens, cost, errors, cancelled, summed `latency_ms` and `timed_requests`. Divide latency by timed requests when nonzero. Each upstream retry gets a fresh guard, cached replays do not. There is no attempt ledger for a process killed before completion. Cancellation uses a bounded 1,024-item worker queue with backpressure. Shutdown or storage failure may lose telemetry. Accounting failure never triggers upstream replay.
+Totals include requests, input/output/total bytes and tokens, cost, errors, cancellations, summed `latency_ms` and `timed_requests`. Divide latency by timed requests when nonzero. Each actual upstream retry gets a fresh attempt ID. Cached replays do not.
+
+## Capacity and shutdown
+
+The gateway reserves a slot **before dispatch**. One service instance shares 1,024 slots across active attempts and queued records. A dedicated worker may also be committing one record. A Multica comment needs two slots for the workspace check and mutation. The gateway reserves both before consuming approval. Unused reservations are released without counting a request.
+
+If capacity is exhausted, admission returns HTTP 503 before contacting the upstream. This rejection has no usage record. Reduce concurrency and back off on safe reads. A 503 can also indicate a missing credential or another failure. Never replay a write solely because a client saw a 503. Reconcile the outcome and reuse its original idempotency key where appropriate.
+
+Success, error and disconnect compete for the same terminal record. A disconnected stream keeps the bytes and token snapshots received so far. Dropping the final acknowledgement cannot change a completed attempt to cancelled. The HTTP admission event and native response header `X-CueMesh-Attempt` can be matched to the usage ID. Check the ledger for the final outcome after a stream ends.
+
+On orderly shutdown the server stops admitting attempts, finalizes remaining live guards as cancelled and waits for the writer to drain. The CLI has a 10-second hard shutdown deadline. A forced kill, power loss, deadline expiry or database failure can still lose records. A write error is logged and the service reports a drain failure. Accounting never retries the upstream operation.
 
 ## External reports
 
@@ -50,5 +60,6 @@ Do not report calls already metered by the gateway. A report with `attempt_id` o
 ```sh
 vx cargo test -p cuemesh-persist --lib usage
 vx cargo test -p cuemesh-server --lib gateway::usage
+vx cargo test -p cuemesh-server --lib gateway::usage::tests::pressure -- --nocapture
 vx cargo test -p cuemesh-server --lib gateway::model
 ```

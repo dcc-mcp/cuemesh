@@ -24,7 +24,7 @@
     {
       "title": "Three tracker connections",
       "path": "markdown/connections.md",
-      "sha256": "c7c5e1da88e7d02c8e9ec807ed6150177fd3ff83166d459bb509301753c0cb29"
+      "sha256": "1d3f85b1ad7a9c0bc9ddf84791db4daf664deb44702107ef9fdde8d92093e911"
     },
     {
       "title": "Service gateway",
@@ -34,7 +34,7 @@
     {
       "title": "Local runtimes",
       "path": "markdown/local-services.md",
-      "sha256": "7b7d2769409768dee2c8c6f6655cf26e438fd49fd9e2f45e1ebb39691a0636cc"
+      "sha256": "fd2373e5ae02fbfd26ee1a0b0890648dc7cc5f17f9001a7b32405e32a9e4095a"
     },
     {
       "title": "Model protocols",
@@ -44,7 +44,7 @@
     {
       "title": "Memory providers",
       "path": "markdown/memory-providers.md",
-      "sha256": "c2aab72b2ccd5affe07f616a17ebcbb73d1a4ee34458d3df99619ce3d23cd264"
+      "sha256": "b7556a0cbbdba15906ffdebef289f429db73a1f5d8669a92af0400348ff9e59e"
     },
     {
       "title": "Super Agent",
@@ -54,27 +54,27 @@
     {
       "title": "Usage and reporting",
       "path": "markdown/usage-analytics.md",
-      "sha256": "ff599686038a92bd9704952d1dcd57683fc7528bbf6dda38e4fb36188e75c5bb"
+      "sha256": "ea82b759b227ee58e98ab726caeac7cb4da3ca0ae5e659aa4a98a240e2cf3064"
     },
     {
       "title": "Write a service plugin",
       "path": "markdown/plugin.md",
-      "sha256": "5b6549aa422bc829fc9a7ab81d0f99f6ecc6efc7edeb35398c5267c103013c2f"
+      "sha256": "83cf35c3bd3f30b8a611734a65ad06d573150cbbbe164d86ed4ec6c097de8698"
     },
     {
       "title": "Install and verify packages",
       "path": "markdown/plugin-packages.md",
-      "sha256": "11ff6141ab7a7b7822f255e88cbdcd1298be1b9369e169b0be9639688eeb53d0"
+      "sha256": "1e7a716223ed9c9fafe881a025cbc006a637ca3d62735fa3c9f2095ed9de7e41"
     },
     {
       "title": "Troubleshooting",
       "path": "markdown/troubleshooting.md",
-      "sha256": "a435b160fcdff62c01b12e4754125e3692de10aafda9d239f5d36436a859f3af"
+      "sha256": "d36fa662bb2d8f2ac9155beb6c0561acfc14622e8f18b44837933b958c3bad13"
     },
     {
       "title": "Contracts and Agent index",
       "path": "markdown/contracts.md",
-      "sha256": "e9337363c0fe5dbafef0278ef7f8377d512fa0d11897909e4429fa089c0dd85e"
+      "sha256": "2c5c3d688a17c3188775290edef4b61f54707b8bb5cc8722e292f752ae95983a"
     }
   ],
   "downloads": [
@@ -146,7 +146,17 @@
     {
       "title": "memory/bridge.py",
       "path": "examples/memory/bridge.py.txt",
-      "sha256": "3eefdb1c0657113d5dea89df7a16039799144c30180d70d5b4998e5a0c452096"
+      "sha256": "0546ae043139fdfd279c9df527663f6869ed2145ba4b220e3699dace2f77a78e"
+    },
+    {
+      "title": "memory/test_offline_sdk.py",
+      "path": "examples/memory/test_offline_sdk.py.txt",
+      "sha256": "7bfdf0c869e75aaf5cbf757e0af6753cbd9e42f23a811bb1496b1be8e807ec25"
+    },
+    {
+      "title": "memory/test_bridge.py",
+      "path": "examples/memory/test_bridge.py.txt",
+      "sha256": "850697d95707e0287881ae91c752e7184fcbb62ef19e6fc977c0e15a6727f0ee"
     },
     {
       "title": "super-agent/super-agent.json",
