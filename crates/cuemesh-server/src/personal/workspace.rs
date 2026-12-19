@@ -193,13 +193,26 @@ pub(crate) fn atomic_write_raw(path: &FsPath, content: &str) -> Result<(), Serve
         fs::create_dir_all(parent)
             .map_err(|e| ServerError::InvalidRequest(format!("mkdir failed: {e}")))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
-    fs::write(&tmp, content.as_bytes())
+    // NamedTempFile removes partial writes and failed replacements on drop.
+    // It starts with private permissions on Unix, before receiving any data.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(FsPath::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| ServerError::InvalidRequest(format!("create temporary file failed: {e}")))?;
+    match fs::metadata(path) {
+        Ok(metadata) => tmp
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|e| ServerError::InvalidRequest(format!("set permissions failed: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ServerError::InvalidRequest(format!("metadata failed: {e}"))),
+    }
+    tmp.write_all(content.as_bytes())
         .map_err(|e| ServerError::InvalidRequest(format!("write failed: {e}")))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        ServerError::InvalidRequest(format!("atomic rename failed: {e}"))
-    })?;
+    tmp.persist(path)
+        .map_err(|e| ServerError::InvalidRequest(format!("atomic rename failed: {e}")))?;
     Ok(())
 }
 

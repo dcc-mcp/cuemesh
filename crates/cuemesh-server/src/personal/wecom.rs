@@ -8,16 +8,22 @@
 //!    inbound `aibot_msg_callback` frames directly into the bound Personal Agent's lane.
 //! 4. Auto-Discovery & 1-Click Reuse of existing WeCom installations across CueMesh / WorkBuddy.
 
+mod pairing;
+
+#[cfg(test)]
+mod tests;
+
 use super::lanes::ensure_personal_session;
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
-    append_trace_event, ensure_workspace_dirs, personal_base_dir, workspace_root,
+    append_trace_event, atomic_write_raw, ensure_workspace_dirs, personal_base_dir, workspace_root,
 };
 use crate::{await_output, enqueue_prompt, now, AppState, ServerError};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
+use pairing::{Receipt, WecomScanSession};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -99,22 +105,6 @@ pub struct DiscoveredWecomCandidate {
     pub already_bound_to: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct WecomScanSession {
-    session_id: String,
-    agent_id: String,
-    provider_mode: String,
-    scode: Option<String>,
-    source_id: Option<String>,
-    qr_code_url: String,
-    status: String,
-    created_epoch: i64,
-    expires_epoch: i64,
-    installation_id: Option<String>,
-    error_reason: Option<String>,
-    error_detail: Option<String>,
-}
-
 struct LiveWecomEntry {
     handle: tokio::task::JoinHandle<()>,
     status: WecomRuntimeStatus,
@@ -190,21 +180,15 @@ fn wecom_qc_base_url() -> String {
         .unwrap_or_else(|| WECOM_DEFAULT_BASE_URL.to_string())
 }
 
-fn load_installations(root: &FsPath) -> Vec<WecomInstallation> {
-    let p = root.join("wecom_installations.json");
-    fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<WecomInstallation>>(&s).ok())
-        .unwrap_or_default()
+fn load_installations(root: &FsPath) -> Result<Vec<WecomInstallation>, ServerError> {
+    super::installation_store::load(&root.join("wecom_installations.json"))
+        .map_err(|_| ServerError::InvalidRequest("Cannot read WeCom installations".into()))
 }
 
 fn save_installations(root: &FsPath, items: &[WecomInstallation]) -> Result<(), ServerError> {
     let p = root.join("wecom_installations.json");
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let body = serde_json::to_string_pretty(items)?;
-    fs::write(&p, body).map_err(|e| ServerError::InvalidRequest(format!("wecom save failed: {e}")))
+    atomic_write_raw(&p, &body)
 }
 
 fn is_disabled_sentinel(raw: &str) -> bool {
@@ -339,7 +323,7 @@ pub(crate) fn start_personal_wecom_connectors(state: &AppState) {
         let Some(agent_id) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        for inst in load_installations(&path) {
+        for inst in load_installations(&path).unwrap_or_default() {
             if inst.status == "active" && inst.mode != "group_webhook" {
                 spawn_installation_connector(state, agent_id, &inst);
             }
@@ -833,7 +817,7 @@ fn discover_existing_candidates(
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            for inst in load_installations(&p) {
+            for inst in load_installations(&p).unwrap_or_default() {
                 if inst.status == "active" {
                     out.push(DiscoveredWecomCandidate {
                         candidate_id: format!("cuemesh:{}", inst.id),
@@ -917,7 +901,7 @@ pub(crate) async fn list_wecom_installations(
     let root = workspace_root(&state, &agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(&state);
-    let installations = load_installations(&root);
+    let installations = load_installations(&root).unwrap_or_default();
     let enriched: Vec<Value> = installations
         .iter()
         .map(|inst| enrich_installation_json(&base_dir, &agent_id, inst))
@@ -1102,25 +1086,62 @@ pub(crate) async fn begin_wecom_scan_install(
     ))
 }
 
+fn wecom_scan_snapshot(agent_id: &str, session_id: &str) -> Result<WecomScanSession, ServerError> {
+    let mut map = scan_sessions()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wecom session lock poisoned".into()))?;
+    let session = map
+        .get_mut(session_id)
+        .filter(|s| s.agent_id == agent_id && s.session_id == session_id)
+        .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+    session.expire_if_due(current_epoch_secs());
+    Ok(session.clone())
+}
+
+/// The caller owns the lifecycle lock through persistence and connector startup.
+/// Re-read the session after the HTTP request, without holding a registry lock over I/O.
+fn commit_wecom_scan(
+    agent_id: &str,
+    session_id: &str,
+    receipt: Receipt<'_>,
+    persist: impl FnOnce() -> Result<WecomInstallation, ServerError>,
+) -> Result<(WecomScanSession, Option<WecomInstallation>), ServerError> {
+    {
+        let mut map = scan_sessions()
+            .lock()
+            .map_err(|_| ServerError::InvalidRequest("wecom session lock poisoned".into()))?;
+        let current = map
+            .get_mut(session_id)
+            .filter(|s| s.agent_id == agent_id && s.session_id == session_id)
+            .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+        if !current.claim_confirmation(receipt, current_epoch_secs()) {
+            return Ok((current.clone(), None));
+        }
+    }
+    let result = persist();
+    let mut map = scan_sessions()
+        .lock()
+        .map_err(|_| ServerError::InvalidRequest("wecom session lock poisoned".into()))?;
+    let current = map
+        .get_mut(session_id)
+        .ok_or_else(|| ServerError::NotFound(session_id.to_string()))?;
+    match result {
+        Ok(installation) => {
+            current.complete_confirmation(installation.id.clone());
+            Ok((current.clone(), Some(installation)))
+        }
+        Err(err) => {
+            current.fail_confirmation(current_epoch_secs());
+            Err(err)
+        }
+    }
+}
+
 pub(crate) async fn get_wecom_scan_status(
     State(state): State<AppState>,
     Path((agent_id, session_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
-    let now_ep = current_epoch_secs();
-    let snapshot = {
-        let mut map = scan_sessions().lock().unwrap();
-        let Some(sess) = map.get_mut(&session_id) else {
-            return Err(ServerError::NotFound(session_id));
-        };
-        if sess.agent_id != agent_id || sess.session_id != session_id {
-            return Err(ServerError::NotFound(session_id));
-        }
-        if sess.status == "pending" && now_ep >= sess.expires_epoch {
-            sess.status = "error".to_string();
-            sess.error_reason = Some("expired".to_string());
-        }
-        sess.clone()
-    };
+    let snapshot = wecom_scan_snapshot(&agent_id, &session_id)?;
 
     // Poll official WeCom `/ai/qc/query_result` without ever logging `scode`!
     if snapshot.status == "pending" {
@@ -1163,25 +1184,27 @@ pub(crate) async fn get_wecom_scan_status(
                                             "wecom lifecycle lock poisoned".into(),
                                         ));
                                     };
-                                    let inst = finalize_wecom_installation(
-                                        &state,
+                                    let (current, installed) = commit_wecom_scan(
                                         &agent_id,
-                                        bot_id,
-                                        "企微扫码智能机器人",
-                                        secret,
-                                        None,
-                                        "aibot_longconn",
-                                        "wecom_qr_scan",
+                                        &session_id,
+                                        Receipt::Poll(&snapshot),
+                                        || {
+                                            finalize_wecom_installation(
+                                                &state,
+                                                &agent_id,
+                                                bot_id,
+                                                "企微扫码智能机器人",
+                                                secret,
+                                                None,
+                                                "aibot_longconn",
+                                                "wecom_qr_scan",
+                                            )
+                                        },
                                     )?;
-                                    // Immediately hot-start the live WebSocket connector!
+                                    let Some(inst) = installed else {
+                                        return Ok(wecom_scan_status_json(current));
+                                    };
                                     spawn_installation_connector(&state, &agent_id, &inst);
-
-                                    let mut map = scan_sessions().lock().unwrap();
-                                    if let Some(s) = map.get_mut(&session_id) {
-                                        s.status = "success".to_string();
-                                        s.scode = None;
-                                        s.installation_id = Some(inst.id.clone());
-                                    }
                                     let base_dir = personal_base_dir(&state);
                                     return Ok(Json(json!({
                                         "status": "success",
@@ -1198,9 +1221,14 @@ pub(crate) async fn get_wecom_scan_status(
         }
     }
 
-    let remaining = (snapshot.expires_epoch - now_ep).max(0);
+    let current = wecom_scan_snapshot(&agent_id, &session_id)?;
+    Ok(wecom_scan_status_json(current))
+}
+
+fn wecom_scan_status_json(snapshot: WecomScanSession) -> Json<Value> {
+    let remaining = (snapshot.expires_epoch - current_epoch_secs()).max(0);
     let is_official = snapshot.provider_mode == "official_wecom_qc";
-    Ok(Json(json!({
+    Json(json!({
         "status": snapshot.status,
         "provider_mode": snapshot.provider_mode,
         "official_qc_source_configured": is_official,
@@ -1214,7 +1242,7 @@ pub(crate) async fn get_wecom_scan_status(
         "installation_id": snapshot.installation_id,
         "error_reason": snapshot.error_reason,
         "error_detail": snapshot.error_detail,
-    })))
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1230,59 +1258,42 @@ pub(crate) async fn confirm_wecom_scan_session(
     Path((agent_id, session_id)): Path<(String, String)>,
     body: Option<Json<ConfirmWecomScanRequest>>,
 ) -> Result<Json<Value>, ServerError> {
-    let req = body.map(|b| b.0).unwrap_or_default();
-    {
-        let map = scan_sessions().lock().unwrap();
-        let Some(sess) = map.get(&session_id) else {
-            return Err(ServerError::NotFound(session_id));
-        };
-        if sess.agent_id != agent_id {
-            return Err(ServerError::NotFound(session_id));
-        }
-        if sess.status != "pending" {
-            return Err(ServerError::InvalidRequest(format!(
-                "scan session is in terminal state '{}'",
-                sess.status
-            )));
-        }
-    }
-
-    let bot_id = req
-        .bot_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("aibot_{}", &Uuid::new_v4().simple().to_string()[..10]));
-    let bot_name = req
-        .bot_name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "企微智能机器人 (扫码绑定)".to_string());
-    let secret = req
-        .secret
-        .unwrap_or_else(|| format!("sec_{}", Uuid::new_v4().simple()));
-
     let Ok(_lifecycle) = lifecycle_lock().lock() else {
         return Err(ServerError::InvalidRequest(
             "wecom lifecycle lock poisoned".into(),
         ));
     };
-    let inst = finalize_wecom_installation(
-        &state,
-        &agent_id,
-        &bot_id,
-        &bot_name,
-        &secret,
-        None,
-        "aibot_longconn",
-        "wecom_qr_scan",
-    )?;
-
-    {
-        let mut map = scan_sessions().lock().unwrap();
-        if let Some(s) = map.get_mut(&session_id) {
-            s.status = "success".to_string();
-            s.scode = None;
-            s.installation_id = Some(inst.id.clone());
-        }
-    }
+    let (session, installed) =
+        commit_wecom_scan(&agent_id, &session_id, Receipt::Companion, || {
+            let req = body.map(|b| b.0).unwrap_or_default();
+            let bot_id = req
+                .bot_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("aibot_{}", &Uuid::new_v4().simple().to_string()[..10]));
+            let bot_name = req
+                .bot_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "企微智能机器人 (扫码绑定)".to_string());
+            let secret = req
+                .secret
+                .unwrap_or_else(|| format!("sec_{}", Uuid::new_v4().simple()));
+            finalize_wecom_installation(
+                &state,
+                &agent_id,
+                &bot_id,
+                &bot_name,
+                &secret,
+                None,
+                "aibot_longconn",
+                "wecom_qr_scan",
+            )
+        })?;
+    let inst = installed.ok_or_else(|| {
+        ServerError::InvalidRequest(format!(
+            "scan session is in terminal state '{}'",
+            session.status
+        ))
+    })?;
 
     let base_dir = personal_base_dir(&state);
     Ok(Json(json!({
@@ -1447,7 +1458,7 @@ pub(crate) async fn reconnect_wecom_installation(
         ));
     };
     let root = workspace_root(&state, &agent_id);
-    let items = load_installations(&root);
+    let items = load_installations(&root)?;
     let Some(inst) = items.into_iter().find(|i| i.id == install_id) else {
         return Err(ServerError::NotFound(install_id));
     };
@@ -1481,11 +1492,11 @@ pub(crate) async fn delete_wecom_installation(
             "wecom lifecycle lock poisoned".into(),
         ));
     };
-    stop_installation_connector(&agent_id, &install_id);
     let root = workspace_root(&state, &agent_id);
-    let mut items = load_installations(&root);
+    let mut items = load_installations(&root)?;
     items.retain(|i| i.id != install_id);
     save_installations(&root, &items)?;
+    stop_installation_connector(&agent_id, &install_id);
     append_trace_event(
         &root,
         "wecom",
@@ -1515,7 +1526,7 @@ fn finalize_wecom_installation(
     let root = workspace_root(state, agent_id);
     ensure_workspace_dirs(&root)?;
     let base_dir = personal_base_dir(state);
-    let mut items = load_installations(&root);
+    let mut items = load_installations(&root)?;
     let ts = now();
     let encrypted = encrypt_secret(&base_dir, secret)
         .map_err(|e| ServerError::InvalidRequest(format!("wecom vault error: {e}")))?;

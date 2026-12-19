@@ -17,6 +17,7 @@ pub mod autonomy_api;
 pub mod context;
 pub mod ecosystem;
 pub mod github;
+mod installation_store;
 pub mod lanes;
 pub mod memory_api;
 pub mod scheduler;
