@@ -10,7 +10,7 @@ web-chat = []
 
 [dependencies]
 aes = "0.8"
-axum.workspace = true
+axum = { workspace = true, features = ["multipart"] }
 base64 = "0.22"
 cbc = "0.1"
 chrono.workspace = true
@@ -47,4 +47,5 @@ tempfile = "3"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
