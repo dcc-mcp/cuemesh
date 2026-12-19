@@ -1271,13 +1271,13 @@ async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError>
 }
 
 pub(super) async fn get_config(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<LiveConfig>, LiveCallError> {
     Ok(Json(load_live_config(&state).await?))
 }
 
 pub(super) async fn patch_config(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(raw_patch): Json<Value>,
 ) -> Result<Json<LiveConfig>, LiveCallError> {
     let Some(obj) = raw_patch.as_object() else {
@@ -1626,7 +1626,7 @@ async fn build_live_voice_prompt(
 }
 
 pub(super) async fn create_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
     if state.live_calls.is_shutting_down() {
@@ -1836,7 +1836,7 @@ pub(super) async fn create_session(
             while let Some(text) = server_utts.recv().await {
                 let utt_id = format!("srv_{}", Uuid::new_v4().simple());
                 let _ = post_utterance(
-                    State(pump_state.clone()),
+                    accounts::ScopedState(pump_state.clone()),
                     Path(pump_call_id.clone()),
                     Json(UtteranceRequest {
                         text,
@@ -1886,7 +1886,7 @@ pub(super) async fn create_session(
 }
 
 pub(super) async fn list_sessions(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, LiveCallError> {
     let calls: Vec<Arc<ActiveCall>> = state
         .live_calls
@@ -1923,7 +1923,7 @@ pub(super) async fn list_sessions(
 }
 
 pub(super) async fn get_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
 ) -> Result<Json<Value>, LiveCallError> {
     let call = state
@@ -1970,7 +1970,7 @@ pub(super) async fn get_session(
 }
 
 pub(super) async fn patch_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
     Json(req): Json<UpdateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
@@ -2019,8 +2019,97 @@ pub(super) async fn patch_session(
     Ok(Json(payload))
 }
 
+/// Cancel the first still-running turn owned by this call and publish one
+/// terminal interruption result. The task store remains the source of truth
+/// for cancellation, while the Live Call event stream makes the outcome
+/// observable to a reconnecting client.
+async fn interrupt_active_run(
+    state: &AppState,
+    call: &Arc<ActiveCall>,
+    reason: &'static str,
+) -> Result<Option<ActiveLiveRun>, LiveCallError> {
+    let candidate = {
+        let active = call.active_run.lock().await.clone();
+        match active {
+            Some(run) => Some(run),
+            None => call.queued_runs.lock().await.front().cloned(),
+        }
+    };
+    let Some(in_flight) = candidate else {
+        return Ok(None);
+    };
+
+    let still_live = match state.store.get_task(&in_flight.run_id).await {
+        Ok(Some(task)) => !terminal(&task.status),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if !still_live {
+        let mut active = call.active_run.lock().await;
+        if active
+            .as_ref()
+            .is_some_and(|run| run.run_id == in_flight.run_id)
+        {
+            *active = None;
+        }
+        call.queued_runs
+            .lock()
+            .await
+            .retain(|run| run.run_id != in_flight.run_id);
+        return Ok(None);
+    }
+
+    state.store.cancel_task(&in_flight.run_id, &now()).await?;
+    {
+        let mut active = call.active_run.lock().await;
+        if active
+            .as_ref()
+            .is_some_and(|run| run.run_id == in_flight.run_id)
+        {
+            *active = None;
+        }
+        call.queued_runs
+            .lock()
+            .await
+            .retain(|run| run.run_id != in_flight.run_id);
+        call.finalized_runs
+            .lock()
+            .await
+            .insert(in_flight.run_id.clone());
+        call.announced_cancelled
+            .lock()
+            .await
+            .insert(in_flight.run_id.clone());
+    }
+    let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
+    call.emit(
+        "live.interrupted",
+        json!({
+            "runId": in_flight.run_id,
+            "reason": reason,
+            "transport": "client_managed",
+        }),
+    )
+    .await;
+    call.emit(
+        "live.reply.done",
+        json!({
+            "role": "assistant",
+            "runId": in_flight.run_id,
+            "text": reply,
+            "cancelled": true,
+        }),
+    )
+    .await;
+    call.upstream
+        .append_text(format!("[CueMesh Agent Interrupted] {reply}"))
+        .await;
+    call.upstream.append_speech(reply).await;
+    Ok(Some(in_flight))
+}
+
 pub(super) async fn post_utterance(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
     Json(req): Json<UtteranceRequest>,
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
@@ -2308,43 +2397,7 @@ pub(super) async fn post_utterance(
     };
     if let Some(in_flight) = maybe_in_flight {
         if is_live_cancel_intent(text) {
-            let _ = state.store.cancel_task(&in_flight.run_id, &now()).await;
-            let reply = format!("好的，已停止当前任务（{}）。", in_flight.prompt_preview);
-            {
-                let mut active = call.active_run.lock().await;
-                if active
-                    .as_ref()
-                    .is_some_and(|r| r.run_id == in_flight.run_id)
-                {
-                    *active = None;
-                }
-                call.queued_runs
-                    .lock()
-                    .await
-                    .retain(|r| r.run_id != in_flight.run_id);
-                call.finalized_runs
-                    .lock()
-                    .await
-                    .insert(in_flight.run_id.clone());
-                call.announced_cancelled
-                    .lock()
-                    .await
-                    .insert(in_flight.run_id.clone());
-                call.emit(
-                    "live.reply.done",
-                    json!({
-                        "role": "assistant",
-                        "runId": in_flight.run_id,
-                        "text": reply,
-                        "cancelled": true,
-                    }),
-                )
-                .await;
-            }
-            call.upstream
-                .append_text(format!("[CueMesh Agent Result] {reply}"))
-                .await;
-            call.upstream.append_speech(reply).await;
+            let _ = interrupt_active_run(&state, &call, "voice_stop").await?;
             return Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({ "accepted": true, "cancelledRunId": in_flight.run_id })),
@@ -2512,6 +2565,40 @@ pub(super) async fn post_utterance(
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "accepted": true, "runId": task.id })),
+    ))
+}
+
+/// Interrupt the active backend turn while keeping the negotiated WebRTC
+/// transport alive. The browser-owned audio path can continue listening, and
+/// the sequenced SSE stream carries the authoritative interruption result.
+pub(super) async fn interrupt(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(call_id): Path<String>,
+) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+    let call = state
+        .live_calls
+        .calls
+        .lock()
+        .await
+        .get(&call_id)
+        .cloned()
+        .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
+
+    if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(LiveCallError::NotFound(format!(
+            "live call '{call_id}' is closed"
+        )));
+    }
+
+    let interrupted = interrupt_active_run(&state, &call, "client_interrupt").await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "interrupted": interrupted.is_some(),
+            "runId": interrupted.map(|run| run.run_id),
+            "transport": "client_managed",
+        })),
     ))
 }
 
@@ -3417,7 +3504,7 @@ fn spawn_reply_follower(
 }
 
 pub(super) async fn events(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
     Query(query): Query<LiveEventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, LiveCallError> {
@@ -3488,7 +3575,7 @@ pub(super) async fn events(
 }
 
 pub(super) async fn delete_session(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(call_id): Path<String>,
 ) -> Result<Json<Value>, LiveCallError> {
     let call = state
@@ -3524,6 +3611,7 @@ mod tests {
     use axum::http::Request;
     use cuemesh_manifest::ManifestSet;
     use cuemesh_persist::SqliteStore;
+    use std::collections::BTreeMap;
     use tower::ServiceExt;
 
     struct StubUpstream {
@@ -3636,7 +3724,9 @@ agents:
         store.migrate().await.expect("migrate");
         let mut state =
             AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
-        state.live_calls = LiveCallRegistry::with_backend(backend);
+        Arc::get_mut(&mut state.scope)
+            .expect("test state scope must be uniquely owned")
+            .live_calls = LiveCallRegistry::with_backend(backend);
         state
     }
 
@@ -3839,7 +3929,32 @@ agents:
         assert_eq!(task.session_id.as_deref(), Some(existing_id.as_str()));
         assert_eq!(task.source, "live");
 
-        // 5. Hang up -> closes upstream and frees the session
+        // 5. Explicit interrupt cancels the active backend turn while keeping
+        // the live transport registered for the later hang-up.
+        let interrupted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/live/sessions/{call_id}/interrupt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(interrupted.status(), StatusCode::ACCEPTED);
+        let interrupted_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(interrupted.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(interrupted_body["interrupted"], true);
+        assert_eq!(interrupted_body["runId"], run_id);
+        let task = state.store.get_task(&run_id).await.unwrap().unwrap();
+        assert_eq!(task.status, "cancelled");
+
+        // 6. Hang up -> closes upstream and frees the session
         let del = app
             .clone()
             .oneshot(
@@ -3853,6 +3968,102 @@ agents:
             .unwrap();
         assert_eq!(del.status(), StatusCode::OK);
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn live_calls_are_isolated_from_account_scopes() {
+        let (backend, _spoken, _stopped) = StubBackend::ok("v=0\r\n");
+        let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+        let state = test_state(backend)
+            .await
+            .with_accounts_directory(accounts_dir.path().to_path_buf());
+        let (_, account_token) = state
+            .accounts
+            .create_account("voice-user", None, BTreeMap::new(), false)
+            .expect("create isolated account");
+        let session = open_session_for_agent(&state, "voxy").await.unwrap();
+        let app = router(state.clone());
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\no=- 9 9 IN IP4 127.0.0.1\r\n",
+                            "sessionId": session.id,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(created.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let call_id = created_body["callId"].as_str().unwrap().to_owned();
+
+        let account_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/live/sessions")
+                    .header("authorization", format!("Bearer {account_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(account_list.status(), StatusCode::OK);
+        let account_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(account_list.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(account_body["sessions"].as_array().unwrap().len(), 0);
+
+        let account_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/live/sessions/{call_id}"))
+                    .header("authorization", format!("Bearer {account_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(account_get.status(), StatusCode::NOT_FOUND);
+
+        let root_list = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/live/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_list.status(), StatusCode::OK);
+        let root_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(root_list.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(root_body["sessions"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4058,7 +4269,9 @@ agents:
         store.migrate().await.expect("migrate");
         let mut state =
             AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
-        state.live_calls = LiveCallRegistry::with_backend(backend);
+        Arc::get_mut(&mut state.scope)
+            .expect("test state scope must be uniquely owned")
+            .live_calls = LiveCallRegistry::with_backend(backend);
         let app = router(state.clone());
 
         // Start a live call with a custom brain model + effort + permissionMode.

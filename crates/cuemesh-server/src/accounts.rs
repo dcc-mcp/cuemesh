@@ -109,6 +109,8 @@ pub struct AccountScope {
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
     pub(crate) hot_memory: Arc<leader_recall::HotCache>,
     pub(crate) pending_run_approvals: run_approvals::PendingRunApprovals,
+    /// Account-private live voice sessions and their upstream process handles.
+    pub(crate) live_calls: live_call::LiveCallRegistry,
     pub identity_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub account_secrets: Arc<RwLock<BTreeMap<String, String>>>,
     /// Whether this account may fall back to the host process environment for
@@ -145,6 +147,7 @@ impl AccountScope {
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            live_calls: live_call::LiveCallRegistry::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
             account_secrets: Arc::new(RwLock::new(BTreeMap::new())),
             inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -345,6 +348,25 @@ impl AccountRegistry {
             .filter(|rec| !rec.revoked)
             .map(|rec| rec.id.clone())
             .collect()
+    }
+
+    /// Stop live voice transports owned by every already-open isolated account.
+    ///
+    /// The default account is held by `AppState::scope` and is stopped by the
+    /// server shutdown path. Non-default scopes live in this registry, so they
+    /// need the same explicit teardown to avoid leaving provider processes
+    /// behind during a graceful shutdown.
+    pub(crate) async fn stop_all_live_calls(&self) {
+        let scopes: Vec<Arc<AccountScope>> = self
+            .envs
+            .lock()
+            .await
+            .values()
+            .map(|env| env.scope.clone())
+            .collect();
+        for scope in scopes {
+            scope.live_calls.stop_all().await;
+        }
     }
 
     fn secret_keys_of(&self, rec: &AccountRecord) -> Vec<String> {
@@ -591,6 +613,7 @@ impl AccountRegistry {
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
             hot_memory: Default::default(),
             pending_run_approvals: run_approvals::PendingRunApprovals::default(),
+            live_calls: live_call::LiveCallRegistry::default(),
             identity_locks: Arc::new(Mutex::new(HashMap::new())),
             account_secrets: Arc::new(RwLock::new(secrets)),
             inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(inherit)),
