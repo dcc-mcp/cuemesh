@@ -17,6 +17,7 @@ pub mod types;
 
 use crate::AppState;
 use axum::extract::{Path, Query};
+use axum::middleware;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{
     sse::{Event, KeepAlive, Sse},
@@ -25,8 +26,7 @@ use axum::response::{
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use futures_util::stream;
-use axum::middleware;
+use futures_util::{stream, StreamExt};
 use mcp_provider::resolve_external_origin;
 use runtime_sdk::{
     inject_runtime_into_html, mint_capability_token, peek_capability_token_account,
@@ -35,7 +35,6 @@ use runtime_sdk::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
-use std::time::Duration;
 use store::{extract_id_from_address, ArtifactStoreError};
 use types::*;
 
@@ -423,7 +422,7 @@ async fn post_artifact_comment(
 }
 
 fn broadcast_to_sse_stream(
-    rx: tokio::sync::broadcast::Receiver<Value>,
+    rx: cuemesh_persist::live::Subscription<Value>,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     stream::unfold(rx, |mut receiver| async move {
         loop {
@@ -438,15 +437,26 @@ fn broadcast_to_sse_stream(
     })
 }
 
+#[derive(Deserialize)]
+struct ArtifactEventsQuery {
+    artifact_id: Option<String>,
+}
+
 async fn artifact_workspace_events(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    Query(query): Query<ArtifactEventsQuery>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.subscribe_artifact_events();
-    Sse::new(broadcast_to_sse_stream(rx)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
+    let rx = state.subscribe_artifact_events(query.artifact_id.as_deref());
+    let interval = state.artifact_topics.keepalive();
+    Sse::new(
+        futures_util::stream::once(async move {
+            Ok(Event::default()
+                .event("live.config")
+                .data(json!({"keepalive_ms": interval.as_millis()}).to_string()))
+        })
+        .chain(broadcast_to_sse_stream(rx)),
     )
+    .keep_alive(KeepAlive::new().interval(interval).text("keep-alive"))
 }
 
 async fn serve_runtime_js() -> impl IntoResponse {
@@ -1101,13 +1111,17 @@ async fn runtime_events_sse(
         return with_runtime_cors(err);
     }
     let rx = state.subscribe_artifact_runtime_events(&id);
-    let mut resp = Sse::new(broadcast_to_sse_stream(rx))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keep-alive"),
-        )
-        .into_response();
+    let interval = state.artifact_topics.keepalive();
+    let mut resp = Sse::new(
+        futures_util::stream::once(async move {
+            Ok(Event::default()
+                .event("live.config")
+                .data(json!({"keepalive_ms": interval.as_millis()}).to_string()))
+        })
+        .chain(broadcast_to_sse_stream(rx)),
+    )
+    .keep_alive(KeepAlive::new().interval(interval).text("keep-alive"))
+    .into_response();
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         "*".parse().expect("valid header"),
