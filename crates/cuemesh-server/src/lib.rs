@@ -20,6 +20,7 @@ mod external_sessions;
 mod federation;
 mod feishu;
 mod gateway;
+pub use gateway::validate_gateway_registry;
 mod memory_provider;
 mod super_agent;
 mod harness_runtime;
@@ -365,7 +366,7 @@ impl AppState {
     /// loopback-only (see [`validate_bind`]). A request forwarded by Cloud Relay
     /// reaches the same router for a remote caller, so it never gets that trust.
     pub(crate) fn allows_anonymous_owner(&self) -> bool {
-        self.token.is_none() && self.ingress == Ingress::Listener
+        self.token.is_none() && self.ingress == Ingress::Listener && !self.gateway.configured()
     }
 
     /// Record the process whose exit ends this service, for status reports.
@@ -1096,7 +1097,14 @@ async fn authenticate(
             && web_chat::browser_authorized(&state, &headers))
     {
         Some(cuemesh_core::platform::AuthMethod::StaticToken)
-    } else if state.allows_anonymous_owner() {
+    } else if state.allows_anonymous_owner()
+        || (state.token.is_none()
+            && state.ingress == Ingress::Listener
+            && matches!(
+                request.uri().path(),
+                "/api/v1/super-agent/turns" | "/api/v1/super-agent/events"
+            ))
+    {
         Some(cuemesh_core::platform::AuthMethod::Loopback)
     } else {
         None
@@ -3034,7 +3042,9 @@ async fn decide_approval(
     approval.status = request.decision;
     approval.decided_at = Some(now());
     approval.decided_by = Some(request.decided_by);
-    state.store.upsert_approval(&approval).await?;
+    if !state.store.decide_pending_approval(&approval).await? {
+        return Err(ServerError::Conflict("approval already decided".into()));
+    }
     Ok(Json(approval))
 }
 

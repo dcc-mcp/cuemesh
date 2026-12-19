@@ -15,6 +15,24 @@ mod tests;
 
 const MAX_JSON: usize = 8 * 1024 * 1024;
 
+// A credential can serve multiple apps. Stored provider objects have no
+// workspace provenance, so require inline content and client-managed history.
+pub(super) fn references_stored_resource(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(references_stored_resource),
+        Value::Object(obj) => {
+            obj.get("type").is_some_and(|t| t == "item_reference")
+                || obj.get("audio").and_then(|v| v.get("id")).is_some()
+                || obj.iter().any(|(key, item)| {
+                    (matches!(key.as_str(), "file_id" | "file_ids" | "vector_store_id" | "vector_store_ids" | "container_id" | "audio_id")
+                        && !item.is_null())
+                        || references_stored_resource(item)
+                })
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Api {
     Chat,
@@ -59,6 +77,9 @@ impl Api {
     // servers, provider-managed tools, or access to another caller's stored turns.
     fn prepare(self, body: &mut Value, route: &Route) -> Result<bool, StatusCode> {
         let invalid = StatusCode::BAD_REQUEST;
+        if references_stored_resource(body) {
+            return Err(invalid);
+        }
         let fields = body.as_object_mut().ok_or(invalid)?;
         if fields.get("model").and_then(Value::as_str) != Some(&route.alias)
             || [

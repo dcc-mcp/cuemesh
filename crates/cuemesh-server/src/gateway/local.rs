@@ -407,11 +407,11 @@ async fn work(
             .filter(|v| !v.is_empty())
     };
     let driver = field("driver").ok_or(UNSUPPORTED)?.to_ascii_lowercase();
-    // Never use list_items' generic fallback for unknown drivers, invoke a CLI,
-    // or let the legacy FPT driver select the first available DCC instance.
+    // Multica requires the workspace-checked native route. Also exclude unknown
+    // drivers, CLI execution and the legacy FPT first-instance lookup.
     if !matches!(
         driver.as_str(),
-        "tapd" | "multica" | "jira" | "github" | "kitsu" | "ayon" | "ftrack" | "generic"
+        "tapd" | "jira" | "github" | "kitsu" | "ayon" | "ftrack" | "generic"
     ) {
         return Err(UNSUPPORTED);
     }
@@ -589,6 +589,48 @@ mod tests {
         assert_eq!(
             invoke(&state, "workbuddy", "external.providers", "app", json!({})).await,
             Err(StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_rejects_legacy_multica_and_invalid_or_oversized_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = listen(
+            Router::new()
+                .route("/invalid/stories", get(|| async { "[{" }))
+                .route(
+                    "/error/stories",
+                    get(|| async { Json(json!({"error":"denied"})) }),
+                )
+                .route(
+                    "/large/stories",
+                    get(|| async {
+                        let chunks = [
+                            vec![b' '; 1024 * 1024],
+                            vec![b' '; 1024 * 1024],
+                            b"[]".to_vec(),
+                        ];
+                        axum::body::Body::from_stream(futures_util::stream::iter(
+                            chunks.map(Ok::<_, std::convert::Infallible>),
+                        ))
+                    }),
+                ),
+        )
+        .await;
+        let state = fixture(&dir, &base).await;
+        for path in ["invalid", "error", "large"] {
+            register(&state, &format!("{base}/{path}"), true);
+            assert_eq!(
+                invoke(&state, "board", "work.list", path, json!({})).await,
+                Err(StatusCode::BAD_GATEWAY)
+            );
+        }
+        let mut board = state.custom_runtimes.get("board").unwrap();
+        board.config = json!({"driver":"multica","base_url":base});
+        state.custom_runtimes.upsert(board).unwrap();
+        assert_eq!(
+            invoke(&state, "board", "work.list", "app", json!({})).await,
+            Err(UNSUPPORTED)
         );
     }
 

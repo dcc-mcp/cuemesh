@@ -253,6 +253,84 @@ async fn bindings_isolate_native_and_unified_calls_and_pin_on_reload() {
 }
 
 #[tokio::test]
+async fn protected_management_and_nested_provider_objects_fail_before_metering() {
+    let mut f = Fixture::new().await;
+    f.state.token = None;
+    let response = crate::router(f.state.clone())
+        .oneshot(
+            http::Request::builder()
+                .uri("/api/v1/usage")
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    f.config["apps"][1]["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"alias":"writer","connection":"openai-studio","capabilities":["responses"]}));
+    f.save();
+    for app in 0..2 {
+        let body = json!({"model":"writer","input":[{"role":"user","content":[
+            {"type":"input_file","file_id":"other-workspace"}
+        ]}]});
+        assert_eq!(
+            f.call(
+                app,
+                "/v1/responses",
+                body,
+                &[("x-cuemesh-session", "first")]
+            )
+            .await
+            .0,
+            400
+        );
+    }
+    assert!(f.state.store.list_usage().await.unwrap().is_empty());
+    f.config["connections"][3]["model"] = json!("rebound");
+    f.save();
+    let (status, _) = f
+        .call(
+            0,
+            "/v1/responses",
+            json!({"model":"writer","input":"hi"}),
+            &[("x-cuemesh-session", "first")],
+        )
+        .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn concurrent_owner_decisions_have_one_winner() {
+    let f = Fixture::new().await;
+    let (_, pending) = f
+        .call(
+            0,
+            "/v1/services/issues/work.comment",
+            json!({"connection":"multica-lan","id":"ART-1","content":"hello"}),
+            &[("idempotency-key", "approval-race")],
+        )
+        .await;
+    let mut allow = f
+        .state
+        .store
+        .get_approval(pending["approval_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut deny = allow.clone();
+    allow.status = "allow".into();
+    deny.status = "deny".into();
+    let (a, b) = tokio::join!(
+        f.state.store.decide_pending_approval(&allow),
+        f.state.store.decide_pending_approval(&deny)
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+}
+
+#[tokio::test]
 async fn desktop_search_is_scoped_redacted_and_explicitly_pinned() {
     let mut f = Fixture::new().await;
     let mut config: Value =

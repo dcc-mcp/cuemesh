@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+from pathlib import Path
 
 
 class Mem0:
@@ -157,6 +158,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def mem0_config(database):
+    # Never share the SDK's default temporary vector directory across bridges.
+    database = Path(database).resolve()
+    private = database.with_name(database.name + ".mem0")
+    private.mkdir(mode=0o700, exist_ok=True)
+    return {
+        "history_db_path": str(private / "history.sqlite"),
+        "vector_store": {"provider": "qdrant", "config": {
+            "path": str(private / "vectors"), "on_disk": True,
+        }},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("provider", choices=["mem0", "hy-memory"])
@@ -170,7 +184,7 @@ def main():
     if args.provider == "mem0":
         os.environ["MEM0_TELEMETRY"] = "false"
         from mem0 import Memory
-        adapter = Mem0(Memory())
+        adapter = Mem0(Memory.from_config(mem0_config(args.db)))
     else:
         from hy_memory import HyMemoryClient
         adapter = HyMemory(HyMemoryClient.from_config({"mode": "lite"}))

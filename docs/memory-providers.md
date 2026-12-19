@@ -40,7 +40,7 @@ Super Agent builds `ScopedMemory::super_agent(state, scope)` after validating a 
 
 1. Protect the account personal base directory on disk. Copy [bindings.json](../examples/memory/bindings.json) to `.memory-bindings.json` there (for the default account use `CUEMESH_PERSONAL_DIR`). Each row matches exactly one namespace kind and scope in that account. Duplicate matches, malformed configuration, unknown operations and missing credentials fail closed. The file is read on each new scoped operation. Update atomically. Only the host operator should have write access.
 2. Use distinct instance names, private SDK data directories, ports, receipt databases and random bearer secrets. Resolve `token_env` through the same account-aware secret lookup as model adapters. The corresponding bridge process always receives its own matching value in `CUEMESH_MEMORY_TOKEN`. Credentials never appear in requests from the application to CueMesh beyond CueMesh authorization.
-3. Install one optional SDK in an isolated Python environment. For [Hy-Memory](https://github.com/Tencent-Hunyuan/Hy-Memory/blob/main/docs/usage.md) use `hy-memory` with lite mode and configure the embedding backend. For [Mem0 OSS](https://github.com/mem0ai/mem0/blob/main/mem0/memory/main.py) use `mem0ai` with its configured environment. The sample uses `Memory()` and `infer=False`. Review SDK defaults, upstream model endpoints, telemetry and data retention before enabling. **A loopback bridge can still send data to an embedding service.** Do not enable it for unapproved content.
+3. Install one optional SDK in an isolated Python environment. For [Hy-Memory](https://github.com/Tencent-Hunyuan/Hy-Memory/blob/main/docs/usage.md) use `hy-memory` with lite mode and configure the embedding backend. For [Mem0 OSS](https://github.com/mem0ai/mem0/blob/main/mem0/memory/main.py) use `mem0ai` with its configured environment. The sample uses `Memory.from_config` with a private on-disk Qdrant path and `infer=False`. Review SDK defaults, upstream model endpoints, telemetry and data retention before enabling. **A loopback bridge can still send data to an embedding service.** Do not enable it for unapproved content.
 4. Start the selected adapter from [bridge.py](../examples/memory/bridge.py). Example commands for separate environments
 
 ```sh
@@ -63,6 +63,15 @@ Read and forget send only `id`. Search sends `query` and `limit`. Reply with HTT
 Keep `.memory-v1.sqlite` and the bridge receipts durable. The server stores private local Super Agent text or external source metadata and fingerprints. It revokes before remote purge, even when the bridge is offline. Retry the same forget after recovery. The sample serializes requests in one process and records a pending receipt before SDK mutation. If the native write outcome is unknown, subsequent writes fail closed. Reconcile the native ID with the operator before clearing a pending receipt. No automatic migration, remote backup deletion, cross-server replication or exactly-once guarantee across an SDK crash is implied. Use one process per receipt database.
 
 ## Verification
+
+The optional [offline SDK tests](../examples/memory/test_offline_sdk.py) exercise
+Mem0 2.2.1 and Hy-Memory 2.0.17 across process restarts with local Qdrant
+and simulated embeddings. Both SDKs can retain text in their native history
+after deletion. Forgetting prevents retrieval through CueMesh and its bridge.
+It does not certify physical deletion of provider history, logs or backups.
+Keep each bridge's receipt database, vector store and history private.
+The Mem0 sample uses a sibling directory named after the receipt database
+with a `.mem0` suffix. Migrate existing SDK data explicitly before switching paths.
 
 ```sh
 python -B examples/memory/test_bridge.py

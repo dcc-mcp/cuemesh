@@ -362,6 +362,7 @@ pub trait Store: work::WorkStore + Send + Sync {
         after: i64,
     ) -> Result<Vec<EventRecord>, PersistError>;
     async fn upsert_approval(&self, approval: &ApprovalRecord) -> Result<(), PersistError>;
+    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError>;
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError>;
     async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError>;
     async fn remember_channel_event(
@@ -1716,6 +1717,14 @@ impl Store for RelationalStore {
         let connection = self.connection()?;
         connection.execute("INSERT INTO approvals(id, session_id, run_id, status, summary, created_at, decided_at, decided_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET status=excluded.status, decided_at=excluded.decided_at, decided_by=excluded.decided_by", params![approval.id, approval.session_id, approval.run_id, approval.status, approval.summary, approval.created_at, approval.decided_at, approval.decided_by])?;
         Ok(())
+    }
+
+    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
+        let changed = self.connection()?.execute(
+            "UPDATE approvals SET status=?1, decided_at=?2, decided_by=?3 WHERE id=?4 AND status='pending'",
+            params![approval.status, approval.decided_at, approval.decided_by, approval.id],
+        )?;
+        Ok(changed == 1)
     }
 
     async fn list_approvals(&self) -> Result<Vec<ApprovalRecord>, PersistError> {

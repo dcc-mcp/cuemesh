@@ -16,10 +16,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::{mpsc, Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::Instant,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
 
 const MAX_COUNTER: i64 = 1_000_000_000_000;
@@ -30,6 +33,8 @@ pub(crate) struct Attempt {
     store: Arc<dyn Store>,
     start: Instant,
     entry: Option<UsageEntry>,
+    fallback: mpsc::Sender<PendingWrite>,
+    reserved: Option<mpsc::OwnedPermit<PendingWrite>>,
 }
 
 fn counter(value: u64) -> i64 {
@@ -68,6 +73,8 @@ impl Attempt {
             store: state.store.clone(),
             start: Instant::now(),
             entry: Some(UsageEntry { record, details }),
+            fallback: fallback_writer().clone(),
+            reserved: None,
         }
     }
     pub(crate) fn id(&self) -> &str {
@@ -104,17 +111,34 @@ impl Attempt {
             e.details.cost_known = true;
         }
     }
-    fn take(&mut self, outcome: &str) -> UsageEntry {
-        let mut e = self.entry.take().expect("active attempt");
+    fn freeze(&mut self, outcome: &str) {
+        let e = self.entry.as_mut().expect("active attempt");
         e.details.outcome = outcome.into();
         e.details.latency_ms = Some(self.start.elapsed().as_millis().min(i64::MAX as u128) as i64);
-        e
     }
-    pub(crate) async fn finish(mut self, success: bool) {
-        let permit = WRITES.acquire().await.expect("static semaphore");
-        let entry = self.take(if success { "success" } else { "error" });
-        // Once detached from the guard the write runs to completion even if the
-        // response future is dropped. Never retry an upstream request on failure.
+
+    // Freeze even if the caller drops the returned future before its first poll.
+    pub(crate) fn finish(self, success: bool) -> impl std::future::Future<Output = ()> {
+        self.finish_with(success, &WRITES)
+    }
+
+    fn finish_with(
+        mut self,
+        success: bool,
+        writes: &'static Semaphore,
+    ) -> impl std::future::Future<Output = ()> {
+        self.freeze(if success { "success" } else { "error" });
+        // A disconnect storm cannot consume this slot while admission waits.
+        self.reserved = self.fallback.clone().try_reserve_owned().ok();
+        self.persist(writes)
+    }
+
+    async fn persist(mut self, writes: &'static Semaphore) {
+        let permit = writes.acquire().await.expect("static semaphore");
+        let entry = self.entry.take().expect("active attempt");
+        drop(self.reserved.take());
+        // SQLite writes are synchronous. Detach them from request cancellation
+        // only after asynchronous admission, retaining the permit until commit.
         let _ = persist_attempt(self.store.clone(), entry, permit).await;
     }
 }
@@ -133,36 +157,52 @@ fn persist_attempt(
     })
 }
 
+type PendingWrite = (Arc<dyn Store>, UsageEntry);
+static MISSED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+// Initialize outside Drop. The worker outlives individual request runtimes.
+fn fallback_writer() -> &'static mpsc::Sender<PendingWrite> {
+    static QUEUE: OnceLock<mpsc::Sender<PendingWrite>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, mut rx) = mpsc::channel::<PendingWrite>(1024);
+        let _ = std::thread::Builder::new()
+            .name("usage-fallback".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Some((store, entry)) = rx.blocking_recv() {
+                    if rt.block_on(store.record_usage(entry)).is_err() {
+                        eprintln!("CueMesh usage persistence failed");
+                    }
+                    let missed = MISSED_WRITES.swap(0, Ordering::Relaxed);
+                    if missed != 0 {
+                        eprintln!("CueMesh usage fallback unavailable for {missed} attempts");
+                    }
+                }
+            });
+        tx
+    })
+}
+
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if self.entry.is_none() {
+        let Some(entry) = self.entry.as_ref() else {
             return;
+        };
+        if entry.details.latency_ms.is_none() {
+            self.freeze("cancelled");
         }
-        // A destructor cannot await admission. One independent worker drains a
-        // bounded queue, including drops outside the request's Tokio runtime.
-        type Cancelled = (Arc<dyn Store>, UsageEntry);
-        static QUEUE: OnceLock<mpsc::SyncSender<Cancelled>> = OnceLock::new();
-        let queue = QUEUE.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<Cancelled>(1024);
-            let _ = std::thread::Builder::new()
-                .name("usage-cancellation".into())
-                .spawn(move || {
-                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
-                        return;
-                    };
-                    for (store, entry) in rx {
-                        if rt.block_on(store.record_usage(entry)).is_err() {
-                            eprintln!("CueMesh cancellation persistence failed");
-                        }
-                    }
-                });
-            tx
-        });
-        if queue
-            .send((self.store.clone(), self.take("cancelled")))
-            .is_err()
-        {
-            eprintln!("CueMesh cancellation accounting unavailable");
+        // No waiting, logging, thread creation or unbounded task spawn here.
+        let entry = self.entry.take().expect("active attempt");
+        let pending = (self.store.clone(), entry);
+        if let Some(slot) = self.reserved.take() {
+            slot.send(pending);
+        } else if self.fallback.try_send(pending).is_err() {
+            MISSED_WRITES.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

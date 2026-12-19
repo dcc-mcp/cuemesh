@@ -180,6 +180,9 @@ pub(crate) fn derive_capability_key(master: Uuid, account_id: &str) -> Uuid {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AccountRecord {
     id: String,
+    // Process-local revision of the scope, never persisted with credentials.
+    #[serde(skip, default = "Uuid::new_v4")]
+    generation: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     token_hash: String,
@@ -230,6 +233,7 @@ impl AccountPublicView {
 
 pub(crate) struct AccountEnv {
     pub(crate) scope: Arc<AccountScope>,
+    generation: Uuid,
 }
 
 pub struct AccountRegistry {
@@ -383,6 +387,7 @@ impl AccountRegistry {
         };
         let record = AccountRecord {
             id: id.to_string(),
+            generation: Uuid::new_v4(),
             label,
             token_hash: sha256_hex(&plaintext),
             created_at: ts.clone(),
@@ -442,7 +447,8 @@ impl AccountRegistry {
     ) -> Result<AccountPublicView, ServerError> {
         validate_secrets(&secrets)?;
         let base_dir = self.effective_base_dir()?;
-        let (view, inherit) = {
+        let mut envs = self.envs.lock().await;
+        let (view, inherit, generation) = {
             let mut guard = self
                 .records
                 .write()
@@ -457,21 +463,26 @@ impl AccountRegistry {
             };
             rec.secrets_enc = secrets_enc;
             rec.secrets = secrets_plain;
+            rec.generation = Uuid::new_v4();
             if let Some(inherit) = inherit_host_secrets {
                 rec.inherit_host_secrets = inherit;
             }
             rec.updated_at = now();
             let view = AccountPublicView::from_record(rec, secrets.keys().cloned().collect());
             let inherit = rec.inherit_host_secrets;
+            let generation = rec.generation;
             save_records_to_dir(&base_dir, &guard)?;
-            (view, inherit)
+            (view, inherit, generation)
         };
-        let envs = self.envs.lock().await;
-        if let Some(env) = envs.get(id) {
-            if let Ok(mut live_secrets) = env.scope.account_secrets.write() {
-                *live_secrets = secrets;
-            }
+        if let Some(env) = envs.get_mut(id) {
+            *env.scope.account_secrets.write().map_err(|_| {
+                ServerError::Unavailable("account secrets lock poisoned".into())
+            })? = secrets;
             env.scope.set_inherits_host_secrets(inherit);
+            *env = Arc::new(AccountEnv {
+                scope: env.scope.clone(),
+                generation,
+            });
         }
         Ok(view)
     }
@@ -487,6 +498,7 @@ impl AccountRegistry {
                 .get_mut(id)
                 .ok_or_else(|| ServerError::NotFound(format!("account '{id}' not found")))?;
             rec.revoked = true;
+            rec.generation = Uuid::new_v4();
             rec.updated_at = now();
             save_records_to_dir(&base_dir, &guard)?;
         }
@@ -505,14 +517,8 @@ impl AccountRegistry {
         &self,
         account_id: &str,
     ) -> Result<Arc<AccountEnv>, ServerError> {
-        {
+        let (secrets, inherit, generation) = {
             let envs = self.envs.lock().await;
-            if let Some(env) = envs.get(account_id) {
-                return Ok(env.clone());
-            }
-        }
-
-        let (secrets, inherit) = {
             let guard = self
                 .records
                 .read()
@@ -522,6 +528,12 @@ impl AccountRegistry {
                 .ok_or(ServerError::Unauthorized)?;
             if rec.revoked {
                 return Err(ServerError::Unauthorized);
+            }
+            if let Some(env) = envs.get(account_id) {
+                if env.generation != rec.generation {
+                    return Err(ServerError::Unauthorized);
+                }
+                return Ok(env.clone());
             }
             // An encrypted bundle that cannot be authenticated must fail loudly
             // rather than silently degrading to "no secrets configured".
@@ -534,9 +546,20 @@ impl AccountRegistry {
             } else {
                 rec.secrets.clone()
             };
-            (secrets, rec.inherit_host_secrets)
+            (secrets, rec.inherit_host_secrets, rec.generation)
         };
 
+        let env = self.open_env(account_id, secrets, inherit, generation).await?;
+        self.publish_env(env).await
+    }
+
+    async fn open_env(
+        &self,
+        account_id: &str,
+        secrets: BTreeMap<String, String>,
+        inherit: bool,
+        generation: Uuid,
+    ) -> Result<Arc<AccountEnv>, ServerError> {
         let base_dir = self.effective_base_dir()?;
         let root_dir = base_dir.join(account_id);
         let personal_dir = root_dir.join("personal");
@@ -576,13 +599,27 @@ impl AccountRegistry {
             recall_experiment: Mutex::new(()),
         });
 
-        let env = Arc::new(AccountEnv { scope });
+        Ok(Arc::new(AccountEnv { scope, generation }))
+    }
 
+    async fn publish_env(&self, env: Arc<AccountEnv>) -> Result<Arc<AccountEnv>, ServerError> {
+        let account_id = &env.scope.account_id;
         let mut envs = self.envs.lock().await;
-        Ok(envs
-            .entry(account_id.to_string())
-            .or_insert_with(|| env)
-            .clone())
+        // Migration runs without either lock. Keep the record read lock through
+        // insertion so revocation cannot slip between validation and publication.
+        let records = self
+            .records
+            .read()
+            .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
+        let rec = records.get(account_id).ok_or(ServerError::Unauthorized)?;
+        if rec.revoked || rec.generation != env.generation {
+            return Err(ServerError::Unauthorized);
+        }
+        let cached = envs.entry(account_id.clone()).or_insert(env);
+        if cached.generation != rec.generation {
+            return Err(ServerError::Unauthorized);
+        }
+        Ok(cached.clone())
     }
 }
 
@@ -1525,6 +1562,65 @@ agents:
         assert!(state.for_account_id("nonexistent").await.is_err());
     }
 
+    #[tokio::test]
+    async fn revocation_during_first_open_blocks_publication_and_gateway_retry() {
+        let (_dir, state, _app) = build_multi_account_app().await;
+        let registry = &state.accounts;
+        let (_, token) = registry
+            .create_account("cold", None, BTreeMap::new(), false)
+            .unwrap();
+        let generation = registry.records.read().unwrap()["cold"].generation;
+        // Stop at the real post-migration boundary, with no cached scope yet.
+        let pending = registry
+            .open_env("cold", BTreeMap::new(), false, generation)
+            .await
+            .unwrap();
+        registry.revoke_account("cold", false).await.unwrap();
+        assert!(matches!(
+            registry.publish_env(pending.clone()).await,
+            Err(ServerError::Unauthorized)
+        ));
+        assert!(!registry.envs.lock().await.contains_key("cold"));
+        assert!(registry.authenticate_token(&token).is_none());
+        // A gateway app key resolves the account directly, without its bearer token.
+        assert!(matches!(
+            state.for_account_id("cold").await,
+            Err(ServerError::Unauthorized)
+        ));
+        // Also cover the window between marking revoked and evicting a warm entry.
+        registry.envs.lock().await.insert("cold".into(), pending);
+        assert!(matches!(
+            state.for_account_id("cold").await,
+            Err(ServerError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cannot_replace_updated_account_scope() {
+        let dir = tempdir().unwrap();
+        let registry = AccountRegistry::new(Some(dir.path().to_owned()), Uuid::new_v4());
+        registry
+            .create_account("warm", None, BTreeMap::new(), true)
+            .unwrap();
+        let old = registry.get_or_open_env("warm").await.unwrap();
+        registry
+            .update_secrets("warm", BTreeMap::new(), Some(false))
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry.publish_env(old.clone()).await,
+            Err(ServerError::Unauthorized)
+        ));
+        let current = registry.get_or_open_env("warm").await.unwrap();
+        assert!(Arc::ptr_eq(&old.scope, &current.scope));
+        assert!(!current.scope.inherits_host_secrets());
+        registry.envs.lock().await.insert("warm".into(), old);
+        assert!(matches!(
+            registry.get_or_open_env("warm").await,
+            Err(ServerError::Unauthorized)
+        ));
+    }
+
     #[test]
     fn capability_keys_are_account_separated_and_deterministic() {
         let master = Uuid::new_v4();
@@ -1548,6 +1644,7 @@ agents:
         secrets.insert("MODEL_API_KEY".to_string(), "sk-secret-value".to_string());
         let record = |secrets_enc: Option<String>, secrets: BTreeMap<String, String>| AccountRecord {
             id: "alice".into(),
+            generation: Uuid::new_v4(),
             label: None,
             token_hash: "x".into(),
             created_at: now(),

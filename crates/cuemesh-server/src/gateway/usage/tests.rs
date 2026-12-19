@@ -196,3 +196,61 @@ async fn partial_stream_cancellation_errors_and_success_have_one_record_each() {
     let (_, other) = call(&crate::router(fixture().await), "/api/v1/usage", None).await;
     assert_eq!(other["summary"]["requests"], 0);
 }
+
+#[tokio::test]
+async fn interrupted_finish_preserves_terminal_outcome_under_write_pressure() {
+    static PAUSED: Semaphore = Semaphore::const_new(0);
+    let state = fixture().await;
+    for (success, expected) in [(true, "success"), (false, "error")] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut attempt = Attempt::start(&state, AttemptMeta::default());
+        attempt.fallback = tx.clone();
+        let id = attempt.id().to_owned();
+        attempt.output_bytes(17);
+        let mut persist = Box::pin(attempt.finish_with(success, &PAUSED));
+        assert!(futures_util::poll!(&mut persist).is_pending());
+        assert_eq!(tx.capacity(), 0);
+        let mut disconnect = Attempt::start(&state, AttemptMeta::default());
+        disconnect.fallback = tx;
+        drop(disconnect);
+        drop(persist);
+        let (_, entry) = rx.try_recv().unwrap();
+        assert_eq!(entry.record.id, id);
+        assert_eq!(entry.record.output_bytes, 17);
+        assert_eq!(entry.details.outcome, expected);
+        assert!(entry.details.latency_ms.is_some());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_fallback_cannot_park_health_requests_or_grow_the_queue() {
+    let state = fixture().await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let app = Router::new().route("/health", axum::routing::get(|| async { StatusCode::OK }));
+    // Leave the receiver unpolled to simulate a stalled storage worker.
+    for _ in 0..32 {
+        let mut attempt = Attempt::start(&state, AttemptMeta::default());
+        attempt.fallback = tx.clone();
+        drop(attempt);
+    }
+    assert_eq!(tx.capacity(), 0);
+    assert_eq!(call(&app, "/health", None).await.0, StatusCode::OK);
+    assert_eq!(rx.try_recv().unwrap().1.details.outcome, "cancelled");
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn unpolled_finish_keeps_success_and_discard_stays_unmetered() {
+    let state = fixture().await;
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut attempt = Attempt::start(&state, AttemptMeta::default());
+    attempt.fallback = tx.clone();
+    drop(attempt.finish(true));
+    let mut replay = Attempt::start(&state, AttemptMeta::default());
+    replay.fallback = tx;
+    replay.discard();
+    drop(replay);
+    assert_eq!(rx.try_recv().unwrap().1.details.outcome, "success");
+    assert!(rx.try_recv().is_err());
+}

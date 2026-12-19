@@ -918,6 +918,11 @@ impl Store for PostgresStore {
         dispatch!(self, Store::list_approvals)
     }
 
+    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
+        let approval = approval.to_owned();
+        dispatch!(self, Store::decide_pending_approval, &approval)
+    }
+
     async fn get_approval(&self, id: &str) -> Result<Option<ApprovalRecord>, PersistError> {
         let id = id.to_owned();
         dispatch!(self, Store::get_approval, &id)

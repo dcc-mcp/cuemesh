@@ -90,8 +90,11 @@ impl Store {
     }
 
     fn registry(&self) -> Result<Value> {
-        let r: Value = serde_json::from_slice(&read(&self.path, REGISTRY_LIMIT)?)
-            .map_err(|_| "invalid gateway JSON")?;
+        let bytes = read(&self.path, REGISTRY_LIMIT)?;
+        if !cuemesh_server::validate_gateway_registry(&bytes) {
+            return Err("invalid gateway registry");
+        }
+        let r: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid gateway JSON")?;
         if r["version"] != 1 {
             return Err("unsupported gateway version");
         }
@@ -204,8 +207,8 @@ impl Store {
             connections.push(c.clone())
         }
         let output = serde_json::to_vec(&r).map_err(|_| "invalid registry")?;
-        if output.len() > REGISTRY_LIMIT {
-            return Err("registry would exceed size limit");
+        if !cuemesh_server::validate_gateway_registry(&output) {
+            return Err("activation would invalidate gateway registry");
         }
         if let (Some(c), Some(p)) = (next.as_ref(), pin) {
             if !identical && previous.as_ref() == Some(&p.sha256) {

@@ -210,6 +210,24 @@ fn concurrent_enables_keep_both_connections() {
 }
 
 #[test]
+fn doctor_and_activation_reject_ambiguous_grants_without_modification() {
+    let (_dir, path, policy) = fixture();
+    let trust = Trust::load(&policy).unwrap();
+    let store = Store::open(&path).unwrap();
+    let release = &trust.pins[0];
+    store.stage(release, PACKAGE).unwrap();
+    let mut r: Value =
+        serde_json::from_slice(include_bytes!("../../../../examples/gateway/desktop.json"))
+            .unwrap();
+    r["apps"][0]["bindings"][1]["alias"] = json!("magpie");
+    let before = serde_json::to_vec(&r).unwrap();
+    fs::write(&path, &before).unwrap();
+    assert!(store.inspect(&trust).is_err());
+    assert!(store.change(&trust, ID, Some(release), false).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn builtin_reads_require_exact_grant_and_protocol() {
     let (_dir, path, policy) = fixture();
     let trust = Trust::load(&policy).unwrap();

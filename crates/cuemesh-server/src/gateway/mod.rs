@@ -25,6 +25,11 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use usage::{Attempt, AttemptMeta};
 
+/// Apply the serving host's validation before an operator activates a new registry.
+pub fn validate_gateway_registry(bytes: &[u8]) -> bool {
+    bytes.len() <= 262144 && serde_json::from_slice::<Registry>(bytes).is_ok_and(|r| r.validate())
+}
+
 struct Route {
     client: reqwest::Client,
     url: String,
@@ -230,10 +235,10 @@ async fn dispatch(
             (input["model"].as_str().ok_or(invalid)?, cap, Some("model"))
         }
     };
-    let call = match Call::new(&state, &r, app, alias, op, headers).await {
+    let call = match Call::new(&state, &r, app, alias, op, headers) {
         Ok(c) => c,
         Err(status) => {
-            audit(&state, app, "unresolved", "resolve", status).await;
+            audit(&state, app, "unresolved", "resolve", status, None).await;
             return Err(status);
         }
     };
@@ -257,18 +262,24 @@ async fn dispatch(
         &call.conn.id,
         op,
         result.as_ref().map_or_else(|e| *e, Response::status),
+        result.as_ref().ok().and_then(attempt_id),
     )
     .await;
     result
 }
 
-async fn audit(state: &AppState, app: &App, connection: &str, op: &str, status: StatusCode) {
+fn attempt_id(response: &Response) -> Option<String> {
+    response.headers().get("x-cuemesh-attempt")?.to_str().ok().map(str::to_owned)
+}
+
+// Streaming admission and the eventual outcome in usage share the attempt ID.
+async fn audit(state: &AppState, app: &App, connection: &str, op: &str, status: StatusCode, request_id: Option<String>) {
     use cuemesh_core::platform::{AuditEvent, AuditOutcome};
     state
         .audit
         .record(AuditEvent {
             timestamp: chrono::Utc::now(),
-            request_id: None,
+            request_id,
             principal_id: app.id.clone(),
             tenant_id: app.tenant.clone(),
             workspace_id: app.workspace.clone(),
@@ -297,7 +308,7 @@ struct Call<'a> {
     fingerprint: String,
 }
 impl<'a> Call<'a> {
-    async fn new(
+    fn new(
         state: &'a AppState,
         r: &'a Registry,
         app: &'a App,
@@ -313,6 +324,16 @@ impl<'a> Call<'a> {
             hash(json!([app.account, app.tenant, app.workspace, app.id, alias]).to_string());
         let fingerprint = hash(json!(conn).to_string());
         let session = header(h, "x-cuemesh-session")?;
+        Ok(Self {
+            state, app, conn, alias, op, scope,
+            session: session.map(str::to_owned), fingerprint,
+        })
+    }
+    async fn pin(&self) -> Result<(), StatusCode> {
+        let state = self.state;
+        let session = self.session.as_deref();
+        let scope = &self.scope;
+        let fingerprint = self.fingerprint.as_str();
         if let Some(s) = session {
             if !valid(s) {
                 return Err(StatusCode::BAD_REQUEST);
@@ -344,16 +365,7 @@ impl<'a> Call<'a> {
                 return Err(StatusCode::CONFLICT);
             }
         }
-        Ok(Self {
-            state,
-            app,
-            conn,
-            alias,
-            op,
-            scope,
-            session: session.map(str::to_owned),
-            fingerprint,
-        })
+        Ok(())
     }
     fn client(&self) -> Result<reqwest::Client, StatusCode> {
         self.state
@@ -370,6 +382,9 @@ impl<'a> Call<'a> {
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
     async fn forward(&self, h: &HeaderMap, body: Value) -> Result<Response, StatusCode> {
+        if model::references_stored_resource(&body) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let suffix = match self.op {
             "chat.completions" => "chat/completions",
             "responses" => "responses",
@@ -385,6 +400,7 @@ impl<'a> Call<'a> {
             alias: self.alias.into(),
             capability: self.op.into(),
         };
+        self.pin().await?;
         Ok(model::forward(route, h.clone(), body, self.attempt()).await)
     }
     fn attempt(&self) -> Attempt {
@@ -433,7 +449,7 @@ pub(crate) async fn chat(
         "x-cuemesh-session",
         session.parse().map_err(|_| StatusCode::BAD_REQUEST)?,
     );
-    let call = Call::new(state, &r, a, alias, "chat.completions", &headers).await?;
+    let call = Call::new(state, &r, a, alias, "chat.completions", &headers)?;
     if call.conn.protocol != "openai" {
         return Err(StatusCode::NOT_IMPLEMENTED);
     }
@@ -443,6 +459,7 @@ pub(crate) async fn chat(
             json!({"model":alias,"messages":[{"role":"user","content":text}]}),
         )
         .await?;
+    audit(state,a,&call.conn.id,call.op,resp.status(),attempt_id(&resp)).await;
     if !resp.status().is_success() {
         return Err(resp.status());
     }

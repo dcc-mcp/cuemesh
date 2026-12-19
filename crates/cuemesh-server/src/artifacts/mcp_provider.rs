@@ -1208,7 +1208,9 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
                 .map(str::to_owned)
                 .or_else(|| Some("mcp-client".into()));
             approval.decided_at = Some(crate::now());
-            state.store.upsert_approval(&approval).await?;
+            if !state.store.decide_pending_approval(&approval).await? {
+                return Err(ServerError::Conflict("approval already decided".into()));
+            }
             Ok(json!({ "approval": approval }))
         }
         other => Err(ServerError::InvalidRequest(format!(

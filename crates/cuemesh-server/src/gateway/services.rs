@@ -27,6 +27,10 @@ pub(super) async fn invoke(
             .await?
         }
         "github" if input == &json!({}) => {
+            if !crate::personal::github::gateway_gh_installed() {
+                return Err(DOWN);
+            }
+            c.pin().await?;
             let mut attempt = c.attempt();
             let result = crate::personal::github::gateway_pulls(c.state, &c.conn.target).await;
             if let Ok(v) = &result {
@@ -37,6 +41,10 @@ pub(super) async fn invoke(
         }
         "github" | "openai" => return Err(BAD),
         "local" => {
+            c.pin().await?;
+            if c.op == "external.providers" {
+                return Ok(Json(local::invoke_metered(c.state, &c.conn.target, c.op, &c.scope, input.clone(), None).await?).into_response());
+            }
             let mut a = c.attempt();
             a.input_bytes(input.to_string().len());
             let scope = c.scope.clone();
@@ -106,6 +114,7 @@ async fn exchange(
         .build()
         .map_err(|_| DOWN)?;
     let client = c.client()?;
+    c.pin().await?;
     let mut attempt = c.attempt();
     attempt.input_bytes(
         request
@@ -328,9 +337,11 @@ async fn approval(
         .await
         .map_err(|_| DOWN)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    if rec.status != "allow" || rec.summary != summary {
+    if !matches!(rec.status.as_str(), "allow" | "approved") || rec.summary != summary {
         return Err(StatusCode::FORBIDDEN);
     }
+    c.secret()?;
+    c.pin().await?;
     store
         .replace_settings(&claim, 0, json!(fp))
         .await
