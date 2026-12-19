@@ -219,6 +219,15 @@ const IDLE: &str = "EXISTS(SELECT 1 FROM sessions s WHERE s.id=d.report_session_
         AND t.status IN ('queued','running','retry_wait','cancel_requested'))";
 
 pub(super) fn pending(db: &Connection) -> Result<Vec<String>, PersistError> {
+    // PostgreSQL locks every relation at statement planning time, even if the
+    // handoff side of the join is empty. Leave sessions available to readers.
+    if !db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM handoffs WHERE {PENDING})"),
+        params![],
+        |row| row.get::<bool>(0),
+    )? {
+        return Ok(Vec::new());
+    }
     let mut stmt = db.prepare(&format!(
         "SELECT DISTINCT report_session_id FROM {DELIVERY}
         WHERE {PENDING} AND {IDLE} ORDER BY report_session_id"
