@@ -59,3 +59,6 @@ For a reopening Desktop or service client, `client.resume_snapshot(session_id)` 
 `TerminalCache` adds an explicit private, per-origin/account SQLite cache for subscription views and hot notes. An offline read is labeled stale; the server, not the local file, owns subscriptions and bot checkpoints. See the [offline example and subscription API](../docs/subscriptions.md#offline-terminal-example). This feature does not enable a client or bot in the background.
 
 The optional `wechat` extra adds QR pairing for the [personal WeChat bridge](../docs/wechat.md).
+
+For a local DCC host, see [DCC Buddy Voice](../docs/buddy-voice.md) for
+final transcripts, in-flight corrections and confirmed replies.

@@ -9,6 +9,7 @@ on:
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/dispatcher/**'
+      - 'tests/e2e/buddy-voice.py'
       - 'examples/gateway/**'
       - 'examples/service-package/**'
       - 'tests/e2e/evolution.py'
@@ -32,6 +33,7 @@ on:
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
       - 'tests/e2e/dispatcher/**'
+      - 'tests/e2e/buddy-voice.py'
       - 'examples/gateway/**'
       - 'examples/service-package/**'
       - 'tests/e2e/evolution.py'
@@ -80,6 +82,7 @@ jobs:
       - name: Check dispatcher, parent wake and extension routing with offline fixtures
         run: |
           vx node tests/e2e/dispatcher/proof.mjs --fast --exe "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -B tests/e2e/buddy-voice.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -B examples/gateway/cookbook_smoke.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify reviewed recall and skill suggestions with a local fixture
         run: |
