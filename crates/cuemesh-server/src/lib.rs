@@ -6278,11 +6278,21 @@ fn estimate_tokens(text: &str) -> i64 {
 }
 
 async fn ensure_session(state: &AppState, id: &str) -> Result<SessionRecord, ServerError> {
-    state
+    let session = state
         .store
         .get_session(id)
         .await?
-        .ok_or_else(|| ServerError::NotFound(id.to_string()))
+        .ok_or_else(|| ServerError::NotFound(id.to_string()))?;
+    let (_, meta_map) = load_session_threads_meta(state).await?;
+    if meta_map
+        .get(id)
+        .and_then(|meta| meta.get("deleted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(ServerError::NotFound(id.to_string()));
+    }
+    Ok(session)
 }
 
 fn redact_secrets(value: &str) -> String {
