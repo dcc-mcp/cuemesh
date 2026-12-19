@@ -33,6 +33,46 @@ docker run --rm -p 127.0.0.1:7474:7474 \
   "$CUEMESH_IMAGE"
 ```
 
+## Direct upgrades from older releases
+
+Stop all writers and back up the database and CueMesh home. Start the new
+service on the same database. No intermediate binaries are needed. For the
+primary store, SQLite uses `PRAGMA user_version` (zero for legacy files) and
+PostgreSQL uses `cuemesh_schema_migrations`. Each backend locks the database
+or schema, runs pending steps in order and commits them together. After a
+failure, correct the cause and restart. A newer schema or a gap in PostgreSQL
+history stops startup. Use a compatible binary or restore a consistent backup.
+Older SQLite builds without this check cannot enforce downgrade protection.
+
+The CLI migrates before binding. Embedded `serve` and `serve_until` migrate
+before starting sync and workers. Hosts using the synchronous `router` alone
+must await `store.migrate()` first. Isolated account databases upgrade on
+first open. These steps leave manifests, personal files and external client
+databases in place.
+
+### Rollback and recovery
+
+A binary rollback does not reverse migrations. Never run different versions
+against one writable database. Even if an old binary reads recent messages,
+it can change data or omit newer records. Keep the upgraded home and database
+intact and take a second snapshot before testing recovery.
+
+1. Stop all services, supervisors and embedded writers. Keep credentials and
+   outbound jobs isolated while checking a restored copy.
+2. Restore the [pre-upgrade SQLite snapshot](inbox-and-settings.md#backup-and-restore)
+   with `cuemesh backup restore --from before.cuemesh.sqlite --home ./recovery`.
+   Use a new directory. For PostgreSQL, restore to a separate database.
+3. Point the matching binary at the recovered home and check the database URL
+   and manifest paths before starting. Verify sessions, pending work and
+   external receipts before reconnecting. Post-snapshot writes remain in the
+   upgraded database and must be reconciled separately. Restoring a snapshot
+   cannot undo external actions. Check queued jobs for duplicate effects.
+
+To exercise the SQLite boundary with synthetic data, run
+`python tests/e2e/migration-roundtrip.py --legacy <v0.8.0-cli> --current <new-cli>`.
+It tests session and message retention on separate restores, including a
+legacy write on a disposable copy and byte-for-byte rejection of a future schema.
+
 ## Connection budget
 
 `CUEMESH_POSTGRES_POOL_SIZE` accepts an integer from 1 through 32 and defaults

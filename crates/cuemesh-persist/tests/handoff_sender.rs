@@ -164,7 +164,8 @@ async fn legacy_receipt_moves_once_and_uses_the_original_source_run() {
     // Recreate the pre-migration receipt layout in the disposable fixture.
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "DROP TABLE handoff_senders;
+        "PRAGMA user_version=0;
+         DROP TABLE handoff_senders;
          INSERT INTO prompt_requests(session_id,key,fingerprint,task_id)
          VALUES ('worker','shared','fp','child');",
     )

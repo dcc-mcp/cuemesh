@@ -35,8 +35,7 @@ pub(super) fn postgres(tx: &Connection) -> Result<(), PersistError> {
     Ok(())
 }
 
-pub(super) fn sqlite(db: &Connection) -> Result<(), PersistError> {
-    let tx = db.begin(true)?;
+pub(super) fn sqlite(tx: &Connection) -> Result<(), PersistError> {
     let present: i64 = tx.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('feed_entries') WHERE name='observed_ms'",
         params![],
@@ -44,12 +43,11 @@ pub(super) fn sqlite(db: &Connection) -> Result<(), PersistError> {
     )?;
     if present == 0 {
         tx.execute_batch("ALTER TABLE feed_entries ADD COLUMN style TEXT; ALTER TABLE feed_entries ADD COLUMN observed_ms BIGINT;")?;
-        backfill(&tx)?;
+        backfill(tx)?;
         // Older clients can still append during rolling upgrades. SQLite forbids
         // nonconstant defaults on an added column, so supply ingestion time here.
         tx.execute_batch("CREATE TRIGGER feed_observe_legacy_insert AFTER INSERT ON feed_entries WHEN NEW.observed_ms IS NULL BEGIN UPDATE feed_entries SET observed_ms=CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER) WHERE seq=NEW.seq; END")?;
     }
     tx.execute_batch(include_str!("subscriptions.sql"))?;
-    tx.commit()?;
     Ok(())
 }

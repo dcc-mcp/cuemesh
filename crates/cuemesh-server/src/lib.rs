@@ -560,6 +560,8 @@ impl AppState {
     }
 }
 
+/// Hosts serving this router directly must first await `store.migrate()`.
+/// The asynchronous [`serve`] and [`serve_until`] entry points do this automatically.
 pub fn router(state: AppState) -> Router {
     let origins = admission::Origins::from_env();
     let admission =
@@ -1014,6 +1016,13 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // Embedded hosts can supply a newly opened store. The CLI also checks
+    // before binding, so keep migration idempotent on every backend.
+    state
+        .store
+        .migrate()
+        .await
+        .map_err(|error| std::io::Error::other(format!("cannot migrate store: {error}")))?;
     let state_for_shutdown = state.clone();
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let sync_handle = sync::start(&state)
@@ -6333,6 +6342,43 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn embedded_startup_migrates_before_sync_and_rejects_a_newer_schema() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
+        )
+        .unwrap();
+        let path = dir.path().join("embedded.db");
+        let store = Arc::new(SqliteStore::open(&path).unwrap());
+        let start = || async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+            let state = AppState::new(
+                directory,
+                store.clone(),
+                "local",
+                listener.local_addr().unwrap().to_string(),
+                None,
+            )
+            .unwrap()
+            .with_manifest_directory(dir.path().to_owned());
+            serve_until(listener, state, async {}).await
+        };
+        start().await.unwrap();
+        assert!(store.list_tasks().await.unwrap().is_empty());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=2147483647")
+            .unwrap();
+        assert!(start()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("newer CueMesh"));
+    }
 
     /// Agents with a local command or endpoint must report availability on the
     /// agents list, consistent with the runtimes list, without repurposing

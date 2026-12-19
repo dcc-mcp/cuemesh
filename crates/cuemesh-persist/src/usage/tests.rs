@@ -33,7 +33,8 @@ async fn migration_keysets_and_totals_preserve_offset_and_tie_order() {
     store.migrate().await.unwrap();
     {
         let db = store.connection().unwrap();
-        db.execute_batch("DROP TABLE usage_details").unwrap();
+        db.execute_batch("PRAGMA user_version=0; DROP TABLE usage_details")
+            .unwrap();
         let tx = db.begin(true).unwrap();
         for i in 0..513 {
             insert_counters(&tx, &sample(i)).unwrap();
