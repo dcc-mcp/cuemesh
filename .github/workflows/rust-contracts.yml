@@ -8,6 +8,9 @@ on:
       - 'Cargo.*'
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
+      - 'tests/e2e/dispatcher/**'
+      - 'examples/gateway/**'
+      - 'examples/service-package/**'
       - 'tests/e2e/evolution.py'
       - 'tests/e2e/super-agent-gear.py'
       - 'tests/e2e/subscription-flow.py'
@@ -28,6 +31,9 @@ on:
       - 'Cargo.*'
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
+      - 'tests/e2e/dispatcher/**'
+      - 'examples/gateway/**'
+      - 'examples/service-package/**'
       - 'tests/e2e/evolution.py'
       - 'tests/e2e/super-agent-gear.py'
       - 'tests/e2e/subscription-flow.py'
@@ -71,6 +77,10 @@ jobs:
           vx python tests/e2e/mesh-instances.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/a2a.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/fanout-lineage.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+      - name: Check dispatcher, parent wake and extension routing with offline fixtures
+        run: |
+          vx node tests/e2e/dispatcher/proof.mjs --fast --exe "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -B examples/gateway/cookbook_smoke.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
       - name: Verify reviewed recall and skill suggestions with a local fixture
         run: |
           vx python tests/e2e/evolution.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
