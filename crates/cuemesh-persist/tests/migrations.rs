@@ -105,7 +105,7 @@ async fn sqlite_checks_subscription_state_on_current_schema_without_resetting_it
         store.migrate().await,
         Err(PersistError::Conflict(_))
     ));
-    raw.execute_batch("DELETE FROM feed_subscription_clock")
+    raw.execute_batch("DELETE FROM feed_subscription_clock; DROP TRIGGER messages_fts_ai")
         .unwrap();
     assert!(matches!(
         store.migrate().await,
@@ -114,6 +114,12 @@ async fn sqlite_checks_subscription_state_on_current_schema_without_resetting_it
     assert_eq!(
         number(&raw, "SELECT count(*) FROM feed_subscription_clock"),
         0
+    );
+    let trigger = "SELECT count(*) FROM sqlite_schema WHERE name='messages_fts_ai'";
+    assert_eq!(
+        number(&raw, trigger),
+        0,
+        "invalid clock must block FTS repair"
     );
     assert_eq!(number(&raw, "PRAGMA user_version"), version);
 
@@ -125,6 +131,7 @@ async fn sqlite_checks_subscription_state_on_current_schema_without_resetting_it
         9
     );
     assert_eq!(number(&raw, "SELECT revision FROM feed_subscriptions"), 7);
+    assert_eq!(number(&raw, trigger), 1);
 }
 
 #[test]

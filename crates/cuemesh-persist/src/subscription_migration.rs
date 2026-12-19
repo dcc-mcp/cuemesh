@@ -69,5 +69,5 @@ pub(super) fn upgrade_sqlite(tx: &Connection) -> Result<(), PersistError> {
         tx.execute_batch("CREATE TRIGGER feed_observe_legacy_insert AFTER INSERT ON feed_entries WHEN NEW.observed_ms IS NULL BEGIN UPDATE feed_entries SET observed_ms=CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftime('%f','now'),4,3) AS INTEGER) WHERE seq=NEW.seq; END")?;
     }
     tx.execute_batch(include_str!("subscriptions.sql"))?;
-    sqlite(tx)
+    Ok(())
 }

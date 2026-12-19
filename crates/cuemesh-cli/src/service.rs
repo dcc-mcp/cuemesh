@@ -7,7 +7,7 @@ use clap::{Args, ValueEnum};
 use cuemesh_core::Directory;
 use cuemesh_lifecycle::InstanceLock;
 use cuemesh_manifest::{ComposeError, ManifestSet, TeamManifest, TeamMetadata};
-use cuemesh_server::{serve_until, validate_bind, AppState};
+use cuemesh_server::{serve_until_ready, validate_bind, AppState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -161,12 +161,8 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     let directory = load_manifests(args.mode, &args.dir, &default_manifests())?;
     let resolved_profile =
         resolve_profile_for_args(&home, &directory.team.plugins, &args.profile, &args.patches)?;
+    let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
     let store = database.open().await?;
-    store.migrate().await.map_err(Failure::runtime)?;
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|error| Failure::runtime(format!("cannot listen on {address}: {error}")))?;
-    let address = listener.local_addr()?;
     let automatic = directory.files.is_empty();
     let mut state = AppState::new(
         Directory::new(directory),
@@ -193,22 +189,29 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
         std::fs::create_dir_all(&workspace)?;
         state = state.with_local_runtime_defaults(workspace);
     }
-    let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
-    let publication = endpoint::publish(
-        &home.endpoint(),
-        &state.instance_id,
-        address,
-        args.mode.name(),
-        args.token().is_some(),
-        owner_pid,
-    )?;
-    println!("CueMesh listening on http://{address}");
-    serve_until(listener, state, async move {
-        shutdown::requested(&mut stopping).await;
-    })
+    serve_until_ready(
+        async {
+            TcpListener::bind(address).await.map_err(|error| {
+                std::io::Error::new(error.kind(), format!("cannot listen on {address}: {error}"))
+            })
+        },
+        state,
+        async move { shutdown::requested(&mut stopping).await },
+        |state, address| {
+            let publication = endpoint::publish(
+                &home.endpoint(),
+                &state.instance_id,
+                address,
+                args.mode.name(),
+                args.token().is_some(),
+                owner_pid,
+            )?;
+            println!("CueMesh listening on http://{address}");
+            Ok(publication)
+        },
+    )
     .await?;
     cuemesh_lifecycle::kill_all();
-    drop(publication);
     Ok(())
 }
 

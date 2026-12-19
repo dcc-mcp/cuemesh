@@ -53,6 +53,9 @@ pub(super) fn migrate(
     for step in &STEPS[applied..] {
         step(&tx)?;
     }
+    // Validate under the write reservation before repairing a current database
+    // or committing a newly upgraded one.
+    subscription_migration::sqlite(&tx)?;
     // Keep repairing incomplete FTS triggers even on a current database.
     memory_fts::migrate_sqlite_fts(connection)?;
     if applied < STEPS.len() {

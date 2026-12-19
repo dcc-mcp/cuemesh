@@ -50,11 +50,14 @@ subscriptions. If the counter is missing or behind after a partial restore,
 recover a consistent snapshot instead of resetting the counter or editing
 the schema version.
 
-The CLI migrates before binding. Embedded `serve` and `serve_until` migrate
-before starting sync and workers. Hosts using the synchronous `router` alone
-must await `store.migrate()` first. Isolated account databases upgrade on
-first open. These steps leave manifests, personal files and external client
-databases in place.
+The CLI migrates before binding and publishes its endpoint only after sync
+configuration succeeds. Embedded `serve` and `serve_until` use the same
+startup sequence with a listener supplied by the host. An already pending
+shutdown skips migration. If shutdown arrives during an upgrade, an embedded
+host waits for the database operation to finish before returning without
+starting workers. Hosts using the synchronous `router` alone must await
+`store.migrate()` first. Isolated account databases upgrade on first open.
+These steps leave manifests, personal files and external client databases in place.
 
 ### Rollback and recovery
 
