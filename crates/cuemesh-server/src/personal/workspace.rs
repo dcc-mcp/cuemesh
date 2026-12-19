@@ -1093,6 +1093,15 @@ pub(crate) fn save_autonomy_tasks(
     atomic_write(&p, &body)
 }
 
+/// Keep sensor updates, check-in receipts and quiet-reply counters from
+/// overwriting one another. Only hold this across synchronous file updates.
+pub(super) fn proactive_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: StdMutex<()> = StdMutex::new(());
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn load_sensor_state(root: &FsPath) -> WorldSensorState {
     let p = root.join("heartbeat_state.json");
     fs::read_to_string(p)

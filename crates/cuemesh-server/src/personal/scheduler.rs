@@ -1,3 +1,5 @@
+mod dcc;
+
 use super::context::summarize_slice_to_episode;
 use super::lanes::ensure_personal_session;
 use super::types::*;
@@ -6,6 +8,7 @@ use crate::{
     custom_agents, enqueue_turn, now, AppState, MessageRecord, ServerError, TaskRecord, TurnRequest,
 };
 use chrono::{Datelike, Local, Timelike, Utc};
+use dcc::Topology;
 use serde_json::{json, Value};
 use std::fs;
 use std::sync::OnceLock;
@@ -82,33 +85,6 @@ fn is_in_quiet_hours(hour: u32, start: Option<u8>, end: Option<u8>) -> bool {
 static LAST_PERSONAL_TICK_MS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u128>>> =
     OnceLock::new();
 
-fn summarize_live_dcc_topology(instances: &[Value]) -> (String, usize) {
-    if instances.is_empty() {
-        return ("none".to_string(), 0);
-    }
-    let mut parts: Vec<String> = instances
-        .iter()
-        .filter_map(|inst| {
-            let app = inst["dcc_type"].as_str()?;
-            let docs: Vec<&str> = inst["documents"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter_map(|p| p.rsplit(['/', '\\']).next())
-                .filter(|n| !n.is_empty())
-                .collect();
-            if docs.is_empty() {
-                Some(format!("{app}:untitled"))
-            } else {
-                Some(format!("{app}:{}", docs.join(",")))
-            }
-        })
-        .collect();
-    parts.sort();
-    (parts.join(" | "), instances.len())
-}
-
 /// Tick the personal scheduler for the root (`"default"`) scope.
 pub async fn tick_scheduler(state: &AppState) {
     tick_scheduler_for(state).await;
@@ -145,13 +121,14 @@ pub async fn tick_scheduler_for(state: &AppState) {
         return;
     };
 
-    let live_dccs = state
+    // A failed probe is unknown, not proof that every host disconnected.
+    let live = state
         .dcc_mcp_adapter
         .live_instances()
         .await
-        .unwrap_or_default();
-    let (live_dcc_signature, live_dcc_count) = summarize_live_dcc_topology(&live_dccs);
-    let all_tasks = state.store.list_tasks().await.unwrap_or_default();
+        .ok()
+        .map(|instances| Topology::from_live(&instances));
+    let all_tasks = state.store.list_tasks().await.ok();
 
     let local_now = Local::now();
     let minute_key = local_now.format("%Y-%m-%d %H:%M").to_string();
@@ -183,40 +160,12 @@ pub async fn tick_scheduler_for(state: &AppState) {
         super::script_watcher::tick_watchers(state, &agent_id).await;
 
         let sid = personal_session_id(&agent_id);
-        let mut session_busy = all_tasks.iter().any(|t| {
-            t.session_id.as_deref() == Some(sid.as_str())
-                && matches!(t.status.as_str(), "queued" | "running")
+        let mut session_busy = all_tasks.as_ref().is_none_or(|tasks| {
+            tasks.iter().any(|t| {
+                t.session_id.as_deref() == Some(sid.as_str())
+                    && matches!(t.status.as_str(), "queued" | "running" | "retry_wait")
+            })
         });
-
-        let prev_sensor = load_sensor_state(&root);
-        let autonomy_items = load_autonomy_tasks(&root);
-        let pending_autonomy = autonomy_items
-            .iter()
-            .filter(|t| t.status == "pending")
-            .count();
-        let mem_lines = fs::read_to_string(root.join("MEMORY.md"))
-            .map(|s| s.lines().count())
-            .unwrap_or(0);
-        let detected_delta = if !prev_sensor.checked_at.is_empty()
-            && prev_sensor.live_dcc_signature != live_dcc_signature
-        {
-            Some(format!(
-                "dcc_topology: {} -> {}",
-                prev_sensor.live_dcc_signature, live_dcc_signature
-            ))
-        } else {
-            None
-        };
-        let next_sensor = WorldSensorState {
-            checked_at: now(),
-            live_dcc_signature: live_dcc_signature.clone(),
-            live_dcc_count,
-            memory_lines: mem_lines,
-            pending_autonomy_tasks: pending_autonomy,
-            last_delta: detected_delta.clone().or(prev_sensor.last_delta),
-            silent_heartbeat_count: prev_sensor.silent_heartbeat_count,
-        };
-        let _ = save_sensor_state(&root, &next_sensor);
 
         {
             let _guard = schedules_lock().lock().await;
@@ -280,8 +229,9 @@ pub async fn tick_scheduler_for(state: &AppState) {
             }
         }
 
-        let mut session_idle_secs: i64 = 3600;
+        let mut session_idle_secs: i64 = 0;
         if let Ok(messages) = state.store.list_messages(&sid).await {
+            session_idle_secs = 3600;
             if let Some(last_msg) = messages.last() {
                 if let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(&last_msg.created_at) {
                     session_idle_secs = Utc::now()
@@ -317,85 +267,149 @@ pub async fn tick_scheduler_for(state: &AppState) {
             }
         }
 
-        let mut proactive = load_proactive_config(&root);
-        let in_quiet = is_in_quiet_hours(
-            local_now.hour(),
-            proactive.quiet_start_hour,
-            proactive.quiet_end_hour,
-        );
-
-        if !session_busy && !in_quiet && session_idle_secs >= 45 {
-            let now_utc = Utc::now();
-            if let Some(due_task) = autonomy_items.iter().find(|it| {
-                if it.status != "pending" {
-                    return false;
-                }
-                if it.trigger_kind == "dcc_online" && live_dcc_count == 0 {
-                    return false;
-                }
-                match it.due_at.as_deref() {
-                    Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
-                        .map(|dt| now_utc >= dt.with_timezone(&Utc))
-                        .unwrap_or(true),
-                    None => true,
-                }
-            }) {
-                if dispatch_autonomy_task_inner(state, &agent_id, &due_task.id)
-                    .await
-                    .is_ok()
-                {
-                    session_busy = true;
-                }
-            }
-        }
-
-        if !session_busy && proactive.enabled && !in_quiet {
-            let mins_since_last = proactive
-                .last_pulse_at
-                .as_deref()
-                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                .map(|dt| {
-                    Utc::now()
-                        .signed_duration_since(dt.with_timezone(&Utc))
-                        .num_minutes()
-                });
-
-            if let Some(ref delta_desc) = detected_delta {
-                proactive.last_delta = Some(delta_desc.clone());
-                let _ = save_proactive_config(&root, &proactive);
-                if proactive.auto_on_delta
-                    && session_idle_secs >= 90
-                    && mins_since_last.unwrap_or(999) >= 3
-                {
-                    let _ = dispatch_proactive_pulse_inner(
-                        state,
-                        &agent_id,
-                        &format!("world_delta:{delta_desc}"),
-                        false,
-                    )
-                    .await;
-                    session_busy = true;
-                }
-            }
-
-            if !session_busy && proactive.interval_minutes >= 5 {
-                let due = match mins_since_last {
-                    Some(mins) => mins >= proactive.interval_minutes as i64,
-                    None => {
-                        proactive.last_pulse_at = Some(now());
-                        let _ = save_proactive_config(&root, &proactive);
-                        false
-                    }
-                };
-                if due && session_idle_secs >= 60 {
-                    let _ =
-                        dispatch_proactive_pulse_inner(state, &agent_id, "auto_heartbeat", false)
-                            .await;
-                }
-            }
-        }
+        tick_automation(
+            state,
+            &agent_id,
+            live.as_ref(),
+            all_tasks.as_deref().unwrap_or_default(),
+            session_busy,
+            session_idle_secs,
+            local_now,
+        )
+        .await;
 
         crate::federation::tick_auto_sync(state, &agent_id).await;
+    }
+}
+
+fn record_pulse_receipt(cfg: &mut ProactiveConfig, task: &TaskRecord) {
+    if cfg.last_run_id.as_deref() == Some(&task.id) {
+        return;
+    }
+    cfg.last_pulse_at = Some(task.created_at.clone());
+    cfg.last_run_id = Some(task.id.clone());
+    cfg.pulse_count += 1;
+    if let Some(attrs) = task.context.as_ref().and_then(|ctx| ctx.get("attrs")) {
+        if attrs["dcc_delta_key"].is_string() {
+            cfg.last_delta = attrs["reason"]
+                .as_str()
+                .and_then(|reason| reason.strip_prefix("world_delta:"))
+                .map(str::to_owned);
+        }
+    }
+}
+
+async fn tick_automation(
+    state: &AppState,
+    agent_id: &str,
+    live: Option<&Topology>,
+    runs: &[TaskRecord],
+    session_busy: bool,
+    idle_secs: i64,
+    local_now: chrono::DateTime<Local>,
+) {
+    let root = workspace_root(state, agent_id);
+    let items = load_autonomy_tasks(&root);
+    let (cfg, sensor) = {
+        let _guard = proactive_write_guard();
+        let mut cfg = load_proactive_config(&root);
+        let mut sensor = load_sensor_state(&root);
+        // A crash can leave the durable turn ahead of both workspace files.
+        // Recover by event identity before a new snapshot changes the prompt
+        // fingerprint or a busy session delays clearing the old event.
+        if let Some(delta) = &sensor.pending_dcc_delta {
+            let sid = personal_session_id(agent_id);
+            if let Some(run) = runs.iter().find(|run| {
+                run.source == "proactive"
+                    && run.agent_id == agent_id
+                    && run.session_id.as_deref() == Some(&sid)
+                    && run.context.as_ref().is_some_and(|ctx| {
+                        ctx["attrs"]["automatic"] == true
+                            && ctx["attrs"]["dcc_delta_key"] == delta.key
+                    })
+            }) {
+                record_pulse_receipt(&mut cfg, run);
+                if save_proactive_config(&root, &cfg).is_err() {
+                    return;
+                }
+                sensor.pending_dcc_delta = None;
+                if live.is_none() && save_sensor_state(&root, &sensor).is_err() {
+                    return;
+                }
+            }
+        }
+        if let Some(live) = live {
+            sensor.observe(live, &items, &cfg);
+            sensor.memory_lines = fs::read_to_string(root.join("MEMORY.md"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if save_sensor_state(&root, &sensor).is_err() {
+                return;
+            }
+        }
+        (cfg, sensor)
+    };
+
+    if session_busy || is_in_quiet_hours(local_now.hour(), cfg.quiet_start_hour, cfg.quiet_end_hour)
+    {
+        return;
+    }
+
+    // Only existing autonomous tasks use this execution path. Subscribing to
+    // a DCC change never creates a task or supplies a task's target.
+    let now_utc = local_now.with_timezone(&Utc);
+    if idle_secs >= 45 {
+        if let Some(item) = items.iter().find(|item| {
+            item.status == "pending"
+                && (item.trigger_kind != "dcc_online"
+                    || live.is_some_and(|dcc| dcc.online(item.target_dcc.as_deref())))
+                && item
+                    .due_at
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .is_none_or(|due| now_utc >= due)
+        }) {
+            if dispatch_autonomy_task_inner(state, agent_id, &item.id)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    if !cfg.enabled || live.is_none() {
+        return;
+    }
+    let minutes = cfg
+        .last_pulse_at
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| now_utc.signed_duration_since(dt).num_minutes());
+
+    if let Some(delta) = sensor.pending_dcc_delta {
+        // A regular heartbeat must not overtake the pending change at 60s.
+        // The initial interval anchor is not a delivered pulse.
+        let first_pulse = cfg.pulse_count == 0 && cfg.last_run_id.is_none();
+        if idle_secs >= 90 && (first_pulse || minutes.is_none_or(|mins| mins >= 3)) {
+            let _ =
+                dispatch_proactive_pulse_inner(state, agent_id, Pulse::Change(&delta.key)).await;
+        }
+    } else if cfg.interval_minutes >= 5 {
+        match minutes {
+            Some(mins) if mins >= cfg.interval_minutes as i64 && idle_secs >= 60 => {
+                let _ = dispatch_proactive_pulse_inner(state, agent_id, Pulse::Interval).await;
+            }
+            None => {
+                let _guard = proactive_write_guard();
+                let mut current = load_proactive_config(&root);
+                if current.enabled && current.last_pulse_at == cfg.last_pulse_at {
+                    current.last_pulse_at = Some(now_utc.to_rfc3339());
+                    let _ = save_proactive_config(&root, &current);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -458,21 +472,53 @@ pub(crate) async fn dispatch_autonomy_task_inner(
     Ok(run_task)
 }
 
+pub(crate) enum Pulse<'a> {
+    Manual(&'a str),
+    Interval,
+    Change(&'a str),
+}
+
 pub(crate) async fn dispatch_proactive_pulse_inner(
     state: &AppState,
     agent_id: &str,
-    trigger_reason: &str,
-    is_manual: bool,
+    pulse: Pulse<'_>,
 ) -> Result<TaskRecord, ServerError> {
     let session = ensure_personal_session(state, agent_id).await?;
     let root = workspace_root(state, agent_id);
     ensure_workspace_dirs(&root)?;
-    let heartbeat = load_bounded_doc(&root, "HEARTBEAT.md", 3_500);
+    let is_manual = matches!(pulse, Pulse::Manual(_));
+    let heartbeat = match pulse {
+        Pulse::Change(_) => String::new(),
+        Pulse::Interval | Pulse::Manual(_) => load_bounded_doc(&root, "HEARTBEAT.md", 3_500),
+    };
     let sensor = load_sensor_state(&root);
     let proactive_cfg = load_proactive_config(&root);
-    let pending_tasks: Vec<String> = load_autonomy_tasks(&root)
-        .into_iter()
-        .filter(|t| t.status == "pending")
+    let items = load_autonomy_tasks(&root);
+    let withdrawn = || ServerError::InvalidRequest("Proactive check-in withdrawn".into());
+    let (trigger_reason, change) = match pulse {
+        Pulse::Manual(reason) => (reason.to_owned(), None),
+        Pulse::Interval if proactive_cfg.enabled => ("auto_heartbeat".to_owned(), None),
+        Pulse::Change(key) => {
+            let delta = sensor
+                .pending_dcc_delta
+                .as_ref()
+                .filter(|delta| delta.key == key && delta.relevant(&sensor, &items, &proactive_cfg))
+                .ok_or_else(withdrawn)?;
+            let reason = format!(
+                "world_delta:dcc_topology: {} -> {}",
+                delta.baseline, sensor.live_dcc_signature
+            );
+            (reason, Some(delta))
+        }
+        _ => return Err(withdrawn()),
+    };
+    let key = change.map(|delta| delta.key.as_str());
+    let pending_tasks: Vec<String> = items
+        .iter()
+        .filter(|t| match change {
+            Some(delta) => delta.matches_task(&sensor, t),
+            None => t.status == "pending",
+        })
         .take(5)
         .map(|t| format!("- `{}`: {} ({})", t.id, t.title, t.goal))
         .collect();
@@ -481,17 +527,22 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
     } else {
         pending_tasks.join("\n")
     };
-    let silent_instruction = if !is_manual && proactive_cfg.silent_when_ok {
-        "重要静默规则：这是一次例行后台心跳巡检，**禁止执行多步 shell 扫描或反复调用工具**；仅根据上方 World Sensor Snapshot 与挂起待办判断。如果当前没有任何新变化、异常或值得打扰用户的价值事项，请**直接回复 `[HEARTBEAT_OK]`**（系统会自动静默折叠）；只有在确实发现环境新变化、异常或有价值建议时，才输出不超过 120 字的精简状态简报。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。"
+    let instruction = match pulse {
+        Pulse::Manual(_) => "请向用户发送一条精简、温暖且言之有物的主动状态简报（不超过 120 字，附 1-2 个关键真实指标或下一步建议）。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。",
+        Pulse::Interval => "根据心跳清单、快照和待办进行简短只读巡检，不得更改记忆或执行、创建、完成任务。简报不超过 120 字。",
+        Pulse::Change(_) => "仅根据快照和相关待办发送不超过 120 字的提醒，不得更改记忆、调用工具或执行、创建、完成任务。",
+    };
+    let silence = if !is_manual && proactive_cfg.silent_when_ok {
+        "没有值得提醒的新情况时只回复 `[HEARTBEAT_OK]`。"
     } else {
-        "请向用户发送一条精简、温暖且言之有物的主动状态简报（不超过 120 字，附 1-2 个关键真实指标或下一步建议）。若发现值得后续空闲跟进的子事项，可在末尾附 `[AUTONOMY_TASK: 标题 | 目标]`。"
+        ""
     };
 
     let prompt = format!(
         "[Proactive Check-in · {trigger_reason}]\n\
 - World Sensor Snapshot: live_dcc=`{}` ({} online), memory_lines={}\n\
 - Pending Autonomous Tasks:\n{pending_block}\n\n\
-{silent_instruction}\n\n\
+{instruction}{silence}\n\n\
 {heartbeat}",
         sensor.live_dcc_signature, sensor.live_dcc_count, sensor.memory_lines
     );
@@ -506,15 +557,19 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
             ..Default::default()
         }
     };
+    let mut attrs = json!({ "reason": trigger_reason, "automatic": !is_manual });
+    if let Some(key) = key {
+        attrs["dcc_delta_key"] = json!(key);
+    }
     let make_req = |options: crate::run_options::RunOptions| TurnRequest {
         content: &prompt,
         context: Some(json!({
             "kind": "runtime",
             "app": "proactive",
-            "attrs": { "reason": trigger_reason }
+            "attrs": attrs
         })),
         source: "proactive",
-        key: None,
+        key,
         options,
         thread_id: Some(format!("{}:lane:bg_proactive", session.id)),
         max_attempts: 1,
@@ -523,16 +578,38 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
     let task = match enqueue_turn(state, &session, make_req(heartbeat_options)).await {
         Ok(task) => task,
         Err(ServerError::InvalidRequest(_)) if !is_manual => {
-            enqueue_turn(state, &session, make_req(Default::default())).await?
+            // Some ACP runtimes reject effort. Never retry without read-only mode.
+            enqueue_turn(
+                state,
+                &session,
+                make_req(crate::run_options::RunOptions {
+                    permission_mode: Some("read-only".to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await?
         }
         Err(err) => return Err(err),
     };
 
+    let _guard = proactive_write_guard();
     let mut proactive = load_proactive_config(&root);
-    proactive.last_pulse_at = Some(now());
-    proactive.last_run_id = Some(task.id.clone());
-    proactive.pulse_count += 1;
-    let _ = save_proactive_config(&root, &proactive);
+    record_pulse_receipt(&mut proactive, &task);
+    // Admission has already succeeded. Leave an automatic receipt recoverable
+    // if the workspace write fails, without asking a manual caller to retry.
+    let saved = save_proactive_config(&root, &proactive).is_ok();
+    if let Some(handled) = sensor.pending_dcc_delta.filter(|_| is_manual || saved) {
+        let mut current = load_sensor_state(&root);
+        if current
+            .pending_dcc_delta
+            .as_ref()
+            .is_some_and(|delta| delta.key == handled.key)
+        {
+            current.pending_dcc_delta = None;
+            let _ = save_sensor_state(&root, &current);
+        }
+    }
+    drop(_guard);
 
     append_trace_event(
         &root,
@@ -622,3 +699,6 @@ pub(crate) async fn dispatch_script_watch_event(
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;
