@@ -415,17 +415,30 @@ POST /api/v1/approvals/{approval_id}
 
 Channels reuse the same agent/session model. A frontend can render channel
 status from `GET /api/v1/channels` and send through
-`POST /api/v1/channels/{id}/messages`. Feishu and WeCom inbound events enter
-through their signed backend routes and do not require a separate frontend
-protocol.
+`POST /api/v1/channels/{id}/messages`. For WeCom WebSocket replies, include
+the CueMesh `session_id` with `text`. A missing ID or a channel disconnected
+for this account returns 400. A connected channel returns 409 if its latest
+callback belongs to another session or no callback has arrived since reconnect.
+Automatic replies keep the original request and stream IDs for each turn.
+After reconnect, wait for a fresh callback in the same session before sending
+a manual reply. Never retry a conflict against a different session.
+
+The personal WeChat iLink bridge posts normalized events to
+`POST /api/v1/channels/{id}/ingress`. Use the same CueMesh account to submit
+an event and read its run. Replays reuse a run within that account, channel
+and conversation. The separate signed WeCom HTTP route deduplicates events
+per account and channel. A revoked account token returns 401 even when the
+service permits anonymous loopback access.
 
 WeCom chat IDs and Feishu reply targets are bound to agent sessions in SQLite.
 A restarted service can reopen the same CueMesh conversation and its history.
 
 Each channel includes a redacted `status` object with `configured`,
 `transport`, and `connected`. It never returns secret values. WebSocket
-channels report `connected` only after the CueMesh process has an active
-connection to the platform.
+channels report `connected` only for the account that owns the active
+connection. Both `GET /api/v1/channels` and `GET /api/v1/connections` show
+this account-specific status. A manifest-configured WeCom socket belongs to
+the default owner.
 
 See the [extension API](extensions.md) for plugin search, remote MCP bindings,
 and `POST /api/v1/channels/{id}/ingress` for external bridges. A completed

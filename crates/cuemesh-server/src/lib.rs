@@ -145,8 +145,6 @@ pub struct AppState {
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
     codex_warm: codex_app_server::WarmSessions,
-    wecom_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
-    wecom_reply_contexts: Arc<Mutex<HashMap<String, WecomReplyContext>>>,
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     sync: sync::SyncRuntime,
@@ -186,8 +184,14 @@ impl std::ops::Deref for AppState {
     }
 }
 
-#[derive(Clone, Debug)]
+// A reconnect replaces both the writer and its request/stream IDs together.
+struct WecomConnection {
+    sender: mpsc::UnboundedSender<Value>,
+    reply: Option<WecomReplyContext>,
+}
+
 struct WecomReplyContext {
+    session_id: String,
     request_id: String,
     stream_id: String,
 }
@@ -474,8 +478,6 @@ impl AppState {
             ),
             codex_catalogs: codex_app_server::Catalogs::default(),
             codex_warm: codex_app_server::WarmSessions::default(),
-            wecom_senders: Arc::new(Mutex::new(HashMap::new())),
-            wecom_reply_contexts: Arc::new(Mutex::new(HashMap::new())),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
             sync,
@@ -5332,31 +5334,28 @@ struct OutboundChannelMessage {
 }
 
 async fn send_channel_message(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(request): Json<OutboundChannelMessage>,
 ) -> Result<Json<Value>, ServerError> {
     let channel = find_channel(&state, &id)?;
     if channel_uses_wecom_websocket(channel) {
-        let sender = state
-            .wecom_senders
-            .lock()
-            .await
+        let session_id = request.session_id.as_deref().ok_or_else(|| {
+            ServerError::InvalidRequest("WeCom replies require session_id".into())
+        })?;
+        let connections = state.wecom_connections.lock().await;
+        let connection = connections
             .get(&id)
-            .cloned()
             .ok_or_else(|| ServerError::InvalidRequest(format!("channel {id} is not connected")))?;
-        let context = state
-            .wecom_reply_contexts
-            .lock()
-            .await
-            .get(&id)
-            .cloned()
+        let context = connection
+            .reply
+            .as_ref()
+            .filter(|context| context.session_id == session_id)
             .ok_or_else(|| {
-                ServerError::InvalidRequest(format!(
-                    "channel {id} has no active inbound conversation"
-                ))
+                ServerError::Conflict("No active WeCom reply for this session".into())
             })?;
-        sender
+        connection
+            .sender
             .send(wecom_response_frame(
                 &context.request_id,
                 &context.stream_id,
@@ -5494,11 +5493,13 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
         }
         retry_delay = Duration::from_secs(1);
         let (sender, mut outbound) = mpsc::unbounded_channel::<Value>();
-        state
-            .wecom_senders
-            .lock()
-            .await
-            .insert(channel.id.clone(), sender.clone());
+        state.wecom_connections.lock().await.insert(
+            channel.id.clone(),
+            WecomConnection {
+                sender: sender.clone(),
+                reply: None,
+            },
+        );
         let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
         heartbeat.tick().await;
 
@@ -5532,8 +5533,7 @@ async fn run_wecom_connector(state: AppState, channel_id: String) {
                 }
             }
         }
-        state.wecom_senders.lock().await.remove(&channel.id);
-        state.wecom_reply_contexts.lock().await.remove(&channel.id);
+        state.wecom_connections.lock().await.remove(&channel.id);
         tokio::time::sleep(retry_delay).await;
     }
 }
@@ -5611,13 +5611,19 @@ async fn handle_wecom_frame(
         let _ = append_user_message(state, &session, &text).await;
     }
     let stream_id = Uuid::new_v4().simple().to_string();
-    state.wecom_reply_contexts.lock().await.insert(
-        channel.id.clone(),
-        WecomReplyContext {
+    if let Some(connection) = state
+        .wecom_connections
+        .lock()
+        .await
+        .get_mut(&channel.id)
+        .filter(|connection| connection.sender.same_channel(sender))
+    {
+        connection.reply = Some(WecomReplyContext {
+            session_id: session.id.clone(),
             request_id: request_id.to_string(),
             stream_id: stream_id.clone(),
-        },
-    );
+        });
+    }
     let acknowledgement = channel
         .route
         .get("ack_text")
@@ -5728,7 +5734,7 @@ struct BridgeEvent {
 }
 
 async fn ingest_bridge_event(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
     Json(event): Json<BridgeEvent>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
@@ -5760,7 +5766,7 @@ async fn ingest_bridge_event(
 }
 
 async fn ingest_wecom(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ServerError> {
@@ -6193,8 +6199,8 @@ async fn append_user_message(
         .await?)
 }
 
-async fn list_channels(State(state): State<AppState>) -> Json<Value> {
-    let connected_wecom = state.wecom_senders.lock().await;
+async fn list_channels(accounts::ScopedState(state): accounts::ScopedState) -> Json<Value> {
+    let connected_wecom = state.wecom_connections.lock().await;
     let channels = state
         .directory
         .team()

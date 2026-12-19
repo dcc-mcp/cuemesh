@@ -22,10 +22,24 @@ Scan the QR code with personal WeChat and confirm the connection on the phone. I
 
 The pairing credential, iLink cursor, and pending replies live in `$CUEMESH_HOME/data/wechat/<id>.sqlite3`. The default root is `~/.cuemesh`. Run one bridge process per bot and keep that state directory private and persistent. A restart reuses the pairing and continues pending work. If iLink reports expired authorization, stop the bridge, pair the same bot, and start it again.
 
+## Account and queue ownership
+
+On startup the bridge checks the configured channel and resolves the CueMesh account through `GET /api/v1/accounts/me`. It saves a fingerprint of the service base URL, channel ID and account ID. The CueMesh token stays out of the database. A local owner can still use a tokenless loopback service. After rotating a token, restart with the same account and service URL.
+
+Changing the CueMesh account, channel or base URL stops the bridge before it contacts iLink or submits queued text. A different iLink bot or scanning user cannot replace the existing pairing. To change destinations, keep the old state for recovery and use a separate state directory or channel ID for the new pairing.
+
+Older queues have no destination fingerprint. Before this change, bridge ingress used the default account. Resume any pending work under that account at the original service URL. An empty queue can bind to any verified account on first use.
+
 To verify delivery, send a unique phrase from the bound WeChat account and confirm that the reply appears in WeChat. The same conversation is available through the CueMesh inbox and session APIs. An iLink message ID confirms platform acceptance. A successful response without a message ID is logged as unconfirmed. The bridge keeps the same outbound client ID on retry. After an interrupted send, check the client if a reply appears twice.
 
 ## Offline verification
 
-From the repository root, run `vx python tests/e2e/channel-isolation.py --binary <path-to-cuemesh>` against a binary built from the checkout. The test uses a temporary home, two disposable CueMesh identities, a local ACP worker and a loopback WeCom WebSocket. It checks bridge replay, per-account signed events, the request and stream IDs of replies, and rejection of mismatched sessions and revoked credentials.
+From the repository root, use an existing CueMesh executable built from the checkout. For example, on Windows run
 
-Run `vx python -m unittest discover -s python/tests -p test_wechat_state.py -v` with `PYTHONPATH=python` to check the iLink bridge queue, authorization expiry and recovery after an interrupted send. Both checks run without platform login or external delivery.
+```powershell
+vx just test-channel-isolation ./target/release/cuemesh.exe
+```
+
+The recipe runs the iLink queue tests and starts temporary loopback services with a local ACP worker and a simulated WeCom WebSocket. It covers duplicate events, token rotation and revocation, crossed accounts and conversations, signed callbacks, and a tokenless owner reconnecting to the same session. It checks the disposable service files for plaintext fixture credentials after shutdown. No platform login, external delivery or rebuild is needed.
+
+Run `vx just test-wechat-state` for the Python bridge tests alone. These use a mocked iLink transport and need no CueMesh executable.
