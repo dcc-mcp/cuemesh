@@ -25,6 +25,10 @@ CueMesh keeps runtime protocols behind server adapters. The first extraction
 is deliberately limited to managed session options; it is not a dynamic
 plugin loader or a new worker protocol.
 
+For batch dictation and speech synthesis, an embedding host can register
+[optional audio providers](audio-providers.md). These requests have their
+own deadlines and do not start a session or a Live Call.
+
 ## Current contract
 
 `GET/PUT /api/v1/sessions/{id}/acp-options` keeps the same wire format.
