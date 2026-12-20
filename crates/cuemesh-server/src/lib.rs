@@ -892,6 +892,10 @@ pub fn router(state: AppState) -> Router {
             get(live_call::list_sessions).post(live_call::create_session),
         )
         .route(
+            "/api/v1/live/dcc-sessions",
+            post(live_call::create_dcc_session),
+        )
+        .route(
             "/api/v1/live/sessions/{call_id}",
             get(live_call::get_session)
                 .patch(live_call::patch_session)
@@ -1299,6 +1303,8 @@ pub enum ServerError {
     Forbidden,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("The selected DCC process changed. Please choose it again.")]
+    DccTargetChanged,
     #[error("runtime timed out: {0}")]
     Timeout(String),
     #[error("not available: {0}")]
@@ -1345,7 +1351,9 @@ impl IntoResponse for ServerError {
             }
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ReconciliationRequired(_) | Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::ReconciliationRequired(_) | Self::Conflict(_) | Self::DccTargetChanged => {
+                StatusCode::CONFLICT
+            }
             Self::ModelApi { code, .. } => match *code {
                 "needs_token" | "auth_failed" | "model_not_found" => StatusCode::BAD_REQUEST,
                 "rate_limited" | "upstream_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
@@ -1362,6 +1370,9 @@ impl IntoResponse for ServerError {
             }
         };
         let mut body = json!({ "error": self.to_string() });
+        if let Self::DccTargetChanged = &self {
+            body["code"] = json!("dcc_target_changed");
+        }
         if let Self::Persist(PersistError::HandoffReturned { handoff_id, reason }) = &self {
             body["code"] = json!("handoff_returned");
             body["handoff_id"] = json!(handoff_id);

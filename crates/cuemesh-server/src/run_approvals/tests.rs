@@ -1,0 +1,292 @@
+use super::*;
+use cuemesh_persist::SqliteStore;
+use tokio::sync::oneshot::error::TryRecvError;
+
+#[test]
+fn spoken_prompt_and_resolution_share_the_same_option_semantics() {
+    for (kind, id, label, expected) in [
+        ("REJECT_ONCE", "accept", "Approve", false),
+        ("allow_once", "decline", "Reject", true),
+        ("custom", "unapproved", "Not allowed", false),
+        ("custom", "accept", "Deny", false),
+        ("custom", "custom", "Approve", true),
+    ] {
+        let request = json!({"options":[{"kind":kind,"id":id,"label":label}]});
+        assert_eq!(has_allow_option(&request), expected, "{request}");
+    }
+}
+
+async fn register(approvals: &PendingRunApprovals) -> tokio::sync::oneshot::Receiver<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let options = vec![
+        ApprovalOptionView {
+            id: "accept".into(),
+            label: "Allow once".into(),
+            kind: Some("allow_once".into()),
+        },
+        ApprovalOptionView {
+            id: "decline".into(),
+            label: "Decline".into(),
+            kind: Some("reject_once".into()),
+        },
+    ];
+    let slot = ApprovalSlot::new(("run_1".into(), "appr_1".into()));
+    approvals.0.lock().await.insert(
+        slot.key.clone(),
+        PendingApprovalEntry {
+            slot,
+            session_id: "ses_1".into(),
+            attempt: 1,
+            bound_call: None,
+            title: "Run command: ls".into(),
+            detail: "Inspect workspace".into(),
+            expires_at: timestamp_after_seconds(120),
+            expires_at_unix: Utc::now().timestamp() + 120,
+            options,
+            sender: tx,
+        },
+    );
+    rx
+}
+
+#[tokio::test]
+async fn pending_approvals_expose_full_card_metadata_and_codex_option_ids() {
+    let approvals = PendingRunApprovals::default();
+    let _rx = register(&approvals).await;
+    let list = approvals.for_session("ses_1").await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title, "Run command: ls");
+    assert_eq!(list[0].detail, "Inspect workspace");
+    assert_eq!(list[0].options.len(), 2);
+    assert_eq!(list[0].options[0].id, "accept");
+
+    let peek = approvals
+        .peek_for_call("ses_1", None)
+        .await
+        .expect("pending");
+    assert_eq!(peek.allow_option_id.as_deref(), Some("accept"));
+    assert_eq!(peek.deny_option_id.as_deref(), Some("decline"));
+}
+
+async fn approval_state(store: SqliteStore) -> AppState {
+    let store = Arc::new(store);
+    store.migrate().await.unwrap();
+    store
+        .upsert_session(&SessionRecord {
+            id: "ses_1".into(),
+            agent_id: "agent".into(),
+            status: "open".into(),
+            created_at: now(),
+            updated_at: now(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let task = serde_json::from_value(json!({
+        "id": "run_1", "session_id": "ses_1", "agent_id": "agent",
+        "kind": "prompt", "source": "test", "prompt": "test", "status": "running",
+        "attempts": 1, "max_attempts": 2, "lease_owner": "worker",
+        "lease_until": timestamp_after_seconds(120), "run_after": now(),
+        "created_at": now(), "updated_at": now()
+    }))
+    .unwrap();
+    store.upsert_task(&task).await.unwrap();
+    let directory = Directory::new(cuemesh_manifest::ManifestSet {
+        team: Default::default(),
+        files: vec![],
+    });
+    AppState::new(directory, store, "local", "127.0.0.1:0", None).unwrap()
+}
+
+async fn prepare_decline(state: &AppState) -> PreparedApproval {
+    state
+        .pending_run_approvals
+        .prepare_decision(state, "run_1", "appr_1", None, Some("deny"), "test")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn failed_resolution_write_preserves_the_waiter_for_exactly_one_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.db");
+    let state = approval_state(SqliteStore::open(&path).unwrap()).await;
+    let approvals = &state.pending_run_approvals;
+    let mut receiver = register(approvals).await;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_resolution BEFORE INSERT ON events
+         WHEN NEW.event_type = 'prompt.approval.resolved'
+         BEGIN SELECT RAISE(ABORT, 'injected resolution failure'); END;",
+    )
+    .unwrap();
+    let error = approvals
+        .commit_decision(&state, prepare_decline(&state).await)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ServerError::Persist(_)));
+    assert!(error.to_string().contains("injected resolution failure"));
+    assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(approvals.for_session("ses_1").await.len(), 1);
+    assert!(state
+        .store
+        .list_events("ses_1", -1)
+        .await
+        .unwrap()
+        .is_empty());
+
+    db.execute_batch("DROP TRIGGER fail_resolution").unwrap();
+    let first = prepare_decline(&state).await;
+    let second = prepare_decline(&state).await;
+    let (left, right) = tokio::join!(
+        approvals.commit_decision(&state, first),
+        approvals.commit_decision(&state, second),
+    );
+    assert!(matches!(
+        (left, right),
+        (Ok(_), Err(ServerError::NotFound(_))) | (Err(ServerError::NotFound(_)), Ok(_))
+    ));
+    assert_eq!(receiver.await.unwrap(), "decline");
+    assert!(approvals.for_session("ses_1").await.is_empty());
+    let events = state.store.list_events("ses_1", -1).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "prompt.approval.resolved");
+    assert_eq!(events[0].data["option_id"], "decline");
+}
+
+#[tokio::test]
+async fn stopped_attempt_is_terminal_even_if_the_selection_was_prepared() {
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let approvals = &state.pending_run_approvals;
+    let mut receiver = register(approvals).await;
+    let prepared = prepare_decline(&state).await;
+    state.store.cancel_task("run_1", &now()).await.unwrap();
+    assert!(matches!(
+        approvals.commit_decision(&state, prepared).await,
+        Err(ServerError::NotFound(_))
+    ));
+    assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
+    assert!(approvals.for_session("ses_1").await.is_empty());
+}
+
+#[tokio::test]
+async fn stale_selection_and_cleanup_leave_a_same_key_replacement_intact() {
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let approvals = &state.pending_run_approvals;
+    let mut original = register(approvals).await;
+    let stale = prepare_decline(&state).await;
+    let cleanup = CleanupGuard {
+        map: approvals.clone(),
+        slot: stale.slot.clone(),
+    };
+    let replacement = register(approvals).await;
+    assert_eq!(original.try_recv(), Err(TryRecvError::Closed));
+    drop(cleanup);
+    assert!(matches!(
+        approvals.commit_decision(&state, stale).await,
+        Err(ServerError::NotFound(_))
+    ));
+    assert!(state
+        .store
+        .list_events("ses_1", -1)
+        .await
+        .unwrap()
+        .is_empty());
+    approvals
+        .commit_decision(&state, prepare_decline(&state).await)
+        .await
+        .unwrap();
+    assert_eq!(replacement.await.unwrap(), "decline");
+}
+
+#[tokio::test]
+async fn another_call_does_not_mask_or_cancel_the_current_call() {
+    let approvals = PendingRunApprovals::default();
+    let mut old = register(&approvals).await;
+    {
+        let mut entries = approvals.0.lock().await;
+        let mut previous = entries.remove(&("run_1".into(), "appr_1".into())).unwrap();
+        previous.bound_call = Some("previous".into());
+        previous.expires_at_unix -= 30;
+        previous.slot = ApprovalSlot::new(("old".into(), "prior".into()));
+        entries.insert(previous.slot.key.clone(), previous);
+    }
+    let mut current = register(&approvals).await;
+    let card = approvals.peek_for_call("ses_1", None).await.unwrap();
+    assert_eq!(card.run_id, "run_1");
+    approvals.cancel_for_call("ses_1", "previous").await;
+    assert_eq!(old.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(current.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn in_flight_decision_cannot_revive_a_cancelled_expired_or_replaced_request() {
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let approvals = &state.pending_run_approvals;
+    for action in ["run", "session", "expire", "replace"] {
+        for stored in [true, false] {
+            let mut receiver = register(approvals).await;
+            let prepared = prepare_decline(&state).await;
+            let (send, wait) = tokio::sync::oneshot::channel();
+            let mut saving =
+                Box::pin(approvals.persist_decision(&prepared, async { wait.await.unwrap() }));
+            assert!(futures_util::poll!(&mut saving).is_pending());
+            assert!(approvals.0.try_lock().is_ok(), "map locked during write");
+            let duplicate = approvals.persist_decision(&prepared, async {
+                panic!("a concurrent decision reached the store")
+            });
+            assert!(matches!(duplicate.await, Err(ServerError::NotFound(_))));
+            let replacement = match action {
+                "session" => {
+                    assert_eq!(approvals.cancel_for_session("ses_1").await, 1);
+                    None
+                }
+                "run" => {
+                    assert_eq!(approvals.cancel_for_run("run_1").await, 1);
+                    None
+                }
+                "expire" => {
+                    let mut pending = approvals.0.lock().await;
+                    pending.get_mut(&prepared.slot.key).unwrap().expires_at_unix = 0;
+                    None
+                }
+                _ => Some(register(approvals).await),
+            };
+            let result = if stored {
+                Ok(true)
+            } else {
+                Err(PersistError::LockPoisoned)
+            };
+            send.send(result).unwrap();
+            let result = saving.await;
+            if stored {
+                assert!(matches!(result, Err(ServerError::NotFound(_))));
+            } else {
+                assert!(matches!(result, Err(ServerError::Persist(_))));
+            }
+            assert_eq!(
+                approvals.for_session("ses_1").await.len(),
+                usize::from(replacement.is_some())
+            );
+            if let Some(mut new_receiver) = replacement {
+                assert_eq!(new_receiver.try_recv(), Err(TryRecvError::Empty));
+            }
+            approvals.cancel_for_run("run_1").await;
+            assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_write_future_releases_only_its_reservation() {
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let approvals = &state.pending_run_approvals;
+    let receiver = register(approvals).await;
+    let prepared = prepare_decline(&state).await;
+    let mut saving = Box::pin(approvals.persist_decision(&prepared, std::future::pending()));
+    assert!(futures_util::poll!(&mut saving).is_pending());
+    drop(saving);
+    approvals.commit_decision(&state, prepared).await.unwrap();
+    assert_eq!(receiver.await.unwrap(), "decline");
+}

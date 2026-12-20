@@ -812,6 +812,18 @@ impl DccMcpAdapter {
         endpoint
     }
 
+    /// Check a local selection without calling a tool or loading a skill.
+    pub async fn verify_local_instance(
+        &self,
+        app: &str,
+        id: &str,
+        pid: u32,
+    ) -> Result<(), AdapterError> {
+        let instances = self.live_instances().await?;
+        let (instance, _) = scoped_dcc_instance(&instances, app, id)?;
+        verify_host_pid(instance, Some(pid))
+    }
+
     pub async fn live_instances(&self) -> Result<Vec<Value>, AdapterError> {
         self.live_instances_at(&self.base_url).await
     }

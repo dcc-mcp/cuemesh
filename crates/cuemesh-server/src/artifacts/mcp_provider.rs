@@ -1176,7 +1176,14 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
                 let option_id = args.get("option_id").and_then(Value::as_str);
                 if let Some(chosen_option) = state
                     .pending_run_approvals
-                    .resolve_pending_with_decision(run_id, approval_id, option_id, decision)
+                    .resolve_pending_with_decision(
+                        state,
+                        run_id,
+                        approval_id,
+                        option_id,
+                        decision,
+                        "mcp",
+                    )
                     .await?
                 {
                     return Ok(json!({

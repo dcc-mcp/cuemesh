@@ -11,6 +11,9 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+mod target;
+use target::DccTarget;
+
 const LIVE_CONFIG_SCOPE: &str = "live:config";
 const DEFAULT_VOICE: &str = "juniper";
 const DEFAULT_ALWAYS_UI: &[&str] = &["delete", "overwrite", "format", "publish", "payment"];
@@ -29,6 +32,7 @@ const DISABLED_VOICE_FEATURES: &[(&str, bool)] = &[
 #[derive(Debug, Clone)]
 pub enum LiveCallError {
     AuthRequired(String),
+    DccTargetChanged,
     ProviderMisconfigured(String),
     CallInProgress(String),
     BadOffer(String),
@@ -43,6 +47,7 @@ impl LiveCallError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::AuthRequired(_) => "auth_required",
+            Self::DccTargetChanged => "dcc_target_changed",
             Self::ProviderMisconfigured(_) => "provider_misconfigured",
             Self::CallInProgress(_) => "call_in_progress",
             Self::BadOffer(_) => "bad_offer",
@@ -57,7 +62,9 @@ impl LiveCallError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
-            Self::ProviderMisconfigured(_) | Self::CallInProgress(_) => StatusCode::CONFLICT,
+            Self::ProviderMisconfigured(_) | Self::CallInProgress(_) | Self::DccTargetChanged => {
+                StatusCode::CONFLICT
+            }
             Self::BadOffer(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
@@ -69,6 +76,7 @@ impl LiveCallError {
 
     pub fn message(&self) -> &str {
         match self {
+            Self::DccTargetChanged => "Select the active DCC instance and start a new call",
             Self::AuthRequired(m)
             | Self::ProviderMisconfigured(m)
             | Self::CallInProgress(m)
@@ -98,6 +106,7 @@ impl IntoResponse for LiveCallError {
 impl From<ServerError> for LiveCallError {
     fn from(err: ServerError) -> Self {
         match err {
+            ServerError::DccTargetChanged => Self::DccTargetChanged,
             ServerError::NotFound(m) | ServerError::Directory(DirectoryError::AgentNotFound(m)) => {
                 Self::NotFound(m)
             }
@@ -391,6 +400,8 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
 #[serde(rename_all = "camelCase")]
 pub(super) struct CreateLiveSessionRequest {
     pub sdp: String,
+    #[serde(default)]
+    dcc_target: Option<DccTarget>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -1149,6 +1160,7 @@ struct ActiveLiveRun {
 struct ActiveCall {
     call_id: String,
     session_id: String,
+    dcc_target: Option<DccTarget>,
     agent_id: String,
     provider: String,
     voice: String,
@@ -1182,6 +1194,8 @@ struct ActiveCall {
     /// Serialize interrupt requests and cancellation announcements, independently
     /// of normal success and failure finalization.
     interrupt_lock: Mutex<()>,
+    /// Orders final task admission and approval decisions against call retirement.
+    admission: Mutex<()>,
     #[cfg(test)]
     before_cancel: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
@@ -1193,6 +1207,9 @@ struct ActiveCall {
 impl ActiveCall {
     async fn emit(&self, event: &str, data: Value) -> LiveEvent {
         let mut guard = self.history.lock().await;
+        if let Some(last) = guard.1.last().filter(|event| event.event == "live.closed") {
+            return last.clone();
+        }
         guard.0 += 1;
         let seq = guard.0;
         let mut payload = data;
@@ -1261,7 +1278,7 @@ impl LiveCallRegistry {
             calls.drain().map(|(_, call)| call).collect()
         };
         for call in active_calls {
-            call.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            call.retire().await;
             call.upstream.stop().await;
         }
     }
@@ -1630,6 +1647,20 @@ async fn build_live_voice_prompt(
     (prompt, receipt_json)
 }
 
+/// A dedicated route prevents legacy servers from silently discarding the
+/// binding as an unknown field in an ordinary session request.
+pub(super) async fn create_dcc_session(
+    state: accounts::ScopedState,
+    Json(req): Json<CreateLiveSessionRequest>,
+) -> Result<Json<Value>, LiveCallError> {
+    if req.dcc_target.is_none() {
+        return Err(LiveCallError::InvalidRequest(
+            "dccTarget is required".into(),
+        ));
+    }
+    create_session(state, Json(req)).await
+}
+
 pub(super) async fn create_session(
     accounts::ScopedState(state): accounts::ScopedState,
     Json(req): Json<CreateLiveSessionRequest>,
@@ -1652,6 +1683,9 @@ pub(super) async fn create_session(
         trimmed.replace("\r\n", "\n").replace('\n', "\r\n")
     );
 
+    if let Some(target) = &req.dcc_target {
+        target.verify(&state).await?;
+    }
     let is_dedicated_voice_thread = req.session_id.is_none();
     let session =
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
@@ -1697,9 +1731,11 @@ pub(super) async fn create_session(
                         .remove(&existing_call_id)
                 };
                 if let Some(old_call) = removed {
-                    old_call
-                        .closed
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    old_call.retire().await;
+                    state
+                        .pending_run_approvals
+                        .cancel_for_call(&old_call.session_id, &old_call.call_id)
+                        .await;
                     old_call
                         .emit(
                             "live.closed",
@@ -1778,11 +1814,19 @@ pub(super) async fn create_session(
         })
         .await?;
 
+    // Negotiation may outlive the process the caller selected.
+    if let Some(target) = &req.dcc_target {
+        if let Err(err) = target.verify(&state).await {
+            negotiated.handle.stop().await;
+            return Err(err);
+        }
+    }
     let call_id = format!("call_{}", Uuid::new_v4().simple());
     let (events_tx, _) = broadcast::channel(128);
     let active = Arc::new(ActiveCall {
         call_id: call_id.clone(),
         session_id: session.id.clone(),
+        dcc_target: req.dcc_target,
         agent_id: session.agent_id.clone(),
         provider: negotiated.provider.clone(),
         voice: negotiated.voice.clone(),
@@ -1801,6 +1845,7 @@ pub(super) async fn create_session(
         queued_runs: Mutex::new(std::collections::VecDeque::new()),
         finalized_runs: Mutex::new(std::collections::HashSet::new()),
         interrupt_lock: Mutex::new(()),
+        admission: Mutex::new(()),
         #[cfg(test)]
         before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
@@ -1840,15 +1885,16 @@ pub(super) async fn create_session(
     if let Some(mut server_utts) = negotiated.server_utterances {
         let pump_state = state.clone();
         let pump_call_id = call_id.clone();
+        let source = Arc::downgrade(&active);
         tokio::spawn(async move {
             while let Some(text) = server_utts.recv().await {
                 let utt_id = format!("srv_{}", Uuid::new_v4().simple());
-                let _ = post_utterance(
+                let result = post_utterance(
                     accounts::ScopedState(pump_state.clone()),
                     Path(pump_call_id.clone()),
                     Json(UtteranceRequest {
                         text,
-                        utterance_id: utt_id,
+                        utterance_id: utt_id.clone(),
                         r#final: true,
                         model: None,
                         effort: None,
@@ -1856,6 +1902,15 @@ pub(super) async fn create_session(
                     }),
                 )
                 .await;
+                if let Err(error) = result {
+                    if let Some(call) = source.upgrade().filter(|c| c.dcc_target.is_some()) {
+                        call.emit(
+                            "live.transcript.rejected",
+                            json!({"source":"server", "code":error.code(), "utteranceId":utt_id}),
+                        )
+                        .await;
+                    }
+                }
             }
         });
     }
@@ -1878,7 +1933,7 @@ pub(super) async fn create_session(
         )
         .await;
 
-    Ok(Json(json!({
+    Ok(Json(active.receipt(json!({
         "callId": call_id,
         "sessionId": session.id,
         "agentId": session.agent_id,
@@ -1890,7 +1945,7 @@ pub(super) async fn create_session(
         "voice": active.voice,
         "voiceModel": active.voice_model,
         "contextReceipt": context_receipt,
-    })))
+    }))))
 }
 
 pub(super) async fn list_sessions(
@@ -1913,7 +1968,7 @@ pub(super) async fn list_sessions(
         let utterance_count = call.utterances.lock().await.len();
         let model = call.run_model.lock().await.clone();
         let effort = call.run_effort.lock().await.clone();
-        items.push(json!({
+        items.push(call.receipt(json!({
             "callId": call.call_id,
             "sessionId": call.session_id,
             "agentId": call.agent_id,
@@ -1925,7 +1980,7 @@ pub(super) async fn list_sessions(
             "contextReceipt": call.context_receipt,
             "utteranceCount": utterance_count,
             "lastSeq": last_seq,
-        }));
+        })));
     }
     Ok(Json(json!({ "sessions": items })))
 }
@@ -1959,7 +2014,7 @@ pub(super) async fn get_session(
     let model = call.run_model.lock().await.clone();
     let effort = call.run_effort.lock().await.clone();
     let permission_mode = call.run_permission_mode.lock().await.clone();
-    Ok(Json(json!({
+    Ok(Json(call.receipt(json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
@@ -1974,7 +2029,7 @@ pub(super) async fn get_session(
         "utterances": utterances,
         "lastSeq": last_seq,
         "recentEvents": recent_events,
-    })))
+    }))))
 }
 
 pub(super) async fn patch_session(
@@ -2055,7 +2110,11 @@ async fn interrupt_active_run(
 
         // A terminal task is returned unchanged. Do not claim finalization until
         // the store confirms cancellation; its follower may be publishing success.
-        let cancellation = state.store.cancel_task(&in_flight.run_id, &now()).await?;
+        let cancellation = match conversations::request_cancel(state, &in_flight.run_id).await {
+            Ok(task) => Some(task),
+            Err(ServerError::NotFound(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
         let cancelled = cancellation
             .as_ref()
             .is_some_and(|task| matches!(task.status.as_str(), "cancel_requested" | "cancelled"));
@@ -2171,11 +2230,26 @@ pub(super) async fn post_utterance(
         }
     }
 
-    // Short-window text dedup between client POST /utterances and server-side
-    // Codex transcript pump so one spoken sentence never spawns two runs.
+    // Keep a stop available even if the host crashed. A replacement process
+    // must not receive a prompt or an approval intended for its predecessor.
+    let stopping = is_live_cancel_intent(text);
+    if let Some(target) = &call.dcc_target {
+        // Declining a pending request cannot grant access. A new prompt
+        // still revalidates the target at the commit boundary below.
+        if !stopping && !matches!(parse_voice_approval_intent(text), VoiceApprovalIntent::Deny) {
+            target.verify(&state).await?;
+        }
+        if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LiveCallError::NotFound(
+                "call closed during DCC lookup".into(),
+            ));
+        }
+    }
+
+    // Reserve a short echo window across the client and server transcript sources.
+    let now_ms = Utc::now().timestamp_millis();
+    let norm = text.to_lowercase();
     {
-        let now_ms = Utc::now().timestamp_millis();
-        let norm = text.to_lowercase();
         let mut recent = call.recent_texts.lock().await;
         recent.retain(|_, ts| now_ms - *ts < 6_000);
         if recent.contains_key(&norm) {
@@ -2184,82 +2258,99 @@ pub(super) async fn post_utterance(
                 Json(json!({ "accepted": true, "deduplicated": true })),
             ));
         }
-        recent.insert(norm, now_ms);
+        recent.insert(norm.clone(), now_ms);
     }
+    let outcome = submit_live_input(state, call.clone(), req, stopping).await;
+    if outcome.is_err() {
+        // Never release a reservation replaced by a newer successful turn.
+        let mut recent = call.recent_texts.lock().await;
+        if recent.get(&norm) == Some(&now_ms) {
+            recent.remove(&norm);
+        }
+    }
+    outcome
+}
 
+async fn submit_live_input(
+    state: AppState,
+    call: Arc<ActiveCall>,
+    req: UtteranceRequest,
+    stopping: bool,
+) -> Result<(StatusCode, Json<Value>), LiveCallError> {
+    let text = req.text.trim();
     call.emit(
         "live.transcript.done",
         json!({ "role": "user", "text": text, "utteranceId": req.utterance_id }),
     )
     .await;
 
-    // Check pending approvals for this session before starting a new turn.
-    // Multi-turn approvals are handled one-by-one (peek oldest pending).
+    // A task can ask for permission after its call has ended. Keep that card
+    // in the original conversation without blocking new turns on this call.
+    let scope = call.dcc_target.as_ref().map(|_| call.call_id.as_str());
+    let intent = parse_voice_approval_intent(text);
     if let Some(pending) = state
         .pending_run_approvals
-        .peek_for_session(&call.session_id)
+        .peek_for_call(&call.session_id, scope)
         .await
+        .filter(|candidate| {
+            if stopping {
+                scope.is_none() && candidate.bound_call.is_none()
+            } else {
+                candidate.bound_call.as_deref() == scope
+                    || !matches!(intent, VoiceApprovalIntent::Other)
+            }
+        })
     {
+        if pending.bound_call.as_deref() != scope {
+            return Err(LiveCallError::InvalidRequest(
+                "The pending approval belongs to another call".into(),
+            ));
+        }
+        if let Some(target) = &call.dcc_target {
+            target
+                .check_approval(&state, &call, &pending.run_id)
+                .await?;
+        }
         let config = load_live_config(&state).await?;
         let risk =
             classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
-        match parse_voice_approval_intent(text) {
+        match intent {
             VoiceApprovalIntent::Approve => {
-                if voice_may_approve(&config.approval, risk) {
-                    if let Some(opt_id) = pending.allow_option_id.as_deref() {
-                        if state
-                            .pending_run_approvals
-                            .resolve_pending(&pending.run_id, &pending.approval_id, opt_id)
-                            .await
-                        {
-                            let audit = json!({
-                                "approvalId": pending.approval_id,
-                                "runId": pending.run_id,
-                                "decision": "approved",
-                                "optionId": opt_id,
-                                "risk": risk.as_str(),
-                                "rawTranscript": text,
-                                "source": "voice",
-                            });
-                            call.emit("live.approval.audit", audit.clone()).await;
-                            let _ = state
-                                .store
-                                .append_event(&event(
-                                    &call.session_id,
-                                    "live.approval.audit",
-                                    audit,
-                                ))
-                                .await;
-                            let _ = state
-                                .store
-                                .append_event(&event(
-                                    &call.session_id,
-                                    "prompt.approval.resolved",
-                                    json!({
-                                        "run_id": pending.run_id,
-                                        "approval_id": pending.approval_id,
-                                        "option_id": opt_id,
-                                        "source": "voice",
-                                    }),
-                                ))
-                                .await;
-                            call.upstream
-                                .append_text(format!(
-                                    "[CueMesh Approval Resolved] User approved '{}' by voice; the backend agent is resuming.",
-                                    pending.title
-                                ))
-                                .await;
-                            return Ok((
-                                StatusCode::ACCEPTED,
-                                Json(json!({
-                                    "accepted": true,
-                                    "approvalResolved": true,
-                                    "decision": "approved",
-                                    "approvalId": pending.approval_id,
-                                })),
-                            ));
-                        }
-                    }
+                if let Some(opt_id) = pending
+                    .allow_option_id
+                    .as_deref()
+                    .filter(|_| voice_may_approve(&config.approval, risk))
+                {
+                    call.decide(&state, &pending, opt_id, "allow").await?;
+                    let audit = json!({
+                        "approvalId": pending.approval_id,
+                        "runId": pending.run_id,
+                        "decision": "approved",
+                        "optionId": opt_id,
+                        "risk": risk.as_str(),
+                        "rawTranscript": text,
+                        "source": "voice",
+                    });
+                    call.emit("live.approval.audit", audit.clone()).await;
+                    let _ = state
+                        .store
+                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
+                        .await;
+                    call.upstream
+                        .append_text(format!(
+                            "[CueMesh Approval Resolved] User approved '{}' by voice; the backend agent is resuming.",
+                            pending.title
+                        ))
+                        .await;
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "accepted": true,
+                            "approvalResolved": true,
+                            "decision": "approved",
+                            "approvalId": pending.approval_id,
+                        })),
+                    ));
                 } else {
                     let audit = json!({
                         "approvalId": pending.approval_id,
@@ -2294,15 +2385,9 @@ pub(super) async fn post_utterance(
             }
             VoiceApprovalIntent::Deny => {
                 if let Some(opt_id) = pending.deny_option_id.as_deref() {
-                    let _ = state
-                        .pending_run_approvals
-                        .resolve_pending(&pending.run_id, &pending.approval_id, opt_id)
-                        .await;
-                } else {
-                    let _ = state
-                        .pending_run_approvals
-                        .cancel_for_session(&call.session_id)
-                        .await;
+                    call.decide(&state, &pending, opt_id, "deny").await?;
+                } else if call.cancel_pending(&state, &pending.run_id).await? == 0 {
+                    return Err(LiveCallError::NotFound("approval already resolved".into()));
                 }
                 let audit = json!({
                     "approvalId": pending.approval_id,
@@ -2316,19 +2401,6 @@ pub(super) async fn post_utterance(
                 let _ = state
                     .store
                     .append_event(&event(&call.session_id, "live.approval.audit", audit))
-                    .await;
-                let _ = state
-                    .store
-                    .append_event(&event(
-                        &call.session_id,
-                        "prompt.approval.resolved",
-                        json!({
-                            "run_id": pending.run_id,
-                            "approval_id": pending.approval_id,
-                            "option_id": pending.deny_option_id.as_deref().unwrap_or("decline"),
-                            "source": "voice",
-                        }),
-                    ))
                     .await;
                 call.upstream
                     .append_text(format!(
@@ -2348,10 +2420,7 @@ pub(super) async fn post_utterance(
             }
             VoiceApprovalIntent::Other => {
                 // Barge-in cancels any pending approval before executing the new request.
-                let cancelled = state
-                    .pending_run_approvals
-                    .cancel_for_session(&call.session_id)
-                    .await;
+                let cancelled = call.cancel_pending(&state, &pending.run_id).await?;
                 if cancelled > 0 {
                     let audit = json!({
                         "approvalId": pending.approval_id,
@@ -2378,7 +2447,7 @@ pub(super) async fn post_utterance(
     // Handle live progress queries and cancel/stop commands immediately when a
     // backend run is already in flight or queued on this session (prevents
     // head-of-line queue deadlock while a long tool task is executing).
-    if is_live_cancel_intent(text) {
+    if stopping {
         let interrupted = interrupt_active_run(&state, &call, "voice_stop").await?;
         return Ok((
             StatusCode::ACCEPTED,
@@ -2534,7 +2603,8 @@ pub(super) async fn post_utterance(
     )
     .await;
     let voice_context = build_voice_turn_context(&state, &call, &req.utterance_id).await;
-    let task = enqueue_admitted_turn(
+    let admission = cuemesh_persist::Admission::default();
+    let prepared = conversations::prepare_turn(
         &state,
         &session,
         TurnRequest {
@@ -2547,9 +2617,28 @@ pub(super) async fn post_utterance(
             max_attempts: 1,
             run_after: None,
         },
-        &Default::default(),
+        &admission,
     )
     .await?;
+    if let Some(target) = &call.dcc_target {
+        target.verify(&state).await?;
+    }
+    let _admission = call.enter(&state).await?;
+    let (task, provenance) = prepared
+        .commit(&state, Some(&req.utterance_id), &admission)
+        .await?;
+    // A metadata failure cannot turn a committed command into a retry.
+    if session_provenance::record_provenance_if_absent(&state, provenance)
+        .await
+        .is_err()
+    {
+        call.emit(
+            "live.session.warning",
+            json!({"code":"provenance_unavailable"}),
+        )
+        .await;
+    }
+    state.scheduler_notify.notify_one();
 
     let prompt_preview: String = text.chars().take(48).collect();
     call.utterances
@@ -3181,11 +3270,15 @@ async fn build_voice_turn_context(
             }
         }
     }
-    json!({
-        "kind": "voice",
-        "app": "live_voice",
-        "attrs": Value::Object(attrs),
-    })
+    if let Some(target) = &call.dcc_target {
+        target.context(attrs)
+    } else {
+        json!({
+            "kind": "voice",
+            "app": "live_voice",
+            "attrs": Value::Object(attrs),
+        })
+    }
 }
 
 fn spawn_reply_follower(
@@ -3412,21 +3505,7 @@ fn spawn_reply_follower(
                             };
                             let cfg = load_live_config(&state).await.unwrap_or_default();
                             let risk = classify_approval_risk(title, detail, &cfg.approval.always_ui);
-                            let has_allow_option = ev
-                                .data
-                                .get("options")
-                                .and_then(Value::as_array)
-                                .is_some_and(|opts| {
-                                    opts.iter().any(|opt| {
-                                        let kind = opt.get("kind").and_then(Value::as_str).unwrap_or("");
-                                        let id = opt.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                                        kind.contains("allow")
-                                            || kind.contains("approve")
-                                            || id.contains("allow")
-                                            || id.contains("approve")
-                                            || id.contains("accept")
-                                    })
-                                });
+                            let has_allow_option = run_approvals::has_allow_option(&ev.data);
                             let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
                             call.upstream
                                 .append_text(format!(
@@ -3603,7 +3682,7 @@ pub(super) async fn delete_session(
         .remove(&call_id)
         .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
 
-    call.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    call.retire().await;
     {
         let mut by_session = state.live_calls.by_session.lock().await;
         if by_session.get(&call.session_id).map(String::as_str) == Some(call_id.as_str()) {
@@ -3623,6 +3702,7 @@ pub(super) async fn delete_session(
 
 #[cfg(test)]
 mod tests {
+    mod dcc_target;
     mod interruption;
     use super::*;
     use axum::body::Body;

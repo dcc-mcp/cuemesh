@@ -83,6 +83,30 @@ pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Valu
     Ok(Json(json!({ "instances": views })))
 }
 
+/// Reconfirm the exact process before allowing an operation that was waiting for review.
+pub(super) async fn verify_run_host(
+    state: &AppState,
+    task: &TaskRecord,
+) -> Result<(), ServerError> {
+    let Some(ctx) = task.context.as_ref().filter(|ctx| ctx["kind"] == "dcc") else {
+        return Ok(());
+    };
+    let Some(id) = ctx["attrs"]["gateway_session"].as_str() else {
+        return Ok(());
+    };
+    let Some(pid) = requested_pid(ctx.pointer("/attrs/pid"))? else {
+        return Ok(());
+    };
+    let app = ctx["app"]
+        .as_str()
+        .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
+    state
+        .dcc_mcp_adapter
+        .verify_local_instance(app, id, pid)
+        .await
+        .map_err(|_| ServerError::DccTargetChanged)
+}
+
 #[derive(Deserialize)]
 pub(super) struct CaptureQuery {
     app: Option<String>,
