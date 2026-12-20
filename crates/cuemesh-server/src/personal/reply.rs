@@ -46,6 +46,7 @@ impl ReplyLease {
     /// No inbox marker exists during preparation. From the store call onward
     /// the task and its marker either commit together or both stay retryable.
     pub(super) async fn admit(
+        &self,
         state: &AppState,
         agent: &str,
         install: &str,
@@ -53,11 +54,17 @@ impl ReplyLease {
         event: &str,
         text: &str,
     ) -> Result<Option<TaskRecord>, ServerError> {
+        if !self.active() {
+            return Ok(None);
+        }
         let session = super::lanes::ensure_personal_session(state, agent).await?;
         let key = format!("personal-{source}:{install}:{event}");
         let request = conversations::prompt_request(text, source, Some(&key));
         let prepared =
             conversations::prepare_turn(state, &session, request, &Default::default()).await?;
+        if !self.active() {
+            return Ok(None);
+        }
         let channel = format!("personal_{source}:{agent}:{install}");
         let Some(task) = state
             .store
@@ -125,22 +132,36 @@ mod tests {
     #[tokio::test]
     async fn replacing_the_poller_does_not_consume_an_unadmitted_event_or_duplicate_a_run() {
         let (_home, state) = crate::personal::tests::pairing_test_state().await;
+        let (_owner, shutdown) = watch::channel(false);
         for source in ["wechat", "wecom"] {
-            assert!(ReplyLease::admit(&state, "lead", "sample", source, "one", " ")
+            let first = ReplyWindow::new();
+            let old = first.lease(&shutdown);
+            assert!(old
+                .admit(&state, "lead", "sample", source, "one", " ")
                 .await
                 .is_err());
-            let run = ReplyLease::admit(&state, "lead", "sample", source, "one", "old")
-                .await
-                .unwrap()
-                .unwrap();
-
-            assert!(ReplyLease::admit(&state, "lead", "sample", source, "one", "check")
+            drop(first);
+            assert!(old
+                .admit(&state, "lead", "sample", source, "one", "old")
                 .await
                 .unwrap()
                 .is_none());
+
+            let second = ReplyWindow::new();
+            let current = second.lease(&shutdown);
+            let run = current
+                .admit(&state, "lead", "sample", source, "one", "check")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(run.source, source);
             assert_eq!(run.session_id.as_deref(), Some("personal_lead"));
-            assert!(ReplyLease::admit(&state, "lead", "sample", source, "one", "replay")
+            drop(second);
+
+            let third = ReplyWindow::new();
+            let retry = third.lease(&shutdown);
+            assert!(retry
+                .admit(&state, "lead", "sample", source, "one", "replay")
                 .await
                 .unwrap()
                 .is_none());
