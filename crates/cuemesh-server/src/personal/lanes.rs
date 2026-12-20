@@ -205,6 +205,11 @@ fn personal_admission(parent: Option<String>) -> cuemesh_persist::Admission {
     }
 }
 
+/// These names are reserved for the coordination lanes selected by dispatcher_snapshot.
+pub(crate) fn is_dispatcher_lane_name(name: &str) -> bool {
+    name == "dispatcher" || name.starts_with("frontdesk_")
+}
+
 pub(crate) async fn start_personal_run(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
@@ -258,7 +263,13 @@ pub(crate) async fn start_personal_run(
     };
 
     let lane_mode = req.lane.as_deref().unwrap_or("auto").trim();
-    let base_surface_lane = format!("{}:lane:{effective_source}", session.id);
+    // A sanitized source cannot contain ':'. Escape only names that would
+    // otherwise opt ordinary surface runs into dispatcher routing and cancellation.
+    let base_surface_lane = if is_dispatcher_lane_name(effective_source) {
+        format!("{}:lane:source:{effective_source}", session.id)
+    } else {
+        format!("{}:lane:{effective_source}", session.id)
+    };
     let resolved_lane_id = if matches!(lane_mode, "parallel" | "worker" | "frontdesk") {
         format!(
             "{}:lane:{}_{}",

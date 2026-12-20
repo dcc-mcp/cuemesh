@@ -50,8 +50,7 @@ pub(super) struct AssignSubagentInput {
     options: Option<SubagentAssignmentOptions>,
     #[serde(default)]
     dcc_source_run_id: Option<String>,
-    /// ADR 0006: the parent-session run that delegates this work. Cancelling it
-    /// cancels the child.
+    /// ADR 0006: the delegating run. Personal dispatcher work outlives its turn.
     #[serde(default)]
     parent_run_id: Option<String>,
 }
@@ -352,6 +351,33 @@ struct SpawnChildParams<'a> {
     allow_any_promptable: bool,
 }
 
+fn managed_parent_link(
+    session: &str,
+    parent_run: Option<&str>,
+    source: Option<&TaskRecord>,
+) -> Option<(String, String)> {
+    let id = parent_run?;
+    // Match the stored lanes selected by dispatcher_snapshot, never a caller's
+    // source label or a DCC context borrowed from a different run.
+    let dispatcher = source.is_some_and(|task| {
+        task.id == id
+            && task.session_id.as_deref() == Some(session)
+            && personal::personal_session_id(&task.agent_id) == session
+            && task
+                .thread_id
+                .as_deref()
+                .and_then(|thread| thread.strip_prefix(session))
+                .and_then(|suffix| suffix.strip_prefix(":lane:"))
+                .is_some_and(personal::lanes::is_dispatcher_lane_name)
+    });
+    let policy = if dispatcher {
+        cuemesh_persist::ABANDON
+    } else {
+        cuemesh_persist::REQUEST_CANCEL
+    };
+    Some((id.to_owned(), policy.to_owned()))
+}
+
 async fn spawn_managed_child(
     state: &AppState,
     directory: &Directory,
@@ -369,18 +395,19 @@ async fn spawn_managed_child(
         source_run,
         allow_any_promptable,
     } = params;
-    if let Some(run) = source_run {
-        if state
-            .store
-            .get_task(run)
-            .await?
-            .is_some_and(|task| task.source == handoff::WAKE_SOURCE)
-        {
-            return Err(ServerError::InvalidRequest(
-                "a handoff report cannot delegate work".into(),
-            ));
-        }
+    let source = match source_run {
+        Some(run) => state.store.get_task(run).await?,
+        None => None,
+    };
+    if source
+        .as_ref()
+        .is_some_and(|task| task.source == handoff::WAKE_SOURCE)
+    {
+        return Err(ServerError::InvalidRequest(
+            "a handoff report cannot delegate work".into(),
+        ));
     }
+    let parent = managed_parent_link(parent_session_id, parent_run, source.as_ref());
     if !recipient.agent_id.trim().is_empty() {
         conversations::identifier(&recipient.agent_id, "recipient.agent_id")?;
     }
@@ -488,10 +515,7 @@ async fn spawn_managed_child(
 
     // ADR 0006: linked to the parent run in the transaction that makes it
     // claimable, so it is never briefly an unbounded root.
-    let admission = cuemesh_persist::Admission {
-        goal: None,
-        parent: parent_run.map(|run| (run.to_owned(), cuemesh_persist::REQUEST_CANCEL.to_owned())),
-    };
+    let admission = cuemesh_persist::Admission { goal: None, parent };
     let prepared = conversations::prepare_turn(
         state,
         &child_session,
