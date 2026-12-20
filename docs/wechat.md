@@ -1,5 +1,20 @@
 # Personal WeChat
 
+## Native connector replies
+
+The built-in personal WeChat and WeCom connectors only send pending replies
+through the installation and connection that received the message. Disconnect,
+replacement, removal or service shutdown ends that reply window. The service
+keeps admitted runs in the conversation and does not replay their replies on a
+new connection. Check the conversation before submitting work again.
+
+WeChat counts a reply after iLink returns a valid message ID with no conflicting
+receipt fields. WeCom counts a final frame written to its socket. Neither count
+proves that the recipient read a message. A request already handed to the
+network cannot be recalled.
+
+## Optional Python bridge
+
 CueMesh can connect a personal WeChat account through Tencent's [iLink channel](https://github.com/Tencent/openclaw-weixin). The optional Python bridge handles pairing, text messages, and replies. CueMesh owns the Agent, conversation history, runs, and inbox. The bridge accepts private text messages from the account owner who scanned the QR code.
 
 Add this entry to the team's `channels` list. Set `default_agent` to an Agent with ACP support.

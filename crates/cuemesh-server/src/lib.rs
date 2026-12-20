@@ -146,6 +146,7 @@ pub struct AppState {
     codex_catalogs: codex_app_server::Catalogs,
     codex_warm: codex_app_server::WarmSessions,
     wecom_connections: Arc<Mutex<HashMap<String, WecomConnection>>>,
+    personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     sync: sync::SyncRuntime,
@@ -483,6 +484,7 @@ impl AppState {
             codex_catalogs: codex_app_server::Catalogs::default(),
             codex_warm: codex_app_server::WarmSessions::default(),
             wecom_connections: Arc::new(Mutex::new(HashMap::new())),
+            personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
             sync,
@@ -1086,8 +1088,11 @@ where
     personal::wechat::start_personal_wechat_connectors(&state);
     let relay_handle = relay::connector::start_relay_connector(&state);
     let stop_for_signal = stop.clone();
+    let personal_connectors = state.personal_connectors.clone();
     let signal_handle = tokio::spawn(async move {
         shutdown.await;
+        // Revoke first. Requests still draining cannot reopen a connector.
+        personal_connectors.shutdown();
         let _ = stop_for_signal.send(true);
     });
     let mut drain = stopping.clone();
@@ -1114,8 +1119,7 @@ where
     for handle in wecom_handles {
         handle.abort();
     }
-    personal::wecom::stop_all_personal_wecom_connectors();
-    personal::wechat::stop_all_personal_wechat_connectors();
+    state_for_shutdown.personal_connectors.shutdown();
     scheduler_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.accounts.stop_all_live_calls().await;

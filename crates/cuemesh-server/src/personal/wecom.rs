@@ -14,6 +14,7 @@ mod pairing;
 mod tests;
 
 use super::lanes::ensure_personal_session;
+use super::reply::{stopped, ReplyLease, ReplyWindow, Shutdown};
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
     append_trace_event, atomic_write_raw, ensure_workspace_dirs, personal_base_dir, workspace_root,
@@ -105,13 +106,20 @@ pub struct DiscoveredWecomCandidate {
     pub already_bound_to: Option<String>,
 }
 
-struct LiveWecomEntry {
+pub(super) struct LiveWecomEntry {
     handle: tokio::task::JoinHandle<()>,
     status: WecomRuntimeStatus,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl LiveWecomEntry {
+    pub(super) fn stop(&self) {
+        self.shutdown_tx.send_replace(true);
+        self.handle.abort();
+    }
 }
 
 static WECOM_SCAN_SESSIONS: OnceLock<Mutex<HashMap<String, WecomScanSession>>> = OnceLock::new();
-static PERSONAL_WECOM_LIVE: OnceLock<Mutex<HashMap<String, LiveWecomEntry>>> = OnceLock::new();
 /// Serializes installation lifecycle mutations (persist + connector reconcile
 /// and delete + connector stop) so a registration cannot start a connector for
 /// an installation deleted concurrently, and vice versa.
@@ -125,9 +133,7 @@ fn scan_sessions() -> &'static Mutex<HashMap<String, WecomScanSession>> {
     WECOM_SCAN_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn live_registry() -> &'static Mutex<HashMap<String, LiveWecomEntry>> {
-    PERSONAL_WECOM_LIVE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+type LiveRegistry = super::connectors::Registry<LiveWecomEntry>;
 
 fn runtime_key(agent_id: &str, install_id: &str) -> String {
     format!("{agent_id}:{install_id}")
@@ -241,15 +247,24 @@ pub(crate) fn configured_wecom_source_id(root: &FsPath) -> Option<String> {
     Some(DEFAULT_WECOM_SOURCE_ID.to_string())
 }
 
-fn update_live_status(key: &str, update: impl FnOnce(&mut WecomRuntimeStatus)) {
-    if let Ok(mut reg) = live_registry().lock() {
+fn update_live_status(
+    registry: &LiveRegistry,
+    key: &str,
+    shutdown: &Shutdown,
+    update: impl FnOnce(&mut WecomRuntimeStatus),
+) {
+    registry.with(|reg| {
+        if stopped(shutdown) {
+            return;
+        }
         if let Some(entry) = reg.get_mut(key) {
             update(&mut entry.status);
         }
-    }
+    });
 }
 
 fn snapshot_live_status(
+    registry: &LiveRegistry,
     base_dir: &FsPath,
     agent_id: &str,
     inst: &WecomInstallation,
@@ -280,20 +295,20 @@ fn snapshot_live_status(
         );
     }
     let key = runtime_key(agent_id, &inst.id);
-    let status = live_registry()
-        .lock()
-        .ok()
-        .and_then(|reg| reg.get(&key).map(|e| e.status.clone()))
+    let status = registry
+        .with(|reg| reg.get(&key).map(|e| e.status.clone()))
+        .flatten()
         .unwrap_or_default();
     (status, true)
 }
 
 fn enrich_installation_json(
+    registry: &LiveRegistry,
     base_dir: &FsPath,
     agent_id: &str,
     inst: &WecomInstallation,
 ) -> Value {
-    let (rt, reversible) = snapshot_live_status(base_dir, agent_id, inst);
+    let (rt, reversible) = snapshot_live_status(registry, base_dir, agent_id, inst);
     let mut val = serde_json::to_value(inst).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.remove("encrypted_secret");
@@ -331,45 +346,36 @@ pub(crate) fn start_personal_wecom_connectors(state: &AppState) {
     }
 }
 
-/// Aborts all live Personal WeCom WebSocket tasks during graceful shutdown.
-pub(crate) fn stop_all_personal_wecom_connectors() {
-    if let Ok(mut reg) = live_registry().lock() {
-        for (_, entry) in reg.drain() {
-            entry.handle.abort();
-        }
-    }
-}
-
-fn stop_installation_connector(agent_id: &str, install_id: &str) {
+fn stop_installation_connector(registry: &LiveRegistry, agent_id: &str, install_id: &str) {
     let key = runtime_key(agent_id, install_id);
-    if let Ok(mut reg) = live_registry().lock() {
+    registry.with(|reg| {
         if let Some(prev) = reg.remove(&key) {
-            prev.handle.abort();
+            prev.stop();
         }
-    }
+    });
 }
 
 fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomInstallation) {
     if inst.mode == "group_webhook" || inst.status != "active" {
-        stop_installation_connector(agent_id, &inst.id);
+        stop_installation_connector(&state.personal_connectors.wecom, agent_id, &inst.id);
         return;
     }
     let base_dir = personal_base_dir(state);
     let Some(secret) = decrypt_secret(&base_dir, &inst.encrypted_secret) else {
-        stop_installation_connector(agent_id, &inst.id);
+        stop_installation_connector(&state.personal_connectors.wecom, agent_id, &inst.id);
         return;
     };
     if inst.bot_id.trim().is_empty() || secret.trim().is_empty() {
-        stop_installation_connector(agent_id, &inst.id);
+        stop_installation_connector(&state.personal_connectors.wecom, agent_id, &inst.id);
         return;
     }
 
     let key = runtime_key(agent_id, &inst.id);
     // Hold the registry lock across `tokio::spawn` + `insert` so the spawned task can never
     // run `update_live_status` before its entry exists in the map.
-    if let Ok(mut reg) = live_registry().lock() {
+    state.personal_connectors.wecom.with(|reg| {
         if let Some(prev) = reg.remove(&key) {
-            prev.handle.abort();
+            prev.stop();
         }
 
         let state_clone = state.clone();
@@ -377,6 +383,7 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
         let install_id_owned = inst.id.clone();
         let bot_id_owned = inst.bot_id.clone();
         let key_clone = key.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         let handle = tokio::spawn(async move {
             run_personal_wecom_connector(
@@ -386,6 +393,7 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
                 install_id_owned,
                 bot_id_owned,
                 secret,
+                shutdown_rx,
             )
             .await;
         });
@@ -394,6 +402,7 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
             key,
             LiveWecomEntry {
                 handle,
+                shutdown_tx,
                 status: WecomRuntimeStatus {
                     ws_connected: false,
                     ws_state: "connecting".to_string(),
@@ -401,7 +410,7 @@ fn spawn_installation_connector(state: &AppState, agent_id: &str, inst: &WecomIn
                 },
             },
         );
-    }
+    });
 }
 
 fn wecom_stream_response_frame(
@@ -549,12 +558,13 @@ async fn run_personal_wecom_connector(
     install_id: String,
     bot_id: String,
     secret: String,
+    shutdown_rx: Shutdown,
 ) {
     let ws_url = wecom_ws_url();
     let mut retry_delay = Duration::from_secs(2);
 
     loop {
-        update_live_status(&key, |s| {
+        update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
             s.ws_connected = false;
             if s.ws_state != "reconnecting" {
                 s.ws_state = "connecting".to_string();
@@ -567,7 +577,7 @@ async fn run_personal_wecom_connector(
                 .err()
                 .map(|e| format!("WS connect failed: {e}"))
                 .unwrap_or_else(|| "WS connect failed".to_string());
-            update_live_status(&key, |s| {
+            update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
                 s.ws_connected = false;
                 s.ws_state = "reconnecting".to_string();
                 s.last_error = Some(err_str);
@@ -617,7 +627,7 @@ async fn run_personal_wecom_connector(
         match ack {
             Ok(Some((0, _))) => {
                 retry_delay = Duration::from_secs(2);
-                update_live_status(&key, |s| {
+                update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
                     s.ws_connected = true;
                     s.ws_state = "connected".to_string();
                     s.last_connected_at = Some(now());
@@ -625,7 +635,7 @@ async fn run_personal_wecom_connector(
                 });
             }
             Ok(Some((code, msg))) => {
-                update_live_status(&key, |s| {
+                update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
                     s.ws_connected = false;
                     s.ws_state = "auth_failed".to_string();
                     s.last_error = Some(if msg.is_empty() {
@@ -639,7 +649,7 @@ async fn run_personal_wecom_connector(
                 continue;
             }
             _ => {
-                update_live_status(&key, |s| {
+                update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
                     s.ws_connected = false;
                     s.ws_state = "reconnecting".to_string();
                     s.last_error = Some("aibot_subscribe timed out or dropped".to_string());
@@ -650,6 +660,8 @@ async fn run_personal_wecom_connector(
             }
         }
 
+        let replies = ReplyWindow::new();
+        let lease = replies.lease(&shutdown_rx);
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
         heartbeat.tick().await;
@@ -665,8 +677,10 @@ async fn run_personal_wecom_connector(
                     }
                 }
                 Some(frame) = outbound_rx.recv() => {
-                    if send_ws_json(&mut writer, &frame).await.is_err() {
-                        break;
+                    match write_reply(&lease, &mut writer, &frame).await {
+                        Ok(true) => update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| s.messages_replied += 1),
+                        Ok(false) => {}
+                        Err(()) => break,
                     }
                 }
                 incoming = reader.next() => {
@@ -680,6 +694,7 @@ async fn run_personal_wecom_connector(
                                     &agent_id,
                                     &install_id,
                                     &outbound_tx,
+                                    &lease,
                                     frame,
                                 ).await;
                             }
@@ -696,7 +711,10 @@ async fn run_personal_wecom_connector(
             }
         }
 
-        update_live_status(&key, |s| {
+        // End the old socket's lifetime before waiting to reconnect.
+        drop(replies);
+        drop(outbound_rx);
+        update_live_status(&state.personal_connectors.wecom, &key, &shutdown_rx, |s| {
             s.ws_connected = false;
             s.ws_state = "reconnecting".to_string();
             s.last_error = Some("WebSocket connection closed; reconnecting...".to_string());
@@ -706,15 +724,50 @@ async fn run_personal_wecom_connector(
     }
 }
 
+/// A successful final socket write is still not an acknowledgement from WeCom.
+async fn write_reply<S>(lease: &ReplyLease, writer: &mut S, frame: &Value) -> Result<bool, ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    use std::pin::Pin;
+
+    // Constructing a send future does not put a frame in the sink. Wait for
+    // readiness without a watch guard, then fence the synchronous start_send.
+    let message = Message::Text(frame.to_string().into());
+    let write = lease
+        .deliver(std::future::ready(()), move |_| async move {
+            std::future::poll_fn(|cx| {
+                futures_util::Sink::<Message>::poll_ready(Pin::new(&mut *writer), cx)
+            })
+            .await
+            .map_err(|_| ())?;
+            let Some(Ok(())) =
+                lease.start(|| futures_util::Sink::start_send(Pin::new(&mut *writer), message))
+            else {
+                return Err(());
+            };
+            writer.flush().await.map_err(|_| ())
+        })
+        .await;
+    if !matches!(write, Some(Ok(()))) {
+        return Err(());
+    }
+    let finished = frame
+        .pointer("/body/stream/finish")
+        .and_then(Value::as_bool);
+    Ok(finished == Some(true))
+}
+
 async fn handle_personal_wecom_frame(
     state: &AppState,
     key: &str,
     agent_id: &str,
     install_id: &str,
     sender: &mpsc::UnboundedSender<Value>,
+    lease: &ReplyLease,
     frame: Value,
 ) {
-    if frame.get("errcode").and_then(Value::as_i64).is_some() {
+    if !lease.active() || frame.get("errcode").and_then(Value::as_i64).is_some() {
         return;
     }
     if frame.get("cmd").and_then(Value::as_str) != Some("aibot_msg_callback") {
@@ -741,7 +794,7 @@ async fn handle_personal_wecom_frame(
     else {
         return;
     };
-    if !is_new {
+    if !is_new || !lease.active() {
         return;
     }
 
@@ -749,53 +802,68 @@ async fn handle_personal_wecom_frame(
         return;
     };
 
-    update_live_status(key, |s| s.messages_received += 1);
+    update_live_status(
+        &state.personal_connectors.wecom,
+        key,
+        &lease.shutdown,
+        |s| s.messages_received += 1,
+    );
 
-    let Ok(session) = ensure_personal_session(state, agent_id).await else {
-        let _ = sender.send(wecom_stream_response_frame(
+    let session = ensure_personal_session(state, agent_id).await;
+    let Ok(session) = session else {
+        let frame = wecom_stream_response_frame(
             request_id,
             &Uuid::new_v4().simple().to_string(),
             "CueMesh 个人智能体尚未就绪，请在桌面端检查配置。",
             true,
-        ));
+        );
+        let _ = lease.start(|| sender.send(frame));
         return;
     };
 
     let stream_id = Uuid::new_v4().simple().to_string();
-    let _ = sender.send(wecom_stream_response_frame(
-        request_id,
-        &stream_id,
-        "正在处理，请稍候…",
-        false,
-    ));
+    let progress = wecom_stream_response_frame(request_id, &stream_id, "正在处理，请稍候…", false);
+    if !matches!(lease.start(|| sender.send(progress)), Some(Ok(()))) {
+        return;
+    }
 
     let state_clone = state.clone();
     let sender_clone = sender.clone();
     let req_id_owned = request_id.to_string();
-    let key_owned = key.to_string();
+    let lease = lease.clone();
     let dedup_key = format!("personal-wecom:{install_id}:{event_id}");
 
-    tokio::spawn(async move {
-        let output = match enqueue_prompt(&state_clone, &session, &text, "wecom", Some(&dedup_key))
-            .await
-        {
-            Ok(task) => await_output(&state_clone, &task).await.ok().flatten(),
-            Err(_) => None,
+    // Do not let a socket close consume the dedup key while cancelling
+    // admission. Only the wait for output and its delivery use the lease.
+    let admitted = enqueue_prompt(state, &session, &text, "wecom", Some(&dedup_key))
+        .await
+        .ok();
+    let pending = async move {
+        match admitted {
+            Some(task) => await_output(&state_clone, &task).await.ok().flatten(),
+            None => None,
         }
-        .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string());
+        .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string())
+    };
 
-        if sender_clone
-            .send(wecom_stream_response_frame(
-                &req_id_owned,
-                &stream_id,
-                &output,
-                true,
-            ))
-            .is_ok()
-        {
-            update_live_status(&key_owned, |s| s.messages_replied += 1);
-        }
+    tokio::spawn(async move {
+        queue_final_reply(&lease, &sender_clone, &req_id_owned, &stream_id, pending).await;
     });
+}
+
+async fn queue_final_reply(
+    lease: &ReplyLease,
+    sender: &mpsc::UnboundedSender<Value>,
+    request_id: &str,
+    stream_id: &str,
+    pending: impl std::future::Future<Output = String>,
+) {
+    let _ = lease
+        .deliver(pending, |output| {
+            let frame = wecom_stream_response_frame(request_id, stream_id, &output, true);
+            std::future::ready(sender.send(frame))
+        })
+        .await;
 }
 
 fn discover_existing_candidates(
@@ -904,7 +972,9 @@ pub(crate) async fn list_wecom_installations(
     let installations = load_installations(&root).unwrap_or_default();
     let enriched: Vec<Value> = installations
         .iter()
-        .map(|inst| enrich_installation_json(&base_dir, &agent_id, inst))
+        .map(|inst| {
+            enrich_installation_json(&state.personal_connectors.wecom, &base_dir, &agent_id, inst)
+        })
         .collect();
     let source_id = configured_wecom_source_id(&root);
     let discovered = discover_existing_candidates(&state, &agent_id);
@@ -1210,7 +1280,7 @@ pub(crate) async fn get_wecom_scan_status(
                                         "status": "success",
                                         "poll_interval_seconds": 2,
                                         "installation_id": inst.id,
-                                        "installation": enrich_installation_json(&base_dir, &agent_id, &inst),
+                                        "installation": enrich_installation_json(&state.personal_connectors.wecom, &base_dir, &agent_id, &inst),
                                     })));
                                 }
                             }
@@ -1300,7 +1370,7 @@ pub(crate) async fn confirm_wecom_scan_session(
         "ok": true,
         "status": "success",
         "installation_id": inst.id,
-        "installation": enrich_installation_json(&base_dir, &agent_id, &inst),
+        "installation": enrich_installation_json(&state.personal_connectors.wecom, &base_dir, &agent_id, &inst),
     })))
 }
 
@@ -1443,7 +1513,7 @@ pub(crate) async fn register_wecom_byo(
     let base_dir = personal_base_dir(&state);
     Ok(Json(json!({
         "ok": true,
-        "installation": enrich_installation_json(&base_dir, &agent_id, &inst),
+        "installation": enrich_installation_json(&state.personal_connectors.wecom, &base_dir, &agent_id, &inst),
         "probe": probe_result,
     })))
 }
@@ -1476,7 +1546,7 @@ pub(crate) async fn reconnect_wecom_installation(
     spawn_installation_connector(&state, &agent_id, &inst);
     Ok(Json(json!({
         "ok": true,
-        "installation": enrich_installation_json(&base_dir, &agent_id, &inst),
+        "installation": enrich_installation_json(&state.personal_connectors.wecom, &base_dir, &agent_id, &inst),
     })))
 }
 
@@ -1496,7 +1566,7 @@ pub(crate) async fn delete_wecom_installation(
     let mut items = load_installations(&root)?;
     items.retain(|i| i.id != install_id);
     save_installations(&root, &items)?;
-    stop_installation_connector(&agent_id, &install_id);
+    stop_installation_connector(&state.personal_connectors.wecom, &agent_id, &install_id);
     append_trace_event(
         &root,
         "wecom",
@@ -1507,7 +1577,9 @@ pub(crate) async fn delete_wecom_installation(
     let base_dir = personal_base_dir(&state);
     let enriched: Vec<Value> = items
         .iter()
-        .map(|inst| enrich_installation_json(&base_dir, &agent_id, inst))
+        .map(|inst| {
+            enrich_installation_json(&state.personal_connectors.wecom, &base_dir, &agent_id, inst)
+        })
         .collect();
     Ok(Json(json!({ "ok": true, "installations": enriched })))
 }
