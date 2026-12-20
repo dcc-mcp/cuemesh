@@ -73,6 +73,16 @@ pub(super) fn requested_pid(value: Option<&Value>) -> Result<Option<u32>, Server
         .transpose()
 }
 
+pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    let instances = state.dcc_mcp_adapter.live_instances().await?;
+    let mut views = instances
+        .iter()
+        .filter_map(InstanceView::from_gateway)
+        .collect::<Vec<_>>();
+    views.sort_unstable_by_key(|instance| (instance.app, instance.label, instance.id));
+    Ok(Json(json!({ "instances": views })))
+}
+
 /// Reconfirm the exact process before allowing an operation that was waiting for review.
 pub(super) async fn verify_run_host(
     state: &AppState,
@@ -95,16 +105,6 @@ pub(super) async fn verify_run_host(
         .verify_local_instance(app, id, pid)
         .await
         .map_err(|_| ServerError::DccTargetChanged)
-}
-
-pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
-    let instances = state.dcc_mcp_adapter.live_instances().await?;
-    let mut views = instances
-        .iter()
-        .filter_map(InstanceView::from_gateway)
-        .collect::<Vec<_>>();
-    views.sort_unstable_by_key(|instance| (instance.app, instance.label, instance.id));
-    Ok(Json(json!({ "instances": views })))
 }
 
 #[derive(Deserialize)]
