@@ -49,6 +49,70 @@ async fn claim(store: &dyn Store, at: &str, expires: &str) -> TaskRecord {
         .unwrap()
 }
 
+#[tokio::test]
+async fn channel_admission_rolls_back_the_inbox_and_replays_only_once_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incoming.sqlite");
+    verify_channel_recovery(|| async { SqliteStore::open(&path).unwrap() }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated disposable PostgreSQL database"]
+async fn postgres_channel_admission_recovery() {
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    verify_channel_recovery(|| async {
+        PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap()
+    })
+    .await;
+}
+
+async fn verify_channel_recovery<S, F>(open: impl Fn() -> F)
+where
+    S: Store,
+    F: std::future::Future<Output = S>,
+{
+    let db = open().await;
+    db.migrate().await.unwrap();
+    session(&db, "personal").await;
+    let mut incoming = task("blocked", "personal");
+    db.enqueue_task(&incoming, None).await.unwrap();
+    let key = ("request", "sample");
+    // The task ID collision fails after the inbox insert.
+    assert!(db
+        .enqueue_channel_task("install", "event", &incoming, key)
+        .await
+        .is_err());
+    drop(db);
+
+    let db = open().await;
+    db.migrate().await.unwrap();
+    incoming.id = "admitted".into();
+    let admitted = db
+        .enqueue_channel_task("install", "event", &incoming, key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.id, "admitted");
+    drop(db);
+
+    let db = open().await;
+    db.migrate().await.unwrap();
+    incoming.id = "duplicate".into();
+    assert!(db
+        .enqueue_channel_task("install", "event", &incoming, ("new", "changed"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .enqueue_channel_task("install", "new-event", &incoming, key)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db.get_task("duplicate").await.unwrap().is_none());
+    assert!(!db.remember_channel_event("install", "event").await.unwrap());
+    assert!(db.remember_channel_event("other", "event").await.unwrap());
+}
+
 async fn seed(store: &dyn Store, external: &Path) -> (TaskRecord, TaskRecord) {
     session(store, "crash-session").await;
     session(store, "healthy-session").await;

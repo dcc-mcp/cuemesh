@@ -1,4 +1,5 @@
 //! A reply belongs to one installation and one uninterrupted transport session.
+use crate::{conversations, AppState, ServerError, TaskRecord};
 use std::future::Future;
 use tokio::sync::watch;
 
@@ -40,6 +41,46 @@ pub(super) struct ReplyLease {
 impl ReplyLease {
     pub(super) fn active(&self) -> bool {
         !stopped(&self.shutdown) && !stopped(&self.connection)
+    }
+
+    /// No inbox marker exists during preparation. From the store call onward
+    /// the task and its marker either commit together or both stay retryable.
+    pub(super) async fn admit(
+        &self,
+        state: &AppState,
+        agent: &str,
+        install: &str,
+        source: &str,
+        event: &str,
+        text: &str,
+    ) -> Result<Option<TaskRecord>, ServerError> {
+        if !self.active() {
+            return Ok(None);
+        }
+        let session = super::lanes::ensure_personal_session(state, agent).await?;
+        let key = format!("personal-{source}:{install}:{event}");
+        let request = conversations::prompt_request(text, source, Some(&key));
+        let prepared =
+            conversations::prepare_turn(state, &session, request, &Default::default()).await?;
+        if !self.active() {
+            return Ok(None);
+        }
+        let channel = format!("personal_{source}:{agent}:{install}");
+        let Some(task) = state
+            .store
+            .enqueue_channel_task(
+                &channel,
+                event,
+                &prepared.task,
+                (&key, &prepared.fingerprint),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        conversations::finish_admission(state, task, prepared.provenance)
+            .await
+            .map(Some)
     }
 
     /// Linearize queue admission with both revocations. The callback must
@@ -87,6 +128,47 @@ mod tests {
     use std::future::{pending, ready};
     use std::task::Poll;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn replacing_the_poller_does_not_consume_an_unadmitted_event_or_duplicate_a_run() {
+        let (_home, state) = crate::personal::tests::pairing_test_state().await;
+        let (_owner, shutdown) = watch::channel(false);
+        for source in ["wechat", "wecom"] {
+            let first = ReplyWindow::new();
+            let old = first.lease(&shutdown);
+            assert!(old
+                .admit(&state, "lead", "sample", source, "one", " ")
+                .await
+                .is_err());
+            drop(first);
+            assert!(old
+                .admit(&state, "lead", "sample", source, "one", "old")
+                .await
+                .unwrap()
+                .is_none());
+
+            let second = ReplyWindow::new();
+            let current = second.lease(&shutdown);
+            let run = current
+                .admit(&state, "lead", "sample", source, "one", "check")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.source, source);
+            assert_eq!(run.session_id.as_deref(), Some("personal_lead"));
+            drop(second);
+
+            let third = ReplyWindow::new();
+            let retry = third.lease(&shutdown);
+            assert!(retry
+                .admit(&state, "lead", "sample", source, "one", "replay")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(state.store.get_task(&run.id).await.unwrap().is_some());
+        }
+        assert_eq!(state.store.list_tasks().await.unwrap().len(), 2);
+    }
 
     #[tokio::test]
     async fn stop_wins_when_the_result_and_revocation_are_both_ready() {

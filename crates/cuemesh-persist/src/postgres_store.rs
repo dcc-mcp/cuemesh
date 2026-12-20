@@ -737,6 +737,27 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn enqueue_channel_task(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        task: &TaskRecord,
+        idempotency: (&str, &str),
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        let channel_id = channel_id.to_owned();
+        let event_id = event_id.to_owned();
+        let task = task.to_owned();
+        let (key, fingerprint) = (idempotency.0.to_owned(), idempotency.1.to_owned());
+        dispatch!(
+            self,
+            Store::enqueue_channel_task,
+            &channel_id,
+            &event_id,
+            &task,
+            (key.as_str(), fingerprint.as_str())
+        )
+    }
+
     async fn admit_task(
         &self,
         task: &TaskRecord,

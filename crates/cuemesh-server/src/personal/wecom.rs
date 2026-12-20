@@ -13,13 +13,12 @@ mod pairing;
 #[cfg(test)]
 mod tests;
 
-use super::lanes::ensure_personal_session;
 use super::reply::{stopped, ReplyLease, ReplyWindow, Shutdown};
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
     append_trace_event, atomic_write_raw, ensure_workspace_dirs, personal_base_dir, workspace_root,
 };
-use crate::{await_output, enqueue_prompt, now, AppState, ServerError};
+use crate::{await_output, now, AppState, ServerError};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -786,20 +785,26 @@ async fn handle_personal_wecom_frame(
         return;
     };
 
-    let channel_dedup_key = format!("personal_wecom:{agent_id}:{install_id}");
-    let Ok(is_new) = state
-        .store
-        .remember_channel_event(&channel_dedup_key, event_id)
-        .await
-    else {
-        return;
-    };
-    if !is_new || !lease.active() {
-        return;
-    }
-
     let Some(text) = extract_wecom_callback_text(body) else {
         return;
+    };
+
+    let task = match lease
+        .admit(state, agent_id, install_id, "wecom", event_id, &text)
+        .await
+    {
+        Ok(Some(task)) => task,
+        Ok(None) => return,
+        Err(_) => {
+            let frame = wecom_stream_response_frame(
+                request_id,
+                &Uuid::new_v4().simple().to_string(),
+                "CueMesh 个人智能体尚未就绪，请在桌面端检查配置。",
+                true,
+            );
+            let _ = lease.start(|| sender.send(frame));
+            return;
+        }
     };
 
     update_live_status(
@@ -808,18 +813,6 @@ async fn handle_personal_wecom_frame(
         &lease.shutdown,
         |s| s.messages_received += 1,
     );
-
-    let session = ensure_personal_session(state, agent_id).await;
-    let Ok(session) = session else {
-        let frame = wecom_stream_response_frame(
-            request_id,
-            &Uuid::new_v4().simple().to_string(),
-            "CueMesh 个人智能体尚未就绪，请在桌面端检查配置。",
-            true,
-        );
-        let _ = lease.start(|| sender.send(frame));
-        return;
-    };
 
     let stream_id = Uuid::new_v4().simple().to_string();
     let progress = wecom_stream_response_frame(request_id, &stream_id, "正在处理，请稍候…", false);
@@ -831,19 +824,12 @@ async fn handle_personal_wecom_frame(
     let sender_clone = sender.clone();
     let req_id_owned = request_id.to_string();
     let lease = lease.clone();
-    let dedup_key = format!("personal-wecom:{install_id}:{event_id}");
-
-    // Do not let a socket close consume the dedup key while cancelling
-    // admission. Only the wait for output and its delivery use the lease.
-    let admitted = enqueue_prompt(state, &session, &text, "wecom", Some(&dedup_key))
-        .await
-        .ok();
     let pending = async move {
-        match admitted {
-            Some(task) => await_output(&state_clone, &task).await.ok().flatten(),
-            None => None,
-        }
-        .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string())
+        await_output(&state_clone, &task)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string())
     };
 
     tokio::spawn(async move {

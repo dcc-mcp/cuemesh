@@ -294,6 +294,14 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// Commit the inbox receipt with the prompt. None denotes a duplicate.
+    async fn enqueue_channel_task(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        task: &TaskRecord,
+        idempotency: (&str, &str),
+    ) -> Result<Option<TaskRecord>, PersistError>;
     /// ADR 0006/0007: admit a run with its parent link and goal in one transaction.
     async fn admit_task(
         &self,
@@ -1195,6 +1203,22 @@ impl Store for RelationalStore {
         turns::enqueue(&mut *self.connection()?, task, idempotency, None, None)
     }
 
+    async fn enqueue_channel_task(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        task: &TaskRecord,
+        idempotency: (&str, &str),
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        turns::enqueue_channel(
+            &mut *self.connection()?,
+            channel_id,
+            event_id,
+            task,
+            idempotency,
+        )
+    }
+
     async fn admit_task(
         &self,
         task: &TaskRecord,
@@ -1748,9 +1772,7 @@ impl Store for RelationalStore {
         channel_id: &str,
         platform_event_id: &str,
     ) -> Result<bool, PersistError> {
-        let connection = self.connection()?;
-        let changed = connection.execute("INSERT INTO channel_inbox(channel_id, platform_event_id, processed_at) VALUES (?1, ?2, ?3) ON CONFLICT(channel_id, platform_event_id) DO NOTHING", params![channel_id, platform_event_id, Utc::now().to_rfc3339()])?;
-        Ok(changed == 1)
+        turns::remember_event(&*self.connection()?, channel_id, platform_event_id)
     }
 
     async fn sync_identity(&self) -> Result<SyncIdentity, PersistError> {

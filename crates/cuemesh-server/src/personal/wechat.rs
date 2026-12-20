@@ -11,13 +11,12 @@
 
 mod pairing;
 
-use super::lanes::ensure_personal_session;
 use super::reply::{stopped, ReplyLease, ReplyWindow, Shutdown};
 use super::vault::{decrypt_secret, encrypt_secret, mask_secret, url_encode_component};
 use super::workspace::{
     append_trace_event, atomic_write_raw, ensure_workspace_dirs, personal_base_dir, workspace_root,
 };
-use crate::{await_output, enqueue_prompt, now, AppState, ServerError};
+use crate::{await_output, now, AppState, ServerError};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -746,7 +745,6 @@ async fn run_personal_wechat_connector(
 
         match page_res {
             Ok(page) => {
-                backoff = Duration::from_secs(2);
                 update_live_status(&state.personal_connectors.wechat, &key, &shutdown_rx, |s| {
                     s.connected = true;
                     s.state = "connected".to_string();
@@ -766,18 +764,18 @@ async fn run_personal_wechat_connector(
                     if stopped(&shutdown_rx) {
                         return;
                     }
-                    let dedup_channel = format!("personal_wechat:{agent_id}:{}", inst.id);
-                    let Ok(is_new) = state
-                        .store
-                        .remember_channel_event(&dedup_channel, &event_id)
+                    let lease = replies.lease(&shutdown_rx);
+                    let task = match lease
+                        .admit(&state, &agent_id, &inst.id, "wechat", &event_id, &content)
                         .await
-                    else {
-                        cursor_advance_blocked = true;
-                        continue;
+                    {
+                        Ok(Some(task)) => task,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            cursor_advance_blocked = true;
+                            break;
+                        }
                     };
-                    if !is_new {
-                        continue;
-                    }
                     update_live_status(
                         &state.personal_connectors.wechat,
                         &key,
@@ -787,42 +785,20 @@ async fn run_personal_wechat_connector(
 
                     let connectors = state.personal_connectors.clone();
                     let state_c = state.clone();
-                    let agent_c = agent_id.clone();
                     let base_url_c = inst.base_url.clone();
                     let owner_c = inst.owner_id.clone();
                     let expected_owner = owner_c.clone();
                     let client_id = format!("cuemesh-{}", Uuid::new_v4().simple());
                     let expected_client = client_id.clone();
-                    let inst_id_c = inst.id.clone();
                     let token_c = token.clone();
                     let key_c = key.clone();
-                    let lease = replies.lease(&shutdown_rx);
-
-                    // The inbox has consumed this event ID. Finish admission before
-                    // the next poll can retire the current reply window.
-                    let session = ensure_personal_session(&state_c, &agent_c).await;
-                    if !lease.active() {
-                        return;
-                    }
-                    let admitted = match session {
-                        Ok(session) => {
-                            let req_key = format!("personal-wechat:{inst_id_c}:{event_id}");
-                            enqueue_prompt(&state_c, &session, &content, "wechat", Some(&req_key))
-                                .await
-                                .map_err(|_| "CueMesh 执行请求失败，请在桌面端查看。")
-                        }
-                        Err(_) => Err("CueMesh 个人智能体尚未就绪，请在桌面端检查。"),
-                    };
                     let pending = async move {
-                        let reply_text = match admitted {
-                            Ok(task) => await_output(&state_c, &task)
-                                .await
-                                .ok()
-                                .flatten()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| "CueMesh agent 未返回文本结果".to_string()),
-                            Err(message) => message.to_string(),
-                        };
+                        let reply_text = await_output(&state_c, &task)
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "CueMesh agent 未返回文本结果".to_string());
 
                         let mut msg_obj = json!({
                             "from_user_id": "",
@@ -857,8 +833,16 @@ async fn run_personal_wechat_connector(
                         }
                     });
                 }
+                if cursor_advance_blocked {
+                    // The same page can be returned immediately on a storage
+                    // failure. Avoid spinning or skipping a later message.
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+                backoff = Duration::from_secs(2);
                 if let Some(next_cursor) = next_cursor {
-                    if !cursor_advance_blocked && !stopped(&shutdown_rx) {
+                    if !stopped(&shutdown_rx) {
                         cursor = next_cursor.clone();
                         update_cursor_on_disk(
                             &root,
