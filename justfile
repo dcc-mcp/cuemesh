@@ -25,6 +25,14 @@ test-rust:
 test-python:
     vx uv run --project python --locked --python "{{`vx python -c "import sys; print(sys.executable)"`}}" python -m unittest discover -s python/tests -v
 
+[working-directory: "python"]
+test-wechat-state:
+    vx python -B -m unittest discover -s tests -p test_wechat_state.py -v
+
+# Use a prebuilt CueMesh and disposable loopback fixtures.
+test-channel-isolation binary: test-wechat-state
+    vx python -I -B tests/e2e/channel-isolation.py --binary "{{binary}}"
+
 check-manifests:
     vx cargo run --locked --bin cuemesh -- check --dir examples/cuemesh
 

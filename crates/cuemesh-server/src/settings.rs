@@ -448,7 +448,7 @@ pub(super) async fn list_connections(
     }
     Ok(Json(json!({
         "connections": connections,
-        "channels": list_channels(State(state)).await.0["channels"],
+        "channels": list_channels(accounts::ScopedState(state)).await.0["channels"],
     })))
 }
 

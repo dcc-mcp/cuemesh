@@ -834,6 +834,7 @@ class CueMeshClient:
         )
 
     def send_channel_message(self, channel_id: str, text: str, *, session_id: str | None = None) -> Any:
+        """WeCom WebSocket replies require the session of the latest inbound callback."""
         return self.request(
             "POST",
             f"/api/v1/channels/{channel_id}/messages",

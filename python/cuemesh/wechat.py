@@ -45,6 +45,10 @@ def open_state(path: Path):
                     bot_id TEXT NOT NULL, owner_id TEXT NOT NULL,
                     base_url TEXT NOT NULL, token TEXT NOT NULL, cursor TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS bridge_target (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    fingerprint TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS messages (
                     event_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
                     sender TEXT NOT NULL, context_token TEXT, content TEXT NOT NULL,
@@ -67,6 +71,27 @@ def save_account(db: sqlite3.Connection, account: Account) -> None:
 
 def scoped_id(*fields: str) -> str:
     return hashlib.sha256("\0".join(fields).encode()).hexdigest()
+
+
+def bind_target(db: sqlite3.Connection, client: CueMeshClient, channel: str) -> None:
+    """A restarted bridge may rotate credentials, but must not move its queue."""
+    identity = client.request("GET", "/api/v1/accounts/me")
+    account_id = identity.get("account_id") if isinstance(identity, dict) else None
+    if not isinstance(account_id, str) or not account_id.strip():
+        raise BridgeError("Cannot verify the CueMesh account for this bridge")
+    fingerprint = scoped_id(client.base_url, channel, account_id)
+    with db:
+        previous = db.execute("SELECT fingerprint FROM bridge_target").fetchone()
+        if previous:
+            if previous["fingerprint"] != fingerprint:
+                raise BridgeError("This bridge belongs to another CueMesh service, channel or account")
+            return
+        # Before account-scoped ingress, the server always used the default account.
+        if account_id != "default" and db.execute(
+            "SELECT 1 FROM messages WHERE state = 'pending' LIMIT 1"
+        ).fetchone():
+            raise BridgeError("An unbound legacy queue can only resume under the default CueMesh account")
+        db.execute("INSERT INTO bridge_target VALUES (1, ?)", (fingerprint,))
 
 
 def accept_updates(db: sqlite3.Connection, account: Account, page: dict) -> None:
@@ -154,6 +179,7 @@ def connect(db: sqlite3.Connection, client: CueMeshClient, channel: str) -> None
     ):
         raise BridgeError("CueMesh has no configured bridge channel with this ID")
 
+    bind_target(db, client, channel)
     account = Account(row["bot_id"], row["owner_id"], row["base_url"], row["token"])
     ilink = ILink(account.base_url, token=account.token)
     backoff = 1
