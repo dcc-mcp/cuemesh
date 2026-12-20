@@ -22,22 +22,29 @@ fn test_workspace(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 pub(super) async fn pairing_test_state() -> (tempfile::TempDir, crate::AppState) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+    let state = pairing_state_with_store(tmp.path(), store).await;
+    (tmp, state)
+}
+
+pub(super) async fn pairing_state_with_store(
+    home: &std::path::Path,
+    store: cuemesh_persist::SqliteStore,
+) -> crate::AppState {
     use cuemesh_core::Directory;
     use cuemesh_manifest::ManifestSet;
-    use cuemesh_persist::{SqliteStore, Store};
+    use cuemesh_persist::Store;
     use std::sync::Arc;
-    let tmp = tempfile::tempdir().unwrap();
-    let manifests = tmp.path().join("manifests");
+    let manifests = home.join("manifests");
     fs::create_dir(&manifests).unwrap();
     fs::write(manifests.join("team.cuemesh.yaml"),
         "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: pairing-test\nagents:\n  - id: lead\n    type: generic\n    entrypoints:\n      acp:\n        command: [echo, ok]\n").unwrap();
     let directory = Directory::new(ManifestSet::load(&manifests).unwrap());
-    let store = Arc::new(SqliteStore::open_memory().unwrap());
     store.migrate().await.unwrap();
-    let state = crate::AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+    crate::AppState::new(directory, Arc::new(store), "local", "127.0.0.1:7474", None)
         .unwrap()
-        .with_personal_directory(tmp.path().join("personal"));
-    (tmp, state)
+        .with_personal_directory(home.join("personal"))
 }
 
 #[test]

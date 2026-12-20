@@ -279,21 +279,24 @@ pub(super) async fn enqueue_prompt(
     source: &str,
     key: Option<&str>,
 ) -> Result<TaskRecord, ServerError> {
-    enqueue_turn(
-        state,
-        session,
-        TurnRequest {
-            content,
-            context: None,
-            options: Default::default(),
-            source,
-            key,
-            thread_id: None,
-            max_attempts: 1,
-            run_after: None,
-        },
-    )
-    .await
+    enqueue_turn(state, session, prompt_request(content, source, key)).await
+}
+
+pub(super) fn prompt_request<'a>(
+    content: &'a str,
+    source: &'a str,
+    key: Option<&'a str>,
+) -> TurnRequest<'a> {
+    TurnRequest {
+        content,
+        context: None,
+        options: Default::default(),
+        source,
+        key,
+        thread_id: None,
+        max_attempts: 1,
+        run_after: None,
+    }
 }
 
 pub(super) struct TurnRequest<'a> {

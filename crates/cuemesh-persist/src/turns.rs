@@ -207,8 +207,57 @@ pub(super) fn enqueue(
     admission: Option<&crate::goals::Admission>,
     handoff: Option<&NewHandoff>,
 ) -> Result<(TaskRecord, bool), PersistError> {
-    let parent = admission.and_then(|a| a.parent.as_ref());
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    enqueue_in(transaction, task, idempotency, admission, handoff, None)
+}
+
+pub(super) fn remember_event(
+    connection: &Connection,
+    channel: &str,
+    event: &str,
+) -> Result<bool, PersistError> {
+    let changed = connection.execute(
+        "INSERT INTO channel_inbox(channel_id, platform_event_id, processed_at)
+         VALUES (?1, ?2, ?3) ON CONFLICT(channel_id, platform_event_id) DO NOTHING",
+        params![channel, event, Utc::now().to_rfc3339()],
+    )?;
+    Ok(changed == 1)
+}
+
+pub(super) fn enqueue_channel(
+    connection: &mut Connection,
+    channel: &str,
+    event: &str,
+    task: &TaskRecord,
+    idempotency: (&str, &str),
+    binding: &provenance::SessionProvenance,
+) -> Result<Option<TaskRecord>, PersistError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !remember_event(&transaction, channel, event)? {
+        return Ok(None);
+    }
+    // Admission failures roll back both records. A retry must not re-send an
+    // existing task's output even if its inbox marker was previously missing.
+    let (stored, fresh) = enqueue_in(
+        transaction,
+        task,
+        Some(idempotency),
+        None,
+        None,
+        Some(binding),
+    )?;
+    Ok(fresh.then_some(stored))
+}
+
+fn enqueue_in(
+    transaction: db::Transaction<'_>,
+    task: &TaskRecord,
+    idempotency: Option<(&str, &str)>,
+    admission: Option<&crate::goals::Admission>,
+    handoff: Option<&NewHandoff>,
+    binding: Option<&provenance::SessionProvenance>,
+) -> Result<(TaskRecord, bool), PersistError> {
+    let parent = admission.and_then(|a| a.parent.as_ref());
     if let Some((key, fingerprint)) = idempotency {
         let receipt = |row: &db::Row<'_, '_>| -> rusqlite::Result<(String, String)> {
             Ok((row.get(0)?, row.get(1)?))
@@ -294,6 +343,9 @@ pub(super) fn enqueue(
             "INSERT INTO prompt_requests(session_id, key, fingerprint, task_id) VALUES (?1, ?2, ?3, ?4)",
             params![task.session_id, key, fingerprint, task.id],
         )?;
+    }
+    if let Some(binding) = binding {
+        provenance::bind_in(&transaction, task, binding)?;
     }
     transaction.commit()?;
     Ok((task.clone(), true))
