@@ -737,16 +737,28 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn channel_event_exists(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<bool, PersistError> {
+        let channel_id = channel_id.to_owned();
+        let event_id = event_id.to_owned();
+        dispatch!(self, Store::channel_event_exists, &channel_id, &event_id)
+    }
+
     async fn enqueue_channel_task(
         &self,
         channel_id: &str,
         event_id: &str,
         task: &TaskRecord,
         idempotency: (&str, &str),
+        binding: &provenance::SessionProvenance,
     ) -> Result<Option<TaskRecord>, PersistError> {
         let channel_id = channel_id.to_owned();
         let event_id = event_id.to_owned();
         let task = task.to_owned();
+        let binding = binding.clone();
         let (key, fingerprint) = (idempotency.0.to_owned(), idempotency.1.to_owned());
         dispatch!(
             self,
@@ -754,7 +766,8 @@ impl Store for PostgresStore {
             &channel_id,
             &event_id,
             &task,
-            (key.as_str(), fingerprint.as_str())
+            (key.as_str(), fingerprint.as_str()),
+            &binding
         )
     }
 

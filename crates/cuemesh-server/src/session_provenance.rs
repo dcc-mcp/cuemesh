@@ -8,39 +8,8 @@
 
 use super::*;
 use axum::extract::Path;
-
-pub const PROVENANCE_SCHEMA_VERSION: u32 = 1;
-const PROVENANCE_KEY_PREFIX: &str = "session_provenance:";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionProvenance {
-    pub schema_version: u32,
-    pub session_id: String,
-    pub agent_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_dir: Option<String>,
-    pub bound_at: String,
-}
-
-fn provenance_key(session_id: &str) -> String {
-    format!("{PROVENANCE_KEY_PREFIX}{session_id}")
-}
-
-fn extract_binding(stored: &Value) -> Option<SessionProvenance> {
-    let binding = stored.get("binding")?;
-    if binding.is_null() {
-        return None;
-    }
-    serde_json::from_value::<SessionProvenance>(binding.clone()).ok()
-}
+use cuemesh_persist::provenance::{extract_binding, provenance_key};
+pub use cuemesh_persist::provenance::{SessionProvenance, PROVENANCE_SCHEMA_VERSION};
 
 /// Read the immutable provenance binding for a session, if one has been recorded.
 pub(crate) async fn get_provenance(

@@ -1,6 +1,9 @@
 //! The external journal is intentionally outside the store: a runtime can act and
 //! disappear before returning text, usage, or any provider-side receipt to CueMesh.
 use cuemesh_core::{MessageRecord, SessionRecord, TaskRecord};
+use cuemesh_persist::provenance::{
+    extract_binding, provenance_key, SessionProvenance, PROVENANCE_SCHEMA_VERSION,
+};
 use cuemesh_persist::{PersistError, PostgresStore, SqliteStore, Store};
 use serde_json::json;
 use std::path::Path;
@@ -77,18 +80,45 @@ where
     let mut incoming = task("blocked", "personal");
     db.enqueue_task(&incoming, None).await.unwrap();
     let key = ("request", "sample");
+    let binding = SessionProvenance {
+        schema_version: PROVENANCE_SCHEMA_VERSION,
+        session_id: "personal".into(),
+        agent_id: incoming.agent_id.clone(),
+        harness_id: Some("fixture".into()),
+        model: Some("first".into()),
+        effort: None,
+        permission_mode: None,
+        project_dir: incoming.execution_dir.clone(),
+        bound_at: incoming.created_at.clone(),
+    };
+    let setting = provenance_key("personal");
+    assert!(!db.channel_event_exists("install", "event").await.unwrap());
     // The task ID collision fails after the inbox insert.
     assert!(db
-        .enqueue_channel_task("install", "event", &incoming, key)
+        .enqueue_channel_task("install", "event", &incoming, key, &binding)
         .await
         .is_err());
+    assert!(!db.channel_event_exists("install", "event").await.unwrap());
+    assert_eq!(db.settings(&setting).await.unwrap().0, 0);
     drop(db);
 
     let db = open().await;
     db.migrate().await.unwrap();
     incoming.id = "admitted".into();
+    // Even a failure after the prompt insert must leave the delivery retryable.
+    let wrong = SessionProvenance {
+        session_id: "another".into(),
+        ..binding.clone()
+    };
+    assert!(matches!(
+        db.enqueue_channel_task("install", "event", &incoming, key, &wrong)
+            .await,
+        Err(PersistError::InvalidInput(_))
+    ));
+    assert!(!db.channel_event_exists("install", "event").await.unwrap());
+    assert!(db.get_task("admitted").await.unwrap().is_none());
     let admitted = db
-        .enqueue_channel_task("install", "event", &incoming, key)
+        .enqueue_channel_task("install", "event", &incoming, key, &binding)
         .await
         .unwrap()
         .unwrap();
@@ -98,17 +128,32 @@ where
     let db = open().await;
     db.migrate().await.unwrap();
     incoming.id = "duplicate".into();
+    assert!(db.channel_event_exists("install", "event").await.unwrap());
+    assert!(!db.channel_event_exists("other", "event").await.unwrap());
+    let current = db.settings(&setting).await.unwrap();
+    assert_eq!(extract_binding(&current.1), Some(binding.clone()));
     assert!(db
-        .enqueue_channel_task("install", "event", &incoming, ("new", "changed"))
+        .enqueue_channel_task("install", "event", &incoming, ("new", "changed"), &binding)
         .await
         .unwrap()
         .is_none());
     assert!(db
-        .enqueue_channel_task("install", "new-event", &incoming, key)
+        .enqueue_channel_task("install", "new-event", &incoming, key, &binding)
         .await
         .unwrap()
         .is_none());
     assert!(db.get_task("duplicate").await.unwrap().is_none());
+    incoming.id = "another-turn".into();
+    let changed = SessionProvenance {
+        model: Some("second".into()),
+        ..binding
+    };
+    assert!(db
+        .enqueue_channel_task("install", "next", &incoming, ("next", "next"), &changed)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(db.settings(&setting).await.unwrap(), current);
     assert!(!db.remember_channel_event("install", "event").await.unwrap());
     assert!(db.remember_channel_event("other", "event").await.unwrap());
 }

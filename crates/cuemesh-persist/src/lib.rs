@@ -27,6 +27,7 @@ pub mod issues;
 mod lineage;
 pub mod memory_fts;
 mod postgres_store;
+pub mod provenance;
 mod reconciliation;
 mod resume;
 mod sqlite_migration;
@@ -294,13 +295,20 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         task: &TaskRecord,
         idempotency: Option<(&str, &str)>,
     ) -> Result<(TaskRecord, bool), PersistError>;
-    /// Commit the inbox receipt with the prompt. None denotes a duplicate.
+    /// Skip previously accepted deliveries before resolving a mutable agent.
+    async fn channel_event_exists(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<bool, PersistError>;
+    /// Commit the inbox receipt, prompt and first binding. None denotes a duplicate.
     async fn enqueue_channel_task(
         &self,
         channel_id: &str,
         event_id: &str,
         task: &TaskRecord,
         idempotency: (&str, &str),
+        binding: &provenance::SessionProvenance,
     ) -> Result<Option<TaskRecord>, PersistError>;
     /// ADR 0006/0007: admit a run with its parent link and goal in one transaction.
     async fn admit_task(
@@ -650,6 +658,15 @@ fn write_checkpoint(
     Ok(())
 }
 
+fn write_settings(connection: &Connection, key: &str, value: &Value) -> Result<(), PersistError> {
+    connection.execute(
+        "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
+         ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
 fn read_settings(connection: &Connection, key: &str) -> Result<(i64, Value), PersistError> {
     let entry: Option<(i64, String)> = connection
         .query_row(
@@ -939,11 +956,7 @@ impl Store for RelationalStore {
         } else {
             merge_json_patch(value, patch)
         };
-        transaction.execute(
-            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
-            params![key, updated.to_string()],
-        )?;
+        write_settings(&transaction, key, &updated)?;
         let updated = read_settings(&transaction, key)?;
         transaction.commit()?;
         Ok(updated)
@@ -961,11 +974,7 @@ impl Store for RelationalStore {
         if current != revision {
             return Err(PersistError::StaleRevision);
         }
-        transaction.execute(
-            "INSERT INTO workspace_settings(key, revision, value) VALUES (?1, 1, ?2)
-             ON CONFLICT(key) DO UPDATE SET revision = workspace_settings.revision + 1, value = excluded.value",
-            params![key, value.to_string()],
-        )?;
+        write_settings(&transaction, key, &value)?;
         let updated = read_settings(&transaction, key)?;
         transaction.commit()?;
         Ok(updated)
@@ -1203,12 +1212,29 @@ impl Store for RelationalStore {
         turns::enqueue(&mut *self.connection()?, task, idempotency, None, None)
     }
 
+    async fn channel_event_exists(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+    ) -> Result<bool, PersistError> {
+        Ok(self
+            .read_connection()?
+            .query_row(
+                "SELECT 1 FROM channel_inbox WHERE channel_id=?1 AND platform_event_id=?2",
+                params![channel_id, event_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     async fn enqueue_channel_task(
         &self,
         channel_id: &str,
         event_id: &str,
         task: &TaskRecord,
         idempotency: (&str, &str),
+        binding: &provenance::SessionProvenance,
     ) -> Result<Option<TaskRecord>, PersistError> {
         turns::enqueue_channel(
             &mut *self.connection()?,
@@ -1216,6 +1242,7 @@ impl Store for RelationalStore {
             event_id,
             task,
             idempotency,
+            binding,
         )
     }
 

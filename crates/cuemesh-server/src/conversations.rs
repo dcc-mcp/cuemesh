@@ -357,7 +357,7 @@ pub(super) async fn enqueue_admitted_turn(
     let PreparedTurn {
         task,
         fingerprint,
-        provenance,
+        mut provenance,
     } = prepare_turn(state, session, request, admission).await?;
     let idempotency = key.map(|key| (key, fingerprint.as_str()));
     let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
@@ -368,14 +368,6 @@ pub(super) async fn enqueue_admitted_turn(
     } else {
         state.store.enqueue_task(&task, idempotency).await?
     };
-    finish_admission(state, task, provenance).await
-}
-
-pub(super) async fn finish_admission(
-    state: &AppState,
-    task: TaskRecord,
-    mut provenance: super::session_provenance::SessionProvenance,
-) -> Result<TaskRecord, ServerError> {
     provenance.bound_at = task.created_at.clone();
     provenance.project_dir = task.execution_dir.clone();
     super::session_provenance::record_provenance_if_absent(state, provenance).await?;

@@ -54,7 +54,10 @@ impl ReplyLease {
         event: &str,
         text: &str,
     ) -> Result<Option<TaskRecord>, ServerError> {
-        if !self.active() {
+        let channel = format!("personal_{source}:{agent}:{install}");
+        // Old deliveries must not depend on today's agent or session settings.
+        // The write transaction still arbitrates concurrent first deliveries.
+        if !self.active() || state.store.channel_event_exists(&channel, event).await? {
             return Ok(None);
         }
         let session = super::lanes::ensure_personal_session(state, agent).await?;
@@ -65,7 +68,6 @@ impl ReplyLease {
         if !self.active() {
             return Ok(None);
         }
-        let channel = format!("personal_{source}:{agent}:{install}");
         let Some(task) = state
             .store
             .enqueue_channel_task(
@@ -73,14 +75,14 @@ impl ReplyLease {
                 event,
                 &prepared.task,
                 (&key, &prepared.fingerprint),
+                &prepared.provenance,
             )
             .await?
         else {
             return Ok(None);
         };
-        conversations::finish_admission(state, task, prepared.provenance)
-            .await
-            .map(Some)
+        state.scheduler_notify.notify_one();
+        Ok(Some(task))
     }
 
     /// Linearize queue admission with both revocations. The callback must
@@ -128,6 +130,74 @@ mod tests {
     use std::future::{pending, ready};
     use std::task::Poll;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn a_failed_provenance_write_leaves_the_event_and_task_retryable() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("admission.db");
+        let store = cuemesh_persist::SqliteStore::open(&path).unwrap();
+        let state = crate::personal::tests::pairing_state_with_store(home.path(), store).await;
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER reject_binding BEFORE INSERT ON workspace_settings
+             WHEN NEW.key = 'session_provenance:personal_lead'
+             BEGIN SELECT RAISE(ABORT, 'binding unavailable'); END;",
+        )
+        .unwrap();
+        let (_owner, shutdown) = watch::channel(false);
+        let window = ReplyWindow::new();
+        let lease = window.lease(&shutdown);
+        let admit = || lease.admit(&state, "lead", "sample", "wechat", "one", "check");
+        assert!(admit().await.is_err());
+        assert!(state.store.list_tasks().await.unwrap().is_empty());
+        raw.execute_batch("DROP TRIGGER reject_binding").unwrap();
+        let task = admit().await.unwrap().unwrap();
+        let binding = crate::session_provenance::get_provenance(&state, "personal_lead")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.bound_at, task.created_at);
+        assert!(admit().await.unwrap().is_none());
+        assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_events_skip_closed_sessions_and_removed_agents() {
+        let (_home, state) = crate::personal::tests::pairing_test_state().await;
+        let (_owner, shutdown) = watch::channel(false);
+        let window = ReplyWindow::new();
+        let lease = window.lease(&shutdown);
+        let mut session = crate::personal::lanes::ensure_personal_session(&state, "lead")
+            .await
+            .unwrap();
+        session.status = "closed".into();
+        session.closed_at = Some(crate::now());
+        state.store.upsert_session(&session).await.unwrap();
+        for (source, agent) in [("wechat", "lead"), ("wecom", "removed")] {
+            let channel = format!("personal_{source}:{agent}:sample");
+            assert!(state
+                .store
+                .remember_channel_event(&channel, "old")
+                .await
+                .unwrap());
+            assert!(lease
+                .admit(&state, agent, "sample", source, "old", "redelivery")
+                .await
+                .unwrap()
+                .is_none());
+            // A new delivery must still fail and remain retryable.
+            assert!(lease
+                .admit(&state, agent, "sample", source, "new", "fresh")
+                .await
+                .is_err());
+            assert!(!state
+                .store
+                .channel_event_exists(&channel, "new")
+                .await
+                .unwrap());
+        }
+        assert!(state.store.list_tasks().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn replacing_the_poller_does_not_consume_an_unadmitted_event_or_duplicate_a_run() {
