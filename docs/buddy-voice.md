@@ -13,6 +13,11 @@ Take the app, process ID and full instance ID from the current live target
 picker. Never infer them from dictation, previous messages, or an animation.
 Remote endpoints, missing hosts, ambiguous registrations and mismatched
 instances fail closed. The SDK requests read-only mode on every new run.
+The run carries the selected local process ID through queued corrections.
+CueMesh checks the registration before diagnostics and again before handing
+the result to the runtime. If the process changes, select the new host and
+submit a new request. This SDK needs a service that returns `attrs.pid` on
+capture by app and PID. If that field is missing, it stops before submission.
 Choose a host runtime that enforces the required permissions. The SDK cannot
 sandbox an arbitrary provider. A local service may still use a remote model.
 
@@ -49,6 +54,7 @@ Run `vx python -B tests/e2e/buddy-voice.py --binary target/debug/cuemesh`
 after building the CLI. Append `.exe` on Windows. The test launches a private
 CueMesh process with an empty home. A local model fixture waits for a
 correction and uses CueMesh's Studio endpoint to read a synthetic scene
-through a loopback DCC gateway. It verifies one admitted initial run, two
-reads, the corrected count and rejection of a replacement host. It does
+through a loopback DCC gateway. It verifies the original and corrected counts,
+then replaces the process behind the same registration while a correction
+is queued and checks that no further tool calls reach it. It does
 not exercise a physical microphone, speech synthesis, Blender or desktop UI.

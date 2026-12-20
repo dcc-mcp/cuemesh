@@ -5,9 +5,9 @@ from cuemesh import CueMeshClient, CueMeshError
 from cuemesh.voice import DccVoiceSession
 
 
-def target(instance="blender-a"):
+def target(instance="blender-a", pid=1234):
     return {"kind": "dcc", "app": "blender", "attrs": {
-        "dcc_lock": instance, "gateway_session": instance, "file": "not-for-transmission.blend",
+        "dcc_lock": instance, "gateway_session": instance, "pid": pid, "file": "not-for-transmission.blend",
     }}
 
 
@@ -37,9 +37,30 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(run.kwargs["body"]["options"], {"permission_mode": "read-only"})
         attrs = run.kwargs["body"]["context"]["attrs"]
         self.assertNotIn("file", attrs)
+        self.assertEqual(attrs["pid"], 1234)
         self.assertEqual(attrs["input_modality"], "voice_dictation")
         self.assertEqual(attrs["speech"], {"source": "stt", "provider": "local-stt",
                                           "locale": "zh-CN", "utterance_id": "one"})
+
+    def test_changed_or_unverified_process_never_submits(self):
+        legacy = target()
+        del legacy["attrs"]["pid"]
+        for context in (legacy, target(pid=1235)):
+            self.client.request.reset_mock()
+            self.client.request.return_value = context
+            with self.assertRaises(CueMeshError):
+                self.start()
+            self.assertEqual(self.client.request.call_count, 1)
+
+    def test_invalid_or_missing_process_in_run_receipt_is_not_a_confirmed_answer(self):
+        for pid in (None, 4567, 1234.0, "1234", True):
+            with self.subTest(pid=pid):
+                context = target(pid=pid)
+                if pid is None:
+                    del context["attrs"]["pid"]
+                self.client.request.side_effect = [target(), receipt(context=context)]
+                with self.assertRaises(CueMeshError):
+                    self.start()
 
     def test_bad_input_is_local_and_changed_target_never_submits(self):
         for bad in ("", "  ", "测" * 6000):

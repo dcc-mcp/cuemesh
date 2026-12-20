@@ -37,7 +37,7 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.path == "/v1/instances"
         self.reply({"instances": [{
-            "instance_id": self.server.instance, "host_pid": 1234, "host": "localhost",
+            "instance_id": self.server.instance, "host_pid": self.server.pid, "host": "localhost",
             "display_id": "Test", "dcc_type": "blender", "instance_short": "abc123",
             "status": "available", "stale": False, "documents": ["fixture.blend"],
         }]})
@@ -71,6 +71,8 @@ class Fixture(BaseHTTPRequestHandler):
             )
             count = sum(obj["type"] == "MESH" and (not revised or obj["selected"])
                         for obj in scene["objects"])
+            if self.server.replace_after_read:
+                self.server.pid = 5678
             self.reply({"model": "fixture", "choices": [{"message": {
                 "role": "assistant", "content": f"Meshes: {count}",
             }}]})
@@ -105,6 +107,33 @@ def verify(client, fixture):
     print("PASS: one admission, two confirmed scene reads, corrected reply only, stale host refused")
 
 
+def verify_queued_replacement(client, fixture):
+    """Keep the registered ID but replace the process while a correction is waiting."""
+    fixture.instance = INSTANCE
+    fixture.started.clear()
+    fixture.release.clear()
+    fixture.calls.clear()
+    fixture.replace_after_read = True
+    session = client.create_session("voice")
+    voice = DccVoiceSession(client, session["id"], "blender", 1234, INSTANCE)
+    task = voice.start(QUESTION, utterance_id="waiting", provider="fixture", locale="en-US")
+    assert fixture.started.wait(10)
+    update = task.correct(REVISION, utterance_id="late")
+    assert update.outcome == "queued"
+    fixture.release.set()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        answer = update.poll()
+        if answer.status not in ("queued", "running", "retry_wait"):
+            break
+        time.sleep(0.1)
+    assert task.poll().text == "Meshes: 2" and fixture.pid == 5678
+    assert answer.status == "failed" and answer.text is None, answer
+    assert fixture.calls == ["blender.abc123.dcc_diagnostics__get_instance_info",
+                             "blender.abc123.blender_scene__list_objects"], fixture.calls
+    print("PASS: queued correction rejected before contacting a replacement process")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -115,6 +144,8 @@ def main():
         root = Path(scratch)
         base = f"http://127.0.0.1:{fixture.server_port}"
         fixture.instance = INSTANCE
+        fixture.pid = 1234
+        fixture.replace_after_read = False
         fixture.calls = []
         fixture.started = threading.Event()
         fixture.release = threading.Event()
@@ -171,6 +202,7 @@ agents:
             else:
                 raise TimeoutError("Missing fixture endpoint")
             verify(fixture.client, fixture)
+            verify_queued_replacement(fixture.client, fixture)
         finally:
             fixture.release.set()
             if proc.poll() is None:
