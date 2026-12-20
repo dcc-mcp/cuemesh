@@ -3703,6 +3703,7 @@ pub(super) async fn delete_session(
 #[cfg(test)]
 mod tests {
     mod dcc_target;
+    mod hangup;
     mod interruption;
     use super::*;
     use axum::body::Body;
