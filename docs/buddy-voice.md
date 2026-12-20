@@ -31,10 +31,12 @@ For provider transcripts, listen for `live.transcript.rejected` and check
 
 Hanging up closes admission and preserves tasks already committed to the
 conversation. Use the interrupt route to stop the active task. It remains
-available when the application exits. A different call cannot approve or
-reject an earlier bound call's request by voice. Review such requests in
-the original conversation. Host checks protect admission and handoff to
-the runtime, but do not sandbox tools the runtime can invoke independently.
+available when the application exits. Explicitly replacing an active call
+cancels its outstanding DCC permission requests. A request that arrives
+after hang-up can still be reviewed in the original conversation. It cannot
+block normal speech in a new call or receive that call's spoken approval.
+Host checks protect admission and handoff to the runtime, but do not
+sandbox tools the runtime can invoke independently.
 
 ## Bind the current turn
 

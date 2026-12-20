@@ -1732,6 +1732,10 @@ pub(super) async fn create_session(
                 };
                 if let Some(old_call) = removed {
                     old_call.retire().await;
+                    state
+                        .pending_run_approvals
+                        .cancel_for_call(&old_call.session_id, &old_call.call_id)
+                        .await;
                     old_call
                         .emit(
                             "live.closed",
@@ -2280,21 +2284,24 @@ async fn submit_live_input(
     )
     .await;
 
-    // Check pending approvals for this session before starting a new turn.
-    // Multi-turn approvals are handled one-by-one (peek oldest pending).
+    // A task can ask for permission after its call has ended. Keep that card
+    // in the original conversation without blocking new turns on this call.
+    let scope = call.dcc_target.as_ref().map(|_| call.call_id.as_str());
+    let intent = parse_voice_approval_intent(text);
     if let Some(pending) = state
         .pending_run_approvals
-        .peek_for_session(&call.session_id)
+        .peek_for_call(&call.session_id, scope)
         .await
         .filter(|candidate| {
-            !stopping || (call.dcc_target.is_none() && candidate.bound_call.is_none())
+            if stopping {
+                scope.is_none() && candidate.bound_call.is_none()
+            } else {
+                candidate.bound_call.as_deref() == scope
+                    || !matches!(intent, VoiceApprovalIntent::Other)
+            }
         })
     {
-        if pending
-            .bound_call
-            .as_deref()
-            .is_some_and(|id| id != call.call_id)
-        {
+        if pending.bound_call.as_deref() != scope {
             return Err(LiveCallError::InvalidRequest(
                 "The pending approval belongs to another call".into(),
             ));
@@ -2307,7 +2314,7 @@ async fn submit_live_input(
         let config = load_live_config(&state).await?;
         let risk =
             classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
-        match parse_voice_approval_intent(text) {
+        match intent {
             VoiceApprovalIntent::Approve => {
                 if let Some(opt_id) = pending
                     .allow_option_id
@@ -3498,21 +3505,7 @@ fn spawn_reply_follower(
                             };
                             let cfg = load_live_config(&state).await.unwrap_or_default();
                             let risk = classify_approval_risk(title, detail, &cfg.approval.always_ui);
-                            let has_allow_option = ev
-                                .data
-                                .get("options")
-                                .and_then(Value::as_array)
-                                .is_some_and(|opts| {
-                                    opts.iter().any(|opt| {
-                                        let kind = opt.get("kind").and_then(Value::as_str).unwrap_or("");
-                                        let id = opt.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
-                                        kind.contains("allow")
-                                            || kind.contains("approve")
-                                            || id.contains("allow")
-                                            || id.contains("approve")
-                                            || id.contains("accept")
-                                    })
-                                });
+                            let has_allow_option = run_approvals::has_allow_option(&ev.data);
                             let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
                             call.upstream
                                 .append_text(format!(

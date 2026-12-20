@@ -102,7 +102,7 @@ async fn pending_options(
         loop {
             if let Some(p) = state
                 .pending_run_approvals
-                .peek_for_session(&call.session_id)
+                .peek_for_call(&call.session_id, Some(&call.call_id))
                 .await
             {
                 return p;
@@ -208,8 +208,10 @@ async fn run_approval_checks_the_current_pid_before_allowing() {
     let (run, approval, waiting) = pending(&state, &call).await;
     guard_registry.0.store(713, Ordering::SeqCst);
     let path = format!("/api/v1/runs/{run}/approvals/{approval}");
-    let (status, _) = request(&state, "POST", &path, json!({"option_id":"accept"})).await;
-    assert!(status.is_client_error());
+    let (status, refused) = request(&state, "POST", &path, json!({"option_id":"accept"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["code"], "dcc_target_changed");
+    assert!(refused["error"].is_string());
     assert!(state
         .pending_run_approvals
         .resolve_pending_with_decision(&state, &run, &approval, None, Some("allow"), "mcp")
@@ -270,18 +272,51 @@ async fn plain_replacement_cannot_deny_the_previous_pinned_approval() {
 }
 
 #[tokio::test]
-async fn a_rejected_automatic_input_does_not_suppress_a_valid_retry() {
-    let (state, first, backend, _guard) = fixture().await;
-    let (run, _, _waiting) = pending(&state, &first).await;
-    let (tx, rx) = mpsc::unbounded_channel();
-    *backend.input.lock().await = Some(rx);
+async fn a_replacement_can_submit_a_new_turn_without_deciding_the_old_approval() {
+    let (state, first, _, _guard) = fixture().await;
+    let (_, _, waiting) = pending(&state, &first).await;
     let mut next = offer(&first.session_id);
     next["replaceExisting"] = json!(true);
     let (status, data) = request(&state, "POST", BOUND, next).await;
     assert_eq!(status, StatusCode::OK);
     let second = state.live_calls.calls.lock().await[data["callId"].as_str().unwrap()].clone();
+    let (_, Json(answer)) = say(&state, &second, "new", "read the lights")
+        .await
+        .unwrap();
+    assert!(answer["runId"].is_string());
+    assert!(state
+        .pending_run_approvals
+        .for_session(&second.session_id)
+        .await
+        .is_empty());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(state.store.list_tasks().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_rejected_automatic_input_does_not_suppress_a_valid_retry() {
+    let (state, first, backend, _guard) = fixture().await;
+    let (run, approval, waiting) = pending(&state, &first).await;
+    // Hanging up leaves committed work in the original conversation.
+    let _ = delete_session(
+        accounts::ScopedState(state.clone()),
+        Path(first.call_id.clone()),
+    )
+    .await
+    .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    *backend.input.lock().await = Some(rx);
+    let next = offer(&first.session_id);
+    let (status, data) = request(&state, "POST", BOUND, next).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = state.live_calls.calls.lock().await[data["callId"].as_str().unwrap()].clone();
     let mut events = second.events_tx.subscribe();
-    tx.send("inspect again".into()).unwrap();
+    tx.send("no".into()).unwrap();
     let rejection = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let event = events.recv().await.unwrap();
@@ -297,10 +332,11 @@ async fn a_rejected_automatic_input_does_not_suppress_a_valid_retry() {
     assert!(rejection.get("text").is_none());
     assert!(rejection.get("error").is_none());
     assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
-    state.pending_run_approvals.cancel_for_run(&run).await;
-    let (_, Json(retry)) = say(&state, &second, "retry", "inspect again")
-        .await
-        .unwrap();
+    let path = format!("/api/v1/runs/{run}/approvals/{approval}");
+    let (status, _) = request(&state, "POST", &path, json!({"option_id":"decline"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "decline");
+    let (_, Json(retry)) = say(&state, &second, "retry", "no").await.unwrap();
     assert!(retry["runId"].is_string());
     assert_eq!(state.store.list_tasks().await.unwrap().len(), 2);
 }

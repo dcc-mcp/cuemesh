@@ -1366,6 +1366,9 @@ impl IntoResponse for ServerError {
             }
         };
         let mut body = json!({ "error": self.to_string() });
+        if let Self::DccTargetChanged = &self {
+            body["code"] = json!("dcc_target_changed");
+        }
         if let Self::Persist(PersistError::HandoffReturned { handoff_id, reason }) = &self {
             body["code"] = json!("handoff_returned");
             body["handoff_id"] = json!(handoff_id);

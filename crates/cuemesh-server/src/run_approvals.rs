@@ -2,10 +2,13 @@ use super::*;
 
 const APPROVAL_TTL_SECS: i64 = 300;
 
+type PendingMap = HashMap<(String, String), PendingApprovalEntry>;
+
 #[derive(Clone, Default)]
-pub(crate) struct PendingRunApprovals(Arc<Mutex<HashMap<(String, String), PendingApprovalEntry>>>);
+pub(crate) struct PendingRunApprovals(Arc<Mutex<PendingMap>>);
 
 struct PendingApprovalEntry {
+    slot: Arc<ApprovalSlot>,
     session_id: String,
     attempt: i64,
     bound_call: Option<String>,
@@ -53,56 +56,86 @@ pub(super) struct DecideRunApprovalInput {
     option_id: String,
 }
 
+// Each registration has its own identity, even if a run and approval ID are reused.
+// The same mutex serializes writes for this registration only.
+struct ApprovalSlot {
+    key: (String, String),
+    decision: Mutex<()>,
+    resolution_id: Uuid,
+}
+
+impl ApprovalSlot {
+    fn new(key: (String, String)) -> Arc<Self> {
+        Arc::new(Self {
+            key,
+            decision: Mutex::new(()),
+            resolution_id: Uuid::new_v4(),
+        })
+    }
+
+    fn current<'a>(self: &Arc<Self>, pending: &'a PendingMap) -> Option<&'a PendingApprovalEntry> {
+        pending
+            .get(&self.key)
+            .filter(|entry| Arc::ptr_eq(&entry.slot, self))
+    }
+
+    fn take(self: &Arc<Self>, pending: &mut PendingMap) -> Option<PendingApprovalEntry> {
+        self.current(pending)?;
+        pending.remove(&self.key)
+    }
+}
+
 struct CleanupGuard {
     map: PendingRunApprovals,
-    key: (String, String),
+    slot: Arc<ApprovalSlot>,
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.0.try_lock() {
-            guard.remove(&self.key);
+            let _ = self.slot.take(&mut guard);
         } else {
             let map = self.map.clone();
-            let key = self.key.clone();
+            let slot = self.slot.clone();
             tokio::spawn(async move {
-                map.0.lock().await.remove(&key);
+                let mut guard = map.0.lock().await;
+                let _ = slot.take(&mut guard);
             });
         }
     }
 }
 
 fn classify_approval_option(opt: &ApprovalOptionView) -> Option<&'static str> {
-    let kind = opt.kind.as_deref().unwrap_or("").to_ascii_lowercase();
-    let id_low = opt.id.to_ascii_lowercase();
-    let lbl_low = opt.label.to_ascii_lowercase();
-    if kind.contains("reject")
-        || kind.contains("deny")
-        || id_low.contains("reject")
-        || id_low.contains("deny")
-        || id_low.contains("decline")
-        || id_low.contains("cancel")
-        || lbl_low.contains("deny")
-        || lbl_low.contains("reject")
-    {
-        Some("deny")
-    } else if kind.contains("allow")
-        || kind.contains("approve")
-        || id_low.contains("allow")
-        || id_low.contains("approve")
-        || id_low.contains("accept")
-        || lbl_low.contains("allow")
-        || lbl_low.contains("approve")
-    {
-        Some("allow")
-    } else {
-        None
+    // ACP kinds carry the decision. A label may describe the action's history
+    // (for example, "Allow previously rejected command").
+    if let Some(kind) = opt.kind.as_deref().and_then(approval_choice) {
+        return Some(kind);
     }
+    match (approval_choice(&opt.id), approval_choice(&opt.label)) {
+        (Some(id), Some(label)) if id != label => None,
+        (id, label) => id.or(label),
+    }
+}
+
+fn approval_choice(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "allow" | "allow_once" | "allow_always" | "allow once" | "allow always" | "approve"
+        | "accept" | "acceptforsession" | "allow for session" => Some("allow"),
+        "reject" | "reject_once" | "reject_always" | "reject once" | "reject always" | "deny"
+        | "decline" | "cancel" => Some("deny"),
+        _ => None,
+    }
+}
+
+pub(super) fn has_allow_option(request: &Value) -> bool {
+    parse_permission_options(request)
+        .iter()
+        .any(|option| classify_approval_option(option) == Some("allow"))
 }
 
 /// A checked selection; commit still fences expiry, call closure and run cancellation.
 pub(crate) struct PreparedApproval {
-    key: (String, String),
+    slot: Arc<ApprovalSlot>,
     task: TaskRecord,
     chosen: String,
     source: &'static str,
@@ -123,16 +156,30 @@ impl PendingRunApprovals {
         before.saturating_sub(guard.len())
     }
 
-    pub(crate) async fn peek_for_session(
+    pub(crate) async fn cancel_for_call(&self, session_id: &str, call_id: &str) {
+        self.0.lock().await.retain(|_, entry| {
+            entry.session_id != session_id || entry.bound_call.as_deref() != Some(call_id)
+        });
+    }
+
+    pub(crate) async fn peek_for_call(
         &self,
         session_id: &str,
+        bound_call: Option<&str>,
     ) -> Option<PendingApprovalInspect> {
         let now_unix = Utc::now().timestamp();
         let guard = self.0.lock().await;
         guard
             .iter()
             .filter(|(_, entry)| entry.session_id == session_id && entry.expires_at_unix > now_unix)
-            .min_by_key(|(_, entry)| entry.expires_at_unix)
+            // A different call's card can only be used to reject a misdirected
+            // voice decision. It must never hide this call's own pending card.
+            .min_by_key(|(_, entry)| {
+                (
+                    entry.bound_call.as_deref() != bound_call,
+                    entry.expires_at_unix,
+                )
+            })
             .map(|((run_id, approval_id), entry)| {
                 let allow_option_id = entry
                     .options
@@ -236,6 +283,7 @@ impl PendingRunApprovals {
             .and_then(classify_approval_option)
             == Some("deny");
         let attempt = existing.attempt;
+        let slot = existing.slot.clone();
         drop(guard);
 
         let task = state
@@ -248,7 +296,7 @@ impl PendingRunApprovals {
             dcc_context::verify_run_host(state, &task).await?;
         }
         Ok(Some(PreparedApproval {
-            key,
+            slot,
             task,
             chosen,
             source,
@@ -260,46 +308,74 @@ impl PendingRunApprovals {
         state: &AppState,
         prepared: PreparedApproval,
     ) -> Result<String, ServerError> {
-        let PreparedApproval {
-            key,
-            task,
-            chosen,
-            source,
-        } = prepared;
-        let (run_id, approval_id) = (&key.0, &key.1);
-        // The gateway read can race expiry, interruption or another decision.
-        let entry = {
-            let mut pending = self.0.lock().await;
-            let Some(entry) = pending.remove(&key) else {
-                return Err(ServerError::NotFound(approval_id.to_owned()));
-            };
-            if entry.attempt != task.attempts
-                || task.session_id.as_deref() != Some(entry.session_id.as_str())
-                || entry.expires_at_unix <= Utc::now().timestamp()
-                || entry.sender.is_closed()
-            {
-                return Err(ServerError::NotFound(approval_id.to_owned()));
-            }
-            entry
+        let slot = &prepared.slot;
+        let session_id = prepared
+            .task
+            .session_id
+            .as_deref()
+            .ok_or_else(|| ServerError::NotFound(slot.key.1.clone()))?;
+        let write = async {
+            let mut resolved = event(
+                session_id,
+                "prompt.approval.resolved",
+                json!({
+                    "run_id": slot.key.0,
+                    "attempt": prepared.task.attempts,
+                    "approval_id": slot.key.1,
+                    "option_id": prepared.chosen,
+                    "source": prepared.source,
+                }),
+            );
+            // A lost receipt must not produce a second durable decision on retry.
+            resolved.id = format!("evt_{}", slot.resolution_id.simple());
+            state
+                .store
+                .append_prompt_delta(&prepared.task, &resolved)
+                .await
         };
-        let resolved = event(
-            &entry.session_id,
-            "prompt.approval.resolved",
-            json!({
-                "run_id": run_id,
-                "attempt": task.attempts,
-                "approval_id": approval_id,
-                "option_id": chosen,
-                "source": source,
-            }),
-        );
-        // The store fences the attempt and cancellation in one transaction.
-        if !state.store.append_prompt_delta(&task, &resolved).await?
-            || entry.sender.send(chosen.clone()).is_err()
-        {
-            return Err(ServerError::NotFound(approval_id.to_owned()));
+        self.persist_decision(&prepared, write).await?;
+        Ok(prepared.chosen)
+    }
+
+    async fn persist_decision(
+        &self,
+        prepared: &PreparedApproval,
+        write: impl std::future::Future<Output = Result<bool, PersistError>>,
+    ) -> Result<(), ServerError> {
+        let slot = &prepared.slot;
+        let missing = || ServerError::NotFound(slot.key.1.clone());
+        let _writing = slot.decision.try_lock().map_err(|_| missing())?;
+        let active = |entry: &PendingApprovalEntry| {
+            entry.attempt == prepared.task.attempts
+                && prepared.task.session_id.as_deref() == Some(entry.session_id.as_str())
+                && entry.expires_at_unix > Utc::now().timestamp()
+                && !entry.sender.is_closed()
+        };
+        let expires_at = {
+            let pending = self.0.lock().await;
+            let entry = slot
+                .current(&pending)
+                .filter(|e| active(e))
+                .ok_or_else(missing)?;
+            entry.expires_at_unix
+        };
+
+        // A failed write releases only this registration's reservation. No
+        // entry is reinserted, so cancellations and replacements always win.
+        let remaining = expires_at - Utc::now().timestamp();
+        if remaining <= 0 {
+            return Err(missing());
         }
-        Ok(chosen)
+        let stored = timeout(Duration::from_secs(remaining as u64), write)
+            .await
+            .map_err(|_| missing())??;
+        let mut pending = self.0.lock().await;
+        let entry = slot.take(&mut pending).ok_or_else(missing)?;
+        // A false receipt fences a stopped or superseded attempt permanently.
+        if !stored || !active(&entry) || entry.sender.send(prepared.chosen.clone()).is_err() {
+            return Err(missing());
+        }
+        Ok(())
     }
 
     pub(crate) async fn for_session(&self, session_id: &str) -> Vec<PendingApprovalSummary> {
@@ -361,6 +437,11 @@ pub(super) async fn request_acp_permission(
     params: &Value,
 ) -> Result<Option<Value>, ServerError> {
     let options = parse_permission_options(params);
+    let mut seen = std::collections::HashSet::new();
+    if options.iter().any(|opt| !seen.insert(&opt.id)) {
+        // A duplicate identifier cannot communicate which option was selected.
+        return Ok(Some(json!({"outcome": "cancelled"})));
+    }
     if options.is_empty() {
         return Ok(None);
     }
@@ -387,10 +468,11 @@ pub(super) async fn request_acp_permission(
         .and_then(Value::as_str)
         .unwrap_or("");
     let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
-    let key = (sink.task.id.clone(), approval_id.clone());
+    let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
-        key.clone(),
+        slot.key.clone(),
         PendingApprovalEntry {
+            slot: slot.clone(),
             session_id: session_id.to_owned(),
             attempt: sink.task.attempts,
             bound_call: sink
@@ -410,7 +492,7 @@ pub(super) async fn request_acp_permission(
     );
     let _guard = CleanupGuard {
         map: sink.approvals.clone(),
-        key,
+        slot,
     };
 
     let requested = event(
@@ -499,49 +581,4 @@ pub(super) async fn list_for_session(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pending_approvals_expose_full_card_metadata_and_codex_option_ids() {
-        let approvals = PendingRunApprovals::default();
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        let options = vec![
-            ApprovalOptionView {
-                id: "accept".into(),
-                label: "Allow once".into(),
-                kind: Some("allow_once".into()),
-            },
-            ApprovalOptionView {
-                id: "decline".into(),
-                label: "Decline".into(),
-                kind: Some("reject_once".into()),
-            },
-        ];
-        approvals.0.lock().await.insert(
-            ("run_1".into(), "appr_1".into()),
-            PendingApprovalEntry {
-                session_id: "ses_1".into(),
-                attempt: 1,
-                bound_call: None,
-                title: "Run command: ls".into(),
-                detail: "Inspect workspace".into(),
-                expires_at: timestamp_after_seconds(120),
-                expires_at_unix: Utc::now().timestamp() + 120,
-                options,
-                sender: tx,
-            },
-        );
-
-        let list = approvals.for_session("ses_1").await;
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "Run command: ls");
-        assert_eq!(list[0].detail, "Inspect workspace");
-        assert_eq!(list[0].options.len(), 2);
-        assert_eq!(list[0].options[0].id, "accept");
-
-        let peek = approvals.peek_for_session("ses_1").await.expect("pending");
-        assert_eq!(peek.allow_option_id.as_deref(), Some("accept"));
-        assert_eq!(peek.deny_option_id.as_deref(), Some("decline"));
-    }
-}
+mod tests;

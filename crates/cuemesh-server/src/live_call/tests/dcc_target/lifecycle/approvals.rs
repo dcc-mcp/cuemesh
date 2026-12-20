@@ -1,6 +1,38 @@
 //! Voice option fallback and approval preparation races.
 use super::*;
 
+#[tokio::test]
+async fn denial_uses_the_decline_option_even_when_the_allow_label_mentions_rejection() {
+    let (state, call, _, registry) = fixture().await;
+    let (_, _, waiting) = pending_options(
+        &state,
+        &call,
+        json!([
+            {"optionId":"accept","kind":"allow_once","name":"Allow previously rejected command"},
+            {"optionId":"decline","kind":"reject_once","name":"Decline"}
+        ]),
+    )
+    .await;
+    registry.0.store(713, Ordering::SeqCst);
+    let (_, Json(answer)) = say(&state, &call, "reject", "no").await.unwrap();
+    assert_eq!(answer["decision"], "denied");
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "decline");
+}
+
+#[tokio::test]
+async fn a_conflicting_fallback_cancels_instead_of_choosing_an_option() {
+    let (state, call, _, _guard) = fixture().await;
+    let (_, _, waiting) = pending_options(
+        &state,
+        &call,
+        json!([{"optionId":"accept","kind":"custom","name":"Reject"}]),
+    )
+    .await;
+    let (_, Json(answer)) = say(&state, &call, "reject", "no").await.unwrap();
+    assert_eq!(answer["decision"], "denied");
+    assert!(waiting.await.is_err());
+}
+
 async fn enable_voice(state: &AppState) {
     let (revision, _) = state.store.settings(LIVE_CONFIG_SCOPE).await.unwrap();
     state
@@ -30,7 +62,7 @@ async fn unknown_options_require_a_card_and_voice_denial_cancels() {
         .await;
         let peek = state
             .pending_run_approvals
-            .peek_for_session(&call.session_id)
+            .peek_for_call(&call.session_id, Some(&call.call_id))
             .await
             .unwrap();
         assert!(peek.allow_option_id.is_none());
@@ -68,7 +100,7 @@ async fn preview_and_resolution_agree_on_labels_and_uppercase_kinds() {
         ])).await;
         let peek = state
             .pending_run_approvals
-            .peek_for_session(&call.session_id)
+            .peek_for_call(&call.session_id, Some(&call.call_id))
             .await
             .unwrap();
         assert_eq!(peek.allow_option_id.as_deref(), Some("chosen"));
@@ -85,7 +117,7 @@ async fn pid_change_after_initial_verification_returns_conflict() {
     let (_, _, _waiting) = pending(&state, &call).await;
     let peek = state
         .pending_run_approvals
-        .peek_for_session(&call.session_id)
+        .peek_for_call(&call.session_id, Some(&call.call_id))
         .await
         .unwrap();
     call.dcc_target
@@ -118,7 +150,7 @@ async fn slow_gateway_does_not_block_stop_or_hangup() {
         let (_, _, _waiting) = pending(&state, &call).await;
         let peek = state
             .pending_run_approvals
-            .peek_for_session(&call.session_id)
+            .peek_for_call(&call.session_id, Some(&call.call_id))
             .await
             .unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
