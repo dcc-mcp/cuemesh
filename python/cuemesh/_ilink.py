@@ -38,6 +38,23 @@ class Account:
     token: str = field(repr=False)
 
 
+def _confirms_message(receipt: dict[str, Any], message: Any) -> bool:
+    if not isinstance(message, dict):
+        return False
+    message_id = receipt.get("message_id")
+    if not (
+        (isinstance(message_id, str) and message_id.strip())
+        or (type(message_id) is int and message_id > 0)
+    ):
+        return False
+    # Some transports only return a message ID. If they echo the attempt or
+    # recipient, neither may contradict the submitted message.
+    return all(
+        key not in receipt or (key in message and receipt[key] == message[key])
+        for key in ("client_id", "to_user_id")
+    )
+
+
 def trusted_base(url: str) -> str:
     try:
         parsed = urlsplit(url)
@@ -95,7 +112,9 @@ class ILink:
         except HTTPError as error:
             status = error.code
             error.close()
-            raise ILinkError(f"iLink {endpoint} returned HTTP {status}") from None
+            # Stop the authenticated polling loop before it retries a denied reply.
+            denied = status in (401, 403) and endpoint in {"msg/notifystart", "getupdates", "sendmessage"}
+            raise ILinkError(f"iLink {endpoint} returned HTTP {status}", expired=denied) from None
         except (URLError, OSError):
             raise ILinkError(f"iLink {endpoint} request failed", retryable=True) from None
         except (UnicodeError, ValueError):
@@ -110,11 +129,15 @@ class ILink:
         return result
 
     def post(self, endpoint: str, payload: dict[str, Any], *, timeout: float = 15) -> dict[str, Any]:
-        return self.request(
+        result = self.request(
             endpoint,
             body={**payload, "base_info": {"channel_version": CHANNEL_VERSION}},
             timeout=timeout,
         )
+        if endpoint == "sendmessage" and not _confirms_message(result, payload.get("msg")):
+            # Preserve the bridge's unconfirmed state. Raising would trigger a resend.
+            result.pop("message_id", None)
+        return result
 
 
 def authorize(
