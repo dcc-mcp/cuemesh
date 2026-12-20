@@ -2750,7 +2750,11 @@ async fn prompt_acp_session(
             let app = context["app"]
                 .as_str()
                 .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
-            let receipt = state.dcc_mcp_adapter.inspect_instance(app, id).await?;
+            let pid = dcc_context::requested_pid(context.pointer("/attrs/pid"))?;
+            let receipt = state
+                .dcc_mcp_adapter
+                .inspect_instance_for_pid(app, id, pid)
+                .await?;
             let event = event(
                 session_id,
                 "dcc.context.resolved",

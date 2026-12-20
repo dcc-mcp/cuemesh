@@ -1,4 +1,5 @@
 use super::*;
+use cuemesh_adapters::local_host_pid;
 
 #[derive(Serialize)]
 struct InstanceView<'a> {
@@ -60,19 +61,16 @@ mod tests {
     }
 }
 
-fn local_host_pid(instance: &Value) -> Option<u64> {
-    let host = instance["host"].as_str()?;
-    if host != "localhost" && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
-        return None;
-    }
-    instance["host_pid"]
-        .as_u64()
-        .or_else(|| {
-            instance
-                .pointer("/lifecycle/host_pid")
-                .and_then(Value::as_u64)
+pub(super) fn requested_pid(value: Option<&Value>) -> Result<Option<u32>, ServerError> {
+    value
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid != 0)
+                .ok_or_else(|| ServerError::InvalidRequest("invalid DCC host PID".into()))
         })
-        .or_else(|| instance["pid"].as_u64())
+        .transpose()
 }
 
 pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
@@ -219,6 +217,9 @@ pub(super) async fn capture(
         "dcc_lock": instance.id,
         "display_id": instance.label,
     });
+    if let Selector::Host { pid, .. } = selector {
+        attrs["pid"] = json!(pid);
+    }
     if let Some(version) = instance.version {
         attrs["version"] = json!(version);
     }

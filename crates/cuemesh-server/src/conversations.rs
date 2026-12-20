@@ -254,6 +254,7 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
                         .ok_or_else(|| invalid("gateway_session must be a string"))?,
                     "context.attrs.gateway_session",
                 )?;
+                dcc_context::requested_pid(attrs.get("pid"))?;
             }
             for field in ["file", "scene"] {
                 if attrs.get(field).is_some_and(|value| !value.is_string()) {
@@ -1111,6 +1112,25 @@ fn sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_dcc_pid_cannot_fall_back_to_instance_only_routing() {
+        let mut ctx = json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"host"}});
+        assert!(validate_context(Some(&ctx)).is_ok());
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(true),
+            json!("9"),
+            json!(null),
+            json!(1_u64 << 32),
+        ] {
+            ctx["attrs"]["pid"] = invalid;
+            assert!(validate_context(Some(&ctx)).is_err());
+        }
+        ctx["attrs"]["pid"] = json!(u32::MAX);
+        assert!(validate_context(Some(&ctx)).is_ok());
+    }
 
     #[test]
     fn dcc_lock_defaults_to_the_gateway_session() {

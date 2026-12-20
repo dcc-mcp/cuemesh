@@ -289,6 +289,13 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
         // Do not copy attachments, approval decisions or previous tool output.
         let mut context = serde_json::json!({"kind":"other","app":"steer","attrs":attrs});
         if let Some(original_context) = &original.context {
+            if original_context["kind"] == "dcc"
+                && context["attrs"].get("gateway_session").is_some()
+            {
+                if let Some(pid) = old.and_then(|a| a.get("pid")) {
+                    context["attrs"]["pid"] = pid.clone();
+                }
+            }
             for key in ["kind", "app", "host"] {
                 if let Some(value) = original_context.get(key) {
                     context[key] = value.clone();

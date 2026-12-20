@@ -68,7 +68,8 @@ class DccVoiceSession:
         attrs = _object(ctx.get("attrs"))
         if (ctx.get("kind") != "dcc" or ctx.get("app") != self.app
                 or attrs.get("gateway_session") != self.instance_id
-                or attrs.get("dcc_lock") != self.instance_id):
+                or attrs.get("dcc_lock") != self.instance_id
+                or type(attrs.get("pid")) is not int or attrs["pid"] != self.pid):
             raise CueMeshError("DCC target changed. Select the live instance again.")
 
     def _refresh(self) -> None:
@@ -85,7 +86,7 @@ class DccVoiceSession:
         # Keep capture timestamps, file paths and changing labels out of both
         # the payload and its idempotency fingerprint.
         context = {"kind": "dcc", "app": self.app, "attrs": {
-            "gateway_session": self.instance_id, "dcc_lock": self.instance_id,
+            "gateway_session": self.instance_id, "dcc_lock": self.instance_id, "pid": self.pid,
             "input_modality": "voice_dictation", "speech": speech,
         }}
         run = _object(self.client.request(
