@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.14.0](https://github.com/dcc-mcp/cuemesh/compare/v0.13.0...v0.14.0) (2026-12-20)
+
+
+### Features
+
+* add opt-in batch speech providers and audio routes ([a828925](https://github.com/dcc-mcp/cuemesh/commit/a8289251463112ec504b0495f5fb2849ef98fde9))
+* add opt-in batch speech providers and audio routes ([fb08913](https://github.com/dcc-mcp/cuemesh/commit/fb0891383a5c83b58cffb9c3b56c20d38c354186))
+* add pinned service reads to the Python SDK ([987c0b6](https://github.com/dcc-mcp/cuemesh/commit/987c0b663d514d947b3f8ab9ed15ba3444aef4e5))
+* bind dictated DCC requests and corrections to verified runs ([c69b615](https://github.com/dcc-mcp/cuemesh/commit/c69b615c5b159a494de1fa6a40c5258b963fde1e))
+* bind live calls and pending approvals to the selected DCC process ([4e284fc](https://github.com/dcc-mcp/cuemesh/commit/4e284fce2f77eff8776b63f6b9389d7521668763))
+* bind live calls and pending approvals to the selected DCC process ([4fa7716](https://github.com/dcc-mcp/cuemesh/commit/4fa7716712069febf83831ddef333d86c8c577aa))
+* pin and verify artifact reports in the Python SDK ([6337b9d](https://github.com/dcc-mcp/cuemesh/commit/6337b9d194bb259e769484417366f4978726d403))
+* pin and verify artifact reports in the Python SDK ([a215f70](https://github.com/dcc-mcp/cuemesh/commit/a215f7036014724d5c6b196dec2eb3d4fbf2ea9a))
+
+
+### Bug Fixes
+
+* admit channel prompts with their session binding and skip redeliveries ([a733c30](https://github.com/dcc-mcp/cuemesh/commit/a733c3051ec9def4654348319cacad62beaba4b3))
+* align voice approval options and keep gateway checks outside call locks ([e38d00d](https://github.com/dcc-mcp/cuemesh/commit/e38d00d644dc0dac88b5c5b2c735cf18355f25a4))
+* close isolated live calls on revoke ([03b3ed4](https://github.com/dcc-mcp/cuemesh/commit/03b3ed461e523815b974f7901ef3044964ea8fd3))
+* commit channel inbox markers with their queued tasks ([0373eb2](https://github.com/dcc-mcp/cuemesh/commit/0373eb2df1140fab7f619716c921e147f3e232c9))
+* defer and revalidate personal DCC reminders ([a274561](https://github.com/dcc-mcp/cuemesh/commit/a274561e8758818ec4ab9c3024dcac89ae211f65))
+* defer and revalidate personal DCC reminders ([7d8c8d3](https://github.com/dcc-mcp/cuemesh/commit/7d8c8d334ad6a0294133c934e3f31fd0cc76a7b3))
+* isolate live calls and add interrupt contract ([d2fde07](https://github.com/dcc-mcp/cuemesh/commit/d2fde078a4f5b29d4eefc6b793f05ee84f043f15))
+* isolate live calls and add interrupt contract ([3c08ae1](https://github.com/dcc-mcp/cuemesh/commit/3c08ae17671097b4e8f4885e8d1866a220bda158))
+* isolate WeChat queues and WeCom replies by account ([eef5ea6](https://github.com/dcc-mcp/cuemesh/commit/eef5ea69101f2e2d1d888b814d58ccb418afd559))
+* isolate WeChat queues and WeCom replies by account ([93ea27d](https://github.com/dcc-mcp/cuemesh/commit/93ea27d5df3925b6774158b1fa850cba3c9d3dc7))
+* isolate WeCom connections by account ([97504ca](https://github.com/dcc-mcp/cuemesh/commit/97504ca1a61bb82477dacc17699b5a4286b54609))
+* **issues:** preserve external search terms ([55732ae](https://github.com/dcc-mcp/cuemesh/commit/55732aec4c0c2c7970095c7a72bbd1c157f2fbc8))
+* **issues:** preserve retention ordering ([34b7d3f](https://github.com/dcc-mcp/cuemesh/commit/34b7d3f53a159de358c8afafbfb3b6a75dee67a9))
+* keep channel admission alive across reconnects ([e593625](https://github.com/dcc-mcp/cuemesh/commit/e593625c8dc30db349cdb09bc91b170517c15d4f))
+* keep managed workers running when a personal dispatcher stops ([c982dbb](https://github.com/dcc-mcp/cuemesh/commit/c982dbb818ddab6f2a2c21dcb9e4434dfea54b30))
+* keep managed workers running when a personal dispatcher stops ([dc36ca1](https://github.com/dcc-mcp/cuemesh/commit/dc36ca14e0c6f052b724bf45db81463950509337))
+* keep manifest WeCom connectors account-owned ([c015674](https://github.com/dcc-mcp/cuemesh/commit/c015674df0650f0489abb4204e3e1beb80021eb4))
+* keep voice decisions bound to the correct option and call ([ee313b9](https://github.com/dcc-mcp/cuemesh/commit/ee313b926f190a68b097a2a879e7a7dd7194266f))
+* make service database upgrades atomic and version-aware ([89c1630](https://github.com/dcc-mcp/cuemesh/commit/89c16303c50781805a555b9474d826b126bf4c9e))
+* make service database upgrades atomic and version-aware ([0a3f775](https://github.com/dcc-mcp/cuemesh/commit/0a3f775236eb411f931e8d53e8db60b411da7530))
+* preserve live replies during interrupt races ([0080f9b](https://github.com/dcc-mcp/cuemesh/commit/0080f9bfc58df5317b123ea1d06ebb0c6df5bb3d))
+* preserve pairing state and installations across concurrent failures ([3c482cb](https://github.com/dcc-mcp/cuemesh/commit/3c482cb66b98655599dee593e97b5f4b7f528e89))
+* preserve SQLite feature migrations after schema upgrades ([1d71f49](https://github.com/dcc-mcp/cuemesh/commit/1d71f49b93b27420187b501db2f89c8f9911759b))
+* prevent automatic check-ins from changing personal memory ([b036dba](https://github.com/dcc-mcp/cuemesh/commit/b036dba05eb5031eaaaff3aa0025b1fd18ceb6f0))
+* publish service readiness after database checks ([eae785a](https://github.com/dcc-mcp/cuemesh/commit/eae785a00a46a443bbbddb28dfeaefcf09bb3fcc))
+* reject stale and conflicting WeChat and WeCom pairing receipts ([eb839f6](https://github.com/dcc-mcp/cuemesh/commit/eb839f691858f8fd5477075875943d4d1da98d9e))
+* reject stale and conflicting WeChat and WeCom pairing receipts ([009fdd3](https://github.com/dcc-mcp/cuemesh/commit/009fdd32fef741e90f09db3907f0e71ed8c70272))
+* reserve dispatcher lane names for coordination runs ([573a78d](https://github.com/dcc-mcp/cuemesh/commit/573a78d8d1817e53fb5746e5f6ab2ceb4f0c699f))
+* retain and verify the selected DCC process for queued turns ([9bcce48](https://github.com/dcc-mcp/cuemesh/commit/9bcce48dccdab99abd93e042e4f9e312ead8f74f))
+* retain and verify the selected DCC process for queued turns ([#145](https://github.com/dcc-mcp/cuemesh/issues/145)) ([f205a86](https://github.com/dcc-mcp/cuemesh/commit/f205a8655946cb3e12c9443d3a45faf7bda934a8))
+* return the original subagent run on assignment replay ([b542706](https://github.com/dcc-mcp/cuemesh/commit/b542706b1f0add4a2a8e917ca358732f3efebcd6))
+* return the original subagent run on assignment replay ([da4816d](https://github.com/dcc-mcp/cuemesh/commit/da4816d48a637e36757973b1f0a0e9746ea20142))
+* revoke pending WeChat and WeCom replies when connections close ([d061f4e](https://github.com/dcc-mcp/cuemesh/commit/d061f4e1ba03aa19e0bf1496d92e583afda46668))
+* revoke pending WeChat and WeCom replies when connections close ([d061f4e](https://github.com/dcc-mcp/cuemesh/commit/d061f4e1ba03aa19e0bf1496d92e583afda46668))
+* revoke pending WeChat and WeCom replies when connections close ([8e22d41](https://github.com/dcc-mcp/cuemesh/commit/8e22d41800f2acd6f2f296a9a8813b552d32bc13))
+* scope WeCom connections by owning account ([a06b666](https://github.com/dcc-mcp/cuemesh/commit/a06b6660f7289aecef87a7011077168a7f4c6f7d))
+* stop denied WeChat deliveries and validate reply receipts ([ba19578](https://github.com/dcc-mcp/cuemesh/commit/ba1957871bac801d5b02d8568a2e1b230601b9bc))
+* stop denied WeChat deliveries and validate reply receipts ([4dea03c](https://github.com/dcc-mcp/cuemesh/commit/4dea03cddf152a80f9db730d20b0d993dcc5971e))
+
+
+### Performance Improvements
+
+* **issues:** index records and scope detail hydration ([1732661](https://github.com/dcc-mcp/cuemesh/commit/17326614b451feedeed8e1a981ee410a6746274c))
+
 ## [0.13.0](https://github.com/dcc-mcp/cuemesh/compare/v0.12.0...v0.13.0) (2026-12-19)
 
 
