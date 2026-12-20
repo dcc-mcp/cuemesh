@@ -7,17 +7,19 @@ pub(crate) struct PendingRunApprovals(Arc<Mutex<HashMap<(String, String), Pendin
 
 struct PendingApprovalEntry {
     session_id: String,
+    attempt: i64,
+    bound_call: Option<String>,
     title: String,
     detail: String,
     expires_at: String,
     expires_at_unix: i64,
-    allowed_option_ids: Vec<String>,
     options: Vec<ApprovalOptionView>,
     sender: tokio::sync::oneshot::Sender<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApprovalInspect {
+    pub(crate) bound_call: Option<String>,
     pub(crate) run_id: String,
     pub(crate) approval_id: String,
     pub(crate) title: String,
@@ -71,15 +73,17 @@ impl Drop for CleanupGuard {
 }
 
 impl PendingRunApprovals {
-    pub(crate) async fn cancel_for_run(&self, run_id: &str) {
+    pub(crate) async fn cancel_for_run(&self, run_id: &str) -> usize {
         let mut guard = self.0.lock().await;
+        let before = guard.len();
         guard.retain(|(rid, _), _| rid != run_id);
+        before.saturating_sub(guard.len())
     }
 
     pub(crate) async fn cancel_for_session(&self, session_id: &str) -> usize {
         let mut guard = self.0.lock().await;
         let before = guard.len();
-        guard.retain(|_, entry| entry.session_id != session_id);
+        guard.retain(|_, entry| entry.session_id != session_id || entry.bound_call.is_some());
         before.saturating_sub(guard.len())
     }
 
@@ -127,6 +131,7 @@ impl PendingRunApprovals {
                     })
                     .map(|o| o.id.clone());
                 PendingApprovalInspect {
+                    bound_call: entry.bound_call.clone(),
                     run_id: run_id.clone(),
                     approval_id: approval_id.clone(),
                     title: entry.title.clone(),
@@ -137,42 +142,26 @@ impl PendingRunApprovals {
             })
     }
 
-    pub(crate) async fn resolve_pending(
-        &self,
-        run_id: &str,
-        approval_id: &str,
-        option_id: &str,
-    ) -> bool {
-        let mut guard = self.0.lock().await;
-        let key = (run_id.to_owned(), approval_id.to_owned());
-        let Some(existing) = guard.get(&key) else {
-            return false;
-        };
-        if !existing.allowed_option_ids.iter().any(|id| id == option_id) {
-            return false;
-        }
-        if let Some(entry) = guard.remove(&key) {
-            let _ = entry.sender.send(option_id.to_owned());
-            return true;
-        }
-        false
-    }
-
     /// Resolve a pending ACP run approval while enforcing agreement with an
     /// explicit `allow` / `deny` decision. Rejects mismatched `option_id`
     /// selections (e.g. passing an allow option to `sa_run(deny)`).
     pub(crate) async fn resolve_pending_with_decision(
         &self,
+        state: &AppState,
         run_id: &str,
         approval_id: &str,
         option_id: Option<&str>,
         decision: Option<&str>,
+        source: &'static str,
     ) -> Result<Option<String>, ServerError> {
-        let mut guard = self.0.lock().await;
+        let guard = self.0.lock().await;
         let key = (run_id.to_owned(), approval_id.to_owned());
         let Some(existing) = guard.get(&key) else {
             return Ok(None);
         };
+        if existing.expires_at_unix <= Utc::now().timestamp() || existing.sender.is_closed() {
+            return Err(ServerError::NotFound(approval_id.to_owned()));
+        }
 
         let classify = |opt: &ApprovalOptionView| -> Option<&'static str> {
             let kind = opt.kind.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -208,10 +197,10 @@ impl PendingRunApprovals {
                     "option_id '{oid}' is not a valid option for approval '{approval_id}'"
                 )));
             };
-            if let (Some(dec), Some(opt_dir)) = (decision, classify(opt)) {
-                if dec != opt_dir {
+            if let Some(dec) = decision {
+                if classify(opt) != Some(dec) {
                     return Err(ServerError::InvalidRequest(format!(
-                        "option_id '{oid}' ({opt_dir}) conflicts with decision '{dec}'"
+                        "option_id '{oid}' does not confirm decision '{dec}'"
                     )));
                 }
             }
@@ -234,11 +223,59 @@ impl PendingRunApprovals {
             ));
         };
 
-        if let Some(entry) = guard.remove(&key) {
-            let _ = entry.sender.send(chosen.clone());
-            return Ok(Some(chosen));
+        // Only a known rejection can bypass process verification. The HTTP,
+        // MCP and voice paths must all check the same execution attempt.
+        let declining = existing
+            .options
+            .iter()
+            .find(|opt| opt.id == chosen)
+            .and_then(classify)
+            == Some("deny");
+        let attempt = existing.attempt;
+        drop(guard);
+
+        let task = state
+            .store
+            .get_task(run_id)
+            .await?
+            .filter(|t| t.status == "running" && t.attempts == attempt)
+            .ok_or_else(|| ServerError::NotFound(approval_id.to_owned()))?;
+        if !declining {
+            dcc_context::verify_run_host(state, &task).await?;
         }
-        Ok(None)
+        // The gateway read can race expiry, interruption or another decision.
+        let entry = {
+            let mut pending = self.0.lock().await;
+            let Some(entry) = pending.remove(&key) else {
+                return Err(ServerError::NotFound(approval_id.to_owned()));
+            };
+            if entry.attempt != task.attempts
+                || task.session_id.as_deref() != Some(entry.session_id.as_str())
+                || entry.expires_at_unix <= Utc::now().timestamp()
+                || entry.sender.is_closed()
+            {
+                return Err(ServerError::NotFound(approval_id.to_owned()));
+            }
+            entry
+        };
+        let resolved = event(
+            &entry.session_id,
+            "prompt.approval.resolved",
+            json!({
+                "run_id": run_id,
+                "attempt": task.attempts,
+                "approval_id": approval_id,
+                "option_id": chosen,
+                "source": source,
+            }),
+        );
+        // The store fences the attempt and cancellation in one transaction.
+        if !state.store.append_prompt_delta(&task, &resolved).await?
+            || entry.sender.send(chosen.clone()).is_err()
+        {
+            return Err(ServerError::NotFound(approval_id.to_owned()));
+        }
+        Ok(Some(chosen))
     }
 
     pub(crate) async fn for_session(&self, session_id: &str) -> Vec<PendingApprovalSummary> {
@@ -325,18 +362,24 @@ pub(super) async fn request_acp_permission(
         .or_else(|| params.get("detail"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let allowed_option_ids: Vec<String> = options.iter().map(|opt| opt.id.clone()).collect();
     let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
     let key = (sink.task.id.clone(), approval_id.clone());
     sink.approvals.0.lock().await.insert(
         key.clone(),
         PendingApprovalEntry {
             session_id: session_id.to_owned(),
+            attempt: sink.task.attempts,
+            bound_call: sink
+                .task
+                .context
+                .as_ref()
+                .filter(|ctx| ctx["kind"] == "dcc" && sink.task.source == "live")
+                .and_then(|ctx| ctx["attrs"]["call_id"].as_str())
+                .map(str::to_owned),
             title: title.to_owned(),
             detail: detail.to_owned(),
             expires_at: expires_at.clone(),
             expires_at_unix,
-            allowed_option_ids,
             options: options.clone(),
             sender,
         },
@@ -389,62 +432,23 @@ pub(super) async fn request_acp_permission(
 }
 
 pub(super) async fn decide(
-    State(state): State<AppState>,
+    accounts::ScopedState(state): accounts::ScopedState,
     Path((run_id, approval_id)): Path<(String, String)>,
     Json(input): Json<DecideRunApprovalInput>,
 ) -> Result<Json<Value>, ServerError> {
     conversations::identifier(&input.option_id, "option_id")?;
-    let task = state
-        .store
-        .get_task(&run_id)
+    state
+        .pending_run_approvals
+        .resolve_pending_with_decision(
+            &state,
+            &run_id,
+            &approval_id,
+            Some(&input.option_id),
+            None,
+            "http",
+        )
         .await?
-        .filter(|task| task.status == "running")
-        .ok_or_else(|| {
-            let approvals = state.pending_run_approvals.clone();
-            let rid = run_id.clone();
-            tokio::spawn(async move {
-                approvals.cancel_for_run(&rid).await;
-            });
-            ServerError::NotFound(approval_id.clone())
-        })?;
-
-    let now_unix = Utc::now().timestamp();
-    let entry = {
-        let mut guard = state.pending_run_approvals.0.lock().await;
-        let key = (run_id.clone(), approval_id.clone());
-        let Some(existing) = guard.get(&key) else {
-            return Err(ServerError::NotFound(approval_id));
-        };
-        if existing.expires_at_unix <= now_unix {
-            guard.remove(&key);
-            return Err(ServerError::NotFound(approval_id));
-        }
-        if !existing
-            .allowed_option_ids
-            .iter()
-            .any(|allowed| allowed == &input.option_id)
-        {
-            return Err(ServerError::InvalidRequest(
-                "option_id is not advertised by this approval request".into(),
-            ));
-        }
-        guard.remove(&key).expect("verified key exists")
-    };
-
-    let resolved = event(
-        &entry.session_id,
-        "prompt.approval.resolved",
-        json!({
-            "run_id": run_id,
-            "attempt": task.attempts,
-            "approval_id": approval_id,
-            "option_id": input.option_id,
-        }),
-    );
-    if !state.store.append_prompt_delta(&task, &resolved).await? {
-        return Err(ServerError::NotFound(approval_id));
-    }
-    let _ = entry.sender.send(input.option_id.clone());
+        .ok_or_else(|| ServerError::NotFound(approval_id.clone()))?;
     Ok(Json(json!({
         "run_id": run_id,
         "approval_id": approval_id,
@@ -494,11 +498,12 @@ mod tests {
             ("run_1".into(), "appr_1".into()),
             PendingApprovalEntry {
                 session_id: "ses_1".into(),
+                attempt: 1,
+                bound_call: None,
                 title: "Run command: ls".into(),
                 detail: "Inspect workspace".into(),
                 expires_at: timestamp_after_seconds(120),
                 expires_at_unix: Utc::now().timestamp() + 120,
-                allowed_option_ids: vec!["accept".into(), "decline".into()],
                 options,
                 sender: tx,
             },

@@ -352,25 +352,39 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let PreparedTurn {
-        task,
-        fingerprint,
-        mut provenance,
-    } = prepare_turn(state, session, request, admission).await?;
-    let idempotency = key.map(|key| (key, fingerprint.as_str()));
-    let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
-        state
-            .store
-            .admit_task(&task, idempotency, admission)
-            .await?
-    } else {
-        state.store.enqueue_task(&task, idempotency).await?
-    };
-    provenance.bound_at = task.created_at.clone();
-    provenance.project_dir = task.execution_dir.clone();
+    let prepared = prepare_turn(state, session, request, admission).await?;
+    let (task, provenance) = prepared.commit(state, key, admission).await?;
     super::session_provenance::record_provenance_if_absent(state, provenance).await?;
     state.scheduler_notify.notify_one();
     Ok(task)
+}
+
+impl PreparedTurn {
+    /// Finish only the storage work once validation and runtime preparation are done.
+    pub(super) async fn commit(
+        self,
+        state: &AppState,
+        key: Option<&str>,
+        admission: &cuemesh_persist::Admission,
+    ) -> Result<(TaskRecord, super::session_provenance::SessionProvenance), ServerError> {
+        let Self {
+            task,
+            fingerprint,
+            mut provenance,
+        } = self;
+        let idempotency = key.map(|key| (key, fingerprint.as_str()));
+        let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
+            state
+                .store
+                .admit_task(&task, idempotency, admission)
+                .await?
+        } else {
+            state.store.enqueue_task(&task, idempotency).await?
+        };
+        provenance.bound_at = task.created_at.clone();
+        provenance.project_dir = task.execution_dir.clone();
+        Ok((task, provenance))
+    }
 }
 
 pub(super) struct PreparedTurn {

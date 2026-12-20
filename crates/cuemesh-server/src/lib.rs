@@ -890,6 +890,10 @@ pub fn router(state: AppState) -> Router {
             get(live_call::list_sessions).post(live_call::create_session),
         )
         .route(
+            "/api/v1/live/dcc-sessions",
+            post(live_call::create_dcc_session),
+        )
+        .route(
             "/api/v1/live/sessions/{call_id}",
             get(live_call::get_session)
                 .patch(live_call::patch_session)

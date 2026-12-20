@@ -6,6 +6,36 @@ correction while the task runs. Keep microphone capture, the listening
 indicator, the stop button and text-to-speech in the host. No device access
 or new credentials are required by this Python module.
 
+## Bind a live call
+
+When the user selects a local DCC, send the usual live session offer to
+`POST /api/v1/live/dcc-sessions` with an additional `dccTarget` object.
+Take its values from the selected registration. For example, a test host
+could supply the following fields.
+
+```json
+{"dccTarget": {"app": "blender", "instanceId": "blender-test", "pid": 712}}
+```
+
+Check the returned session and all three target fields before applying the
+SDP answer. If the endpoint is missing or the target cannot be verified,
+stop and let the user reconnect. Never retry as an ordinary call. Keep
+`POST /api/v1/live/sessions` for calls without a selected DCC.
+
+Both client and provider transcripts inherit the call's target. Changing
+the sidebar selection does not retarget the call. The existing utterance,
+event, interruption and hang-up routes remain under `/api/v1/live/sessions/{callId}`.
+An unavailable or replaced registration returns `409 dcc_target_changed`.
+For provider transcripts, listen for `live.transcript.rejected` and check
+`utteranceId` and `code`. A transcript alone does not confirm a run.
+
+Hanging up closes admission and preserves tasks already committed to the
+conversation. Use the interrupt route to stop the active task. It remains
+available when the application exits. A different call cannot approve or
+reject an earlier bound call's request by voice. Review such requests in
+the original conversation. Host checks protect admission and handoff to
+the runtime, but do not sandbox tools the runtime can invoke independently.
+
 ## Bind the current turn
 
 Use a verified local CueMesh service and a session with an approved runtime.

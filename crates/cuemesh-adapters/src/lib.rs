@@ -860,6 +860,18 @@ impl DccMcpAdapter {
         self.inspect_instance_for_pid(app, id, None).await
     }
 
+    /// Check a local selection without calling a tool or loading a skill.
+    pub async fn verify_local_instance(
+        &self,
+        app: &str,
+        id: &str,
+        pid: u32,
+    ) -> Result<(), AdapterError> {
+        let instances = self.live_instances().await?;
+        let (instance, _) = scoped_dcc_instance(&instances, app, id)?;
+        verify_host_pid(instance, Some(pid))
+    }
+
     /// Check a captured local host before diagnostics and before accepting their
     /// result. An unbound gateway client can still inspect an instance by ID.
     pub async fn inspect_instance_for_pid(
