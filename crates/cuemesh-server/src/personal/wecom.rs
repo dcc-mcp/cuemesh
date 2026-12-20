@@ -789,51 +789,64 @@ async fn handle_personal_wecom_frame(
         return;
     };
 
-    let task = match lease
-        .admit(state, agent_id, install_id, "wecom", event_id, &text)
+    let state = state.clone();
+    let key = key.to_string();
+    let agent_id = agent_id.to_string();
+    let install_id = install_id.to_string();
+    let sender = sender.clone();
+    let request_id = request_id.to_string();
+    let event_id = event_id.to_string();
+    let text = text.to_string();
+    let lease = lease.clone();
+    tokio::spawn(async move {
+        // Keep admission independent of connector replacement. The lease is
+        // applied only after the durable task and inbox marker exist.
+        let task = match ReplyLease::admit(
+            &state,
+            &agent_id,
+            &install_id,
+            "wecom",
+            event_id,
+            &text,
+        )
         .await
-    {
-        Ok(Some(task)) => task,
-        Ok(None) => return,
-        Err(_) => {
-            let frame = wecom_stream_response_frame(
-                request_id,
-                &Uuid::new_v4().simple().to_string(),
-                "CueMesh 个人智能体尚未就绪，请在桌面端检查配置。",
-                true,
-            );
-            let _ = lease.start(|| sender.send(frame));
+        {
+            Ok(Some(task)) => task,
+            Ok(None) => return,
+            Err(_) => {
+                let frame = wecom_stream_response_frame(
+                    &request_id,
+                    &Uuid::new_v4().simple().to_string(),
+                    "CueMesh 个人智能体尚未就绪，请在桌面端检查配置。",
+                    true,
+                );
+                let _ = lease.start(|| sender.send(frame));
+                return;
+            }
+        };
+
+        update_live_status(
+            &state.personal_connectors.wecom,
+            &key,
+            &lease.shutdown,
+            |s| s.messages_received += 1,
+        );
+        let stream_id = Uuid::new_v4().simple().to_string();
+        let progress =
+            wecom_stream_response_frame(&request_id, &stream_id, "正在处理，请稍候…", false);
+        if !matches!(lease.start(|| sender.send(progress)), Some(Ok(()))) {
             return;
         }
-    };
-
-    update_live_status(
-        &state.personal_connectors.wecom,
-        key,
-        &lease.shutdown,
-        |s| s.messages_received += 1,
-    );
-
-    let stream_id = Uuid::new_v4().simple().to_string();
-    let progress = wecom_stream_response_frame(request_id, &stream_id, "正在处理，请稍候…", false);
-    if !matches!(lease.start(|| sender.send(progress)), Some(Ok(()))) {
-        return;
-    }
-
-    let state_clone = state.clone();
-    let sender_clone = sender.clone();
-    let req_id_owned = request_id.to_string();
-    let lease = lease.clone();
-    let pending = async move {
-        await_output(&state_clone, &task)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string())
-    };
-
-    tokio::spawn(async move {
-        queue_final_reply(&lease, &sender_clone, &req_id_owned, &stream_id, pending).await;
+        let state_clone = state.clone();
+        let sender_clone = sender.clone();
+        let pending = async move {
+            await_output(&state_clone, &task)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "CueMesh agent 未返回结果".to_string())
+        };
+        queue_final_reply(&lease, &sender_clone, &request_id, &stream_id, pending).await;
     });
 }
 

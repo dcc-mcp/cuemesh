@@ -765,13 +765,28 @@ async fn run_personal_wechat_connector(
                         return;
                     }
                     let lease = replies.lease(&shutdown_rx);
-                    let task = match lease
-                        .admit(&state, &agent_id, &inst.id, "wechat", &event_id, &content)
+                    // Admission must outlive connector replacement. The lease only
+                    // governs output delivery after the durable task exists.
+                    let state_admit = state.clone();
+                    let agent_admit = agent_id.clone();
+                    let install_admit = inst.id.clone();
+                    let event_admit = event_id.clone();
+                    let content_admit = content.clone();
+                    let admission = tokio::spawn(async move {
+                        ReplyLease::admit(
+                            &state_admit,
+                            &agent_admit,
+                            &install_admit,
+                            "wechat",
+                            &event_admit,
+                            &content_admit,
+                        )
                         .await
-                    {
-                        Ok(Some(task)) => task,
-                        Ok(None) => continue,
-                        Err(_) => {
+                    });
+                    let task = match admission.await {
+                        Ok(Ok(Some(task))) => task,
+                        Ok(Ok(None)) => continue,
+                        Ok(Err(_)) | Err(_) => {
                             cursor_advance_blocked = true;
                             break;
                         }
