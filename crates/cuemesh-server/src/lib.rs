@@ -1299,6 +1299,8 @@ pub enum ServerError {
     Forbidden,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("The selected DCC process changed. Please choose it again.")]
+    DccTargetChanged,
     #[error("runtime timed out: {0}")]
     Timeout(String),
     #[error("not available: {0}")]
@@ -1345,7 +1347,9 @@ impl IntoResponse for ServerError {
             }
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ReconciliationRequired(_) | Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::ReconciliationRequired(_) | Self::Conflict(_) | Self::DccTargetChanged => {
+                StatusCode::CONFLICT
+            }
             Self::ModelApi { code, .. } => match *code {
                 "needs_token" | "auth_failed" | "model_not_found" => StatusCode::BAD_REQUEST,
                 "rate_limited" | "upstream_unavailable" => StatusCode::SERVICE_UNAVAILABLE,

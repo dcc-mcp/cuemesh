@@ -94,11 +94,7 @@ pub(super) async fn verify_run_host(
         .dcc_mcp_adapter
         .verify_local_instance(app, id, pid)
         .await
-        .map_err(|_| {
-            ServerError::InvalidRequest(
-                "The selected DCC process changed. Please choose it again.".into(),
-            )
-        })
+        .map_err(|_| ServerError::DccTargetChanged)
 }
 
 pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {

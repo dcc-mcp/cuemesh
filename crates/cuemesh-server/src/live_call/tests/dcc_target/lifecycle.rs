@@ -1,6 +1,8 @@
 //! Delayed admission and pending approvals in a shared conversation.
 use super::*;
 
+mod approvals;
+
 struct Guard(Arc<AtomicU32>, tokio::task::JoinHandle<()>);
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -46,6 +48,26 @@ async fn pending(
     String,
     impl Future<Output = Result<Option<Value>, ServerError>>,
 ) {
+    pending_options(
+        state,
+        call,
+        json!([
+            {"optionId":"accept","name":"Allow once","kind":"allow_once"},
+            {"optionId":"decline","name":"Decline","kind":"reject_once"}
+        ]),
+    )
+    .await
+}
+
+async fn pending_options(
+    state: &AppState,
+    call: &ActiveCall,
+    options: Value,
+) -> (
+    String,
+    String,
+    impl Future<Output = Result<Option<Value>, ServerError>>,
+) {
     let (_, Json(turn)) = say(state, call, "first", "inspect the scene")
         .await
         .unwrap();
@@ -62,10 +84,7 @@ async fn pending(
         let privacy = stream_privacy::Stream::new(&owner);
         let params = json!({
             "title":"Read scene",
-            "options":[
-                {"optionId":"accept","name":"Allow once","kind":"allow_once"},
-                {"optionId":"decline","name":"Decline","kind":"reject_once"}
-            ]
+            "options":options
         });
         run_approvals::request_acp_permission(
             DeltaSink {

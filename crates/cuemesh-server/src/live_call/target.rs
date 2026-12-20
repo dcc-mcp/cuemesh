@@ -101,11 +101,9 @@ impl ActiveCall {
         option: &str,
         decision: &str,
     ) -> Result<(), LiveCallError> {
-        let _turn = self.interrupt_lock.lock().await;
-        let _admission = self.enter(state).await?;
-        state
+        let prepared = state
             .pending_run_approvals
-            .resolve_pending_with_decision(
+            .prepare_decision(
                 state,
                 &pending.run_id,
                 &pending.approval_id,
@@ -115,6 +113,12 @@ impl ActiveCall {
             )
             .await?
             .ok_or_else(|| LiveCallError::NotFound("approval already resolved".into()))?;
+        let _turn = self.interrupt_lock.lock().await;
+        let _admission = self.enter(state).await?;
+        state
+            .pending_run_approvals
+            .commit_decision(state, prepared)
+            .await?;
         Ok(())
     }
 

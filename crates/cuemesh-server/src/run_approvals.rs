@@ -72,6 +72,42 @@ impl Drop for CleanupGuard {
     }
 }
 
+fn classify_approval_option(opt: &ApprovalOptionView) -> Option<&'static str> {
+    let kind = opt.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+    let id_low = opt.id.to_ascii_lowercase();
+    let lbl_low = opt.label.to_ascii_lowercase();
+    if kind.contains("reject")
+        || kind.contains("deny")
+        || id_low.contains("reject")
+        || id_low.contains("deny")
+        || id_low.contains("decline")
+        || id_low.contains("cancel")
+        || lbl_low.contains("deny")
+        || lbl_low.contains("reject")
+    {
+        Some("deny")
+    } else if kind.contains("allow")
+        || kind.contains("approve")
+        || id_low.contains("allow")
+        || id_low.contains("approve")
+        || id_low.contains("accept")
+        || lbl_low.contains("allow")
+        || lbl_low.contains("approve")
+    {
+        Some("allow")
+    } else {
+        None
+    }
+}
+
+/// A checked selection; commit still fences expiry, call closure and run cancellation.
+pub(crate) struct PreparedApproval {
+    key: (String, String),
+    task: TaskRecord,
+    chosen: String,
+    source: &'static str,
+}
+
 impl PendingRunApprovals {
     pub(crate) async fn cancel_for_run(&self, run_id: &str) -> usize {
         let mut guard = self.0.lock().await;
@@ -101,34 +137,12 @@ impl PendingRunApprovals {
                 let allow_option_id = entry
                     .options
                     .iter()
-                    .find(|o| {
-                        o.kind
-                            .as_deref()
-                            .is_some_and(|k| k.contains("allow") || k.contains("approve"))
-                            || o.id.to_lowercase().contains("allow")
-                            || o.id.to_lowercase().contains("approve")
-                            || o.id.to_lowercase().contains("accept")
-                    })
-                    .or_else(|| entry.options.first())
+                    .find(|o| classify_approval_option(o) == Some("allow"))
                     .map(|o| o.id.clone());
                 let deny_option_id = entry
                     .options
                     .iter()
-                    .find(|o| {
-                        o.kind
-                            .as_deref()
-                            .is_some_and(|k| k.contains("reject") || k.contains("deny"))
-                            || o.id.to_lowercase().contains("reject")
-                            || o.id.to_lowercase().contains("deny")
-                            || o.id.to_lowercase().contains("decline")
-                            || o.id.to_lowercase().contains("cancel")
-                    })
-                    .or_else(|| {
-                        entry
-                            .options
-                            .last()
-                            .filter(|o| Some(&o.id) != allow_option_id.as_ref())
-                    })
+                    .find(|o| classify_approval_option(o) == Some("deny"))
                     .map(|o| o.id.clone());
                 PendingApprovalInspect {
                     bound_call: entry.bound_call.clone(),
@@ -154,6 +168,24 @@ impl PendingRunApprovals {
         decision: Option<&str>,
         source: &'static str,
     ) -> Result<Option<String>, ServerError> {
+        let Some(prepared) = self
+            .prepare_decision(state, run_id, approval_id, option_id, decision, source)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.commit_decision(state, prepared).await.map(Some)
+    }
+
+    pub(crate) async fn prepare_decision(
+        &self,
+        state: &AppState,
+        run_id: &str,
+        approval_id: &str,
+        option_id: Option<&str>,
+        decision: Option<&str>,
+        source: &'static str,
+    ) -> Result<Option<PreparedApproval>, ServerError> {
         let guard = self.0.lock().await;
         let key = (run_id.to_owned(), approval_id.to_owned());
         let Some(existing) = guard.get(&key) else {
@@ -163,34 +195,6 @@ impl PendingRunApprovals {
             return Err(ServerError::NotFound(approval_id.to_owned()));
         }
 
-        let classify = |opt: &ApprovalOptionView| -> Option<&'static str> {
-            let kind = opt.kind.as_deref().unwrap_or("").to_ascii_lowercase();
-            let id_low = opt.id.to_ascii_lowercase();
-            let lbl_low = opt.label.to_ascii_lowercase();
-            if kind.contains("reject")
-                || kind.contains("deny")
-                || id_low.contains("reject")
-                || id_low.contains("deny")
-                || id_low.contains("decline")
-                || id_low.contains("cancel")
-                || lbl_low.contains("deny")
-                || lbl_low.contains("reject")
-            {
-                Some("deny")
-            } else if kind.contains("allow")
-                || kind.contains("approve")
-                || id_low.contains("allow")
-                || id_low.contains("approve")
-                || id_low.contains("accept")
-                || lbl_low.contains("allow")
-                || lbl_low.contains("approve")
-            {
-                Some("allow")
-            } else {
-                None
-            }
-        };
-
         let chosen = if let Some(oid) = option_id.map(str::trim).filter(|s| !s.is_empty()) {
             let Some(opt) = existing.options.iter().find(|o| o.id == oid) else {
                 return Err(ServerError::InvalidRequest(format!(
@@ -198,7 +202,7 @@ impl PendingRunApprovals {
                 )));
             };
             if let Some(dec) = decision {
-                if classify(opt) != Some(dec) {
+                if classify_approval_option(opt) != Some(dec) {
                     return Err(ServerError::InvalidRequest(format!(
                         "option_id '{oid}' does not confirm decision '{dec}'"
                     )));
@@ -209,7 +213,7 @@ impl PendingRunApprovals {
             let matched = existing
                 .options
                 .iter()
-                .find(|o| classify(o) == Some(dec))
+                .find(|o| classify_approval_option(o) == Some(dec))
                 .map(|o| o.id.clone());
             let Some(oid) = matched else {
                 return Err(ServerError::InvalidRequest(format!(
@@ -229,7 +233,7 @@ impl PendingRunApprovals {
             .options
             .iter()
             .find(|opt| opt.id == chosen)
-            .and_then(classify)
+            .and_then(classify_approval_option)
             == Some("deny");
         let attempt = existing.attempt;
         drop(guard);
@@ -243,6 +247,26 @@ impl PendingRunApprovals {
         if !declining {
             dcc_context::verify_run_host(state, &task).await?;
         }
+        Ok(Some(PreparedApproval {
+            key,
+            task,
+            chosen,
+            source,
+        }))
+    }
+
+    pub(crate) async fn commit_decision(
+        &self,
+        state: &AppState,
+        prepared: PreparedApproval,
+    ) -> Result<String, ServerError> {
+        let PreparedApproval {
+            key,
+            task,
+            chosen,
+            source,
+        } = prepared;
+        let (run_id, approval_id) = (&key.0, &key.1);
         // The gateway read can race expiry, interruption or another decision.
         let entry = {
             let mut pending = self.0.lock().await;
@@ -275,7 +299,7 @@ impl PendingRunApprovals {
         {
             return Err(ServerError::NotFound(approval_id.to_owned()));
         }
-        Ok(Some(chosen))
+        Ok(chosen)
     }
 
     pub(crate) async fn for_session(&self, session_id: &str) -> Vec<PendingApprovalSummary> {

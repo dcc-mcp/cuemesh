@@ -106,6 +106,7 @@ impl IntoResponse for LiveCallError {
 impl From<ServerError> for LiveCallError {
     fn from(err: ServerError) -> Self {
         match err {
+            ServerError::DccTargetChanged => Self::DccTargetChanged,
             ServerError::NotFound(m) | ServerError::Directory(DirectoryError::AgentNotFound(m)) => {
                 Self::NotFound(m)
             }
@@ -2308,10 +2309,11 @@ async fn submit_live_input(
             classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
         match parse_voice_approval_intent(text) {
             VoiceApprovalIntent::Approve => {
-                if voice_may_approve(&config.approval, risk) {
-                    let opt_id = pending.allow_option_id.as_deref().ok_or_else(|| {
-                        LiveCallError::InvalidRequest("This request needs an approval card".into())
-                    })?;
+                if let Some(opt_id) = pending
+                    .allow_option_id
+                    .as_deref()
+                    .filter(|_| voice_may_approve(&config.approval, risk))
+                {
                     call.decide(&state, &pending, opt_id, "allow").await?;
                     let audit = json!({
                         "approvalId": pending.approval_id,
