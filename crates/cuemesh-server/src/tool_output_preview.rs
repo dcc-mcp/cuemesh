@@ -102,6 +102,11 @@ pub(crate) struct BoundedToolOutput {
 /// (status, counts, receipts, paging markers) stay verbatim; only oversized
 /// fields are replaced by a bounded preview.
 const FIELD_BUDGET_CHARS: usize = 2000;
+/// Shared total budget for the serialized structured copy. Oversized fields
+/// and array elements draw from the same pool, so many large elements cannot
+/// inflate the model-facing value beyond this bound. Receipt fields are
+/// objects' keys, which are always retained, so status/count/request_id stay.
+const STRUCTURED_BUDGET_CHARS: usize = 8000;
 
 /// Result of bounding a structured JSON tool result. The `value` stays valid
 /// JSON so receipt/count fields remain machine-parseable.
@@ -418,7 +423,8 @@ pub(crate) fn bound_tool_value(
     // Redacting the Value directly keeps the JSON valid at every step.
     let sanitized = redact_value(value, privacy);
     let full_text = sanitized.to_string();
-    let small = bound_json_value(&sanitized);
+    let mut budget = STRUCTURED_BUDGET_CHARS;
+    let small = bound_json_value(&sanitized, &mut budget);
     let model_text = small.to_string();
     match store.and_then(|store| {
         persist_tool_output(&store, session_id, run_id, &full_text, base_url)
@@ -441,8 +447,9 @@ pub(crate) fn bound_tool_value(
 }
 
 /// Recursively redact a structured value without ever breaking its JSON shape.
-/// - Object keys matching a sensitive name (case-insensitive) have their string
-///   value replaced with `[REDACTED]`.
+/// - Object keys matching a sensitive name (case-insensitive) have their entire
+///   non-null value replaced with `[REDACTED]` (numbers, bools, objects and
+///   arrays included).
 /// - String values are stripped of control characters and passed through the
 ///   producer privacy stream; embedded `key=value` pairs are masked too.
 /// Arrays and nested objects are traversed recursively.
@@ -455,9 +462,14 @@ fn redact_value(value: &Value, privacy: &crate::stream_privacy::Stream<'_>) -> V
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(key));
                 let sanitized = if sensitive {
-                    match child {
-                        Value::String(_) => json!("[REDACTED]"),
-                        other => redact_value(other, privacy),
+                    // Redact the entire value under a sensitive key, not just
+                    // strings: numbers, bools, objects and arrays can all carry
+                    // credentials (e.g. `"api_key": 4839201`). Only explicit
+                    // null is left untouched.
+                    if child.is_null() {
+                        Value::Null
+                    } else {
+                        json!("[REDACTED]")
                     }
                 } else {
                     redact_value(child, privacy)
@@ -483,17 +495,27 @@ fn redact_text_value(text: &str, privacy: &crate::stream_privacy::Stream<'_>) ->
 }
 
 /// Recursively shrink only oversized fields; keep the JSON envelope valid.
-fn bound_json_value(value: &Value) -> Value {
+/// `budget` is shared across the whole value so the serialized structured copy
+/// stays bounded even with many large fields or array elements. Scalar
+/// receipts (status, counts, flags, paging markers) are small and always fit.
+fn bound_json_value(value: &Value, budget: &mut usize) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (key, child) in map {
-                out.insert(key.clone(), bound_json_field(child));
+                out.insert(key.clone(), bound_json_field(child, budget));
             }
             Value::Object(out)
         }
         Value::Array(items) => {
-            let mut out: Vec<Value> = items.iter().take(64).map(bound_json_field).collect();
+            let mut out: Vec<Value> = Vec::new();
+            for item in items.iter().take(64) {
+                let bounded = bound_json_field(item, budget);
+                out.push(bounded);
+                if *budget == 0 {
+                    break;
+                }
+            }
             if items.len() > out.len() {
                 out.push(json!(format!(
                     "[{} more items omitted; see artifact]",
@@ -502,16 +524,27 @@ fn bound_json_value(value: &Value) -> Value {
             }
             Value::Array(out)
         }
-        other => bound_json_field(other),
+        other => bound_json_field(other, budget),
     }
 }
 
-fn bound_json_field(value: &Value) -> Value {
+fn bound_json_field(value: &Value, budget: &mut usize) -> Value {
     match value {
-        Value::String(text) if text.chars().count() > FIELD_BUDGET_CHARS => {
-            json!(bounded_preview_with_budget(text, FIELD_BUDGET_CHARS))
+        Value::String(text) => {
+            let len = text.chars().count();
+            // Small scalar receipts (status, request_id, paging markers) stay
+            // verbatim even when the shared budget is spent; only oversized
+            // fields draw from it.
+            if len <= FIELD_BUDGET_CHARS {
+                value.clone()
+            } else {
+                let allowance = (*budget).min(FIELD_BUDGET_CHARS);
+                let preview = bounded_preview_with_budget(text, allowance);
+                *budget = budget.saturating_sub(preview.chars().count());
+                json!(preview)
+            }
         }
-        Value::Object(_) | Value::Array(_) => bound_json_value(value),
+        Value::Object(_) | Value::Array(_) => bound_json_value(value, budget),
         other => other.clone(),
     }
 }
@@ -914,6 +947,84 @@ mod tests {
         assert_eq!(parsed["objects"].as_array().unwrap().len(), 501);
         assert!(!persisted.contains("MY_SECRET"));
         assert!(!persisted.contains("abc"));
+    }
+
+    #[test]
+    fn sensitive_keys_redact_all_non_null_value_types() {
+        let (_tmp, store) = test_store();
+        // A large object is needed to enter the bounded branch; the sensitive
+        // keys below must be fully redacted regardless of their value type.
+        let filler = "x".repeat(PREVIEW_CHARS + 100);
+        let value = json!({
+            "note": filler,
+            "api_key": 4839201,
+            "token": true,
+            "secret": {"inner": "hidden", "n": 1},
+            "password": ["hidden", 2, true],
+            "optional": null,
+        });
+        let out = bound_tool_value(
+            Ok(store.clone()),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &value,
+            &privacy(),
+        );
+        assert!(out.bounded);
+        assert_eq!(out.value["api_key"], json!("[REDACTED]"));
+        assert_eq!(out.value["token"], json!("[REDACTED]"));
+        assert_eq!(out.value["secret"], json!("[REDACTED]"));
+        assert_eq!(out.value["password"], json!("[REDACTED]"));
+        assert_eq!(out.value["optional"], json!(null));
+        // No plaintext secret survives in either copy, the model text, or the
+        // persisted full artifact.
+        let rendered = out.value.to_string();
+        assert!(!rendered.contains("4839201"));
+        assert!(!rendered.contains("hidden"));
+        assert!(!out.text.contains("4839201"));
+        assert!(!out.text.contains("hidden"));
+        let reference = out.artifact_ref.expect("reference");
+        let bytes = store.read_blob(&reference.sha256).expect("persisted blob");
+        let persisted = String::from_utf8(bytes).expect("utf-8");
+        assert!(!persisted.contains("4839201"));
+        assert!(!persisted.contains("hidden"));
+    }
+
+    #[test]
+    fn structured_copy_respects_a_shared_total_budget() {
+        let (_tmp, store) = test_store();
+        // 64 elements each just over the per-field budget would previously
+        // yield >127 KB; the shared total budget keeps the whole copy bounded.
+        let objects: Vec<Value> = (0..64)
+            .map(|i| json!({"name": format!("obj_{i:02}"), "blob": "y".repeat(FIELD_BUDGET_CHARS + 50)}))
+            .collect();
+        let value = json!({
+            "status": "ok",
+            "request_id": "req-budget",
+            "count": objects.len(),
+            "objects": objects,
+        });
+        let out = bound_tool_value(
+            Ok(store),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &value,
+            &privacy(),
+        );
+        assert!(out.bounded);
+        // Receipt fields survive intact, and the whole structured copy is
+        // bounded by the shared budget (with small slack for element wrappers).
+        assert_eq!(out.value["status"], json!("ok"));
+        assert_eq!(out.value["request_id"], json!("req-budget"));
+        assert_eq!(out.value["count"], json!(64));
+        let rendered = out.value.to_string();
+        assert!(
+            rendered.chars().count() < 3 * STRUCTURED_BUDGET_CHARS,
+            "structured copy must stay bounded, got {} chars",
+            rendered.chars().count()
+        );
     }
 
     #[test]

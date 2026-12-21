@@ -203,7 +203,9 @@ async fn call_read_tool_output(scope: &Scope, args: &Value) -> Value {
         read_token,
         file: args["file"].as_str(),
         start_line: args["start_line"].as_u64().unwrap_or(0) as usize,
-        end_line: args["end_line"].as_u64().map(|v| v as usize).unwrap_or(399),
+        end_line: args["end_line"].as_u64().map(|v| v as usize).unwrap_or_else(|| {
+            (args["start_line"].as_u64().unwrap_or(0) as usize).saturating_add(399)
+        }),
         char_offset: args["char_offset"].as_u64().unwrap_or(0) as usize,
     };
     let store = match scope.state.tool_output_store() {
@@ -292,8 +294,13 @@ async fn finish_tool_call(
             .await;
     }
     let mut payload = json!({"content":[{"type":"text","text":text}],"isError":is_error});
+    // MCP 2025-06-18 requires structuredContent to be a JSON object. Some
+    // tools return arrays or strings (e.g. `list_skills`); keep their model
+    // payload textual only instead of emitting an invalid structured field.
     if let Some(value) = structured {
-        payload["structuredContent"] = value;
+        if value.is_object() {
+            payload["structuredContent"] = value;
+        }
     }
     payload
 }
@@ -484,5 +491,58 @@ mod tests {
         });
         let denied = call_read_tool_output(&scope, &bad_token).await;
         assert_eq!(denied["isError"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn non_object_result_omits_structured_content() {
+        let (_tmp, scope, _store) = fixture().await;
+        // A large JSON array is a valid tool result but not a valid MCP
+        // structuredContent value (which must be an object). The model payload
+        // stays textual only.
+        let big_array = json!(vec!["x".repeat(100); 100]);
+        let payload = finish_tool_call(&scope, "list_skills", Ok(big_array)).await;
+        assert_eq!(payload["isError"], json!(false));
+        assert!(payload.get("structuredContent").is_none());
+        assert!(payload["content"][0]["text"].as_str().unwrap().contains("read_token"));
+
+        // A large string result behaves the same way.
+        let big_string = Value::String("z".repeat(20_000));
+        let payload = finish_tool_call(&scope, "list_skills", Ok(big_string)).await;
+        assert!(payload.get("structuredContent").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_tool_output_default_end_line_follows_start_line() {
+        let (_tmp, scope, _store) = fixture().await;
+        // Persist a multi-line log directly so a read starting at line 450
+        // still has content; the default page must be relative to start_line,
+        // not fixed at 399.
+        let mut lines = String::new();
+        for i in 0..600 {
+            lines.push_str(&format!("line-{i:04}\n"));
+        }
+        let store = scope.state.tool_output_store().expect("tool output store");
+        let reference = crate::tool_output_preview::bound_tool_output(
+            Ok(store),
+            Some("sess_studio"),
+            "run_studio",
+            "http://127.0.0.1:7474",
+            &lines,
+            &crate::stream_privacy::Stream::new(&scope.state),
+        )
+        .artifact_ref
+        .expect("artifact reference");
+
+        // No end_line supplied: the page runs from 450 to 450+399.
+        let args = json!({
+            "id": reference.id, "read_token": reference.read_token,
+            "start_line": 450
+        });
+        let read = call_read_tool_output(&scope, &args).await;
+        assert_eq!(read["isError"], json!(false));
+        assert_eq!(read["structuredContent"]["start_line"], json!(450));
+        let page = read["structuredContent"]["lines"].as_array().unwrap();
+        assert!(!page.is_empty(), "default page past line 399 must not be empty");
+        assert_eq!(page[0], json!("line-0450"));
     }
 }
