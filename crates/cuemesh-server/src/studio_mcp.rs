@@ -150,26 +150,40 @@ async fn rpc(
                         )),
                     }
                 };
+            // Bound verbose textual output before it reaches the model turn.
+            // The full sanitized text is stored as a run-linked artifact and a
+            // stable reference is carried by the durable trace event so replay
+            // never replays the log itself. Error status and tool identity stay
+            // intact; small results are returned exactly as produced.
+            let (raw_text, is_error) = match &result {
+                Ok(value) => (value.to_string(), false),
+                Err(error) => (error.to_string(), true),
+            };
+            let bounded = tool_output_preview::bound_tool_output(
+                scope.state.artifact_store(),
+                scope.task.session_id.as_deref(),
+                &scope.task.id,
+                &format!("http://{}", scope.state.bind),
+                &raw_text,
+            );
             if let Some(session) = &scope.task.session_id {
-                let trace = event(
-                    session,
-                    "dcc.mcp.tool",
-                    json!({
-                        "run_id":scope.task.id,"tool":name,"app":scope.app,"instance_id":scope.instance,
-                        "success":result.is_ok(),"request_id":result.as_ref().ok().and_then(|value| value["request_id"].as_str())
-                    }),
-                );
+                let mut trace_data = json!({
+                    "run_id":scope.task.id,"tool":name,"app":scope.app,"instance_id":scope.instance,
+                    "success":result.is_ok(),"request_id":result.as_ref().ok().and_then(|value| value["request_id"].as_str())
+                });
+                if let Some(reference) = &bounded.artifact_ref {
+                    trace_data["tool_output"] = serde_json::to_value(reference).unwrap_or_default();
+                }
+                trace_data["tool_output_unavailable"] = json!(bounded.artifact_unavailable);
+                trace_data["tool_output_bounded"] = json!(bounded.bounded);
+                let trace = event(session, "dcc.mcp.tool", trace_data);
                 let _ = scope
                     .state
                     .store
                     .append_prompt_delta(&scope.task, &trace)
                     .await;
             }
-            let (text, is_error) = match result {
-                Ok(value) => (value.to_string(), false),
-                Err(error) => (error.to_string(), true),
-            };
-            json!({"content":[{"type":"text","text":text}],"isError":is_error})
+            json!({"content":[{"type":"text","text":bounded.text}],"isError":is_error})
         }
         _ => return Json(
             json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),

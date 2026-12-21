@@ -68,6 +68,7 @@ mod surface_bridge;
 mod sync;
 mod thread_recall;
 mod tool_activity;
+mod tool_output_preview;
 mod turn_admission;
 mod web_chat;
 mod work;

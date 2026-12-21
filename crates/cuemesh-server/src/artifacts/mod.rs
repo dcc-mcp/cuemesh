@@ -73,6 +73,10 @@ pub(crate) fn protected_routes() -> Router<AppState> {
             get(get_artifact_data).post(mutate_artifact_data),
         )
         .route(
+            "/api/v1/artifacts/{id}/tool-output/range",
+            get(read_tool_output_range),
+        )
+        .route(
             "/api/v1/artifacts/{id}/comments",
             get(list_artifact_comments).post(post_artifact_comment),
         )
@@ -363,6 +367,78 @@ async fn get_artifact_data(
     match store.mutate_data(&id, req) {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err(err) => store_err_response(err),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct ToolOutputRangeQuery {
+    /// Session that must own the stored output; a mismatch is forbidden.
+    session_id: String,
+    /// Optional file name inside the artifact; defaults to `tool-output.txt`.
+    file: Option<String>,
+    /// Zero-based inclusive start line (default 0).
+    start_line: Option<usize>,
+    /// Inclusive end line (default start + 399, capped by the server).
+    end_line: Option<usize>,
+}
+
+/// Read a bounded line range of a stored DCC tool output, resolved by artifact
+/// id (never a caller-supplied path). The session bound at publish time must
+/// match, so a different session cannot read another run's log.
+async fn read_tool_output_range(
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
+    Path(id): Path<String>,
+    Query(query): Query<ToolOutputRangeQuery>,
+) -> Response {
+    if query.session_id.trim().is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "session_id is required" })),
+        )
+            .into_response();
+    }
+    if crate::ensure_session(&state, &query.session_id).await.is_err() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "session is not accessible" })),
+        )
+            .into_response();
+    }
+    let store = match state.artifact_store() {
+        Ok(s) => s,
+        Err(err) => return store_err_response(err),
+    };
+    let start = query.start_line.unwrap_or(0);
+    let end = query.end_line.unwrap_or(start.saturating_add(399));
+    match crate::tool_output_preview::read_tool_output_range(
+        &store,
+        &extract_id_from_address(&id),
+        Some(&query.session_id),
+        query.file.as_deref(),
+        start,
+        end,
+    ) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(crate::tool_output_preview::ToolOutputError::Forbidden) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "output belongs to another session" })),
+        )
+            .into_response(),
+        Err(crate::tool_output_preview::ToolOutputError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "tool output not found" })),
+        )
+            .into_response(),
+        Err(crate::tool_output_preview::ToolOutputError::InvalidRequest(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": message })),
+        )
+            .into_response(),
+        Err(crate::tool_output_preview::ToolOutputError::Storage(message)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": message })),
+        )
+            .into_response(),
     }
 }
 
