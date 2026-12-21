@@ -162,7 +162,10 @@ fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
     }
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
-    (from..=h.len().saturating_sub(n.len())).find(|&i| {
+    if n.len() > h.len() {
+        return None;
+    }
+    (from..=h.len() - n.len()).find(|&i| {
         h[i..i + n.len()]
             .iter()
             .zip(n)
@@ -215,13 +218,25 @@ fn redact_json_secrets(input: &str) -> String {
         }
 
         // 2. `key=value` inside any string: mask the value up to a delimiter.
+        // Skip values already redacted (avoid `[REDACTED]]`) and treat a
+        // backslash as escaping the following byte so escaped quotes do not
+        // truncate the value and corrupt the text.
         let needle = format!("{key}=");
         let mut cursor = 0;
         while let Some(start) = find_ci(&out, &needle, cursor) {
             let value_start = start + needle.len();
+            if out[value_start..].starts_with("[REDACTED]") {
+                cursor = value_start;
+                continue;
+            }
             let mut end = value_start;
             while end < out.len() {
                 let ch = out.as_bytes()[end];
+                if ch == b'\\' {
+                    // Escaped byte: keep it and the following byte together.
+                    end = (end + 2).min(out.len());
+                    continue;
+                }
                 if matches!(ch, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']') {
                     break;
                 }
@@ -396,11 +411,15 @@ pub(crate) fn bound_tool_value(
         };
     }
 
-    let sanitized: Value = serde_json::from_str(&privacy.complete(&sanitize_tool_text(&raw_text)))
-        .unwrap_or_else(|_| value.clone());
+    // Redact the structured value recursively BEFORE serializing. Running the
+    // whitespace-delimited `redact_secrets` over serialized JSON can swallow
+    // the rest of the document (e.g. a `key=value` inside a string); parsing
+    // that back and falling back to `value.clone()` would leak plaintext keys.
+    // Redacting the Value directly keeps the JSON valid at every step.
+    let sanitized = redact_value(value, privacy);
+    let full_text = sanitized.to_string();
     let small = bound_json_value(&sanitized);
     let model_text = small.to_string();
-    let full_text = privacy.complete(&sanitize_tool_text(&raw_text));
     match store.and_then(|store| {
         persist_tool_output(&store, session_id, run_id, &full_text, base_url)
     }) {
@@ -419,6 +438,48 @@ pub(crate) fn bound_tool_value(
             bounded: true,
         },
     }
+}
+
+/// Recursively redact a structured value without ever breaking its JSON shape.
+/// - Object keys matching a sensitive name (case-insensitive) have their string
+///   value replaced with `[REDACTED]`.
+/// - String values are stripped of control characters and passed through the
+///   producer privacy stream; embedded `key=value` pairs are masked too.
+/// Arrays and nested objects are traversed recursively.
+fn redact_value(value: &Value, privacy: &crate::stream_privacy::Stream<'_>) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, child) in map {
+                let sensitive = crate::stream_privacy::KEYS
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(key));
+                let sanitized = if sensitive {
+                    match child {
+                        Value::String(_) => json!("[REDACTED]"),
+                        other => redact_value(other, privacy),
+                    }
+                } else {
+                    redact_value(child, privacy)
+                };
+                out.insert(key.clone(), sanitized);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| redact_value(v, privacy)).collect()),
+        Value::String(text) => Value::String(redact_text_value(text, privacy)),
+        other => other.clone(),
+    }
+}
+
+/// Sanitize one JSON string value: strip escape/control characters, mask
+/// credential pairs, then apply the producer's secret-marker redaction.
+fn redact_text_value(text: &str, privacy: &crate::stream_privacy::Stream<'_>) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect();
+    privacy.complete(&redact_json_secrets(&crate::redact_secrets(&clean)))
 }
 
 /// Recursively shrink only oversized fields; keep the JSON envelope valid.
@@ -807,6 +868,52 @@ mod tests {
         assert_eq!(out.value["count"], json!(501));
         assert!(out.value["objects"].as_array().unwrap().len() <= 65);
         assert!(out.text.contains("read_token"));
+    }
+
+    #[test]
+    fn structured_value_redacts_embedded_secrets_without_dropping_fields() {
+        let (_tmp, store) = test_store();
+        // `api_key=MY_SECRET` is whitespace-delimited from a JSON quote, so a
+        // naive redact_secrets over serialized JSON would swallow the tail.
+        let mut objects: Vec<Value> = (0..500)
+            .map(|i| json!({"name": format!("obj_{i:04}")}))
+            .collect();
+        objects.push(json!({"name": "note api_key=MY_SECRET \"q\" password=abc\\\"end"}));
+        let value = json!({
+            "status": "failed",
+            "request_id": "req-secret",
+            "count": objects.len(),
+            "objects": objects,
+        });
+        let out = bound_tool_value(
+            Ok(store.clone()),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &value,
+            &privacy(),
+        );
+        assert!(out.bounded);
+        // The returned structured JSON stays valid and keeps later fields.
+        assert_eq!(out.value["status"], json!("failed"));
+        assert_eq!(out.value["request_id"], json!("req-secret"));
+        assert_eq!(out.value["count"], json!(501));
+        assert!(out.value["objects"].as_array().unwrap().len() <= 65);
+        // No plaintext secrets in either the model-facing payload or the text.
+        assert!(!out.value.to_string().contains("MY_SECRET"));
+        assert!(!out.value.to_string().contains("abc"));
+        assert!(!out.text.contains("MY_SECRET"));
+        assert!(!out.text.contains("abc\\\""));
+        // The persisted full text is valid JSON, keeps all fields and is redacted.
+        let reference = out.artifact_ref.expect("reference");
+        let bytes = store.read_blob(&reference.sha256).expect("persisted blob");
+        let persisted = String::from_utf8(bytes).expect("utf-8");
+        let parsed: Value = serde_json::from_str(&persisted).expect("persisted JSON stays valid");
+        assert_eq!(parsed["status"], json!("failed"));
+        assert_eq!(parsed["count"], json!(501));
+        assert_eq!(parsed["objects"].as_array().unwrap().len(), 501);
+        assert!(!persisted.contains("MY_SECRET"));
+        assert!(!persisted.contains("abc"));
     }
 
     #[test]

@@ -67,13 +67,13 @@ fn tool(name: &str, description: &str) -> Value {
 fn read_tool_output_tool() -> Value {
     json!({
         "name": "read_tool_output",
-        "description": "Read a bounded line/character range of a large DCC tool output that was truncated into an artifact. Use the artifact id, session id and read_token from the tool result's truncation notice. Never a file path.",
+        "description": "Read a bounded line/character range of a large DCC tool output that was truncated into an artifact. Use the artifact id and read_token from the tool result's truncation notice. The session is bound to this run automatically. Never a file path.",
         "inputSchema": {
             "type": "object",
-            "required": ["id", "session_id", "read_token"],
+            "required": ["id", "read_token"],
             "properties": {
                 "id": { "type": "string" },
-                "session_id": { "type": "string", "description": "Session that produced the output; must match the bound session." },
+                "session_id": { "type": "string", "description": "Ignored: the run's own session is always used." },
                 "read_token": { "type": "string", "description": "Capability token from the truncation notice." },
                 "start_line": { "type": "integer", "description": "Zero-based inclusive start line (default 0)." },
                 "end_line": { "type": "integer", "description": "Inclusive end line (server-capped page size)." },
@@ -441,7 +441,7 @@ mod tests {
         // The tool is advertised together with the instance-bound tools.
         let listed = read_tool_output_tool();
         assert_eq!(listed["name"], json!("read_tool_output"));
-        assert_eq!(listed["inputSchema"]["required"][2], json!("read_token"));
+        assert_eq!(listed["inputSchema"]["required"][1], json!("read_token"));
 
         // Persist a large output and carry its reference through the trace.
         let big = Value::String("y".repeat(20_000));
