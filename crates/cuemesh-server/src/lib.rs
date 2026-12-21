@@ -42,6 +42,8 @@ mod multica_feed;
 mod openmausbot;
 mod personal;
 mod plugins;
+#[cfg(test)]
+mod plugin_capability;
 pub mod relay;
 mod run_approvals;
 mod run_options;
