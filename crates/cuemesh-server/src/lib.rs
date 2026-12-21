@@ -3794,7 +3794,7 @@ async fn spawn_agent_process(
             process.args(["--tools", ""]);
             process.args([
                 "--allowedTools",
-                "mcp__dcc__inspect_instance,mcp__dcc__list_skills,mcp__dcc__list_scene_objects",
+                "mcp__dcc__inspect_instance,mcp__dcc__list_skills,mcp__dcc__list_scene_objects,mcp__dcc__read_tool_output",
             ]);
         } else if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
             process.args(["--tools", tools]);

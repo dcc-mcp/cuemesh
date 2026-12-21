@@ -98,6 +98,21 @@ pub(crate) struct BoundedToolOutput {
     pub(crate) bounded: bool,
 }
 
+/// Per-field model-facing budget for structured JSON results. Small fields
+/// (status, counts, receipts, paging markers) stay verbatim; only oversized
+/// fields are replaced by a bounded preview.
+const FIELD_BUDGET_CHARS: usize = 2000;
+
+/// Result of bounding a structured JSON tool result. The `value` stays valid
+/// JSON so receipt/count fields remain machine-parseable.
+pub(crate) struct BoundedToolValue {
+    pub(crate) text: String,
+    pub(crate) value: Value,
+    pub(crate) artifact_ref: Option<ToolOutputRef>,
+    pub(crate) artifact_unavailable: bool,
+    pub(crate) bounded: bool,
+}
+
 /// Remove terminal escape sequences and non-printing control characters, and
 /// mask credential-shaped pairs in both `key=value` and JSON `"key":"value"`
 /// forms. Producer-side secret markers are applied later by `Stream::complete`.
@@ -139,15 +154,34 @@ pub(crate) fn sanitize_tool_text(input: &str) -> String {
     redact_json_secrets(&crate::redact_secrets(&out))
 }
 
-/// Mask `"api_key": "value"` style pairs that the whitespace-delimited
-/// `redact_secrets` pass does not cover (compact JSON tool output).
+/// ASCII case-insensitive substring search on a UTF-8 string. Returns the
+/// byte offset of the first match at or after `from`.
+fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() {
+        return None;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    (from..=h.len().saturating_sub(n.len())).find(|&i| {
+        h[i..i + n.len()]
+            .iter()
+            .zip(n)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+/// Mask credential-shaped pairs in compact JSON tool output that the
+/// whitespace-delimited `redact_secrets` pass does not cover:
+///   - `"api_key": "value"` / `"API_KEY":"value"` (case-insensitive key names)
+///   - `key=value` embedded inside any JSON string value, e.g.
+///     `{"name":"api_key=EXAMPLE_ONLY"}`.
 fn redact_json_secrets(input: &str) -> String {
     let mut out = input.to_string();
     for key in crate::stream_privacy::KEYS {
+        // 1. JSON object keys: `"Key" : "value"` -> `"Key":"[REDACTED]"`.
         let needle = format!("\"{key}\"");
         let mut cursor = 0;
-        while let Some(found) = out[cursor..].find(&needle) {
-            let start = cursor + found;
+        while let Some(start) = find_ci(&out, &needle, cursor) {
             let after_key = start + needle.len();
             let rest = &out[after_key..];
             let Some(colon_tail) = rest.trim_start().strip_prefix(':') else {
@@ -179,6 +213,23 @@ fn redact_json_secrets(input: &str) -> String {
             out.replace_range(value_start..=end, "\"[REDACTED]\"");
             cursor = value_start + "\"[REDACTED]\"".len();
         }
+
+        // 2. `key=value` inside any string: mask the value up to a delimiter.
+        let needle = format!("{key}=");
+        let mut cursor = 0;
+        while let Some(start) = find_ci(&out, &needle, cursor) {
+            let value_start = start + needle.len();
+            let mut end = value_start;
+            while end < out.len() {
+                let ch = out.as_bytes()[end];
+                if matches!(ch, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']') {
+                    break;
+                }
+                end += 1;
+            }
+            out.replace_range(value_start..end, "[REDACTED]");
+            cursor = value_start + "[REDACTED]".len();
+        }
     }
     out
 }
@@ -187,14 +238,18 @@ fn redact_json_secrets(input: &str) -> String {
 /// and the failing item at the bottom; keeping both halves preserves the
 /// signal while bounding model-visible bytes.
 fn bounded_preview(text: &str) -> String {
+    bounded_preview_with_budget(text, PREVIEW_CHARS)
+}
+
+fn bounded_preview_with_budget(text: &str, budget: usize) -> String {
     let total = text.chars().count();
-    if total <= PREVIEW_CHARS {
+    if total <= budget {
         return text.to_string();
     }
-    let half = PREVIEW_CHARS / 2;
+    let half = budget / 2;
     let head: String = text.chars().take(half).collect();
     let tail: String = text.chars().skip(total - half).collect();
-    let omitted = total - PREVIEW_CHARS;
+    let omitted = total - budget;
     format!("{head}\n… [{omitted} characters omitted] …\n{tail}")
 }
 
@@ -318,6 +373,88 @@ pub(crate) fn bound_tool_output(
     }
 }
 
+/// Bound a structured JSON tool result without breaking its envelope. The full
+/// sanitized JSON is persisted; only oversized string fields and oversized
+/// arrays are replaced in the model-facing copy, so status, error codes,
+/// receipts, counts and paging markers stay valid and machine-parseable.
+pub(crate) fn bound_tool_value(
+    store: Result<ArtifactStore, ArtifactStoreError>,
+    session_id: Option<&str>,
+    run_id: &str,
+    base_url: &str,
+    value: &Value,
+    privacy: &crate::stream_privacy::Stream<'_>,
+) -> BoundedToolValue {
+    let raw_text = value.to_string();
+    if raw_text.chars().count() <= PREVIEW_CHARS {
+        return BoundedToolValue {
+            text: raw_text,
+            value: value.clone(),
+            artifact_ref: None,
+            artifact_unavailable: false,
+            bounded: false,
+        };
+    }
+
+    let sanitized: Value = serde_json::from_str(&privacy.complete(&sanitize_tool_text(&raw_text)))
+        .unwrap_or_else(|_| value.clone());
+    let small = bound_json_value(&sanitized);
+    let model_text = small.to_string();
+    let full_text = privacy.complete(&sanitize_tool_text(&raw_text));
+    match store.and_then(|store| {
+        persist_tool_output(&store, session_id, run_id, &full_text, base_url)
+    }) {
+        Ok(reference) => BoundedToolValue {
+            text: preview_with_reference(&model_text, &reference),
+            value: small,
+            artifact_ref: Some(reference),
+            artifact_unavailable: false,
+            bounded: true,
+        },
+        Err(_) => BoundedToolValue {
+            text: preview_unavailable(&model_text),
+            value: small,
+            artifact_ref: None,
+            artifact_unavailable: true,
+            bounded: true,
+        },
+    }
+}
+
+/// Recursively shrink only oversized fields; keep the JSON envelope valid.
+fn bound_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, child) in map {
+                out.insert(key.clone(), bound_json_field(child));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            let mut out: Vec<Value> = items.iter().take(64).map(bound_json_field).collect();
+            if items.len() > out.len() {
+                out.push(json!(format!(
+                    "[{} more items omitted; see artifact]",
+                    items.len() - out.len()
+                )));
+            }
+            Value::Array(out)
+        }
+        other => bound_json_field(other),
+    }
+}
+
+fn bound_json_field(value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.chars().count() > FIELD_BUDGET_CHARS => {
+            json!(bounded_preview_with_budget(text, FIELD_BUDGET_CHARS))
+        }
+        Value::Object(_) | Value::Array(_) => bound_json_value(value),
+        other => other.clone(),
+    }
+}
+
 /// Read a bounded line/character range of a stored tool output. The file is
 /// resolved from the artifact's own file map, never from a caller path. Both
 /// the bound session and the capability token carried by the reference are
@@ -355,11 +492,15 @@ pub(crate) fn read_tool_output_range(
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = params.start_line.min(lines.len());
-    // `end_line` is inclusive; the default page is MAX_RANGE_LINES lines.
+    // `end_line` is inclusive. Bound the requested span by both the line cap
+    // and the available lines; a caller asking for a huge range still gets at
+    // most MAX_RANGE_LINES lines even when those lines are empty (empty lines
+    // consume no character budget).
     let end = params
         .end_line
         .saturating_add(1)
         .min(lines.len())
+        .min(start.saturating_add(MAX_RANGE_LINES))
         .max(start);
 
     let mut page: Vec<String> = Vec::new();
@@ -367,10 +508,14 @@ pub(crate) fn read_tool_output_range(
     let mut index = start;
     let mut offset = params.char_offset;
     let mut truncated = false;
+    // The actual last line emitted; reported back as the inclusive `end_line`
+    // so callers can page forward even when the char budget cuts a page short.
+    let mut last_line = start.saturating_sub(1);
     while index < end {
         let line: Vec<char> = lines[index].chars().collect();
         let slice: String = line.iter().skip(offset).copied().collect();
         let len = slice.chars().count();
+        last_line = index;
         if len <= budget {
             page.push(slice);
             budget -= len;
@@ -391,7 +536,7 @@ pub(crate) fn read_tool_output_range(
         "version": manifest.summary.version,
         "file": file,
         "start_line": start,
-        "end_line": end.saturating_sub(1),
+        "end_line": last_line,
         "total_lines": lines.len(),
         "lines": page,
         "truncated": truncated,
@@ -597,6 +742,71 @@ mod tests {
         assert!(out.artifact_ref.is_none());
         assert!(out.text.contains("artifact unavailable"));
         assert!(out.text.chars().count() < log.chars().count());
+    }
+
+    #[test]
+    fn many_empty_lines_still_respect_the_line_cap_and_end_line_is_accurate() {
+        let (_tmp, store) = test_store();
+        let reference = persist(&store, &"\n".repeat(5000));
+        let page = read_tool_output_range(&store, &range(&reference, 0, usize::MAX)).expect("page");
+        assert_eq!(page["lines"].as_array().unwrap().len(), MAX_RANGE_LINES);
+        assert_eq!(page["end_line"], json!(MAX_RANGE_LINES - 1));
+        assert_eq!(page["next_line"], json!(MAX_RANGE_LINES));
+        assert_eq!(page["truncated"], json!(true));
+
+        // A char-budget cut reports the line actually emitted, not the
+        // requested end line.
+        let mut huge = "x".repeat(MAX_RANGE_CHARS + 50);
+        huge.push('\n');
+        huge.push_str("second\n");
+        let reference2 = persist(&store, &huge);
+        let cut = read_tool_output_range(&store, &range(&reference2, 0, 1)).expect("cut");
+        assert_eq!(cut["end_line"], json!(0), "cut happened on line 0");
+        assert_eq!(cut["next_line"], json!(0));
+        assert_eq!(cut["truncated"], json!(true));
+    }
+
+    #[test]
+    fn redact_json_secrets_is_case_insensitive_and_covers_embedded_pairs() {
+        let raw = r#"{"API_KEY":"SECRET1","Authorization":"Bearer X","objects":[{"name":"api_key=EXAMPLE_ONLY"}]}"#;
+        let clean = sanitize_tool_text(raw);
+        assert!(!clean.contains("SECRET1"));
+        assert!(!clean.contains("Bearer X"));
+        assert!(!clean.contains("EXAMPLE_ONLY"));
+        assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn structured_json_keeps_envelope_receipts_and_small_fields() {
+        let (_tmp, store) = test_store();
+        let mut objects: Vec<Value> = (0..500)
+            .map(|i| json!({"name": format!("obj_{i:04}"), "type": "mesh"}))
+            .collect();
+        objects.push(json!({"name": "FAIL_ITEM", "type": "mesh"}));
+        let value = json!({
+            "status": "failed",
+            "request_id": "req-42",
+            "isError": false,
+            "count": objects.len(),
+            "objects": objects,
+        });
+        let out = bound_tool_value(
+            Ok(store),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &value,
+            &privacy(),
+        );
+        assert!(out.bounded);
+        assert!(out.artifact_ref.is_some());
+        // The structured copy stays valid JSON with receipt/count fields intact.
+        assert_eq!(out.value["status"], json!("failed"));
+        assert_eq!(out.value["request_id"], json!("req-42"));
+        assert_eq!(out.value["isError"], json!(false));
+        assert_eq!(out.value["count"], json!(501));
+        assert!(out.value["objects"].as_array().unwrap().len() <= 65);
+        assert!(out.text.contains("read_token"));
     }
 
     #[test]
