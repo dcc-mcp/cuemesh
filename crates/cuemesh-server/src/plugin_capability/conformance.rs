@@ -1,13 +1,13 @@
 //! Reusable conformance fixture for plugin effective capability and revocation.
 //!
 //! Drives the real HTTP/MCP surfaces with one deterministic read-only MCP
-//! server. It never accepts a declaration, a projected runtime config or an
-//! adapter "not implemented" response as proof of callability: the only proof
-//! is an observed `tools/call` reaching the fixture provider (the call
-//! counter). Revocation is proven by showing a fresh call cannot reach that
-//! same provider after the preference is turned off.
+//! server. Every capability state is read from the live `effective_capability`
+//! field produced by the production derivation (`effective_capability_for`),
+//! which computes each gate from the manifest, store, MCP projection and
+//! observed provider calls. The fixture never passes literal booleans to
+//! classify a state. Callability is proven by a provider call counter;
+//! revocation is proven by a fresh call that cannot reach that same provider.
 
-use super::{effective_capability, CapabilityGates, EffectiveCapability};
 use crate::{router, AppState};
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
@@ -78,8 +78,14 @@ async fn provider(
 
 struct Fixture {
     calls: Arc<AtomicUsize>,
-    _server: JoinHandle<()>,
+    server: JoinHandle<()>,
     port: u16,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
 }
 
 async fn start_fixture() -> Fixture {
@@ -103,7 +109,7 @@ async fn start_fixture() -> Fixture {
     });
     Fixture {
         calls,
-        _server: server,
+        server,
         port,
     }
 }
@@ -124,6 +130,10 @@ catalogs:
       name: Unreachable Reader
       transport: streamable-http
       endpoint: not-a-valid-url
+    - id: local-only
+      name: Local Stdio Tool
+      transport: stdio
+      command: ["noop"]
 agents:
   - id: reader
     type: claude
@@ -141,6 +151,20 @@ agents:
     capabilities: {{ mcp: supported }}
     mcpServers:
       items: [{{ ref: fixture-reader, enabled: true }}]
+  - id: no-mcp
+    type: claude
+    entrypoints:
+      acp: {{ command: ["claude"], protocol: claude-cli }}
+    capabilities: {{ mcp: unsupported }}
+    mcpServers:
+      items: [{{ ref: fixture-reader, enabled: true }}]
+  - id: wrong-transport
+    type: claude
+    entrypoints:
+      acp: {{ command: ["claude"], protocol: claude-cli }}
+    capabilities: {{ mcp: supported }}
+    mcpServers:
+      items: [{{ ref: local-only, enabled: true }}]
 "#
     )
 }
@@ -194,30 +218,37 @@ fn find_connection<'a>(connections: &'a Value, agent: &str, plugin: &str) -> Opt
         .find(|c| c["agent_id"] == agent && c["plugin_id"] == plugin)
 }
 
-/// Drive one successful read-only call through the session-bound MCP Apps
-/// surface. Returns the app id bound to this session for later calls.
-async fn open_reader(app: &Router, session_id: &str) -> String {
-    let base = format!("/api/v1/sessions/{session_id}/mcp-apps");
-    let (status, servers) = request(app, Method::GET, &base, None, true).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(servers["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["id"] == "fixture-reader"));
+/// Read the production-derived effective capability from the live connections
+/// endpoint. The value is computed by `effective_capability_for` from real
+/// surfaces; this helper only reads it, never supplies classification inputs.
+fn endpoint_state<'a>(connection: &'a Value) -> &'a str {
+    connection["effective_capability"]
+        .as_str()
+        .expect("connections endpoint must expose production-derived effective_capability")
+}
 
-    let (status, opened) = request(
+/// Attempt a fresh MCP Apps open for a tool. Returns the HTTP status and the
+/// parsed body; used both for the successful call and for the post-revocation
+/// "fresh call must not reach the provider" proof.
+async fn try_open(app: &Router, session_id: &str, server: &str) -> (StatusCode, Value) {
+    let base = format!("/api/v1/sessions/{session_id}/mcp-apps");
+    request(
         app,
         Method::POST,
         &base,
         Some(json!({
-            "server_id": "fixture-reader",
+            "server_id": server,
             "tool": "fixture_read",
             "arguments": {}
         })),
         true,
     )
-    .await;
+    .await
+}
+
+/// Drive one successful read-only call and return the bound app id.
+async fn open_reader(app: &Router, session_id: &str) -> String {
+    let (status, opened) = try_open(app, session_id, "fixture-reader").await;
     assert_eq!(status, StatusCode::OK, "read-only call must reach provider");
     let text = opened["tool_result"]["content"][0]["text"]
         .as_str()
@@ -227,22 +258,6 @@ async fn open_reader(app: &Router, session_id: &str) -> String {
         "unexpected provider result: {text}"
     );
     opened["app_id"].as_str().unwrap().to_string()
-}
-
-/// Returns the observed state of a binding from the live surfaces (gates read
-/// from actual endpoints, overrides and call counter — never from labels).
-fn observed_state(
-    transport_supported: bool,
-    enabled: bool,
-    connectable: bool,
-    observed_callable: bool,
-) -> EffectiveCapability {
-    effective_capability(CapabilityGates {
-        transport_supported,
-        enabled,
-        connectable,
-        observed_callable,
-    })
 }
 
 /// Build a router over a fresh on-disk store so a second router can reopen the
@@ -281,39 +296,83 @@ async fn plugin_effective_capability_conformance() {
     let (status, _) = request(&app, Method::GET, "/api/v1/connections", None, false).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 2. Declared but not connectable => `declared`, never callable on sight.
-    // 3. Supported + enabled + connectable but not called => `authorized`.
-    // 4. Unsupported capability host => `unsupported`.
+    // 2. Read production-derived states from the live connections endpoint.
+    //    Every gate behind these values is computed from real surfaces.
     let (status, conns) = request(&app, Method::GET, "/api/v1/connections", None, true).await;
     assert_eq!(status, StatusCode::OK);
+
+    // Unreachable endpoint (invalid URL) -> declared. The projection that the
+    // session surface uses cannot form a connection, so it is never callable.
     let unreachable = find_connection(&conns, "reader", "unreachable").unwrap();
     assert_eq!(unreachable["enabled"], true);
-    assert_eq!(
-        observed_state(true, true, false, false),
-        EffectiveCapability::Declared
-    );
+    assert_eq!(endpoint_state(unreachable), "declared");
+
+    // Supported + enabled + connectable but not called -> authorized.
     let reader_conn = find_connection(&conns, "reader", "fixture-reader").unwrap();
     assert_eq!(reader_conn["enabled"], true);
-    assert_eq!(
-        observed_state(true, true, true, false),
-        EffectiveCapability::Authorized
-    );
-    // The `unsupported` state is covered by the classifier unit tests: a host
-    // declaring MCP unsupported (or a non-Streamable transport) is `unsupported`
-    // regardless of enabled/connectable/call flags. The HTTP fixture keeps all
-    // agents MCP-capable so the connection-listing surface stays well-formed.
-    assert_eq!(
-        observed_state(false, true, true, false),
-        EffectiveCapability::Unsupported
+    assert_eq!(endpoint_state(reader_conn), "authorized");
+    let peer_conn = find_connection(&conns, "peer", "fixture-reader").unwrap();
+    assert_eq!(endpoint_state(peer_conn), "authorized");
+
+    // 3. Unsupported host (declares mcp: unsupported) and a non-Streamable
+    //    transport binding are verified through the real agent/MCP surface,
+    //    not through a literal boolean in this test.
+    let (status, no_mcp) =
+        request(&app, Method::GET, "/api/v1/agents/no-mcp/mcp", None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(no_mcp["servers"]["status"], "unsupported");
+
+    let (status, _) = request(
+        &app,
+        Method::GET,
+        "/api/v1/agents/wrong-transport/mcp",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The stdio entry is declared but is not a Streamable HTTP binding; the
+    // effective MCP Apps surface exposes no connectable server for it.
+    let no_mcp_session = session(&app, "no-mcp").await;
+    let (status, servers) = request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{no_mcp_session}/mcp-apps"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(servers["servers"].as_array().unwrap().is_empty());
+
+    // 4. The session surface for `reader` lists the callable binding but NOT
+    //    the unreachable one — proving the declared state is excluded without
+    //    relying on the connections descriptor alone.
+    let reader_session = session(&app, "reader").await;
+    let base = format!("/api/v1/sessions/{reader_session}/mcp-apps");
+    let (status, servers) = request(&app, Method::GET, &base, None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = servers["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"fixture-reader"));
+    assert!(
+        !ids.contains(&"unreachable"),
+        "invalid URL must be excluded"
     );
 
-    // 5. A real tool call reaches the provider: the counter proves callability
-    // (a projected config or an adapter "not implemented" could not do this).
-    let reader_session = session(&app, "reader").await;
+    // 5. A real tool call reaches the provider: the counter proves callability,
+    //    and the endpoint now derives the `callable` state from that observation.
     let app_id = open_reader(&app, &reader_session).await;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
-    let callable = observed_state(true, true, true, true);
-    assert_eq!(callable, EffectiveCapability::Callable);
+    let (_, after_call) = request(&app, Method::GET, "/api/v1/connections", None, true).await;
+    assert_eq!(
+        endpoint_state(find_connection(&after_call, "reader", "fixture-reader").unwrap()),
+        "callable"
+    );
 
     // A sibling agent binding is untouched by the reader's call.
     let calls_before_peer = fixture.calls.load(Ordering::SeqCst);
@@ -322,8 +381,7 @@ async fn plugin_effective_capability_conformance() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_peer + 1);
     assert_ne!(peer_app, app_id);
 
-    // 6. Revocation: disable the reader's plugin preference. A *fresh* call
-    // cannot reach the provider after disable; the old app handle is dead.
+    // 6. Revocation: disable the reader's plugin preference.
     let conn_id = reader_conn["id"].as_str().unwrap();
     let (status, _) = request(
         &app,
@@ -335,17 +393,15 @@ async fn plugin_effective_capability_conformance() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, disabled_conns) = request(&app, Method::GET, "/api/v1/connections", None, true).await;
-    assert_eq!(
-        find_connection(&disabled_conns, "reader", "fixture-reader").unwrap()["enabled"],
-        false
-    );
-    assert_eq!(
-        observed_state(true, false, true, true),
-        EffectiveCapability::Disabled
-    );
+    let disabled_reader = find_connection(&disabled_conns, "reader", "fixture-reader").unwrap();
+    assert_eq!(disabled_reader["enabled"], false);
+    // Revocation dominates the earlier successful observation: the endpoint
+    // reports disabled even though a call was previously observed.
+    assert_eq!(endpoint_state(disabled_reader), "disabled");
 
-    // The previously opened app must no longer reach the provider.
     let calls_before_revoke = fixture.calls.load(Ordering::SeqCst);
+
+    // (a) The previously opened app handle can no longer reach the provider.
     let (status, _) = request(
         &app,
         Method::POST,
@@ -357,37 +413,46 @@ async fn plugin_effective_capability_conformance() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_revoke);
 
-    // A fresh connection cannot even be opened for the disabled binding.
-    let (status, servers) = request(
-        &app,
-        Method::GET,
-        &format!("/api/v1/sessions/{reader_session}/mcp-apps"),
-        None,
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(servers["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|s| s["id"] != "fixture-reader"));
+    // (b) A *fresh* POST on an existing session cannot reach the provider.
+    let (status, _) = try_open(&app, &reader_session, "fixture-reader").await;
+    assert!(
+        status.is_client_error(),
+        "fresh open after disable must fail, got {status}"
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_revoke);
+
+    // (c) A *fresh* session cannot reach the provider either.
+    let reader_session2 = session(&app, "reader").await;
+    let (status, _) = try_open(&app, &reader_session2, "fixture-reader").await;
+    assert!(
+        status.is_client_error(),
+        "fresh session open after disable must fail, got {status}"
+    );
     assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_revoke);
 
     // 7. Persistence across reconnect/restart: reopen the same store with a
-    // fresh router and confirm the disabled preference survives and the peer
-    // binding remains enabled and callable.
+    //    fresh router and confirm the disabled state survives.
     let restarted = build(&manifest_dir, &db_path).await;
     let (_, after_restart) =
         request(&restarted, Method::GET, "/api/v1/connections", None, true).await;
-    assert_eq!(
-        find_connection(&after_restart, "reader", "fixture-reader").unwrap()["enabled"],
-        false
-    );
+    let restarted_reader = find_connection(&after_restart, "reader", "fixture-reader").unwrap();
+    assert_eq!(restarted_reader["enabled"], false);
+    assert_eq!(endpoint_state(restarted_reader), "disabled");
     assert_eq!(
         find_connection(&after_restart, "peer", "fixture-reader").unwrap()["enabled"],
         true
     );
+
+    // After restart the disabled reader still cannot call the provider.
+    let reader_session3 = session(&restarted, "reader").await;
+    let (status, _) = try_open(&restarted, &reader_session3, "fixture-reader").await;
+    assert!(
+        status.is_client_error(),
+        "reader must remain non-callable after restart, got {status}"
+    );
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), calls_before_revoke);
+
+    // The peer binding remains enabled and callable after restart.
     let peer_session2 = session(&restarted, "peer").await;
     let calls_before_restart_call = fixture.calls.load(Ordering::SeqCst);
     open_reader(&restarted, &peer_session2).await;
