@@ -427,10 +427,18 @@ async fn connection(
     if let Some(enabled) = state.store.plugin_overrides(agent_id).await?.get(plugin_id) {
         binding.enabled = *enabled;
     }
+    let effective =
+        crate::plugin_capability::effective_capability_for(state, &directory, agent_id, plugin_id)
+            .await;
     Ok(json!({
         "id": connection_id(agent_id, plugin_id), "kind": "mcp_binding",
         "agent_id": agent_id, "plugin_id": plugin_id, "name": binding.name,
-        "enabled": binding.enabled, "health_status": "unknown",
+        "enabled": binding.enabled,
+        "health_status": match effective {
+            crate::plugin_capability::EffectiveCapability::Callable => "callable",
+            _ => "unknown",
+        },
+        "effective_capability": effective,
     }))
 }
 

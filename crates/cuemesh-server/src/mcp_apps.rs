@@ -1,6 +1,7 @@
 use super::*;
 use cuemesh_manifest::{AgentManifest, McpCatalogEntry};
 use reqwest::Url;
+use std::collections::HashSet;
 use std::time::Instant;
 
 const MIME: &str = "text/html;profile=mcp-app";
@@ -55,10 +56,31 @@ async fn request_policy(
 #[derive(Default)]
 pub(super) struct Apps {
     entries: Mutex<HashMap<String, OpenApp>>,
+    /// Bindings for which a `tools/call` actually reached the provider.
+    /// Keyed by `(agent_id, plugin_id)`; populated only after a successful
+    /// call, so a declaration or a projected config can never mark it.
+    successful_bindings: Mutex<HashSet<(String, String)>>,
+}
+
+impl Apps {
+    /// Whether a real provider call was observed for this agent binding.
+    pub(super) async fn has_successful_binding(&self, agent_id: &str, plugin_id: &str) -> bool {
+        self.successful_bindings
+            .lock()
+            .await
+            .contains(&(agent_id.to_owned(), plugin_id.to_owned()))
+    }
+
+    async fn record_success(&self, agent_id: &str, plugin_id: &str) {
+        self.successful_bindings
+            .lock()
+            .await
+            .insert((agent_id.to_owned(), plugin_id.to_owned()));
+    }
 }
 
 #[derive(Clone)]
-struct Server {
+pub(super) struct Server {
     id: String,
     name: String,
     endpoint: Url,
@@ -66,7 +88,7 @@ struct Server {
 }
 
 impl Server {
-    fn configured(entry: &McpCatalogEntry) -> Option<Self> {
+    pub(super) fn configured(entry: &McpCatalogEntry) -> Option<Self> {
         if entry.transport.as_deref() != Some("streamable-http") {
             return None;
         }
@@ -519,6 +541,13 @@ pub(super) async fn open(
     if result["isError"] == true {
         return Ok(Json(json!({"tool_result":result})));
     }
+    // Only a successful provider call marks this binding as observed-callable.
+    if let Ok(Some(session)) = state.store.get_session(&session).await {
+        state
+            .mcp_apps
+            .record_success(&session.agent_id, &input.server_id)
+            .await;
+    }
     let id = Uuid::new_v4().simple().to_string();
     let mut entries = state.mcp_apps.entries.lock().await;
     entries.retain(|_, entry| entry.created.elapsed() < APP_LIFETIME);
@@ -580,6 +609,14 @@ pub(super) async fn call(
         .connection
         .call(&input.name, Value::Object(input.arguments))
         .await?;
+    if result["isError"] != true {
+        if let Ok(Some(session)) = state.store.get_session(&session).await {
+            state
+                .mcp_apps
+                .record_success(&session.agent_id, &record.connection.server.id)
+                .await;
+        }
+    }
     Ok(Json(result))
 }
 
