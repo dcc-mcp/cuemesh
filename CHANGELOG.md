@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/dcc-mcp/cuemesh/compare/v0.14.0...v0.14.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **plugins:** derive effective capability from live surfaces ([6f9947c](https://github.com/dcc-mcp/cuemesh/commit/6f9947cf4e26b8ed594e0bb155804fc59b7d2552))
+
 ## [0.14.0](https://github.com/dcc-mcp/cuemesh/compare/v0.13.0...v0.14.0) (2026-12-20)
 
 
