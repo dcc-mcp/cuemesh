@@ -540,6 +540,10 @@ pub(crate) async fn dispatch_tool(
                 .get("session_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "read_tool_output requires session_id".to_string())?;
+            let read_token = args
+                .get("read_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "read_tool_output requires read_token".to_string())?;
             if crate::ensure_session(state, session_id).await.is_err() {
                 return Err("session is not accessible".to_string());
             }
@@ -549,16 +553,18 @@ pub(crate) async fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .map(|v| v as usize)
                 .unwrap_or_else(|| start.saturating_add(399));
-            let store = state.artifact_store().map_err(|e| e.to_string())?;
-            crate::tool_output_preview::read_tool_output_range(
-                &store,
-                &super::store::extract_id_from_address(target),
-                Some(session_id),
-                args.get("file").and_then(Value::as_str),
-                start,
-                end,
-            )
-            .map_err(|e| e.to_string())
+            let store = state.tool_output_store().map_err(|e| e.to_string())?;
+            let params = crate::tool_output_preview::ToolOutputRange {
+                id: &super::store::extract_id_from_address(target),
+                session_id,
+                read_token,
+                file: args.get("file").and_then(Value::as_str),
+                start_line: start,
+                end_line: end,
+                char_offset: args.get("char_offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+            };
+            crate::tool_output_preview::read_tool_output_range(&store, &params)
+                .map_err(|e| e.to_string())
         }
         "list_artifacts" => {
             let project_id = args.get("project_id").and_then(Value::as_str);
@@ -2285,16 +2291,18 @@ fn mcp_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "read_tool_output",
-            "description": "Read a bounded line range of a large DCC tool output that was truncated into an artifact. Resolve by the artifact id carried in the tool result / trace event, never a file path. The session id bound at publish time is required; a different session is denied.",
+            "description": "Read a bounded line/character range of a large DCC tool output that was truncated into an artifact. Resolve by the artifact id carried in the tool result / trace event, never a file path. The session id and read token bound at publish time are both required; a different session or a caller without the reference is denied.",
             "inputSchema": {
                 "type": "object",
-                "required": ["id", "session_id"],
+                "required": ["id", "session_id", "read_token"],
                 "properties": {
                     "id": { "type": "string", "description": "Artifact id from the tool-output reference." },
                     "session_id": { "type": "string", "description": "Session that produced the tool output." },
+                    "read_token": { "type": "string", "description": "Capability token from the tool-output reference." },
                     "file": { "type": "string", "description": "Optional artifact file name; defaults to tool-output.txt." },
                     "start_line": { "type": "integer", "description": "Zero-based inclusive start line (default 0)." },
-                    "end_line": { "type": "integer", "description": "Inclusive end line (server-capped page size)." }
+                    "end_line": { "type": "integer", "description": "Inclusive end line (server-capped page size)." },
+                    "char_offset": { "type": "integer", "description": "Character offset within start_line to continue a page truncated by the character budget." }
                 }
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }

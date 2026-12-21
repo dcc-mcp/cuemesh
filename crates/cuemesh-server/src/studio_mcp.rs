@@ -150,40 +150,7 @@ async fn rpc(
                         )),
                     }
                 };
-            // Bound verbose textual output before it reaches the model turn.
-            // The full sanitized text is stored as a run-linked artifact and a
-            // stable reference is carried by the durable trace event so replay
-            // never replays the log itself. Error status and tool identity stay
-            // intact; small results are returned exactly as produced.
-            let (raw_text, is_error) = match &result {
-                Ok(value) => (value.to_string(), false),
-                Err(error) => (error.to_string(), true),
-            };
-            let bounded = tool_output_preview::bound_tool_output(
-                scope.state.artifact_store(),
-                scope.task.session_id.as_deref(),
-                &scope.task.id,
-                &format!("http://{}", scope.state.bind),
-                &raw_text,
-            );
-            if let Some(session) = &scope.task.session_id {
-                let mut trace_data = json!({
-                    "run_id":scope.task.id,"tool":name,"app":scope.app,"instance_id":scope.instance,
-                    "success":result.is_ok(),"request_id":result.as_ref().ok().and_then(|value| value["request_id"].as_str())
-                });
-                if let Some(reference) = &bounded.artifact_ref {
-                    trace_data["tool_output"] = serde_json::to_value(reference).unwrap_or_default();
-                }
-                trace_data["tool_output_unavailable"] = json!(bounded.artifact_unavailable);
-                trace_data["tool_output_bounded"] = json!(bounded.bounded);
-                let trace = event(session, "dcc.mcp.tool", trace_data);
-                let _ = scope
-                    .state
-                    .store
-                    .append_prompt_delta(&scope.task, &trace)
-                    .await;
-            }
-            json!({"content":[{"type":"text","text":bounded.text}],"isError":is_error})
+            finish_tool_call(&scope, name, result).await
         }
         _ => return Json(
             json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
@@ -191,4 +158,164 @@ async fn rpc(
         .into_response(),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+/// Project a DCC tool result into the model-facing MCP payload and durable
+/// trace event. Kept as a separate function so the bounded-output, error and
+/// replay contract can be tested without a live DCC gateway.
+async fn finish_tool_call(
+    scope: &Scope,
+    name: &str,
+    result: Result<Value, ServerError>,
+) -> Value {
+    // Bound verbose textual output before it reaches the model turn. The full
+    // sanitized text lives in a dedicated store; the trace event carries only
+    // a reference, so replay never replays the log. Error status, tool identity
+    // and receipts stay intact; small results are returned exactly as produced.
+    let (raw_text, is_error) = match &result {
+        Ok(value) => (value.to_string(), false),
+        Err(error) => (error.to_string(), true),
+    };
+    let privacy = stream_privacy::Stream::new(&scope.state);
+    let bounded = tool_output_preview::bound_tool_output(
+        scope.state.tool_output_store(),
+        scope.task.session_id.as_deref(),
+        &scope.task.id,
+        &format!("http://{}", scope.state.bind),
+        &raw_text,
+        &privacy,
+    );
+    if let Some(session) = &scope.task.session_id {
+        let mut trace_data = json!({
+            "run_id":scope.task.id,"tool":name,"app":scope.app,"instance_id":scope.instance,
+            "success":result.is_ok(),"request_id":result.as_ref().ok().and_then(|value| value["request_id"].as_str())
+        });
+        if let Some(reference) = &bounded.artifact_ref {
+            trace_data["tool_output"] = serde_json::to_value(reference).unwrap_or_default();
+        }
+        trace_data["tool_output_unavailable"] = json!(bounded.artifact_unavailable);
+        trace_data["tool_output_bounded"] = json!(bounded.bounded);
+        let trace = event(session, "dcc.mcp.tool", trace_data);
+        let _ = scope
+            .state
+            .store
+            .append_prompt_delta(&scope.task, &trace)
+            .await;
+    }
+    json!({"content":[{"type":"text","text":bounded.text}],"isError":is_error})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuemesh_core::{Directory, SessionRecord, TaskRecord};
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::{SqliteStore, Store};
+    use tempfile::tempdir;
+
+    async fn fixture() -> (tempfile::TempDir, Scope, Arc<dyn Store>) {
+        let tmp = tempdir().expect("tempdir");
+        let manifest_dir = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: studio }\nagents: []\n",
+        )
+        .unwrap();
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        store
+            .upsert_session(&SessionRecord {
+                id: "sess_studio".into(),
+                agent_id: "blender".into(),
+                status: "open".into(),
+                created_at: "2026-12-21T00:00:00Z".into(),
+                updated_at: "2026-12-21T00:00:00Z".into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+        let mut task = TaskRecord {
+            id: "run_studio".into(),
+            session_id: Some("sess_studio".into()),
+            agent_id: "blender".into(),
+            kind: "acp".into(),
+            source: "test".into(),
+            thread_id: None,
+            worker_id: None,
+            execution_dir: None,
+            prompt: "export".into(),
+            options_json: None,
+            context: None,
+            status: "running".into(),
+            attempts: 1,
+            max_attempts: 1,
+            run_after: "2026-12-21T00:00:00Z".into(),
+            lease_until: Some("2099-12-21T00:00:00Z".into()),
+            lease_owner: Some("test-owner".into()),
+            lease_generation: 0,
+            last_error: None,
+            created_at: "2026-12-21T00:00:00Z".into(),
+            updated_at: "2026-12-21T00:00:00Z".into(),
+            completed_at: None,
+        };
+        store.upsert_task(&task).await.unwrap();
+        task.status = "running".into();
+        let state = AppState::new(
+            Directory::new(ManifestSet::load(&manifest_dir).unwrap()),
+            store.clone(),
+            "local",
+            "127.0.0.1:7474",
+            None,
+        )
+        .expect("app state")
+        .with_manifest_directory(manifest_dir);
+        let scope = Scope {
+            state,
+            task,
+            agent: "blender".into(),
+            app: "blender".into(),
+            instance: "instance-1".into(),
+        };
+        (tmp, scope, store)
+    }
+
+    #[tokio::test]
+    async fn large_success_is_bounded_error_is_preserved_and_trace_replays_reference() {
+        let (_tmp, scope, store) = fixture().await;
+
+        // A compact single-line JSON result larger than the preview budget.
+        let big = Value::String("x".repeat(20_000));
+        let payload = finish_tool_call(&scope, "list_scene_objects", Ok(big)).await;
+        assert_eq!(payload["isError"], json!(false));
+        let text = payload["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("characters omitted"));
+        assert!(text.contains("read_token"));
+        assert!(text.chars().count() < 20_000);
+
+        // The durable trace event carries only the reference, never the log.
+        let events = store.event_page("sess_studio", None, -1).await.unwrap();
+        let trace = events
+            .iter()
+            .find(|e| e.event_type == "dcc.mcp.tool")
+            .expect("dcc.mcp.tool trace event");
+        assert_eq!(trace.data["tool_output_bounded"], json!(true));
+        let reference = &trace.data["tool_output"];
+        assert!(reference["id"].as_str().unwrap().starts_with("toolout_"));
+        assert!(!reference.to_string().contains("xxxxx"), "no full text in replay");
+
+        // An error result keeps isError=true and is not treated as a success.
+        let failed: Result<Value, ServerError> = Err(ServerError::InvalidRequest("bad scene".into()));
+        let err_payload = finish_tool_call(&scope, "inspect_instance", failed).await;
+        assert_eq!(err_payload["isError"], json!(true));
+        assert!(err_payload["content"][0]["text"].as_str().unwrap().contains("bad scene"));
+    }
+
+    #[tokio::test]
+    async fn small_result_is_returned_verbatim() {
+        let (_tmp, scope, _store) = fixture().await;
+        let payload = finish_tool_call(&scope, "inspect_instance", Ok(json!({"status":"ok"}))).await;
+        assert_eq!(payload["content"][0]["text"], json!("{\"status\":\"ok\"}"));
+        assert_eq!(payload["isError"], json!(false));
+    }
 }

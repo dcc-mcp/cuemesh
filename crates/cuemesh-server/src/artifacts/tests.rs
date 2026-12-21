@@ -581,8 +581,9 @@ async fn closed_loop_mcp_and_http_memory_tools_e2e() {
     assert!(!mem_md.contains("Shanghai"));
 }
 
+
 #[tokio::test]
-async fn bounded_tool_output_range_read_and_cross_session_denial_e2e() {
+async fn bounded_tool_output_isolated_store_and_range_reads_e2e() {
     use crate::{router, AppState, SessionRecord};
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
@@ -628,15 +629,15 @@ async fn bounded_tool_output_range_read_and_cross_session_denial_e2e() {
     .with_manifest_directory(manifest_dir);
     let app = router(state.clone());
 
-    // Persist a large tool output bound to `sess_owner` using the real store.
-    let artifact_store = state.artifact_store().expect("artifact store");
+    // Persist into the dedicated tool-output store, never the general store.
+    let tool_store = state.tool_output_store().expect("tool output store");
     let mut log = String::new();
     for i in 0..1200 {
         log.push_str(&format!("line {i:04}: exporting mesh\n"));
     }
     log.push_str("ERROR: item 1187 (chair_back) failed: non-manifold geometry\n");
     let reference = crate::tool_output_preview::persist_tool_output(
-        &artifact_store,
+        &tool_store,
         Some("sess_owner"),
         "run_export",
         &log,
@@ -644,10 +645,73 @@ async fn bounded_tool_output_range_read_and_cross_session_denial_e2e() {
     )
     .expect("persist tool output");
 
-    // Owner session reads the failing lines back by artifact id.
+    // P1: general artifact endpoints cannot enumerate or download the log.
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/artifacts")
+                .header(header::AUTHORIZATION, "Bearer studio-master-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let listed_body: Value =
+        serde_json::from_slice(&to_bytes(listed.into_body(), 65536).await.unwrap()).unwrap();
+    let ids: Vec<&str> = listed_body["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(!ids.contains(&reference.id.as_str()), "toolout_* must not be listed");
+
+    let read_direct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{}", reference.id))
+                .header(header::AUTHORIZATION, "Bearer studio-master-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_direct.status(), StatusCode::NOT_FOUND);
+
+    // P1: the static supporting-file and blob routes (which read the shared
+    // store) cannot reach the dedicated tool-output store either.
+    let static_file = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/a/{}/v/1/tool-output.txt", reference.id))
+                .header(header::AUTHORIZATION, "Bearer studio-master-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(static_file.status(), StatusCode::NOT_FOUND);
+
+    let blob = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/_blob/{}", reference.sha256))
+                .header(header::AUTHORIZATION, "Bearer studio-master-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blob.status(), StatusCode::NOT_FOUND);
+
+    // Owner session reads the failing line back; end_line is inclusive.
     let uri = format!(
-        "/api/v1/artifacts/{}/tool-output/range?session_id=sess_owner&start_line=1200&end_line=1201",
-        reference.id
+        "/api/v1/artifacts/{}/tool-output/range?session_id=sess_owner&read_token={}&start_line=1200&end_line=1200",
+        reference.id, reference.read_token
     );
     let resp = app
         .clone()
@@ -663,15 +727,13 @@ async fn bounded_tool_output_range_read_and_cross_session_denial_e2e() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
-    assert!(body["lines"][0]
-        .as_str()
-        .unwrap()
-        .contains("chair_back"));
+    assert_eq!(body["lines"].as_array().unwrap().len(), 1, "inclusive end_line");
+    assert!(body["lines"][0].as_str().unwrap().contains("chair_back"));
 
-    // A different session cannot read the same artifact, even with owner auth.
+    // Another session with the right token is still denied.
     let uri_other = format!(
-        "/api/v1/artifacts/{}/tool-output/range?session_id=sess_other&start_line=0&end_line=10",
-        reference.id
+        "/api/v1/artifacts/{}/tool-output/range?session_id=sess_other&read_token={}&start_line=0&end_line=10",
+        reference.id, reference.read_token
     );
     let denied = app
         .clone()
@@ -686,65 +748,75 @@ async fn bounded_tool_output_range_read_and_cross_session_denial_e2e() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
-    // The MCP surface enforces the same session binding.
-    let mcp_req = json!({
-        "jsonrpc": "2.0",
-        "id": "range-1",
-        "method": "tools/call",
-        "params": {
-            "name": "read_tool_output",
-            "arguments": {
-                "id": reference.id,
-                "session_id": "sess_other",
-                "start_line": 0,
-                "end_line": 10
-            }
-        }
-    });
-    let mcp = app
+    // A wrong token is denied even for the owning session.
+    let uri_bad_token = format!(
+        "/api/v1/artifacts/{}/tool-output/range?session_id=sess_owner&read_token=guessed&start_line=0&end_line=10",
+        reference.id
+    );
+    let denied2 = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("POST")
-                .uri("/mcp")
+                .uri(&uri_bad_token)
                 .header(header::AUTHORIZATION, "Bearer studio-master-token")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(mcp_req.to_string()))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(mcp.status(), StatusCode::OK);
-    let mcp_body: Value =
-        serde_json::from_slice(&to_bytes(mcp.into_body(), 65536).await.unwrap()).unwrap();
-    assert_eq!(mcp_body["result"]["isError"], json!(true));
+    assert_eq!(denied2.status(), StatusCode::FORBIDDEN);
 
+    // A compact single-line JSON log is bounded by the char budget, and the
+    // continuation page is retrievable by char_offset.
+    let mut huge = "x".repeat(crate::tool_output_preview::MAX_RANGE_CHARS * 2 + 100);
+    huge.push_str("\nEND\n");
+    let huge_ref = crate::tool_output_preview::persist_tool_output(
+        &tool_store,
+        Some("sess_owner"),
+        "run_huge",
+        &huge,
+        "http://127.0.0.1:7474",
+    )
+    .expect("persist huge");
+    let mcp_page1 = json!({
+        "jsonrpc": "2.0", "id": "p1", "method": "tools/call",
+        "params": { "name": "read_tool_output", "arguments": {
+            "id": huge_ref.id, "session_id": "sess_owner", "read_token": huge_ref.read_token,
+            "start_line": 0, "end_line": 0
+        }}
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST").uri("/mcp")
+                .header(header::AUTHORIZATION, "Bearer studio-master-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(mcp_page1.to_string())).unwrap(),
+        ).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value = serde_json::from_slice(&to_bytes(r1.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(b1["result"]["isError"], json!(false));
+    let page1 = &b1["result"]["structuredContent"];
+    assert_eq!(page1["lines"][0].as_str().unwrap().chars().count(), crate::tool_output_preview::MAX_RANGE_CHARS);
+    assert_eq!(page1["truncated"], json!(true));
+
+    // MCP surface: owning session with valid token succeeds on the normal log.
     let mcp_ok = json!({
-        "jsonrpc": "2.0",
-        "id": "range-2",
-        "method": "tools/call",
-        "params": {
-            "name": "read_tool_output",
-            "arguments": {
-                "id": reference.id,
-                "session_id": "sess_owner",
-                "start_line": 1200,
-                "end_line": 1201
-            }
-        }
+        "jsonrpc": "2.0", "id": "range-2", "method": "tools/call",
+        "params": { "name": "read_tool_output", "arguments": {
+            "id": reference.id, "session_id": "sess_owner", "read_token": reference.read_token,
+            "start_line": 1200, "end_line": 1200
+        }}
     });
     let mcp2 = app
         .oneshot(
             Request::builder()
-                .method("POST")
-                .uri("/mcp")
+                .method("POST").uri("/mcp")
                 .header(header::AUTHORIZATION, "Bearer studio-master-token")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(mcp_ok.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+                .body(Body::from(mcp_ok.to_string())).unwrap(),
+        ).await.unwrap();
     assert_eq!(mcp2.status(), StatusCode::OK);
     let mcp2_body: Value =
         serde_json::from_slice(&to_bytes(mcp2.into_body(), 65536).await.unwrap()).unwrap();

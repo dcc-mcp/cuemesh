@@ -374,26 +374,31 @@ async fn get_artifact_data(
 struct ToolOutputRangeQuery {
     /// Session that must own the stored output; a mismatch is forbidden.
     session_id: String,
+    /// Capability token carried by the tool-output reference.
+    read_token: String,
     /// Optional file name inside the artifact; defaults to `tool-output.txt`.
     file: Option<String>,
     /// Zero-based inclusive start line (default 0).
     start_line: Option<usize>,
     /// Inclusive end line (default start + 399, capped by the server).
     end_line: Option<usize>,
+    /// Character offset within `start_line` to continue a truncated page.
+    char_offset: Option<usize>,
 }
 
-/// Read a bounded line range of a stored DCC tool output, resolved by artifact
-/// id (never a caller-supplied path). The session bound at publish time must
-/// match, so a different session cannot read another run's log.
+/// Read a bounded line/character range of a stored DCC tool output, resolved by
+/// artifact id (never a caller-supplied path). Both the bound session and the
+/// capability token carried by the reference are required, so a different
+/// session or a caller without the reference cannot read another run's log.
 async fn read_tool_output_range(
     crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(id): Path<String>,
     Query(query): Query<ToolOutputRangeQuery>,
 ) -> Response {
-    if query.session_id.trim().is_empty() {
+    if query.session_id.trim().is_empty() || query.read_token.trim().is_empty() {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "session_id is required" })),
+            Json(json!({ "error": "session_id and read_token are required" })),
         )
             .into_response();
     }
@@ -404,20 +409,22 @@ async fn read_tool_output_range(
         )
             .into_response();
     }
-    let store = match state.artifact_store() {
+    let store = match state.tool_output_store() {
         Ok(s) => s,
         Err(err) => return store_err_response(err),
     };
     let start = query.start_line.unwrap_or(0);
     let end = query.end_line.unwrap_or(start.saturating_add(399));
-    match crate::tool_output_preview::read_tool_output_range(
-        &store,
-        &extract_id_from_address(&id),
-        Some(&query.session_id),
-        query.file.as_deref(),
-        start,
-        end,
-    ) {
+    let params = crate::tool_output_preview::ToolOutputRange {
+        id: &extract_id_from_address(&id),
+        session_id: &query.session_id,
+        read_token: &query.read_token,
+        file: query.file.as_deref(),
+        start_line: start,
+        end_line: end,
+        char_offset: query.char_offset.unwrap_or(0),
+    };
+    match crate::tool_output_preview::read_tool_output_range(&store, &params) {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(crate::tool_output_preview::ToolOutputError::Forbidden) => (
             StatusCode::FORBIDDEN,

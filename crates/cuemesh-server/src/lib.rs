@@ -532,6 +532,18 @@ impl AppState {
         Ok(store)
     }
 
+    /// Dedicated store for persisted tool outputs. It lives under the account's
+    /// artifact root in its own namespace, so generic artifact listing, reads,
+    /// supporting-file downloads and blob serving (all rooted at the parent
+    /// store) cannot enumerate or retrieve a stored tool log. Only the bounded
+    /// range-read interfaces use this accessor.
+    pub fn tool_output_store(
+        &self,
+    ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
+        let base = self.artifact_store()?;
+        artifacts::store::ArtifactStore::open(base.root().join("tool-outputs"))
+    }
+
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
         let _ = self.artifact_events_tx.send(payload);
     }

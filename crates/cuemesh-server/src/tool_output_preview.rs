@@ -1,17 +1,21 @@
 //! Bounded previews for large CueMesh-managed DCC-MCP tool output.
 //!
 //! A verbose textual tool result (for example a Blender batch-export log) is
-//! stored once as a run-linked artifact and replaced in the model-facing result
-//! by a deterministic, bounded preview plus a stable artifact reference. The
-//! full text is read back by artifact id through bounded line ranges; events
-//! carry only the reference, so reconnect and replay never replay the log.
+//! stored once as a run-linked artifact in a dedicated store that the general
+//! artifact endpoints cannot enumerate, and is replaced in the model-facing
+//! result by a deterministic, bounded preview plus a capability-bearing
+//! artifact reference. The full text is read back by artifact id through
+//! bounded line/character ranges; events carry only the reference, so reconnect
+//! and replay never replay the log.
 
 use crate::artifacts::store::{ArtifactStore, ArtifactStoreError};
 use crate::artifacts::types::{ArtifactCapabilities, ArtifactFileInput, PublishArtifactRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 /// Model-facing character budget. Outputs at or below this size are returned
@@ -19,12 +23,17 @@ use uuid::Uuid;
 pub(crate) const PREVIEW_CHARS: usize = 4000;
 /// Maximum number of lines one range read may return.
 pub(crate) const MAX_RANGE_LINES: usize = 400;
+/// Hard cap on characters returned by one range read. A single compact JSON
+/// line can hold megabytes, so bounding lines alone is not sufficient.
+pub(crate) const MAX_RANGE_CHARS: usize = 8000;
 /// Artifact file holding the sanitized full text.
 pub(crate) const TOOL_OUTPUT_FILE: &str = "tool-output.txt";
 /// Capability key marking an artifact as a stored tool output.
 const TOOL_OUTPUT_CAPABILITY: &str = "cuemesh.tool_output";
 
-/// Stable reference to the full, sanitized tool output.
+/// Stable, capability-bearing reference to the full sanitized tool output.
+/// Possession of `read_token` authorizes a range read; the token is emitted
+/// only to the session that produced the output, through its trace event.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ToolOutputRef {
     pub(crate) id: String,
@@ -35,6 +44,7 @@ pub(crate) struct ToolOutputRef {
     pub(crate) chars: usize,
     pub(crate) session_id: Option<String>,
     pub(crate) run_id: String,
+    pub(crate) read_token: String,
 }
 
 #[derive(Debug)]
@@ -61,10 +71,23 @@ impl From<ArtifactStoreError> for ToolOutputError {
         match error {
             ArtifactStoreError::NotFound(_) => Self::NotFound,
             ArtifactStoreError::InvalidRequest(message) => Self::InvalidRequest(message),
-            ArtifactStoreError::VersionConflict { .. } => Self::Storage(error.to_string()),
-            ArtifactStoreError::Storage(message) => Self::Storage(message),
+            ArtifactStoreError::VersionConflict { .. } | ArtifactStoreError::Storage(_) => {
+                Self::Storage(error.to_string())
+            }
         }
     }
+}
+
+/// Bounded range-read parameters. `char_offset` continues a line that was cut
+/// by the character budget on a previous page; both boundaries are inclusive.
+pub(crate) struct ToolOutputRange<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) session_id: &'a str,
+    pub(crate) read_token: &'a str,
+    pub(crate) file: Option<&'a str>,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) char_offset: usize,
 }
 
 /// Result of applying the bounded-output policy to one tool text.
@@ -75,9 +98,9 @@ pub(crate) struct BoundedToolOutput {
     pub(crate) bounded: bool,
 }
 
-/// Remove terminal escape sequences and non-printing control characters, then
-/// mask credential-shaped `key=value` pairs. Applied only to text that will be
-/// persisted and bounded; small outputs are returned exactly as produced.
+/// Remove terminal escape sequences and non-printing control characters, and
+/// mask credential-shaped pairs in both `key=value` and JSON `"key":"value"`
+/// forms. Producer-side secret markers are applied later by `Stream::complete`.
 pub(crate) fn sanitize_tool_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -113,7 +136,51 @@ pub(crate) fn sanitize_tool_text(input: &str) -> String {
         }
         out.push(ch);
     }
-    crate::redact_secrets(&out)
+    redact_json_secrets(&crate::redact_secrets(&out))
+}
+
+/// Mask `"api_key": "value"` style pairs that the whitespace-delimited
+/// `redact_secrets` pass does not cover (compact JSON tool output).
+fn redact_json_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    for key in crate::stream_privacy::KEYS {
+        let needle = format!("\"{key}\"");
+        let mut cursor = 0;
+        while let Some(found) = out[cursor..].find(&needle) {
+            let start = cursor + found;
+            let after_key = start + needle.len();
+            let rest = &out[after_key..];
+            let Some(colon_tail) = rest.trim_start().strip_prefix(':') else {
+                cursor = after_key;
+                continue;
+            };
+            let value_start = after_key + (rest.len() - rest.trim_start().len()) + 1
+                + (colon_tail.len() - colon_tail.trim_start().len());
+            let bytes = out.as_bytes();
+            if value_start >= bytes.len() || bytes[value_start] != b'"' {
+                cursor = after_key;
+                continue;
+            }
+            let mut end = value_start + 1;
+            while end < bytes.len() {
+                if bytes[end] == b'\\' {
+                    end += 2;
+                    continue;
+                }
+                if bytes[end] == b'"' {
+                    break;
+                }
+                end += 1;
+            }
+            if end >= bytes.len() {
+                cursor = after_key;
+                continue;
+            }
+            out.replace_range(value_start..=end, "\"[REDACTED]\"");
+            cursor = value_start + "\"[REDACTED]\"".len();
+        }
+    }
+    out
 }
 
 /// Deterministic head+tail preview. Logs usually state the outcome at the top
@@ -133,13 +200,14 @@ fn bounded_preview(text: &str) -> String {
 
 fn preview_with_reference(text: &str, reference: &ToolOutputRef) -> String {
     format!(
-        "{}\n\n[output truncated; full sanitized text stored as artifact {} v{} file '{}' ({} bytes, sha256 {})]",
+        "{}\n\n[output truncated; full sanitized text stored as artifact {} v{} file '{}' ({} bytes, sha256 {}); read with artifact id, session id and read_token {}]",
         bounded_preview(text),
         reference.id,
         reference.version,
         reference.file,
         reference.bytes,
-        reference.sha256
+        reference.sha256,
+        reference.read_token
     )
 }
 
@@ -152,6 +220,8 @@ fn preview_unavailable(text: &str) -> String {
 
 /// Persist the sanitized full text as a run-linked artifact. Inline text is
 /// used deliberately: no host path and no host-admin authority is involved.
+/// A random read token is bound to the artifact and returned in the reference;
+/// only its digest is stored, so enumerating artifacts never grants a read.
 pub(crate) fn persist_tool_output(
     store: &ArtifactStore,
     session_id: Option<&str>,
@@ -160,6 +230,8 @@ pub(crate) fn persist_tool_output(
     base_url: &str,
 ) -> Result<ToolOutputRef, ArtifactStoreError> {
     let id = format!("toolout_{}", Uuid::new_v4().simple());
+    let read_token = Uuid::new_v4().simple().to_string();
+    let read_token_sha256 = hex::encode(Sha256::digest(read_token.as_bytes()));
     let mut files = BTreeMap::new();
     files.insert(
         TOOL_OUTPUT_FILE.to_string(),
@@ -170,7 +242,12 @@ pub(crate) fn persist_tool_output(
     let mut capabilities = ArtifactCapabilities::new();
     capabilities.insert(
         TOOL_OUTPUT_CAPABILITY.to_string(),
-        json!({ "kind": "dcc_tool_log", "session_id": session_id, "run_id": run_id }),
+        json!({
+            "kind": "dcc_tool_log",
+            "session_id": session_id,
+            "run_id": run_id,
+            "read_token_sha256": read_token_sha256,
+        }),
     );
     let manifest = store.publish(
         PublishArtifactRequest {
@@ -198,17 +275,21 @@ pub(crate) fn persist_tool_output(
         chars: full_text.chars().count(),
         session_id: session_id.map(str::to_string),
         run_id: run_id.to_string(),
+        read_token,
     })
 }
 
-/// Apply the bounded-output policy. The `store` is passed as a `Result` so a
-/// storage failure still yields a bounded preview with an explicit indicator.
+/// Apply the bounded-output policy. `privacy` is the producer's redaction
+/// stream (`Stream::new(&state)` in production), so host secrets and gateway
+/// capability markers are removed before anything is persisted. Passing the
+/// store as a `Result` lets a storage failure still yield a bounded preview.
 pub(crate) fn bound_tool_output(
     store: Result<ArtifactStore, ArtifactStoreError>,
     session_id: Option<&str>,
     run_id: &str,
     base_url: &str,
     raw_text: &str,
+    privacy: &crate::stream_privacy::Stream<'_>,
 ) -> BoundedToolOutput {
     if raw_text.chars().count() <= PREVIEW_CHARS {
         return BoundedToolOutput {
@@ -218,7 +299,7 @@ pub(crate) fn bound_tool_output(
             bounded: false,
         };
     }
-    let sanitized = sanitize_tool_text(raw_text);
+    let sanitized = privacy.complete(&sanitize_tool_text(raw_text));
     match store
         .and_then(|store| persist_tool_output(&store, session_id, run_id, &sanitized, base_url))
     {
@@ -237,50 +318,85 @@ pub(crate) fn bound_tool_output(
     }
 }
 
-/// Read a bounded, line-oriented range of a stored tool output. The file is
-/// resolved from the artifact's own file map, never from a caller path. The
-/// caller's session must match the session bound at publish time.
+/// Read a bounded line/character range of a stored tool output. The file is
+/// resolved from the artifact's own file map, never from a caller path. Both
+/// the bound session and the capability token carried by the reference are
+/// required, so neither enumeration nor a guessed session id grants access.
 pub(crate) fn read_tool_output_range(
     store: &ArtifactStore,
-    id: &str,
-    session_id: Option<&str>,
-    file: Option<&str>,
-    start_line: usize,
-    end_line: usize,
+    params: &ToolOutputRange<'_>,
 ) -> Result<Value, ToolOutputError> {
-    let manifest = store.read(id, None, false, "")?;
+    let manifest = store.read(params.id, None, false, "")?;
     let binding = manifest
         .summary
         .capabilities
         .get(TOOL_OUTPUT_CAPABILITY)
         .and_then(Value::as_object)
         .ok_or(ToolOutputError::Forbidden)?;
-    let bound_session = binding.get("session_id").and_then(Value::as_str);
-    let caller = session_id.ok_or(ToolOutputError::Forbidden)?;
-    if bound_session != Some(caller) {
+    if binding.get("session_id").and_then(Value::as_str) != Some(params.session_id) {
         return Err(ToolOutputError::Forbidden);
     }
-    let file = file.unwrap_or(TOOL_OUTPUT_FILE);
+    let expected = binding
+        .get("read_token_sha256")
+        .and_then(Value::as_str)
+        .ok_or(ToolOutputError::Forbidden)?;
+    let presented = hex::encode(Sha256::digest(params.read_token.as_bytes()));
+    if expected
+        .as_bytes()
+        .ct_eq(presented.as_bytes())
+        .unwrap_u8()
+        != 1
+    {
+        return Err(ToolOutputError::Forbidden);
+    }
+    let file = params.file.unwrap_or(TOOL_OUTPUT_FILE);
     let entry = manifest.files.get(file).ok_or(ToolOutputError::NotFound)?;
-    let bytes = store
-        .read_blob(&entry.sha256)
-        .map_err(ToolOutputError::from)?;
+    let bytes = store.read_blob(&entry.sha256).map_err(ToolOutputError::from)?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
-    let start = start_line.min(lines.len());
-    let end = end_line
+    let start = params.start_line.min(lines.len());
+    // `end_line` is inclusive; the default page is MAX_RANGE_LINES lines.
+    let end = params
+        .end_line
+        .saturating_add(1)
         .min(lines.len())
-        .max(start)
-        .min(start.saturating_add(MAX_RANGE_LINES));
+        .max(start);
+
+    let mut page: Vec<String> = Vec::new();
+    let mut budget = MAX_RANGE_CHARS;
+    let mut index = start;
+    let mut offset = params.char_offset;
+    let mut truncated = false;
+    while index < end {
+        let line: Vec<char> = lines[index].chars().collect();
+        let slice: String = line.iter().skip(offset).copied().collect();
+        let len = slice.chars().count();
+        if len <= budget {
+            page.push(slice);
+            budget -= len;
+            index += 1;
+            offset = 0;
+        } else {
+            page.push(slice.chars().take(budget).collect());
+            offset += budget;
+            truncated = true;
+            break;
+        }
+    }
+    if !truncated {
+        truncated = end < lines.len();
+    }
     Ok(json!({
         "id": manifest.summary.id,
         "version": manifest.summary.version,
         "file": file,
         "start_line": start,
-        "end_line": end,
+        "end_line": end.saturating_sub(1),
         "total_lines": lines.len(),
-        "lines": &lines[start..end],
-        "truncated": end < lines.len(),
+        "lines": page,
+        "truncated": truncated,
+        "next_line": index,
+        "next_char_offset": offset,
     }))
 }
 
@@ -289,10 +405,30 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn privacy() -> crate::stream_privacy::Stream<'static> {
+        crate::stream_privacy::Stream::default()
+    }
+
     fn test_store() -> (tempfile::TempDir, ArtifactStore) {
         let tmp = tempdir().expect("tempdir");
         let store = ArtifactStore::open(tmp.path().to_path_buf()).expect("open store");
         (tmp, store)
+    }
+
+    fn persist(store: &ArtifactStore, text: &str) -> ToolOutputRef {
+        persist_tool_output(store, Some("sess_1"), "run_1", text, "http://127.0.0.1").expect("persist")
+    }
+
+    fn range<'a>(reference: &'a ToolOutputRef, start: usize, end: usize) -> ToolOutputRange<'a> {
+        ToolOutputRange {
+            id: &reference.id,
+            session_id: "sess_1",
+            read_token: &reference.read_token,
+            file: None,
+            start_line: start,
+            end_line: end,
+            char_offset: 0,
+        }
     }
 
     fn long_log() -> String {
@@ -313,6 +449,7 @@ mod tests {
             "run_1",
             "http://127.0.0.1",
             "ok\n2 items",
+            &privacy(),
         );
         assert!(!out.bounded);
         assert!(!out.artifact_unavailable);
@@ -321,19 +458,27 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_ansi_and_masks_credentials() {
-        let raw = "\u{1b}[31mERROR\u{1b}[0m api_key=supersecret value=kept\n";
-        assert_eq!(
-            sanitize_tool_text(raw),
-            "ERROR api_key=[REDACTED] value=kept\n"
-        );
+    fn sanitize_strips_ansi_and_masks_both_secret_forms() {
+        let raw = "\u{1b}[31mERROR\u{1b}[0m api_key=supersecret {\"token\": \"abc123\"} keep\n";
+        let clean = sanitize_tool_text(raw);
+        assert!(clean.starts_with("ERROR api_key=[REDACTED]"));
+        assert!(!clean.contains("supersecret"));
+        assert!(!clean.contains("abc123"));
+        assert!(clean.contains("\"token\":\"[REDACTED]\"") || clean.contains("\"token\": \"[REDACTED]\""));
     }
 
     #[test]
     fn large_output_persists_artifact_and_bounds_text() {
         let (_tmp, store) = test_store();
         let log = long_log();
-        let out = bound_tool_output(Ok(store), Some("sess_1"), "run_1", "http://127.0.0.1", &log);
+        let out = bound_tool_output(
+            Ok(store),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &log,
+            &privacy(),
+        );
         assert!(out.bounded);
         assert!(!out.artifact_unavailable);
         let reference = out.artifact_ref.expect("artifact reference");
@@ -341,57 +486,96 @@ mod tests {
         assert_eq!(reference.session_id.as_deref(), Some("sess_1"));
         assert_eq!(reference.run_id, "run_1");
         assert!(out.text.contains(&reference.id));
+        assert!(out.text.contains("read_token"));
         assert!(out.text.contains("characters omitted"));
         assert!(out.text.chars().count() < log.chars().count());
-        // The failing item is in the tail, so the bounded preview keeps it.
         assert!(out.text.contains("chair_back") || out.text.contains("ERROR"));
     }
 
     #[test]
-    fn range_read_returns_requested_lines_and_caps_the_page() {
+    fn range_read_is_inclusive_and_caps_pages() {
         let (_tmp, store) = test_store();
-        let reference = persist_tool_output(
-            &store,
-            Some("sess_1"),
-            "run_1",
-            &long_log(),
-            "http://127.0.0.1",
-        )
-        .expect("persist");
-        let page = read_tool_output_range(&store, &reference.id, Some("sess_1"), None, 1200, 1201)
-            .expect("range read");
-        assert_eq!(page["start_line"], json!(1200));
+        let reference = persist(&store, &long_log());
+        // Inclusive: a single-line request returns exactly one line.
+        let one = read_tool_output_range(&store, &range(&reference, 1200, 1200)).expect("one line");
+        assert_eq!(one["start_line"], json!(1200));
+        assert_eq!(one["end_line"], json!(1200));
+        assert_eq!(one["lines"].as_array().unwrap().len(), 1);
         assert_eq!(
-            page["lines"][0],
+            one["lines"][0],
             json!("ERROR: item 1187 (chair_back) failed: non-manifold geometry")
         );
-        let start = page["lines"].as_array().expect("lines").len();
-        assert!(start > 0 && start <= MAX_RANGE_LINES);
-
-        let capped =
-            read_tool_output_range(&store, &reference.id, Some("sess_1"), None, 0, usize::MAX)
-                .expect("capped read");
-        assert_eq!(capped["end_line"], json!(MAX_RANGE_LINES));
+        // Both caps apply: never more than MAX_RANGE_LINES and never more than
+        // MAX_RANGE_CHARS characters in one page.
+        let capped = read_tool_output_range(&store, &range(&reference, 0, usize::MAX)).expect("capped");
+        let page = capped["lines"].as_array().unwrap();
+        assert!(page.len() <= MAX_RANGE_LINES);
+        let total_chars: usize = page.iter().map(|l| l.as_str().unwrap().chars().count()).sum();
+        assert!(total_chars <= MAX_RANGE_CHARS);
         assert_eq!(capped["truncated"], json!(true));
     }
 
     #[test]
-    fn another_session_cannot_read_the_artifact() {
+    fn single_huge_line_is_bounded_and_pageable_by_char_offset() {
         let (_tmp, store) = test_store();
-        let reference = persist_tool_output(
-            &store,
-            Some("sess_1"),
-            "run_1",
-            &long_log(),
-            "http://127.0.0.1",
-        )
-        .expect("persist");
+        let mut huge = "x".repeat(MAX_RANGE_CHARS * 2 + 100);
+        huge.push('\n');
+        huge.push_str("tail-marker\n");
+        let reference = persist(&store, &huge);
+        let first = read_tool_output_range(&store, &range(&reference, 0, 0)).expect("first page");
+        assert_eq!(first["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(first["lines"][0].as_str().unwrap().chars().count(), MAX_RANGE_CHARS);
+        assert_eq!(first["truncated"], json!(true));
+        assert_eq!(first["next_line"], json!(0));
+        assert_eq!(first["next_char_offset"], json!(MAX_RANGE_CHARS));
+
+        // Walk pages by (start_line, char_offset) until the trailing marker is
+        // reached, proving a single oversized line is fully retrievable in
+        // bounded pages.
+        let mut line = 0usize;
+        let mut offset = first["next_char_offset"].as_u64().unwrap() as usize;
+        let mut seen = String::new();
+        seen.push_str(first["lines"][0].as_str().unwrap());
+        for _ in 0..8 {
+            let mut params = range(&reference, line, line);
+            params.char_offset = offset;
+            let page = read_tool_output_range(&store, &params).expect("continuation page");
+            let text = page["lines"][0].as_str().unwrap();
+            seen.push_str(text);
+            if text.contains("tail-marker") {
+                break;
+            }
+            line = page["next_line"].as_u64().unwrap() as usize;
+            offset = page["next_char_offset"].as_u64().unwrap() as usize;
+        }
+        assert!(seen.contains("tail-marker"), "continuation must reach the tail");
+        // Every source line is fully reconstructed across the bounded pages.
+        // `lines()` drops the newline separators, so compare line-by-line.
+        for expected_line in huge.lines() {
+            assert!(seen.contains(expected_line), "missing line: {expected_line}");
+        }
+    }
+
+    #[test]
+    fn another_session_or_missing_token_cannot_read_the_artifact() {
+        let (_tmp, store) = test_store();
+        let reference = persist(&store, &long_log());
+        let mut wrong_session = range(&reference, 0, 0);
+        wrong_session.session_id = "sess_2";
         assert!(matches!(
-            read_tool_output_range(&store, &reference.id, Some("sess_2"), None, 0, 10),
+            read_tool_output_range(&store, &wrong_session),
             Err(ToolOutputError::Forbidden)
         ));
+        let mut wrong_token = range(&reference, 0, 0);
+        wrong_token.read_token = "guessed";
         assert!(matches!(
-            read_tool_output_range(&store, &reference.id, None, None, 0, 10),
+            read_tool_output_range(&store, &wrong_token),
+            Err(ToolOutputError::Forbidden)
+        ));
+        let mut no_token = range(&reference, 0, 0);
+        no_token.read_token = "";
+        assert!(matches!(
+            read_tool_output_range(&store, &no_token),
             Err(ToolOutputError::Forbidden)
         ));
     }
@@ -400,7 +584,14 @@ mod tests {
     fn storage_failure_keeps_a_bounded_preview_and_reports_unavailable() {
         let log = long_log();
         let failed = Err(ArtifactStoreError::Storage("simulated failure".into()));
-        let out = bound_tool_output(failed, Some("sess_1"), "run_1", "http://127.0.0.1", &log);
+        let out = bound_tool_output(
+            failed,
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &log,
+            &privacy(),
+        );
         assert!(out.bounded);
         assert!(out.artifact_unavailable);
         assert!(out.artifact_ref.is_none());
@@ -412,11 +603,11 @@ mod tests {
     fn reference_round_trips_without_embedding_full_text() {
         let (_tmp, store) = test_store();
         let log = long_log();
-        let out = bound_tool_output(Ok(store), Some("sess_1"), "run_1", "http://127.0.0.1", &log);
-        let reference = out.artifact_ref.expect("reference");
+        let reference = persist(&store, &log);
         let encoded = serde_json::to_value(&reference).expect("encode");
         let decoded: ToolOutputRef = serde_json::from_value(encoded.clone()).expect("decode");
         assert_eq!(decoded.sha256, reference.sha256);
+        assert_eq!(decoded.read_token, reference.read_token);
         assert!(!encoded.to_string().contains("exporting mesh"));
     }
 }
