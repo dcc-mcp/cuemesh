@@ -102,11 +102,14 @@ pub(crate) struct BoundedToolOutput {
 /// (status, counts, receipts, paging markers) stay verbatim; only oversized
 /// fields are replaced by a bounded preview.
 const FIELD_BUDGET_CHARS: usize = 2000;
-/// Shared total budget for the serialized structured copy. Oversized fields
-/// and array elements draw from the same pool, so many large elements cannot
-/// inflate the model-facing value beyond this bound. Receipt fields are
-/// objects' keys, which are always retained, so status/count/request_id stay.
+/// Shared total budget for the serialized structured copy. Every string draws
+/// from the same pool, so many individually-small fields (e.g. 64 x 1,999
+/// chars) cannot inflate the model-facing value beyond this bound.
 const STRUCTURED_BUDGET_CHARS: usize = 8000;
+/// Short scalar strings (statuses, request ids, paging markers, names) are
+/// receipts: keep them verbatim even after the shared budget is spent so
+/// machine-readable fields survive regardless of key ordering.
+const RECEIPT_CHAR_LIMIT: usize = 128;
 
 /// Result of bounding a structured JSON tool result. The `value` stays valid
 /// JSON so receipt/count fields remain machine-parseable.
@@ -532,17 +535,21 @@ fn bound_json_field(value: &Value, budget: &mut usize) -> Value {
     match value {
         Value::String(text) => {
             let len = text.chars().count();
-            // Small scalar receipts (status, request_id, paging markers) stay
-            // verbatim even when the shared budget is spent; only oversized
-            // fields draw from it.
-            if len <= FIELD_BUDGET_CHARS {
-                value.clone()
-            } else {
-                let allowance = (*budget).min(FIELD_BUDGET_CHARS);
-                let preview = bounded_preview_with_budget(text, allowance);
-                *budget = budget.saturating_sub(preview.chars().count());
-                json!(preview)
+            // Short scalar receipts (status, request_id, paging markers,
+            // names) stay verbatim regardless of the shared budget so
+            // machine-readable fields survive independent of key ordering.
+            if len <= RECEIPT_CHAR_LIMIT {
+                return value.clone();
             }
+            // Every other string draws from the shared budget, even when it
+            // is below the per-field cap. Otherwise many individually-small
+            // strings (e.g. 64 x 1,999 chars) would bypass the budget and
+            // inflate the model-facing copy to ~127 KB. Once the budget is
+            // spent only a short omission marker remains.
+            let allowance = (*budget).min(FIELD_BUDGET_CHARS);
+            let preview = bounded_preview_with_budget(text, allowance);
+            *budget = budget.saturating_sub(preview.chars().count());
+            json!(preview)
         }
         Value::Object(_) | Value::Array(_) => bound_json_value(value, budget),
         other => other.clone(),
@@ -1018,6 +1025,42 @@ mod tests {
         // bounded by the shared budget (with small slack for element wrappers).
         assert_eq!(out.value["status"], json!("ok"));
         assert_eq!(out.value["request_id"], json!("req-budget"));
+        assert_eq!(out.value["count"], json!(64));
+        let rendered = out.value.to_string();
+        assert!(
+            rendered.chars().count() < 3 * STRUCTURED_BUDGET_CHARS,
+            "structured copy must stay bounded, got {} chars",
+            rendered.chars().count()
+        );
+    }
+
+    #[test]
+    fn structured_copy_bounds_many_strings_just_under_field_budget() {
+        let (_tmp, store) = test_store();
+        // Exact reviewer repro: 64 elements x 1,999 chars. Each string is
+        // below FIELD_BUDGET_CHARS, so the old "small fields stay verbatim"
+        // rule let all of them through (~128 KB) despite the shared budget.
+        let objects: Vec<Value> = (0..64)
+            .map(|i| json!({"name": format!("obj_{i:02}"), "blob": "y".repeat(FIELD_BUDGET_CHARS - 1)}))
+            .collect();
+        let value = json!({
+            "status": "ok",
+            "request_id": "req-budget-1999",
+            "count": objects.len(),
+            "objects": objects,
+        });
+        let out = bound_tool_value(
+            Ok(store),
+            Some("sess_1"),
+            "run_1",
+            "http://127.0.0.1",
+            &value,
+            &privacy(),
+        );
+        assert!(out.bounded);
+        // Receipt fields survive intact even though payload exhausted the budget.
+        assert_eq!(out.value["status"], json!("ok"));
+        assert_eq!(out.value["request_id"], json!("req-budget-1999"));
         assert_eq!(out.value["count"], json!(64));
         let rendered = out.value.to_string();
         assert!(
