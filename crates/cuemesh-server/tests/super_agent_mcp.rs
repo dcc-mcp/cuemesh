@@ -619,7 +619,7 @@ async fn super_agent_mcp_cuts_schema_bloat_and_drives_full_headless_workflow() {
 
 #[tokio::test]
 async fn super_agent_mcp_profile_tool_gating_and_default_profile_budget() {
-    // Default profile: 26 legacy tools vs 7 super-agent tools (>50% schema byte reduction).
+    // Default profile: 27 legacy tools vs 7 super-agent tools (>50% schema byte reduction).
     let (default_app, _dir1) = build_app_with_profile("default").await;
     let sa_default = rpc_call(&default_app, "/mcp/super-agent", "tools/list", json!({})).await;
     let leg_default = rpc_call(&default_app, "/mcp", "tools/list", json!({})).await;
@@ -632,7 +632,9 @@ async fn super_agent_mcp_profile_tool_gating_and_default_profile_budget() {
         (1.0 - (sa_bytes as f64 / leg_bytes as f64)) * 100.0
     );
     assert_eq!(sa_len, 7);
-    assert_eq!(leg_len, 26);
+    // The legacy surface now also advertises the scoped `read_tool_output`
+    // reader alongside the 26 pre-existing default-profile tools.
+    assert_eq!(leg_len, 27);
     let retained = leg_default["tools"]
         .as_array()
         .unwrap()

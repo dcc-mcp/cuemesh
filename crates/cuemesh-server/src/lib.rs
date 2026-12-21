@@ -68,6 +68,7 @@ mod surface_bridge;
 mod sync;
 mod thread_recall;
 mod tool_activity;
+mod tool_output_preview;
 mod turn_admission;
 mod web_chat;
 mod work;
@@ -529,6 +530,18 @@ impl AppState {
         };
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
+    }
+
+    /// Dedicated store for persisted tool outputs. It lives under the account's
+    /// artifact root in its own namespace, so generic artifact listing, reads,
+    /// supporting-file downloads and blob serving (all rooted at the parent
+    /// store) cannot enumerate or retrieve a stored tool log. Only the bounded
+    /// range-read interfaces use this accessor.
+    pub fn tool_output_store(
+        &self,
+    ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
+        let base = self.artifact_store()?;
+        artifacts::store::ArtifactStore::open(base.root().join("tool-outputs"))
     }
 
     pub(crate) fn broadcast_artifact_event(&self, payload: Value) {
@@ -3781,7 +3794,7 @@ async fn spawn_agent_process(
             process.args(["--tools", ""]);
             process.args([
                 "--allowedTools",
-                "mcp__dcc__inspect_instance,mcp__dcc__list_skills,mcp__dcc__list_scene_objects",
+                "mcp__dcc__inspect_instance,mcp__dcc__list_skills,mcp__dcc__list_scene_objects,mcp__dcc__read_tool_output",
             ]);
         } else if let Some(tools) = entrypoint.extra.get("tools").and_then(Value::as_str) {
             process.args(["--tools", tools]);
