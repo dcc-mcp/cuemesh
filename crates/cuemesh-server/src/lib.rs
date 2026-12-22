@@ -73,6 +73,7 @@ mod turn_admission;
 mod web_chat;
 mod work;
 mod work_trackers;
+mod worktree_reclaim;
 mod workflows;
 
 use axum::body::Bytes;
@@ -517,6 +518,18 @@ impl AppState {
         self.relay_runtime.active_public_base().await
     }
 
+    /// Resolve the configured artifact store root without consulting the cache.
+    pub fn configured_artifact_root(&self) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.artifact_dir_override {
+            return Some(dir.clone());
+        }
+        std::env::var("CUEMESH_ARTIFACTS_DIR")
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     pub fn artifact_store(
         &self,
     ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
@@ -531,6 +544,7 @@ impl AppState {
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
     }
+
 
     /// Dedicated store for persisted tool outputs. It lives under the account's
     /// artifact root in its own namespace, so generic artifact listing, reads,
@@ -873,6 +887,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
+        .route(
+            "/api/v1/runs/{id}/worktree",
+            post(register_task_worktree)
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    collaboration::require_instance_owner,
+                )),
+        )
+        .route(
+            "/api/v1/runs/{id}/worktree-reclaim",
+            post(reclaim_task_worktree),
+        )
         .route(
             "/api/v1/runs/{run_id}/approvals/{approval_id}",
             post(run_approvals::decide),
@@ -3004,6 +3030,71 @@ async fn prompt_acp_session(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     Ok((output, response.get("cuemeshUsage").cloned()))
+}
+
+/// Register a task-owned worktree prepared by an executing runtime.
+#[derive(Deserialize)]
+struct RegisterWorktreeRequest {
+    checkout: String,
+    worktree: String,
+    #[serde(default)]
+    delivery_kind: Option<String>,
+    #[serde(default)]
+    delivery_proof: Option<String>,
+}
+
+async fn register_task_worktree(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+    Json(request): Json<RegisterWorktreeRequest>,
+) -> Result<Json<Value>, ServerError> {
+    // A worktree can only be registered for a live task.
+    let _task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let delivery = match (request.delivery_kind.as_deref(), request.delivery_proof.as_deref()) {
+        (Some(kind), Some(proof)) => {
+            let kind = worktree_reclaim::DeliveryKind::deserialize(kind.trim())
+                .ok_or_else(|| ServerError::InvalidRequest("unknown delivery kind".into()))?;
+            Some((kind, proof))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ServerError::InvalidRequest(
+                "delivery kind and proof must be provided together".into(),
+            ))
+        }
+    };
+    worktree_reclaim::record_ownership(
+        &state,
+        &id,
+        std::path::Path::new(&request.checkout),
+        std::path::Path::new(&request.worktree),
+        delivery,
+    )
+    .await?;
+    Ok(Json(json!({"status": "registered", "task_id": id})))
+}
+
+/// Re-attempt reclamation of a task-owned worktree after its delivery or
+/// durable report was verified. The outcome is also shown on the task record.
+async fn reclaim_task_worktree(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let decision = worktree_reclaim::retry_task(&state, &id).await?;
+    let outcome = match &decision {
+        worktree_reclaim::ReclaimDecision::Removed => "removed",
+        worktree_reclaim::ReclaimDecision::Deferred(_) => "deferred",
+    };
+    let reason = match &decision {
+        worktree_reclaim::ReclaimDecision::Removed => None,
+        worktree_reclaim::ReclaimDecision::Deferred(reason) => Some(reason.as_str()),
+    };
+    let _ = worktree_reclaim::record_deferral(&state, &id, outcome, reason).await;
+    Ok(Json(json!({"status": outcome, "reason": reason})))
 }
 
 async fn list_runs(

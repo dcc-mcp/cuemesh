@@ -108,6 +108,22 @@ pub(super) fn start(
             }
             let mut fault = None;
             if recovered {
+                // Reclaim stopped, delivered task worktrees before admitting new
+                // lanes. Deferrals are persisted on the task and status registry
+                // so the reason stays visible without blocking scheduling.
+                if let Ok(results) = worktree_reclaim::reclaim_ready(&state).await {
+                    for (task_id, decision) in results {
+                        let (outcome, reason) = match &decision {
+                            worktree_reclaim::ReclaimDecision::Removed => ("removed", None),
+                            worktree_reclaim::ReclaimDecision::Deferred(reason) => {
+                                ("deferred", Some(reason.as_str()))
+                            }
+                        };
+                        let _ =
+                            worktree_reclaim::record_deferral(&state, &task_id, outcome, reason)
+                                .await;
+                    }
+                }
                 // A bot schedule failure should be visible but must not starve
                 // independent queued work. A failed claim takes precedence.
                 let dispatch_res = tokio::select! {
@@ -158,6 +174,26 @@ pub(super) fn start(
                                     break;
                                 }
                                 _ = personal::tick_scheduler_for(&acct_state) => {}
+                            }
+                            if let Ok(results) = worktree_reclaim::reclaim_ready(&acct_state).await
+                            {
+                                for (task_id, decision) in results {
+                                    let (outcome, reason) = match &decision {
+                                        worktree_reclaim::ReclaimDecision::Removed => {
+                                            ("removed", None)
+                                        }
+                                        worktree_reclaim::ReclaimDecision::Deferred(reason) => {
+                                            ("deferred", Some(reason.as_str()))
+                                        }
+                                    };
+                                    let _ = worktree_reclaim::record_deferral(
+                                        &acct_state,
+                                        &task_id,
+                                        outcome,
+                                        reason,
+                                    )
+                                    .await;
+                                }
                             }
                             scoped_states.push(acct_state);
                         }

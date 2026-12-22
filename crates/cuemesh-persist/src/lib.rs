@@ -260,6 +260,9 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         session: &SessionRecord,
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError>;
+    /// Atomically replace one key inside a task's context JSON without
+    /// overwriting unrelated task fields changed by concurrent writers.
+    async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError>;
 
     /// Record an early refusal without opening a child session. Admission rechecks.
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError>;
@@ -369,6 +372,9 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError>;
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
+    /// Synchronous task lookup for `spawn_blocking` workers that must not hold
+    /// a Tokio runtime thread while querying SQLite.
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError>;
     async fn record_usage(&self, entry: UsageEntry) -> Result<(UsageRecord, bool), PersistError>;
     async fn usage_page(&self, filter: UsageFilter) -> Result<UsagePage, PersistError>;
@@ -1405,6 +1411,38 @@ impl Store for RelationalStore {
         Ok(())
     }
 
+    async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let current: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(PersistError::NotFound(format!("task {id}")));
+        };
+        let mut context: Value = current
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        if !context.is_object() {
+            context = Value::Object(Default::default());
+        }
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(key.to_owned(), value.clone());
+        transaction.execute(
+            "UPDATE tasks SET context_json = ?1 WHERE id = ?2",
+            params![context.to_string(), id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError> {
         let connection = self.read_connection()?;
         let mut statement = connection.prepare(&format!(
@@ -1417,6 +1455,10 @@ impl Store for RelationalStore {
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
+        self.get_task_blocking(id)
+    }
+
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
         Ok(turns::task_by_id(&*self.read_connection()?, id)?)
     }
 
