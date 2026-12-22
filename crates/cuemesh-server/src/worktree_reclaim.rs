@@ -11,9 +11,11 @@ use crate::artifacts::store::ArtifactStore;
 use crate::{AppState, ServerError};
 use cuemesh_core::TaskRecord;
 use cuemesh_persist::PersistError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -75,14 +77,16 @@ fn path_key(path: &Path) -> Option<String> {
             Component::ParentDir => return None,
         }
     }
+    // Git's --porcelain paths use forward slashes even on Windows; normalize
+    // separators so path comparisons match the OS path returned by Git.
+    let flattened = normalized.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
     {
-        let bytes = normalized.to_string_lossy().to_lowercase();
-        Some(bytes)
+        Some(flattened.to_lowercase())
     }
     #[cfg(not(windows))]
     {
-        Some(normalized.to_string_lossy().into_owned())
+        Some(flattened)
     }
 }
 
@@ -165,6 +169,7 @@ pub(crate) async fn reclaim_ready(
     let status_map = statuses.as_object_mut().ok_or_else(|| {
         ServerError::InvalidRequest("task worktree status registry is corrupted".into())
     })?;
+    let initial_status_count = status_map.len();
 
     let mut results = Vec::new();
     for (key, entry) in entries {
@@ -190,10 +195,11 @@ pub(crate) async fn reclaim_ready(
         }
         results.push((ownership.task_id.clone(), decision));
     }
-    if results
-        .iter()
-        .any(|(_, d)| matches!(d, ReclaimDecision::Removed))
-        || status_map.len() < statuses.as_object().map_or(0, |m| m.len())
+    // Persist both removals and pure deferral scans: without this, a deferred
+    // worktree would be re-inspected on every scheduler tick.
+    if !results.is_empty()
+        || status_map.len() < initial_status_count
+        || statuses.as_object().map_or(0, |m| m.len()) != initial_status_count
     {
         state
             .store
@@ -203,13 +209,12 @@ pub(crate) async fn reclaim_ready(
     let removed_keys: Vec<&String> = results
         .iter()
         .filter(|(_, d)| matches!(d, ReclaimDecision::Removed))
-        .map(|(task_id, _)| {
+        .filter_map(|(task_id, _)| {
             entries
                 .iter()
                 .find(|(_, entry)| entry.get("task_id").and_then(Value::as_str) == Some(task_id))
                 .map(|(key, _)| key)
         })
-        .flatten()
         .collect();
     if !removed_keys.is_empty() {
         let (current_revision, mut current) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
@@ -339,8 +344,9 @@ impl Ownership {
     }
 }
 
-async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
-    let task = match state.store.get_task(&ownership.task_id).await {
+/// Run blocking Git and SQLite inspection off the async scheduler/request path.
+fn evaluate_blocking(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
+    let task = match state.store.get_task_blocking(&ownership.task_id) {
         Ok(Some(task)) => task,
         Ok(None) => return ReclaimDecision::Deferred("task record is missing".into()),
         Err(_) => return ReclaimDecision::Deferred("task state could not be read".into()),
@@ -377,6 +383,71 @@ async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
     }
 }
 
+async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
+    let state = state.clone();
+    let task_id = ownership.task_id.clone();
+    let checkout = ownership.checkout.clone();
+    let worktree = ownership.worktree.clone();
+    let delivery = ownership.delivery.clone();
+    tokio::task::spawn_blocking(move || {
+        evaluate_blocking(
+            &state,
+            &Ownership {
+                task_id,
+                checkout,
+                worktree,
+                delivery,
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|_| ReclaimDecision::Deferred("worktree inspection task failed".into()))
+}
+
+/// Verify that the delivery commit is reachable from a published ref in the
+/// original checkout AND that the owned worktree's HEAD is contained in that
+/// published ref (no unpushed local commits may be discarded).
+fn verify_published_commit(checkout: &Path, worktree: &Path, proof: &str) -> Option<String> {
+    if !git_ok(checkout, &["cat-file", "-e", proof]) {
+        return Some("delivery commit is not published outside the task checkout".into());
+    }
+    let head = match git_output(worktree, &["rev-parse", "HEAD"]) {
+        Ok(head) => head.trim().to_owned(),
+        Err(_) => return Some("owned worktree HEAD could not be read".into()),
+    };
+    if !valid_hex(&head) {
+        return Some("owned worktree HEAD is invalid".into());
+    }
+    let refs = match git_output(checkout, &["for-each-ref", "--format=%(refname)"]) {
+        Ok(refs) => refs,
+        Err(_) => return Some("published Git refs could not be read".into()),
+    };
+    let mut published = false;
+    for reference in refs.lines().map(str::trim).filter(|r| !r.is_empty()) {
+        if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/")) {
+            continue;
+        }
+        // A task's own local branch is not proof of delivery; only refs published
+        // outside the task branch namespace count (e.g. main, published/*, tags).
+        if reference.starts_with("refs/heads/task/") {
+            continue;
+        }
+        if git_ok(checkout, &["merge-base", "--is-ancestor", &head, reference])
+            && git_ok(checkout, &["merge-base", "--is-ancestor", proof, reference])
+        {
+            published = true;
+            break;
+        }
+    }
+    if !published {
+        return Some(
+            "delivery commit and owned worktree HEAD are not referenced by a published branch or tag"
+                .into(),
+        );
+    }
+    None
+}
+
 fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
     let (kind, proof) = ownership.delivery.as_ref()?;
     match kind {
@@ -384,18 +455,7 @@ fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
             if !valid_hex(proof) {
                 return Some("delivery commit hash is invalid".into());
             }
-            if !git_ok(&ownership.checkout, &["cat-file", "-e", proof]) {
-                return Some("delivery commit is not published outside the task checkout".into());
-            }
-            // A published branch, PR commit or patch must be reachable from a
-            // ref in the original checkout, not only dangling in the worktree.
-            if !git_ok(&ownership.checkout, &["branch", "--contains", proof])
-                && !git_ok(&ownership.checkout, &["tag", "--contains", proof])
-            {
-                return Some(
-                    "delivery commit is not referenced by a published branch or tag".into(),
-                );
-            }
+            return verify_published_commit(&ownership.checkout, &ownership.worktree, proof);
         }
         DeliveryKind::Artifact => {
             if !valid_sha256(proof) {
@@ -414,7 +474,7 @@ fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
 }
 
 /// Verify one content-addressed durable report whose SHA-256 matches the
-/// designated report file and whose metadata links it to this task.
+/// designated report file and whose artifact belongs to this exact task.
 fn verify_artifact_report(store: &ArtifactStore, expected_sha256: &str, task_id: &str) -> bool {
     let bytes = match store.read_blob(expected_sha256) {
         Ok(bytes) => bytes,
@@ -424,54 +484,69 @@ fn verify_artifact_report(store: &ArtifactStore, expected_sha256: &str, task_id:
     if digest != expected_sha256 {
         return false;
     }
-    // Query the artifact database with the store's own connection flags first;
-    // fall back to read-only if a Windows WAL handle is unavailable.
-    let db_path = store.root().join("artifacts.sqlite3");
-    for flags in [
-        rusqlite::OpenFlags::default(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ] {
-        let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
-            continue;
-        };
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT a.job_id, a.title, a.description, v.files_json
-             FROM artifact_versions v
-             JOIN artifacts a ON a.id = v.id AND a.head_version = v.version
-             WHERE a.deleted = 0 ORDER BY a.updated_at DESC",
-        ) else {
-            continue;
-        };
-        let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        }) else {
-            continue;
-        };
-        for row in rows.flatten() {
-            let files: std::collections::BTreeMap<
-                String,
-                crate::artifacts::types::StoredArtifactFile,
-            > = serde_json::from_str(&row.3).unwrap_or_default();
-            if !files.values().any(|file| file.sha256 == expected_sha256) {
-                continue;
+    store
+        .job_owns_blob(task_id, expected_sha256)
+        .unwrap_or(false)
+}
+
+/// Git worktree list --porcelain entry for one worktree.
+struct WorktreeEntry {
+    path: PathBuf,
+    head: String,
+}
+
+fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreeEntry> = None;
+    for line in output.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
             }
-            let belongs_to_task = row.0.as_deref() == Some(task_id)
-                || row.1.contains(task_id)
-                || row.2.as_deref().unwrap_or_default().contains(task_id);
-            if belongs_to_task {
-                return true;
+            current = Some(WorktreeEntry {
+                path: PathBuf::from(path.trim()),
+                head: String::new(),
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = head.trim().to_owned();
             }
         }
     }
-    false
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a).is_some() && path_key(a) == path_key(b)
+}
+
+/// Check the exact linked worktree identity against `git worktree list --porcelain`.
+/// Fail closed: any missing, unreadable or mismatched metadata defers cleanup.
+fn confirm_worktree_ownership(checkout: &Path, worktree: &Path, admin: &Path) -> Option<String> {
+    let list = match git_output(checkout, &["worktree", "list", "--porcelain"]) {
+        Ok(list) => list,
+        Err(_) => return Some("managed Git worktrees could not be listed".into()),
+    };
+    let entries = parse_worktree_list(&list);
+    if !entries.iter().any(|entry| same_path(&entry.path, worktree)) {
+        return Some("worktree is not owned by this checkout".into());
+    }
+    let name = worktree.file_name()?.to_string_lossy();
+    let gitdir_file = admin.join(name.as_ref()).join("gitdir");
+    let reported = match fs::read_to_string(&gitdir_file) {
+        Ok(reported) => reported.trim().to_owned(),
+        Err(_) => return Some("worktree ownership metadata could not be read".into()),
+    };
+    let expected = worktree.join(".git");
+    let reported_path = PathBuf::from(&reported);
+    // Git writes the absolute path to the worktree's .git file into <admin>/<name>/gitdir.
+    if !same_path(&reported_path, &expected) {
+        return Some("worktree is not owned by this checkout".into());
+    }
+    None
 }
 
 /// Return a deferral reason when the worktree is not a clean linked worktree or
@@ -492,14 +567,8 @@ fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
     if !admin.is_dir() {
         return Some("checkout has no managed linked worktrees".into());
     }
-    let name = worktree.file_name()?.to_string_lossy();
-    let admin_entry = admin.join(name.as_ref());
-    let gitdir_file = admin_entry.join("gitdir");
-    let reported = fs::read_to_string(&gitdir_file).ok()?;
-    let expected = worktree.join(".git");
-    let reported_path = PathBuf::from(reported.trim());
-    if reported_path != expected {
-        return Some("worktree is not owned by this checkout".into());
+    if let Some(reason) = confirm_worktree_ownership(checkout, worktree, &admin) {
+        return Some(reason);
     }
     let status = match git_output(
         worktree,
@@ -510,46 +579,110 @@ fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
     };
     // A designated report lives in the task-owned ignored path and may be the
     // only copy of a deliverable even though Git calls the worktree clean.
-    let report = collect_report_files(&worktree.join(".cuemesh").join("task-reports"))
-        .into_iter()
-        .min();
+    let reports = collect_report_files(&worktree.join(".cuemesh").join("task-reports"));
     let mut meaningful = Vec::new();
-    // `git status --porcelain=v1 --untracked-files=all` quotes paths with
-    // spaces/non-ASCII; unquote a simple quoted path before prefix matching.
     let target = IGNORED_TARGET.trim_start_matches('/');
     for line in status.lines() {
-        let raw_path = line.get(3..).unwrap_or_default().trim();
-        let unquoted = raw_path.trim_matches('"').replace("\\/", "/");
-        let path = unquoted.trim_start_matches('/');
-        if path.is_empty() || path == target || path.starts_with(&format!("{target}/")) {
+        // Porcelain v1: XY PATH, or XY ORIG_PATH -> PATH for copies/renames.
+        // Quote-wrapped paths use C-style escapes; decode the basic ones Git emits.
+        let raw_path = line.get(3..).unwrap_or_default();
+        let (original, path) = match raw_path.split_once(" -> ") {
+            Some((orig, moved)) => (Some(unquote_git_path(orig)), unquote_git_path(moved)),
+            None => (None, unquote_git_path(raw_path)),
+        };
+        let path = path.trim_start_matches('/');
+        let original = original.map(|p| p.trim_start_matches('/').to_owned());
+        if path.is_empty() || is_ignored_target(path, target) {
             continue;
+        }
+        // A rename/copy out of the designated report directory (or into it)
+        // changes tracked content outside the ignored path and must defer.
+        if original
+            .as_deref()
+            .is_some_and(|orig| is_ignored_target(orig, target))
+        {
+            return Some("worktree has modified or untracked content".into());
         }
         meaningful.push(line);
     }
     if !meaningful.is_empty() {
         return Some("worktree has modified or untracked content".into());
     }
-    if let Some(report) = report {
-        let sha = match fs::read(&report) {
-            Ok(bytes) => Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>(),
-            Err(_) => return Some("designated report could not be read".into()),
-        };
-        let store = match state.artifact_store() {
-            Ok(store) => store,
-            Err(_) => return Some("durable artifact store is unavailable".into()),
-        };
-        if !verify_artifact_report(&store, &sha, &ownership.task_id) {
-            return Some(format!(
-                "designated report {} has not been verified in durable task storage",
-                report.strip_prefix(worktree).unwrap_or(&report).display()
-            ));
-        }
+    if !verify_designated_reports(state, ownership, &reports) {
+        return Some("designated report has not been verified in durable task storage".into());
     }
     // Regenerable ignored caches (target/, __pycache__, etc.) are not retained.
     None
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(quoted) = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix("\\/\"").or_else(|| s.strip_suffix('"')))
+    else {
+        return trimmed.to_owned();
+    };
+    let mut out = Vec::with_capacity(quoted.len());
+    let mut chars = quoted.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push(b'\n'),
+            Some('r') => out.push(b'\r'),
+            Some('t') => out.push(b'\t'),
+            Some('"') => out.push(b'"'),
+            Some('\\') => out.push(b'\\'),
+            Some('/') => out.push(b'/'),
+            // Git quotes non-ASCII bytes as \ooo octal escapes.
+            Some(d @ '0'..='7') => {
+                let mut byte = (d as u8 - b'0') as u32;
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(o @ '0'..='7') => {
+                            byte = byte * 8 + (*o as u8 - b'0') as u32;
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(byte as u8);
+            }
+            Some(other) => {
+                let mut buf = [0u8; 4];
+                out.push(b'\\');
+                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+            None => out.push(b'\\'),
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| quoted.replace("\\/", "/"))
+}
+
+fn is_ignored_target(path: &str, target: &str) -> bool {
+    path == target || path.starts_with(&format!("{target}/"))
+}
+
+fn verify_designated_reports(state: &AppState, ownership: &Ownership, reports: &[PathBuf]) -> bool {
+    let store = match state.artifact_store() {
+        Ok(store) => store,
+        Err(_) => return false,
+    };
+    for report in reports {
+        let bytes = match fs::read(report) {
+            Ok(bytes) => bytes,
+            Err(_) => return false,
+        };
+        let sha = hex::encode(Sha256::digest(&bytes));
+        if !verify_artifact_report(&store, &sha, &ownership.task_id) {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_report_files(dir: &Path) -> Vec<PathBuf> {
@@ -568,11 +701,19 @@ fn collect_report_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(dir).args(args);
+    #[cfg(windows)]
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 fn remove_worktree(checkout: &Path, worktree: &Path) -> Result<(), String> {
     let path = worktree.to_string_lossy();
-    let output = Command::new("git")
-        .current_dir(checkout)
-        .args(["worktree", "remove", path.as_ref()])
+    let output = git_command(checkout, &["worktree", "remove", path.as_ref()])
         .output()
         .map_err(|err| format!("git worktree remove failed to start: {err}"))?;
     if output.status.success() {
@@ -586,18 +727,14 @@ fn remove_worktree(checkout: &Path, worktree: &Path) -> Result<(), String> {
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .current_dir(dir)
-        .args(args)
+    git_command(dir, args)
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(args)
+    let output = git_command(dir, args)
         .output()
         .map_err(|err| err.to_string())?;
     if output.status.success() {
@@ -639,5 +776,39 @@ mod tests {
             ownership.delivery,
             Some((DeliveryKind::Artifact, "b".repeat(64)))
         );
+    }
+
+    #[test]
+    fn parses_worktree_porcelain_entries() {
+        let output = "worktree /repo\nHEAD abc123\nbranch refs/heads/main\n\nworktree /repo/.worktrees/run-1\nHEAD def456\nbranch refs/heads/task/run-1\n";
+        let entries = parse_worktree_list(output);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].head, "abc123");
+        assert_eq!(entries[1].head, "def456");
+    }
+
+    #[test]
+    fn unquotes_git_paths() {
+        assert_eq!(unquote_git_path("a/b.txt"), "a/b.txt");
+        assert_eq!(
+            unquote_git_path("\".cuemesh/task-reports/a.html\""),
+            ".cuemesh/task-reports/a.html"
+        );
+        assert_eq!(
+            unquote_git_path("\"\\346\\224\\266\\344\\273\\266.txt\""),
+            "收件.txt"
+        );
+    }
+
+    #[test]
+    fn ignores_only_the_designated_report_target() {
+        let target = IGNORED_TARGET.trim_start_matches('/');
+        assert!(is_ignored_target(target, target));
+        assert!(is_ignored_target(&format!("{target}/sub/a.html"), target));
+        assert!(!is_ignored_target(
+            ".cuemesh/task-reports-other/a.html",
+            target
+        ));
+        assert!(!is_ignored_target("src/a.html", target));
     }
 }

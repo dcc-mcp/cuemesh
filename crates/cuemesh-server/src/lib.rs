@@ -3064,11 +3064,6 @@ async fn reclaim_task_worktree(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
-    let task = state
-        .store
-        .get_task(&id)
-        .await?
-        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
     let decision = worktree_reclaim::retry_task(&state, &id).await?;
     let outcome = match &decision {
         worktree_reclaim::ReclaimDecision::Removed => "removed",
@@ -3078,7 +3073,9 @@ async fn reclaim_task_worktree(
         worktree_reclaim::ReclaimDecision::Removed => None,
         worktree_reclaim::ReclaimDecision::Deferred(reason) => Some(reason.as_str()),
     };
-    worktree_reclaim::record_deferral(&state, &task, outcome, reason).await?;
+    if let Some(task) = state.store.get_task(&id).await? {
+        worktree_reclaim::record_deferral(&state, &task, outcome, reason).await?;
+    }
     Ok(Json(json!({"status": outcome, "reason": reason})))
 }
 

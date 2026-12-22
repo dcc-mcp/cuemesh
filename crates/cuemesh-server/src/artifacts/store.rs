@@ -185,6 +185,33 @@ impl ArtifactStore {
         fs::read(path).map_err(|err| ArtifactStoreError::Storage(format!("read blob: {err}")))
     }
 
+    /// Whether an exact job's current head artifact contains the given blob.
+    /// Used to prove that a designated report is durable outside a task checkout.
+    pub fn job_owns_blob(&self, job_id: &str, sha256: &str) -> Result<bool, ArtifactStoreError> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT v.files_json
+                 FROM artifact_versions v
+                 JOIN artifacts a ON a.id = v.id AND a.head_version = v.version
+                 WHERE a.job_id = ?1 AND a.deleted = 0",
+            )
+            .map_err(|err| ArtifactStoreError::Storage(format!("query artifact job: {err}")))?;
+        let rows = stmt
+            .query_map([job_id], |row| row.get::<_, String>(0))
+            .map_err(|err| ArtifactStoreError::Storage(format!("query artifact job: {err}")))?;
+        for row in rows {
+            let files: BTreeMap<String, StoredArtifactFile> = serde_json::from_str(
+                &row.map_err(|err| ArtifactStoreError::Storage(format!("read artifact files: {err}")))?,
+            )
+            .unwrap_or_default();
+            if files.values().any(|file| file.sha256 == sha256) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn publish(
         &self,
         req: PublishArtifactRequest,

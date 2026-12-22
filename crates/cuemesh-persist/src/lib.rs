@@ -369,6 +369,9 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError>;
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
+    /// Synchronous task lookup for `spawn_blocking` workers that must not hold
+    /// a Tokio runtime thread while querying SQLite.
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError>;
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError>;
     async fn record_usage(&self, entry: UsageEntry) -> Result<(UsageRecord, bool), PersistError>;
     async fn usage_page(&self, filter: UsageFilter) -> Result<UsagePage, PersistError>;
@@ -1417,6 +1420,10 @@ impl Store for RelationalStore {
     }
 
     async fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
+        self.get_task_blocking(id)
+    }
+
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
         Ok(turns::task_by_id(&*self.read_connection()?, id)?)
     }
 

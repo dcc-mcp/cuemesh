@@ -8,10 +8,10 @@
 use axum::http::StatusCode;
 use cuemesh_core::{Directory, TaskRecord};
 use cuemesh_manifest::ManifestSet;
-use cuemesh_persist::{now, SqliteStore, Store};
+use cuemesh_persist::{SqliteStore, Store, now};
 use cuemesh_server::artifacts::store::ArtifactStore;
 use cuemesh_server::artifacts::types::{ArtifactFileInput, PublishArtifactRequest};
-use cuemesh_server::{router, AppState};
+use cuemesh_server::{AppState, router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -169,13 +169,26 @@ impl Fixture {
 
     async fn write_report_and_publish(&self, task_id: &str, path: &Path) -> String {
         let bytes = format!("durable report for {task_id}\n");
-        fs::write(path, bytes.as_bytes()).unwrap();
-        let sha = sha256(bytes.as_bytes());
+        let sha = self.publish_report_bytes(task_id, bytes.as_bytes());
+        fs::write(path, bytes).unwrap();
+        sha
+    }
+
+    fn publish_report_bytes(&self, task_id: &str, bytes: &[u8]) -> String {
+        self.publish_report_files(task_id, &[("index.html", bytes)])
+    }
+
+    fn publish_report_files(&self, task_id: &str, files_in: &[(&str, &[u8])]) -> String {
         let mut files = BTreeMap::new();
-        files.insert(
-            "index.html".to_owned(),
-            Some(ArtifactFileInput::Text { text: bytes }),
-        );
+        for (name, bytes) in files_in {
+            files.insert(
+                (*name).to_owned(),
+                Some(ArtifactFileInput::Text {
+                    text: String::from_utf8(bytes.to_vec()).unwrap(),
+                }),
+            );
+        }
+        let sha = sha256(files_in[0].1);
         self.artifacts
             .publish(
                 PublishArtifactRequest {
@@ -192,12 +205,17 @@ impl Fixture {
     }
 
     async fn post_reclaim(&self, task_id: &str) -> (StatusCode, serde_json::Value) {
+        self.post(&format!("/api/v1/runs/{task_id}/worktree-reclaim"))
+            .await
+    }
+
+    async fn post(&self, uri: &str) -> (StatusCode, serde_json::Value) {
         let app = router(self.state.clone());
         let response = app
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
-                    .uri(format!("/api/v1/runs/{task_id}/worktree-reclaim"))
+                    .uri(uri)
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -209,6 +227,50 @@ impl Fixture {
             .unwrap();
         let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
         (status, value)
+    }
+
+    async fn post_json(
+        &self,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let app = router(self.state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    async fn register_entry(&self, task_id: &str, worktree: &Path, delivery: serde_json::Value) {
+        let (rev, existing) = self.state.store.settings("task_worktrees").await.unwrap();
+        let mut entries = existing.as_object().cloned().unwrap_or_default();
+        entries.insert(
+            worktree.to_string_lossy().into_owned(),
+            json!({
+                "task_id": task_id,
+                "checkout": self.checkout.to_string_lossy(),
+                "worktree": worktree.to_string_lossy(),
+                "delivery": delivery
+            }),
+        );
+        self.state
+            .store
+            .replace_settings("task_worktrees", rev, json!(entries))
+            .await
+            .unwrap();
     }
 }
 
@@ -434,8 +496,8 @@ async fn ignored_designated_report_blocks_reclaim_until_verified_durably() {
     );
     assert!(!owned.exists());
 
-    // Now check the inverse: an unpublished designated report is retained even
-    // though Git reports a clean worktree, and the task shows why.
+    // Now check the inverse: a valid delivery proof exists, but an unpublished
+    // designated report inside the ignored path must still block reclaim.
     let owned2 = fixture.add_worktree("run-report-unverified", &base);
     fs::write(owned2.join("work.txt"), "task output 2\n").unwrap();
     git(&owned2, &["add", "work.txt"]);
@@ -453,28 +515,22 @@ async fn ignored_designated_report_blocks_reclaim_until_verified_durably() {
     )
     .unwrap();
     fixture.task("run-report-unverified", "completed").await;
-    let (rev, _) = fixture.state.store.settings(settings_key).await.unwrap();
     fixture
-        .state
-        .store
-        .replace_settings(
-            settings_key,
-            rev,
-            json!({
-                owned2.to_string_lossy(): {
-                    "task_id": "run-report-unverified",
-                    "checkout": fixture.checkout.to_string_lossy(),
-                    "worktree": owned2.to_string_lossy(),
-                    "delivery": null
-                }
-            }),
+        .register_entry(
+            "run-report-unverified",
+            &owned2,
+            json!({"kind": "artifact", "proof": sha}),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(git(&owned2, &["status", "--porcelain"]), "");
     let (status, body) = fixture.post_reclaim("run-report-unverified").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["status"], "deferred");
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(
+        body["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("designated report"))
+    );
     assert!(owned2.join(".cuemesh/task-reports/report.html").is_file());
     assert_eq!(
         fs::read_to_string(owned2.join(".cuemesh/task-reports/report.html")).unwrap(),
@@ -491,4 +547,214 @@ async fn ignored_designated_report_blocks_reclaim_until_verified_durably() {
         task.context.unwrap()["worktree_reclamation"]["outcome"],
         "deferred"
     );
+}
+
+#[tokio::test]
+async fn every_designated_report_must_be_verified_not_only_the_first() {
+    let fixture = Fixture::new("multi-report").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-multi-report", &base);
+    fs::write(owned.join(".gitignore"), ".cuemesh/task-reports/\n").unwrap();
+    git(&owned, &["add", ".gitignore"]);
+    git(&owned, &["commit", "-m", "ignore reports"]);
+    let reports = owned.join(".cuemesh").join("task-reports");
+    fs::create_dir_all(&reports).unwrap();
+    let verified = "verified a.html\n".as_bytes();
+    let unverified = "only copy b.html\n".as_bytes();
+    let sha = fixture.publish_report_bytes("run-multi-report", verified);
+    fs::write(reports.join("a.html"), verified).unwrap();
+    fs::write(reports.join("b.html"), unverified).unwrap();
+    fixture.task("run-multi-report", "completed").await;
+    fixture
+        .register_entry(
+            "run-multi-report",
+            &owned,
+            json!({"kind": "artifact", "proof": sha}),
+        )
+        .await;
+    assert_eq!(git(&owned, &["status", "--porcelain"]), "");
+
+    let (status, body) = fixture.post_reclaim("run-multi-report").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(owned.join(".cuemesh/task-reports/b.html").is_file());
+
+    // Once b.html is published to the same task's artifact too, the worktree
+    // becomes reclaimable.
+    let bytes_b = fs::read(reports.join("b.html")).unwrap();
+    fixture.publish_report_files(
+        "run-multi-report",
+        &[("a.html", verified), ("b.html", &bytes_b)],
+    );
+    let (status, body) = fixture.post_reclaim("run-multi-report").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "removed", "{body}");
+    assert!(!owned.exists());
+}
+
+#[tokio::test]
+async fn unpublished_local_task_branch_and_uncommitted_head_are_not_delivery() {
+    let fixture = Fixture::new("unpublished-branch").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-unpublished", &base);
+    fs::write(owned.join("result.txt"), "task output\n").unwrap();
+    git(&owned, &["add", "result.txt"]);
+    git(&owned, &["commit", "-m", "deliver task"]);
+    let commit = git(&owned, &["rev-parse", "HEAD"]);
+    // A local task/* branch exists in the shared .git, but it is NOT published.
+    assert!(
+        git(&fixture.checkout, &["branch", "--contains", &commit]).contains("task/run-unpublished")
+    );
+    fixture.task("run-unpublished", "completed").await;
+    fixture
+        .register_entry(
+            "run-unpublished",
+            &owned,
+            json!({"kind": "commit", "proof": commit}),
+        )
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-unpublished").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(owned.join("result.txt").is_file());
+
+    // Publishing the branch must still not allow removal if the worktree HEAD
+    // has an additional unpushed commit.
+    git(
+        &fixture.checkout,
+        &[
+            "fetch",
+            owned.to_str().unwrap(),
+            "HEAD:refs/heads/published/run-unpublished",
+        ],
+    );
+    fs::write(owned.join("extra.txt"), "uncommitted work\n").unwrap();
+    let (status, body) = fixture.post_reclaim("run-unpublished").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(owned.join("extra.txt").is_file());
+}
+
+#[tokio::test]
+async fn artifact_ownership_requires_exact_job_id() {
+    let fixture = Fixture::new("exact-job").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-1", &base);
+    fs::write(owned.join(".gitignore"), ".cuemesh/task-reports/\n").unwrap();
+    git(&owned, &["add", ".gitignore"]);
+    git(&owned, &["commit", "-m", "ignore reports"]);
+    let reports = owned.join(".cuemesh").join("task-reports");
+    fs::create_dir_all(&reports).unwrap();
+    let bytes = "report for run-10\n".as_bytes();
+    // An artifact for run-10 must never satisfy run-1 even though "run-1" is a
+    // substring of "run-10".
+    let sha = fixture.publish_report_bytes("run-10", bytes);
+    fs::write(reports.join("report.html"), bytes).unwrap();
+    fixture.task("run-1", "completed").await;
+    fixture
+        .register_entry("run-1", &owned, json!({"kind": "artifact", "proof": sha}))
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(owned.join(".cuemesh/task-reports/report.html").is_file());
+
+    let sha_owned = fixture.publish_report_bytes("run-1", bytes);
+    let (status, body) = fixture.post_reclaim("run-1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "removed", "proof {sha_owned}: {body}");
+    assert!(!owned.exists());
+}
+
+#[tokio::test]
+async fn unreadable_or_missing_gitdir_metadata_fails_closed() {
+    let fixture = Fixture::new("fail-closed").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-metadata", &base);
+    let sha = fixture.publish_report_bytes("run-metadata", b"verified report\n");
+    fixture.task("run-metadata", "completed").await;
+    fixture
+        .register_entry(
+            "run-metadata",
+            &owned,
+            json!({"kind": "artifact", "proof": sha}),
+        )
+        .await;
+
+    // Remove only the ownership metadata file inside .git/worktrees/<name>/gitdir
+    // while the worktree remains a valid Git worktree; fail-closed must defer.
+    let admin = fixture
+        .checkout
+        .join(".git")
+        .join("worktrees")
+        .join("run-metadata");
+    let gitdir = admin.join("gitdir");
+    assert!(gitdir.is_file());
+    fs::remove_file(&gitdir).unwrap();
+
+    let (status, body) = fixture.post_reclaim("run-metadata").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(
+        owned.is_dir(),
+        "worktree must not be deleted on missing metadata"
+    );
+}
+
+#[tokio::test]
+async fn pure_deferral_scan_is_persisted_and_registration_endpoint_validates_input() {
+    let fixture = Fixture::new("deferral-persist").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-deferred", &base);
+    fs::write(owned.join("work.txt"), "uncommitted\n").unwrap();
+    fixture.task("run-deferred", "completed").await;
+
+    let (status, body) = fixture
+        .post_json(
+            "/api/v1/runs/run-deferred/worktree",
+            json!({
+                "checkout": fixture.checkout.to_string_lossy(),
+                "worktree": owned.to_string_lossy(),
+                "delivery_kind": "commit",
+                "delivery_proof": base
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "registration failed: {body}");
+    assert_eq!(body["status"], "registered");
+    assert_eq!(body["task_id"], "run-deferred");
+
+    // Reject relative checkout and missing delivery proof.
+    let (status, _) = fixture
+        .post_json(
+            "/api/v1/runs/run-deferred/worktree",
+            json!({"checkout": "relative", "worktree": owned.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = fixture
+        .post_json(
+            "/api/v1/runs/run-deferred/worktree",
+            json!({
+                "checkout": fixture.checkout.to_string_lossy(),
+                "worktree": owned.to_string_lossy(),
+                "delivery_kind": "commit"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = fixture.post_reclaim("run-deferred").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    let (_, statuses) = fixture
+        .state
+        .store
+        .settings("task_worktree_reclamation")
+        .await
+        .unwrap();
+    assert_eq!(statuses["run-deferred"]["status"], "deferred");
+    assert!(statuses["run-deferred"]["reason"].as_str().is_some());
 }

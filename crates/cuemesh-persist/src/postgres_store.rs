@@ -910,6 +910,11 @@ impl Store for PostgresStore {
         dispatch!(self, Store::get_task, &id)
     }
 
+    fn get_task_blocking(&self, id: &str) -> Result<Option<TaskRecord>, PersistError> {
+        let id = id.to_owned();
+        futures_executor::block_on(async { dispatch!(self, Store::get_task, &id) })
+    }
+
     async fn append_usage(&self, usage: &UsageRecord) -> Result<(), PersistError> {
         let usage = usage.to_owned();
         dispatch!(self, Store::append_usage, &usage)

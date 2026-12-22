@@ -113,16 +113,20 @@ pub(super) fn start(
                 // so the reason stays visible without blocking scheduling.
                 if let Ok(results) = worktree_reclaim::reclaim_ready(&state).await {
                     for (task_id, decision) in results {
-                        if let worktree_reclaim::ReclaimDecision::Deferred(reason) = decision {
-                            if let Ok(Some(task)) = state.store.get_task(&task_id).await {
-                                let _ = worktree_reclaim::record_deferral(
-                                    &state,
-                                    &task,
-                                    "deferred",
-                                    Some(&reason),
-                                )
-                                .await;
+                        let (outcome, reason) = match &decision {
+                            worktree_reclaim::ReclaimDecision::Removed => ("removed", None),
+                            worktree_reclaim::ReclaimDecision::Deferred(reason) => {
+                                ("deferred", Some(reason.as_str()))
                             }
+                        };
+                        if let Ok(Some(task)) = state.store.get_task(&task_id).await {
+                            let _ = worktree_reclaim::record_deferral(
+                                &state,
+                                &task,
+                                outcome,
+                                reason,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -176,6 +180,29 @@ pub(super) fn start(
                                     break;
                                 }
                                 _ = personal::tick_scheduler_for(&acct_state) => {}
+                            }
+                            if let Ok(results) = worktree_reclaim::reclaim_ready(&acct_state).await
+                            {
+                                for (task_id, decision) in results {
+                                    let (outcome, reason) = match &decision {
+                                        worktree_reclaim::ReclaimDecision::Removed => {
+                                            ("removed", None)
+                                        }
+                                        worktree_reclaim::ReclaimDecision::Deferred(reason) => {
+                                            ("deferred", Some(reason.as_str()))
+                                        }
+                                    };
+                                    if let Ok(Some(task)) = acct_state.store.get_task(&task_id).await
+                                    {
+                                        let _ = worktree_reclaim::record_deferral(
+                                            &acct_state,
+                                            &task,
+                                            outcome,
+                                            reason,
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                             scoped_states.push(acct_state);
                         }
