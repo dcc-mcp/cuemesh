@@ -108,6 +108,24 @@ pub(super) fn start(
             }
             let mut fault = None;
             if recovered {
+                // Reclaim stopped, delivered task worktrees before admitting new
+                // lanes. Deferrals are persisted on the task and status registry
+                // so the reason stays visible without blocking scheduling.
+                if let Ok(results) = worktree_reclaim::reclaim_ready(&state).await {
+                    for (task_id, decision) in results {
+                        if let worktree_reclaim::ReclaimDecision::Deferred(reason) = decision {
+                            if let Ok(Some(task)) = state.store.get_task(&task_id).await {
+                                let _ = worktree_reclaim::record_deferral(
+                                    &state,
+                                    &task,
+                                    "deferred",
+                                    Some(&reason),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
                 // A bot schedule failure should be visible but must not starve
                 // independent queued work. A failed claim takes precedence.
                 let dispatch_res = tokio::select! {
