@@ -78,6 +78,10 @@ pub struct PersonalScheduleItem {
     pub schedule_expr: String,
     pub prompt: String,
     pub target_dcc: Option<String>,
+    /// Optional IANA timezone for the five-field cron expression; `None` uses
+    /// the host's local time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     pub enabled: bool,
     pub created_at: String,
     pub last_run_at: Option<String>,

@@ -7,7 +7,8 @@ use super::workspace::*;
 use crate::{
     custom_agents, enqueue_turn, now, AppState, MessageRecord, ServerError, TaskRecord, TurnRequest,
 };
-use chrono::{Datelike, Local, Timelike, Utc};
+use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
 use dcc::Topology;
 use serde_json::{json, Value};
 use std::fs;
@@ -45,7 +46,7 @@ fn cron_field_matches(field: &str, value: u32) -> bool {
     false
 }
 
-pub fn matches_cron_5field(expr: &str, dt: &chrono::DateTime<Local>) -> bool {
+pub fn matches_cron_5field<T: TimeZone>(expr: &str, dt: &chrono::DateTime<T>) -> bool {
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 {
         return false;
@@ -131,7 +132,6 @@ pub async fn tick_scheduler_for(state: &AppState) {
     let all_tasks = state.store.list_tasks().await.ok();
 
     let local_now = Local::now();
-    let minute_key = local_now.format("%Y-%m-%d %H:%M").to_string();
 
     for entry in entries.flatten() {
         let root = entry.path();
@@ -175,11 +175,29 @@ pub async fn tick_scheduler_for(state: &AppState) {
                 if !sched.enabled {
                     continue;
                 }
+                let scheduled_now: chrono::DateTime<chrono::FixedOffset> =
+                    match sched.timezone.as_deref() {
+                        Some(tz_name) => match tz_name.parse::<Tz>() {
+                            Ok(tz) => local_now.with_timezone(&tz).fixed_offset(),
+                            Err(_) => {
+                                append_trace_event(
+                                    &root,
+                                    "scheduler",
+                                    "schedule.invalid_timezone",
+                                    &format!("Skipping schedule '{}': unknown IANA timezone '{tz_name}'", sched.name),
+                                    json!({ "id": sched.id, "timezone": tz_name }),
+                                );
+                                continue;
+                            }
+                        },
+                        None => local_now.fixed_offset(),
+                    };
+                let minute_key = scheduled_now.format("%Y-%m-%d %H:%M").to_string();
                 if sched.last_minute_key.as_deref() == Some(minute_key.as_str()) {
                     continue;
                 }
-                if matches_cron_5field(&sched.schedule_expr, &local_now) {
-                    sched.last_minute_key = Some(minute_key.clone());
+                if matches_cron_5field(&sched.schedule_expr, &scheduled_now) {
+                    sched.last_minute_key = Some(minute_key);
                     if let Ok(session) = ensure_personal_session(state, &agent_id).await {
                         let prompt = format!(
                             "[Scheduled Task · {} ({})]\n{}",

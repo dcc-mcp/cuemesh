@@ -1,6 +1,7 @@
 use super::types::*;
 use crate::{now, redact_secrets, AppState, ServerError, Sha256};
 use chrono::Utc;
+use chrono_tz::{Tz, TZ_VARIANTS};
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::collections::HashMap;
@@ -1144,6 +1145,27 @@ pub fn is_silent_heartbeat_reply(text: &str) -> bool {
 pub(crate) fn schedules_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Validate an optional IANA timezone for a personal schedule and return its
+/// canonical name. Blank means "keep the host's local time".
+pub(crate) fn parse_schedule_timezone(value: Option<&str>) -> Result<Option<String>, ServerError> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let tz: Tz = raw
+        .parse()
+        .or_else(|_| {
+            // `chrono-tz` parses canonical names case-sensitively; accept a
+            // case-insensitive IANA name and normalize it.
+            TZ_VARIANTS
+                .iter()
+                .copied()
+                .find(|variant| variant.name().eq_ignore_ascii_case(raw))
+                .ok_or(())
+        })
+        .map_err(|_| ServerError::InvalidRequest(format!("Unknown IANA timezone '{raw}'")))?;
+    Ok(Some(tz.name().to_string()))
 }
 
 pub(crate) fn load_schedules(root: &FsPath) -> Vec<PersonalScheduleItem> {

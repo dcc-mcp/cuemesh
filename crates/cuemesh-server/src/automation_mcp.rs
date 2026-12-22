@@ -10,8 +10,8 @@
 use super::*;
 use crate::personal::types::PersonalScheduleItem;
 use crate::personal::workspace::{
-    append_trace_event, ensure_workspace_dirs, load_schedules, save_schedules, schedules_lock,
-    workspace_root,
+    append_trace_event, ensure_workspace_dirs, load_schedules, parse_schedule_timezone,
+    save_schedules, schedules_lock, workspace_root,
 };
 use axum::response::IntoResponse;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -295,6 +295,8 @@ struct CreateSchedule {
     cron: Option<String>,
     #[serde(default)]
     target_dcc: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -395,6 +397,7 @@ fn schedule_view(item: &PersonalScheduleItem) -> Value {
     json!({
         "id": item.id, "name": item.name, "cron": item.schedule_expr, "prompt": item.prompt,
         "target_dcc": item.target_dcc, "enabled": item.enabled,
+        "timezone": item.timezone,
         "last_run_at": item.last_run_at, "last_run_id": item.last_run_id, "run_count": item.run_count,
     })
 }
@@ -431,6 +434,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     if let Some(dcc) = &target_dcc {
         identifier(dcc, "target_dcc")?;
     }
+    let timezone = parse_schedule_timezone(request.timezone.as_deref())?;
     if scope.agent.is_empty()
         || scope.agent == "logs"
         || scope.agent.starts_with('_')
@@ -466,6 +470,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         schedule_expr: cron,
         prompt: redact_secrets(request.prompt.trim()),
         target_dcc: target_dcc.map(|dcc| redact_secrets(&dcc)),
+        timezone,
         enabled: true,
         created_at: now(),
         last_run_at: None,
@@ -497,9 +502,13 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
             scope.session_id.clone(),
         )
         .await;
+    let clock_note = match item.timezone.as_deref() {
+        Some(tz) => format!("Times use the IANA timezone '{tz}'."),
+        None => "Times use the CueMesh host's local clock.".to_string(),
+    };
     Ok(json!({
         "schedule": schedule_view(&item),
-        "note": "Times use the CueMesh host's local clock. Each occurrence sends the prompt to this agent as a new turn.",
+        "note": format!("{clock_note} Each occurrence sends the prompt to this agent as a new turn."),
     }))
 }
 
@@ -815,7 +824,8 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
             "description": "Create a recurring CueMesh schedule that sends `prompt` to you (this agent) as a new turn. \
                 Use this whenever the user asks for something to happen periodically (for example every 5 minutes); \
                 it supports intervals down to one minute. Do not use a client's built-in automation instead. \
-                Give exactly one of every_minutes or cron (five fields, host local time).",
+                Give exactly one of every_minutes or cron (five fields). Pass an optional IANA timezone \
+                (for example 'Asia/Tokyo') when the intended local time differs from the host clock.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -823,7 +833,8 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "prompt": {"type": "string", "description": "What to do on each occurrence, written as an instruction to yourself"},
                     "every_minutes": {"type": "integer", "description": "1-6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440"},
                     "cron": {"type": "string", "description": "Five-field cron, for example '0 9 * * 1-5'"},
-                    "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"}
+                    "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"},
+                    "timezone": {"type": "string", "description": "Optional IANA timezone for the cron expression, for example 'Asia/Tokyo'; omitted uses host local time"}
                 },
                 "required": ["name", "prompt"],
                 "additionalProperties": false
@@ -1227,6 +1238,99 @@ mod tests {
         for minutes in [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60, 120, 1440] {
             assert!(valid_cron(&every_minutes(minutes).unwrap()), "{minutes}");
         }
+    }
+
+    #[tokio::test]
+    async fn create_schedule_accepts_an_explicit_timezone_and_rejects_unknown_zones() {
+        use crate::context_recall::tests::{session, state, task};
+
+        async fn invoke(scope: &Scope, args: Value) -> Value {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"create_schedule","arguments":args
+            }});
+            let resp = rpc(State(scope.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut base = state().await;
+        base = base.with_personal_directory(tmp.path().join("personal"));
+        let mut set = base.directory.set().clone();
+        set.team.agents.push(cuemesh_manifest::AgentManifest {
+            id: "buddy".into(),
+            ..Default::default()
+        });
+        let state = AppState::new(
+            Directory::new(set),
+            base.store.clone(),
+            "local",
+            "127.0.0.1:0",
+            Some("owner-fixture".into()),
+        )
+        .unwrap()
+        .with_personal_directory(tmp.path().join("personal"));
+        session(&state, "personal_buddy", "buddy").await;
+        let mut turn = task("run_tz", "personal_buddy", "buddy");
+        turn.status = "queued".into();
+        state.store.upsert_task(&turn).await.unwrap();
+        let until = (Utc::now() + ChronoDuration::minutes(2)).to_rfc3339();
+        let claimed = state
+            .store
+            .claim_next_task(&now(), &until, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let scope = Scope {
+            state: state.clone(),
+            agent: claimed.agent_id.clone(),
+            run: claimed.id.clone(),
+            session_id: claimed.session_id.clone(),
+            lease_generation: claimed.lease_generation,
+            active: Arc::new(AtomicBool::new(true)),
+        };
+
+        let bad = invoke(
+            &scope,
+            json!({"name":"tz","prompt":"check","cron":"0 9 * * 1-5","timezone":"Mars/Olympus"}),
+        )
+        .await;
+        assert_eq!(bad["isError"], true);
+        assert!(bad["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown IANA timezone"));
+        assert!(load_schedules(&workspace_root(&state, "buddy")).is_empty());
+
+        let ok = invoke(
+            &scope,
+            json!({"name":"tz","prompt":"check","cron":"0 9 * * 1-5","timezone":"asia/tokyo"}),
+        )
+        .await;
+        assert_eq!(ok["isError"], false, "{ok}");
+        let payload: Value =
+            serde_json::from_str(ok["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["schedule"]["timezone"], "Asia/Tokyo");
+        assert!(payload["note"].as_str().unwrap().contains("Asia/Tokyo"));
+
+        let default = invoke(
+            &scope,
+            json!({"name":"local","prompt":"check","cron":"0 9 * * *"}),
+        )
+        .await;
+        assert_eq!(default["isError"], false, "{default}");
+        let payload: Value =
+            serde_json::from_str(default["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(payload["schedule"]["timezone"].is_null());
+        assert!(payload["note"]
+            .as_str()
+            .unwrap()
+            .contains("host's local clock"));
     }
 
     #[test]
