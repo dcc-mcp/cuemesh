@@ -169,6 +169,7 @@ pub(crate) async fn reclaim_ready(
         ServerError::InvalidRequest("task worktree status registry is corrupted".into())
     })?;
     let initial_status_count = status_map.len();
+    let mut status_dirty = false;
 
     let mut results = Vec::new();
     for (key, entry) in entries {
@@ -191,30 +192,21 @@ pub(crate) async fn reclaim_ready(
         match &decision {
             ReclaimDecision::Removed => {
                 status_map.insert(ownership.task_id.clone(), json!({"status": "removed"}));
+                status_dirty = true;
             }
             ReclaimDecision::Deferred(reason) => {
                 let updated = json!({"status": "deferred", "reason": reason, "path": key});
                 // Avoid rewriting status on every tick when the same deferral persists.
                 if previous.as_ref() != Some(&updated) {
                     status_map.insert(ownership.task_id.clone(), updated);
+                    status_dirty = true;
                 }
             }
         }
         results.push((ownership.task_id.clone(), decision));
     }
-    // Persist status transitions (removals, new or changed deferrals, or removed
-    // entries); unchanged deferrals need no rewrite.
-    if status_map.len() != initial_status_count
-        || status_map.iter().any(|(id, value)| {
-            entries
-                .iter()
-                .find(|(_, entry)| entry.get("task_id").and_then(Value::as_str) == Some(id))
-                .is_some_and(|(key, _)| {
-                    value.get("path").and_then(Value::as_str) != Some(key.as_str())
-                        || value.get("status").and_then(Value::as_str) != Some("deferred")
-                })
-        })
-    {
+    // Persist any status transition, including a changed deferral reason.
+    if status_dirty || status_map.len() != initial_status_count {
         state
             .store
             .replace_settings(STATUS_SETTINGS_KEY, status_revision, statuses)
@@ -463,7 +455,7 @@ fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
                 return Some("designated report hash is invalid".into());
             }
             let artifact = match state.artifact_store() {
-                Ok(store) if artifact_store_is_outside(&store, ownership) => store,
+                Ok(store) if artifact_store_is_outside(state, &store, ownership) => store,
                 _ => {
                     return Some(
                         "durable artifact store is unavailable or inside the worktree".into(),
@@ -528,6 +520,17 @@ fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a).is_some() && path_key(a) == path_key(b)
 }
 
+/// Case- and separator-insensitive prefix check on normalized filesystem paths.
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let (Some(path), Some(prefix)) = (path_key(path), path_key(prefix)) else {
+        return false;
+    };
+    path == prefix
+        || path
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Check the exact linked worktree identity against `git worktree list --porcelain`
 /// and the admin metadata referenced by the worktree's own `.git` file.
 /// Fail closed: any missing, unreadable or mismatched metadata defers cleanup.
@@ -556,21 +559,28 @@ fn confirm_worktree_ownership(checkout: &Path, worktree: &Path, admin: &Path) ->
     } else {
         worktree.join(gitdir)
     };
-    let admin_entry = gitdir
-        .strip_prefix(admin)
-        .ok()?
-        .components()
-        .next()?
-        .as_os_str()
-        .to_string_lossy()
-        .into_owned();
-    let gitdir_file = admin.join(&admin_entry).join("gitdir");
+    // Git's `.git` pointer and `gitdir` file use paths relative to the worktree
+    // (e.g. "../.git/worktrees/run-1"), so resolve them before normalization.
+    let gitdir = match fs::canonicalize(&gitdir) {
+        Ok(resolved) => resolved,
+        Err(_) => return Some("worktree .git pointer could not be resolved".into()),
+    };
+    let Ok(admin) = fs::canonicalize(admin) else {
+        return Some("worktree admin directory could not be resolved".into());
+    };
+    // Compare canonical paths case-insensitively on Windows; strip_prefix on
+    // path_key would lowercase the remaining admin entry name.
+    let Ok(rel) = gitdir.strip_prefix(&admin) else {
+        return Some("worktree is not owned by this checkout".into());
+    };
+    let Some(admin_entry) = rel.components().next() else {
+        return Some("worktree is not owned by this checkout".into());
+    };
+    let gitdir_file = admin.join(admin_entry.as_os_str()).join("gitdir");
     let reported = match fs::read_to_string(&gitdir_file) {
         Ok(reported) => reported.trim().to_owned(),
         Err(_) => return Some("worktree ownership metadata could not be read".into()),
     };
-    // Git writes the absolute path to the worktree's .git file into
-    // <admin>/<entry>/gitdir; cross-check it against this worktree's .git pointer.
     // Git writes the absolute path to the worktree's .git file into
     // <admin>/<entry>/gitdir; check that the entry belongs to this worktree.
     if !same_path(&PathBuf::from(&reported), &worktree.join(".git")) {
@@ -593,7 +603,11 @@ fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
     } else {
         checkout.join(git_dir)
     };
-    let admin = git_dir.join("worktrees");
+    let admin = if git_dir.is_absolute() {
+        git_dir.join("worktrees")
+    } else {
+        checkout.join(&git_dir).join("worktrees")
+    };
     if !admin.is_dir() {
         return Some("checkout has no managed linked worktrees".into());
     }
@@ -642,7 +656,15 @@ fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
         return Some("worktree has modified or untracked content".into());
     }
     if !verify_designated_reports(state, ownership, &reports) {
-        return Some("designated report has not been verified in durable task storage".into());
+        let names = reports
+            .iter()
+            .filter_map(|report| report.strip_prefix(worktree).ok())
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "designated report {names} has not been verified in durable task storage"
+        ));
     }
     // Regenerable ignored caches (target/, __pycache__, etc.) are not retained.
     None
@@ -701,14 +723,37 @@ fn is_ignored_target(path: &str, target: &str) -> bool {
 }
 
 /// Durable storage must live outside the worktree being reclaimed, otherwise
-/// `git worktree remove` would delete the very proof it depends on.
-fn artifact_store_is_outside(store: &ArtifactStore, ownership: &Ownership) -> bool {
-    !same_path(store.root(), &ownership.worktree) && !store.root().starts_with(&ownership.worktree)
+/// `git worktree remove` would delete the very proof it depends on. Resolve
+/// symlinks and `..` from both the configured root and the opened store before
+/// containment comparison; fail closed on any error.
+fn artifact_store_is_outside(
+    state: &AppState,
+    store: &ArtifactStore,
+    ownership: &Ownership,
+) -> bool {
+    let Ok(worktree_root) = fs::canonicalize(&ownership.worktree) else {
+        return false;
+    };
+    let roots = [Some(store.root().to_path_buf()), state.configured_artifact_root()]
+        .into_iter()
+        .flatten();
+    for root in roots {
+        let Ok(canonical) = fs::canonicalize(&root) else {
+            return false;
+        };
+        if path_starts_with(&canonical, &worktree_root) {
+            return false;
+        }
+    }
+    true
 }
 
 fn verify_designated_reports(state: &AppState, ownership: &Ownership, reports: &[PathBuf]) -> bool {
+    if reports.is_empty() {
+        return true;
+    }
     let store = match state.artifact_store() {
-        Ok(store) if artifact_store_is_outside(&store, ownership) => store,
+        Ok(store) if artifact_store_is_outside(state, &store, ownership) => store,
         _ => return false,
     };
     for report in reports {

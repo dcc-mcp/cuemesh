@@ -514,12 +514,15 @@ async fn ignored_designated_report_blocks_reclaim_until_verified_durably() {
         "only copy here\n",
     )
     .unwrap();
+    // Publish a valid delivery proof for this exact task, but keep the ignored
+    // report on disk unpublished so inspection must block reclamation.
+    let sha2 = fixture.publish_report_bytes("run-report-unverified", b"durable proof\n");
     fixture.task("run-report-unverified", "completed").await;
     fixture
         .register_entry(
             "run-report-unverified",
             &owned2,
-            json!({"kind": "artifact", "proof": sha}),
+            json!({"kind": "artifact", "proof": sha2}),
         )
         .await;
     assert_eq!(git(&owned2, &["status", "--porcelain"]), "");
@@ -529,7 +532,8 @@ async fn ignored_designated_report_blocks_reclaim_until_verified_durably() {
     assert!(
         body["reason"]
             .as_str()
-            .is_some_and(|r| r.contains("designated report"))
+            .is_some_and(|r| r.contains("report.html") && r.contains("not been verified")),
+        "expected unverified designated report reason: {body}"
     );
     assert!(owned2.join(".cuemesh/task-reports/report.html").is_file());
     assert_eq!(
@@ -912,12 +916,30 @@ async fn artifact_store_inside_worktree_is_rejected() {
         )
         .await;
 
-    let (status, body) = fixture.post_reclaim("run-store").await;
-    assert_eq!(status, StatusCode::OK);
+    // Point the configured artifact root into the ignored worktree path.
+    let inside_store = owned.join("target").join("artifacts");
+    std::env::set_var("CUEMESH_ARTIFACTS_DIR", &inside_store);
+    let response = router(fixture.state.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/runs/run-store/worktree-reclaim")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    std::env::remove_var("CUEMESH_ARTIFACTS_DIR");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["status"], "deferred", "{body}");
     assert_eq!(
         body["reason"],
-        "designated report is not verified in durable task storage"
+        "durable artifact store is unavailable or inside the worktree",
+        "expected containment rejection: {body}"
     );
     assert!(owned.join("target/artifacts/artifacts.sqlite3").is_file());
 }

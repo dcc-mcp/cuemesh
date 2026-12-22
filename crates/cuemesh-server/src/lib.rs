@@ -518,6 +518,18 @@ impl AppState {
         self.relay_runtime.active_public_base().await
     }
 
+    /// Resolve the configured artifact store root without consulting the cache.
+    pub fn configured_artifact_root(&self) -> Option<std::path::PathBuf> {
+        if let Some(dir) = &self.artifact_dir_override {
+            return Some(dir.clone());
+        }
+        std::env::var("CUEMESH_ARTIFACTS_DIR")
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     pub fn artifact_store(
         &self,
     ) -> Result<artifacts::store::ArtifactStore, artifacts::store::ArtifactStoreError> {
@@ -532,6 +544,7 @@ impl AppState {
         let _ = self.artifact_store_cache.set(store.clone());
         Ok(store)
     }
+
 
     /// Dedicated store for persisted tool outputs. It lives under the account's
     /// artifact root in its own namespace, so generic artifact listing, reads,

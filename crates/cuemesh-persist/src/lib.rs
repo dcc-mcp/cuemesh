@@ -1413,7 +1413,8 @@ impl Store for RelationalStore {
 
     async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError> {
         let connection = self.connection()?;
-        let current: Option<String> = connection
+        let transaction = connection.begin(true)?;
+        let current: Option<Option<String>> = transaction
             .query_row(
                 "SELECT context_json FROM tasks WHERE id = ?1",
                 [id],
@@ -1423,8 +1424,10 @@ impl Store for RelationalStore {
         let Some(current) = current else {
             return Err(PersistError::NotFound(format!("task {id}")));
         };
-        let mut context: Value =
-            serde_json::from_str(&current).unwrap_or_else(|_| Value::Object(Default::default()));
+        let mut context: Value = current
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
         if !context.is_object() {
             context = Value::Object(Default::default());
         }
@@ -1432,10 +1435,11 @@ impl Store for RelationalStore {
             .as_object_mut()
             .expect("context is an object")
             .insert(key.to_owned(), value.clone());
-        connection.execute(
+        transaction.execute(
             "UPDATE tasks SET context_json = ?1 WHERE id = ?2",
             params![context.to_string(), id],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
