@@ -20,13 +20,14 @@ pub(crate) async fn list_personal_schedules(
     Ok(Json(json!({ "schedules": load_schedules(&root) })))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SavePersonalScheduleRequest {
     id: Option<String>,
     name: String,
     schedule_expr: String,
     prompt: String,
     target_dcc: Option<String>,
+    timezone: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -41,6 +42,7 @@ pub(crate) async fn save_personal_schedule(
             "schedule_expr must be a valid 5-field cron expression".into(),
         ));
     }
+    let timezone = parse_schedule_timezone(req.timezone.as_deref())?;
     let root = workspace_root(&state, &agent_id);
     let _guard = schedules_lock().lock().await;
     ensure_workspace_dirs(&root)?;
@@ -54,6 +56,7 @@ pub(crate) async fn save_personal_schedule(
         existing.schedule_expr = req.schedule_expr.trim().to_string();
         existing.prompt = req.prompt.trim().to_string();
         existing.target_dcc = req.target_dcc;
+        existing.timezone = timezone;
         existing.enabled = req.enabled;
     } else {
         items.insert(
@@ -64,6 +67,7 @@ pub(crate) async fn save_personal_schedule(
                 schedule_expr: req.schedule_expr.trim().to_string(),
                 prompt: req.prompt.trim().to_string(),
                 target_dcc: req.target_dcc,
+                timezone,
                 enabled: req.enabled,
                 created_at: now(),
                 last_run_at: None,
