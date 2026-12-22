@@ -27,9 +27,21 @@ pub(crate) struct SavePersonalScheduleRequest {
     schedule_expr: String,
     prompt: String,
     target_dcc: Option<String>,
-    timezone: Option<String>,
+    /// Outer `None` means the field was omitted (preserve an existing timezone);
+    /// `Some(None)` clears it back to host-local time.
+    #[serde(default, deserialize_with = "deserialize_optional_timezone")]
+    timezone: Option<Option<String>>,
     #[serde(default = "default_true")]
     enabled: bool,
+}
+
+fn deserialize_optional_timezone<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 pub(crate) async fn save_personal_schedule(
@@ -42,7 +54,7 @@ pub(crate) async fn save_personal_schedule(
             "schedule_expr must be a valid 5-field cron expression".into(),
         ));
     }
-    let timezone = parse_schedule_timezone(req.timezone.as_deref())?;
+    let mut timezone = parse_schedule_timezone(req.timezone.as_ref().and_then(|tz| tz.as_deref()))?;
     let root = workspace_root(&state, &agent_id);
     let _guard = schedules_lock().lock().await;
     ensure_workspace_dirs(&root)?;
@@ -53,10 +65,25 @@ pub(crate) async fn save_personal_schedule(
         .unwrap_or_else(|| format!("sched_{}", Uuid::new_v4().simple()));
     if let Some(existing) = items.iter_mut().find(|s| s.id == id) {
         existing.name = req.name.trim().to_string();
+        let expr_changed = existing.schedule_expr != req.schedule_expr.trim();
         existing.schedule_expr = req.schedule_expr.trim().to_string();
         existing.prompt = req.prompt.trim().to_string();
         existing.target_dcc = req.target_dcc;
-        existing.timezone = timezone;
+        let timezone_changed = if req.timezone.is_some() {
+            let tz = timezone.take();
+            if existing.timezone != tz {
+                existing.timezone = tz;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if expr_changed || timezone_changed {
+            // The previous minute key was computed under a different schedule.
+            existing.last_minute_key = None;
+        }
         existing.enabled = req.enabled;
     } else {
         items.insert(

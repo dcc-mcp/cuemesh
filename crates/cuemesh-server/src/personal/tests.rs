@@ -234,15 +234,52 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
     .await
     .unwrap();
     assert_eq!(created.0["schedules"][0]["timezone"], "Asia/Tokyo");
+    let id = created.0["schedules"][0]["id"].as_str().unwrap();
 
     // Omitting timezone on an update preserves the existing explicit timezone.
-    // Explicitly clearing the timezone returns the schedule to host-local time.
+    let preserved = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preserved.0["schedules"][0]["timezone"], "Asia/Tokyo");
+    assert_eq!(preserved.0["schedules"][0]["schedule_expr"], "0 10 * * *");
+
+    // Explicit "" also clears the timezone back to host-local time.
+    let cleared_blank = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 11 * * *", "prompt": "check",
+            "timezone": ""
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(cleared_blank.0["schedules"][0]["timezone"].is_null());
+
+    // Restore, then clear with explicit null.
+    let restored = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "tz", "schedule_expr": "0 12 * * *", "prompt": "check",
+            "timezone": "Europe/Paris"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.0["schedules"][0]["timezone"], "Europe/Paris");
+
     let cleared = save_personal_schedule(
         State(state.clone()),
         path(),
         req(json!({
-            "id": created.0["schedules"][0]["id"],
-            "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check",
+            "id": id, "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check",
             "timezone": null
         })),
     )

@@ -179,7 +179,16 @@ pub async fn tick_scheduler_for(state: &AppState) {
                     match sched.timezone.as_deref() {
                         Some(tz_name) => match tz_name.parse::<Tz>() {
                             Ok(tz) => local_now.with_timezone(&tz).fixed_offset(),
-                            Err(_) => continue,
+                            Err(_) => {
+                                append_trace_event(
+                                    &root,
+                                    "scheduler",
+                                    "schedule.invalid_timezone",
+                                    &format!("Skipping schedule '{}': unknown IANA timezone '{tz_name}'", sched.name),
+                                    json!({ "id": sched.id, "timezone": tz_name }),
+                                );
+                                continue;
+                            }
                         },
                         None => local_now.fixed_offset(),
                     };
