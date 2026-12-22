@@ -874,7 +874,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
-        .route("/api/v1/runs/{id}/worktree", post(register_task_worktree))
+        .route(
+            "/api/v1/runs/{id}/worktree",
+            post(register_task_worktree)
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    collaboration::require_instance_owner,
+                )),
+        )
         .route(
             "/api/v1/runs/{id}/worktree-reclaim",
             post(reclaim_task_worktree),
@@ -3073,9 +3080,7 @@ async fn reclaim_task_worktree(
         worktree_reclaim::ReclaimDecision::Removed => None,
         worktree_reclaim::ReclaimDecision::Deferred(reason) => Some(reason.as_str()),
     };
-    if let Some(task) = state.store.get_task(&id).await? {
-        worktree_reclaim::record_deferral(&state, &task, outcome, reason).await?;
-    }
+    let _ = worktree_reclaim::record_deferral(&state, &id, outcome, reason).await;
     Ok(Json(json!({"status": outcome, "reason": reason})))
 }
 

@@ -260,6 +260,9 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         session: &SessionRecord,
     ) -> Result<(SessionRecord, bool), PersistError>;
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError>;
+    /// Atomically replace one key inside a task's context JSON without
+    /// overwriting unrelated task fields changed by concurrent writers.
+    async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError>;
 
     /// Record an early refusal without opening a child session. Admission rechecks.
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError>;
@@ -1404,6 +1407,34 @@ impl Store for RelationalStore {
                 task.options_json,
                 task.context,
             ],
+        )?;
+        Ok(())
+    }
+
+    async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError> {
+        let connection = self.connection()?;
+        let current: Option<String> = connection
+            .query_row(
+                "SELECT context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Err(PersistError::NotFound(format!("task {id}")));
+        };
+        let mut context: Value =
+            serde_json::from_str(&current).unwrap_or_else(|_| Value::Object(Default::default()));
+        if !context.is_object() {
+            context = Value::Object(Default::default());
+        }
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(key.to_owned(), value.clone());
+        connection.execute(
+            "UPDATE tasks SET context_json = ?1 WHERE id = ?2",
+            params![context.to_string(), id],
         )?;
         Ok(())
     }

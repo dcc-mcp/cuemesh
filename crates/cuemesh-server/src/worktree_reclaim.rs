@@ -9,7 +9,6 @@
 
 use crate::artifacts::store::ArtifactStore;
 use crate::{AppState, ServerError};
-use cuemesh_core::TaskRecord;
 use cuemesh_persist::PersistError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -176,30 +175,45 @@ pub(crate) async fn reclaim_ready(
         let Some(ownership) = Ownership::from_json(entry) else {
             continue;
         };
-        if status_map.get(&ownership.task_id).is_some() {
-            // A previously deferred task stays deferred until its blocker is
-            // resolved and an explicit reclaim is requested.
+        // Only a recorded removal is final. A previous deferral can clear on its
+        // own (e.g. a running task completing or a report being published), so
+        // re-evaluate deferred entries but skip work that was already removed.
+        if status_map
+            .get(&ownership.task_id)
+            .and_then(|s| s.get("status"))
+            .and_then(Value::as_str)
+            == Some("removed")
+        {
             continue;
         }
         let decision = evaluate(state, &ownership).await;
+        let previous = status_map.get(&ownership.task_id).cloned();
         match &decision {
             ReclaimDecision::Removed => {
                 status_map.insert(ownership.task_id.clone(), json!({"status": "removed"}));
             }
             ReclaimDecision::Deferred(reason) => {
-                status_map.insert(
-                    ownership.task_id.clone(),
-                    json!({"status": "deferred", "reason": reason, "path": key}),
-                );
+                let updated = json!({"status": "deferred", "reason": reason, "path": key});
+                // Avoid rewriting status on every tick when the same deferral persists.
+                if previous.as_ref() != Some(&updated) {
+                    status_map.insert(ownership.task_id.clone(), updated);
+                }
             }
         }
         results.push((ownership.task_id.clone(), decision));
     }
-    // Persist both removals and pure deferral scans: without this, a deferred
-    // worktree would be re-inspected on every scheduler tick.
-    if !results.is_empty()
-        || status_map.len() < initial_status_count
-        || statuses.as_object().map_or(0, |m| m.len()) != initial_status_count
+    // Persist status transitions (removals, new or changed deferrals, or removed
+    // entries); unchanged deferrals need no rewrite.
+    if status_map.len() != initial_status_count
+        || status_map.iter().any(|(id, value)| {
+            entries
+                .iter()
+                .find(|(_, entry)| entry.get("task_id").and_then(Value::as_str) == Some(id))
+                .is_some_and(|(key, _)| {
+                    value.get("path").and_then(Value::as_str) != Some(key.as_str())
+                        || value.get("status").and_then(Value::as_str) != Some("deferred")
+                })
+        })
     {
         state
             .store
@@ -283,38 +297,25 @@ pub(crate) async fn retry_task(
     Ok(decision)
 }
 
-/// Persist a deferred decision on a task's context so CueMesh can show why
-/// cleanup did not happen.
+/// Persist a reclaim outcome on a task's context so CueMesh can show why
+/// cleanup did not happen, without overwriting concurrently updated task fields.
 pub(crate) async fn record_deferral(
     state: &AppState,
-    task: &TaskRecord,
+    task_id: &str,
     outcome: &str,
     reason: Option<&str>,
 ) -> Result<(), PersistError> {
-    let mut updated = task.clone();
-    let mut context = updated.context.clone().unwrap_or_else(|| json!({}));
-    let object = match context.as_object_mut() {
-        Some(object) => object,
-        None => return Ok(()),
-    };
-    let mut reclamation = object
-        .get("worktree_reclamation")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let mut reclamation = json!({});
     if let Some(map) = reclamation.as_object_mut() {
         map.insert("outcome".into(), json!(outcome));
-        match reason {
-            Some(reason) => {
-                map.insert("reason".into(), json!(reason));
-            }
-            None => {
-                map.remove("reason");
-            }
+        if let Some(reason) = reason {
+            map.insert("reason".into(), json!(reason));
         }
     }
-    object.insert("worktree_reclamation".into(), reclamation);
-    updated.context = Some(context);
-    state.store.upsert_task(&updated).await
+    state
+        .store
+        .patch_task_context(task_id, "worktree_reclamation", &reclamation)
+        .await
 }
 
 struct Ownership {
@@ -462,8 +463,12 @@ fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
                 return Some("designated report hash is invalid".into());
             }
             let artifact = match state.artifact_store() {
-                Ok(store) => store,
-                Err(_) => return Some("durable artifact store is unavailable".into()),
+                Ok(store) if artifact_store_is_outside(&store, ownership) => store,
+                _ => {
+                    return Some(
+                        "durable artifact store is unavailable or inside the worktree".into(),
+                    );
+                }
             };
             if !verify_artifact_report(&artifact, proof, &ownership.task_id) {
                 return Some("designated report is not verified in durable task storage".into());
@@ -523,7 +528,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a).is_some() && path_key(a) == path_key(b)
 }
 
-/// Check the exact linked worktree identity against `git worktree list --porcelain`.
+/// Check the exact linked worktree identity against `git worktree list --porcelain`
+/// and the admin metadata referenced by the worktree's own `.git` file.
 /// Fail closed: any missing, unreadable or mismatched metadata defers cleanup.
 fn confirm_worktree_ownership(checkout: &Path, worktree: &Path, admin: &Path) -> Option<String> {
     let list = match git_output(checkout, &["worktree", "list", "--porcelain"]) {
@@ -534,16 +540,40 @@ fn confirm_worktree_ownership(checkout: &Path, worktree: &Path, admin: &Path) ->
     if !entries.iter().any(|entry| same_path(&entry.path, worktree)) {
         return Some("worktree is not owned by this checkout".into());
     }
-    let name = worktree.file_name()?.to_string_lossy();
-    let gitdir_file = admin.join(name.as_ref()).join("gitdir");
+    // A linked worktree's `.git` file contains "gitdir: <path into admin>/<name>".
+    // Resolve from the worktree itself so `git worktree move` and basename
+    // collisions (where Git adds a numeric suffix) cannot misidentify the entry.
+    let dot_git = match fs::read_to_string(worktree.join(".git")) {
+        Ok(content) => content.trim().to_owned(),
+        Err(_) => return Some("worktree .git pointer could not be read".into()),
+    };
+    let gitdir = match dot_git.strip_prefix("gitdir:") {
+        Some(path) => PathBuf::from(path.trim()),
+        None => return Some("worktree .git pointer is invalid".into()),
+    };
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        worktree.join(gitdir)
+    };
+    let admin_entry = gitdir
+        .strip_prefix(admin)
+        .ok()?
+        .components()
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    let gitdir_file = admin.join(&admin_entry).join("gitdir");
     let reported = match fs::read_to_string(&gitdir_file) {
         Ok(reported) => reported.trim().to_owned(),
         Err(_) => return Some("worktree ownership metadata could not be read".into()),
     };
-    let expected = worktree.join(".git");
-    let reported_path = PathBuf::from(&reported);
-    // Git writes the absolute path to the worktree's .git file into <admin>/<name>/gitdir.
-    if !same_path(&reported_path, &expected) {
+    // Git writes the absolute path to the worktree's .git file into
+    // <admin>/<entry>/gitdir; cross-check it against this worktree's .git pointer.
+    // Git writes the absolute path to the worktree's .git file into
+    // <admin>/<entry>/gitdir; check that the entry belongs to this worktree.
+    if !same_path(&PathBuf::from(&reported), &worktree.join(".git")) {
         return Some("worktree is not owned by this checkout".into());
     }
     None
@@ -579,7 +609,10 @@ fn inspect_worktree(state: &AppState, ownership: &Ownership) -> Option<String> {
     };
     // A designated report lives in the task-owned ignored path and may be the
     // only copy of a deliverable even though Git calls the worktree clean.
-    let reports = collect_report_files(&worktree.join(".cuemesh").join("task-reports"));
+    let reports = match collect_report_files(&worktree.join(".cuemesh").join("task-reports")) {
+        Ok(reports) => reports,
+        Err(reason) => return Some(reason),
+    };
     let mut meaningful = Vec::new();
     let target = IGNORED_TARGET.trim_start_matches('/');
     for line in status.lines() {
@@ -667,10 +700,16 @@ fn is_ignored_target(path: &str, target: &str) -> bool {
     path == target || path.starts_with(&format!("{target}/"))
 }
 
+/// Durable storage must live outside the worktree being reclaimed, otherwise
+/// `git worktree remove` would delete the very proof it depends on.
+fn artifact_store_is_outside(store: &ArtifactStore, ownership: &Ownership) -> bool {
+    !same_path(store.root(), &ownership.worktree) && !store.root().starts_with(&ownership.worktree)
+}
+
 fn verify_designated_reports(state: &AppState, ownership: &Ownership, reports: &[PathBuf]) -> bool {
     let store = match state.artifact_store() {
-        Ok(store) => store,
-        Err(_) => return false,
+        Ok(store) if artifact_store_is_outside(&store, ownership) => store,
+        _ => return false,
     };
     for report in reports {
         let bytes = match fs::read(report) {
@@ -685,20 +724,36 @@ fn verify_designated_reports(state: &AppState, ownership: &Ownership, reports: &
     true
 }
 
-fn collect_report_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return files;
+/// Collect report files without following symlinks/junctions, which could
+/// otherwise loop through ancestors and hang the blocking inspection worker.
+fn collect_report_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "designated report directory could not be read: {err}"
+            ));
+        }
     };
-    for entry in entries.flatten() {
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("designated report entry could not be read: {err}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("designated report entry type could not be read: {err}"))?;
         let path = entry.path();
-        if path.is_dir() {
-            files.extend(collect_report_files(&path));
-        } else if path.is_file() {
+        if file_type.is_symlink() {
+            return Err("designated report path contains a symbolic link".into());
+        }
+        if file_type.is_dir() {
+            files.extend(collect_report_files(&path)?);
+        } else if file_type.is_file() {
             files.push(path);
         }
     }
-    files
+    Ok(files)
 }
 
 fn git_command(dir: &Path, args: &[&str]) -> Command {

@@ -119,15 +119,9 @@ pub(super) fn start(
                                 ("deferred", Some(reason.as_str()))
                             }
                         };
-                        if let Ok(Some(task)) = state.store.get_task(&task_id).await {
-                            let _ = worktree_reclaim::record_deferral(
-                                &state,
-                                &task,
-                                outcome,
-                                reason,
-                            )
-                            .await;
-                        }
+                        let _ =
+                            worktree_reclaim::record_deferral(&state, &task_id, outcome, reason)
+                                .await;
                     }
                 }
                 // A bot schedule failure should be visible but must not starve
@@ -192,16 +186,13 @@ pub(super) fn start(
                                             ("deferred", Some(reason.as_str()))
                                         }
                                     };
-                                    if let Ok(Some(task)) = acct_state.store.get_task(&task_id).await
-                                    {
-                                        let _ = worktree_reclaim::record_deferral(
-                                            &acct_state,
-                                            &task,
-                                            outcome,
-                                            reason,
-                                        )
-                                        .await;
-                                    }
+                                    let _ = worktree_reclaim::record_deferral(
+                                        &acct_state,
+                                        &task_id,
+                                        outcome,
+                                        reason,
+                                    )
+                                    .await;
                                 }
                             }
                             scoped_states.push(acct_state);

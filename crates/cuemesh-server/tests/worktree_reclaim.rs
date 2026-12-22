@@ -758,3 +758,283 @@ async fn pure_deferral_scan_is_persisted_and_registration_endpoint_validates_inp
     assert_eq!(statuses["run-deferred"]["status"], "deferred");
     assert!(statuses["run-deferred"]["reason"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn clean_extra_unpushed_commit_is_not_delivery_even_with_published_proof() {
+    let fixture = Fixture::new("unpushed-head").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-unpushed-head", &base);
+    fs::write(owned.join("result.txt"), "task output\n").unwrap();
+    git(&owned, &["add", "result.txt"]);
+    git(&owned, &["commit", "-m", "deliver task"]);
+    let proof = git(&owned, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.checkout,
+        &[
+            "fetch",
+            owned.to_str().unwrap(),
+            "HEAD:refs/heads/published/run-unpushed-head",
+        ],
+    );
+    // Add a second, clean commit that was never pushed anywhere.
+    fs::write(owned.join("extra.txt"), "unpushed committed work\n").unwrap();
+    git(&owned, &["add", "extra.txt"]);
+    git(&owned, &["commit", "-m", "unpushed extra"]);
+    assert_eq!(git(&owned, &["status", "--porcelain"]), "");
+    assert_ne!(git(&owned, &["rev-parse", "HEAD"]), proof);
+    fixture.task("run-unpushed-head", "completed").await;
+    fixture
+        .register_entry(
+            "run-unpushed-head",
+            &owned,
+            json!({"kind": "commit", "proof": proof}),
+        )
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-unpushed-head").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(
+        body["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("published")),
+        "HEAD check must reject unpushed commit even when worktree is clean: {body}"
+    );
+    assert!(owned.join("extra.txt").is_file());
+}
+
+#[tokio::test]
+async fn moved_worktree_uses_actual_admin_metadata() {
+    let fixture = Fixture::new("moved-worktree").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-moved", &base);
+    let sha = fixture.publish_report_bytes("run-moved", b"moved report\n");
+    let reports = owned.join(".cuemesh").join("task-reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(reports.join("report.html"), b"moved report\n").unwrap();
+    // Move the worktree: basename differs from the admin metadata entry name.
+    let moved = fixture.worktrees_root.join("run-moved-relocated");
+    git(
+        &fixture.checkout,
+        &[
+            "worktree",
+            "move",
+            owned.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    fixture.task("run-moved", "completed").await;
+    fixture
+        .register_entry(
+            "run-moved",
+            &moved,
+            json!({"kind": "artifact", "proof": sha}),
+        )
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-moved").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "removed", "{body}");
+    assert!(!moved.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_in_designated_reports_defers_without_recursing() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new("symlink-report").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-symlink", &base);
+    fs::write(owned.join(".gitignore"), ".cuemesh/task-reports/\n").unwrap();
+    git(&owned, &["add", ".gitignore"]);
+    git(&owned, &["commit", "-m", "ignore reports"]);
+    let reports = owned.join(".cuemesh").join("task-reports");
+    fs::create_dir_all(&reports).unwrap();
+    symlink(&owned, reports.join("loop")).unwrap();
+    let sha = fixture.publish_report_bytes("run-symlink", b"verified report\n");
+    fixture.task("run-symlink", "completed").await;
+    fixture
+        .register_entry(
+            "run-symlink",
+            &owned,
+            json!({"kind": "artifact", "proof": sha}),
+        )
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-symlink").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert!(
+        body["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("symbolic link"))
+    );
+    assert!(owned.is_dir());
+}
+
+#[tokio::test]
+async fn artifact_store_inside_worktree_is_rejected() {
+    let fixture = Fixture::new("store-inside").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-store", &base);
+    let reports = owned.join(".cuemesh").join("task-reports");
+    fs::create_dir_all(&reports).unwrap();
+    // Point the store at a path inside the ignored worktree directory.
+    let store = ArtifactStore::open(owned.join("target").join("artifacts")).unwrap();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "index.html".to_owned(),
+        Some(ArtifactFileInput::Text {
+            text: "report\n".to_owned(),
+        }),
+    );
+    store
+        .publish(
+            PublishArtifactRequest {
+                id: Some("report_run-store".to_owned()),
+                title: Some("Report".to_owned()),
+                job_id: Some("run-store".to_owned()),
+                files,
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    let bytes = b"report\n";
+    let sha = sha256(bytes);
+    fs::write(reports.join("report.html"), bytes).unwrap();
+    fixture.task("run-store", "completed").await;
+    fixture
+        .register_entry(
+            "run-store",
+            &owned,
+            json!({"kind": "artifact", "proof": sha}),
+        )
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-store").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+    assert_eq!(
+        body["reason"],
+        "designated report is not verified in durable task storage"
+    );
+    assert!(owned.join("target/artifacts/artifacts.sqlite3").is_file());
+}
+
+#[tokio::test]
+async fn registration_requires_instance_owner_authorization() {
+    let fixture = Fixture::new("owner-auth").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-auth", &base);
+    fixture.task("run-auth", "completed").await;
+    let app = router(fixture.state.clone());
+
+    // No owner credential: must be rejected before any host path is registered.
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/runs/run-auth/worktree")
+                .header("x-cuemesh-token", "invalid-token")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "checkout": fixture.checkout.to_string_lossy(),
+                        "worktree": owned.to_string_lossy(),
+                        "delivery_kind": "commit",
+                        "delivery_proof": base
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (_, ownership) = fixture
+        .state
+        .store
+        .settings("task_worktrees")
+        .await
+        .unwrap();
+    assert!(ownership.as_object().is_none_or(|m| m.is_empty()));
+}
+
+#[tokio::test]
+async fn deferred_running_task_is_reevaluated_after_completion() {
+    let fixture = Fixture::new("transient-deferral").await;
+    let base = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+    let owned = fixture.add_worktree("run-transient", &base);
+    fixture.task("run-transient", "running").await;
+    let sha = fixture.publish_report_bytes("run-transient", b"transient report\n");
+    fixture
+        .register_entry(
+            "run-transient",
+            &owned,
+            json!({"kind": "artifact", "proof": sha}),
+        )
+        .await;
+
+    let (status, body) = fixture.post_reclaim("run-transient").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred", "{body}");
+
+    // A repeat scan on the unchanged deferral must not rewrite status or task context.
+    let (_, before) = fixture
+        .state
+        .store
+        .settings("task_worktree_reclamation")
+        .await
+        .unwrap();
+    let (status, body) = fixture.post_reclaim("run-transient").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "deferred");
+    let (_, after) = fixture
+        .state
+        .store
+        .settings("task_worktree_reclamation")
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+
+    // Once the runtime stops, the same task is reclaimed automatically.
+    fixture.task("run-transient", "completed").await;
+    let (status, body) = fixture.post_reclaim("run-transient").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "removed", "{body}");
+    assert!(!owned.exists());
+}
+
+#[tokio::test]
+async fn patch_task_context_preserves_concurrent_task_fields() {
+    let fixture = Fixture::new("atomic-context").await;
+    let mut task = fixture.task("run-atomic", "completed").await;
+    task.status = "running".into();
+    task.last_error = Some("concurrent update".into());
+    fixture.state.store.upsert_task(&task).await.unwrap();
+    fixture
+        .state
+        .store
+        .patch_task_context(
+            "run-atomic",
+            "worktree_reclamation",
+            &json!({"outcome": "deferred", "reason": "test"}),
+        )
+        .await
+        .unwrap();
+    let current = fixture
+        .state
+        .store
+        .get_task("run-atomic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.status, "running");
+    assert_eq!(current.last_error.as_deref(), Some("concurrent update"));
+    assert_eq!(
+        current.context.unwrap()["worktree_reclamation"]["outcome"],
+        "deferred"
+    );
+}

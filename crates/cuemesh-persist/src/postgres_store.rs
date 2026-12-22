@@ -653,6 +653,18 @@ impl Store for PostgresStore {
         dispatch!(self, Store::upsert_task, &task)
     }
 
+    async fn patch_task_context(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), PersistError> {
+        let id = id.to_owned();
+        let key = key.to_owned();
+        let value = value.clone();
+        dispatch!(self, Store::patch_task_context, &id, &key, &value)
+    }
+
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError> {
         let request = request.clone();
         dispatch!(self, Store::check_handoff, &request)
