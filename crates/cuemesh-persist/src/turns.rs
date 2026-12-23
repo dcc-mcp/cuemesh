@@ -9,6 +9,31 @@ pub(super) const TASK_COLUMNS: &str =
 const BLOCKED_BY_PREDECESSOR: &str =
     "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
 
+/// Resolve an existing idempotent receipt without admitting a run.
+/// Returns the original task and stored fingerprint, or None for a fresh key.
+pub(crate) fn prompt_request(
+    connection: &Connection,
+    session: &str,
+    key: &str,
+) -> Result<Option<(TaskRecord, String)>, PersistError> {
+    let row = connection
+        .query_row(
+            "SELECT r.fingerprint, r.task_id FROM prompt_requests r
+             JOIN tasks t ON t.id=r.task_id
+             WHERE r.session_id=?1 AND r.key=?2",
+            params![session, key],
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((fingerprint, id)) => Ok(Some((
+            task_by_id(connection, &id)?.ok_or(PersistError::NotFound(id))?,
+            fingerprint,
+        ))),
+        None => Ok(None),
+    }
+}
+
 pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
     // Admission and the fence are serialized by the caller's write transaction. Existing
     // idempotency keys are resolved before this point, so the original receipt stays readable.

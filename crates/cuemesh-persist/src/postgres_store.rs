@@ -774,6 +774,16 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn prompt_request(
+        &self,
+        session: &str,
+        key: &str,
+    ) -> Result<Option<(TaskRecord, String)>, PersistError> {
+        let session = session.to_owned();
+        let key = key.to_owned();
+        dispatch!(self, Store::prompt_request, &session, &key)
+    }
+
     async fn enqueue_task(
         &self,
         task: &TaskRecord,

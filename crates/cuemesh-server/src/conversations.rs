@@ -377,6 +377,19 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
+    // Resolve a persisted receipt before live DCC skill checks: a reconnect retry
+    // whose accepted run was followed by a skill unload must return the original
+    // run without re-admitting or executing it. A different payload stays a 409.
+    if let Some(key) = key {
+        if let Some((task, _)) = state.store.prompt_request(&session.id, key).await? {
+            if request.content == task.prompt {
+                return Ok(task);
+            }
+            return Err(ServerError::Conflict(
+                "idempotency key already used for a different run".into(),
+            ));
+        }
+    }
     let prepared = prepare_turn(state, session, request, admission).await?;
     let (task, provenance) = prepared.commit(state, key, admission).await?;
     super::session_provenance::record_provenance_if_absent(state, provenance).await?;
