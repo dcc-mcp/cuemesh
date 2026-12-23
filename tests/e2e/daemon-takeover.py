@@ -29,11 +29,17 @@ def builds(work):
     shutil.copyfile(ROOT / "web/index.html", old / "web/index.html")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     prerelease = version + "-rc.1"
-    for name in ["Cargo.toml", "Cargo.lock"]:
-        text = (ROOT / name).read_text()
-        marker = f'version = "{version}" # x-release-please-version'
-        assert marker in text
-        (old / name).write_text(text.replace(marker, marker.replace(version, prerelease)))
+    manifest = (ROOT / "Cargo.toml").read_text()
+    marker = f'version = "{version}" # x-release-please-version'
+    assert marker in manifest
+    (old / "Cargo.toml").write_text(manifest.replace(marker, marker.replace(version, prerelease)))
+    # Cargo.lock repeats the workspace package versions with the same release
+    # marker; rewrite those entries so --locked accepts the prerelease manifest.
+    lockfile = (ROOT / "Cargo.lock").read_text()
+    lock_marker = f'version = "{version}" # x-release-please-version'
+    assert lockfile.count(lock_marker) == 8
+    (old / "Cargo.lock").write_text(
+        lockfile.replace(lock_marker, lock_marker.replace(version, prerelease)))
     target = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     exe = "cuemesh.exe" if os.name == "nt" else "cuemesh"
     # Cargo's unqualified debug executable is shared by packages of the
