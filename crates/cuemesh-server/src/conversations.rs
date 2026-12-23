@@ -357,10 +357,38 @@ pub(super) async fn enqueue_admitted_turn(
     let key = request.key;
     // Resolve a persisted receipt before live DCC skill checks: a reconnect retry
     // whose accepted run was followed by a skill unload must return the original
-    // run without re-admitting or executing it. A different payload stays a 409.
+    // run without re-admitting or executing it. Conflicting payloads still 409.
     if let Some(key) = key {
         if let Some((task, _)) = state.store.prompt_request(&session.id, key).await? {
-            if request.content == task.prompt {
+            let context = with_dcc_lock(request.context);
+            if let Some((ref objective, ref limits)) = admission.goal {
+                let bound = state.store.goal_for_run(&task.id).await?;
+                if bound
+                    .as_ref()
+                    .is_none_or(|(goal, _)| goal.objective != *objective || goal.limits != *limits)
+                {
+                    return Err(ServerError::Conflict(
+                        "idempotency key already used for a different run".into(),
+                    ));
+                }
+            } else if state.store.goal_for_run(&task.id).await?.is_some() {
+                return Err(ServerError::Conflict(
+                    "idempotency key already used for a different run".into(),
+                ));
+            }
+            let same_turn = request.content == task.prompt
+                && request.source == task.source
+                && request.thread_id.unwrap_or_else(|| session.id.clone())
+                    == task.thread_id.as_deref().unwrap_or_default()
+                && request.max_attempts == task.max_attempts
+                && context == task.context
+                && request
+                    .run_after
+                    .as_deref()
+                    .map(utc_timestamp)
+                    .transpose()?
+                    == (task.run_after != task.created_at).then(|| task.run_after.clone());
+            if same_turn {
                 return Ok(task);
             }
             return Err(ServerError::Conflict(
