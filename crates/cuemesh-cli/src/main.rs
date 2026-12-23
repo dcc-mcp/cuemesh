@@ -9,6 +9,7 @@ mod service;
 mod service_package;
 mod shutdown;
 mod supervisor;
+mod takeover;
 mod upgrade;
 
 use clap::{Parser, Subcommand};

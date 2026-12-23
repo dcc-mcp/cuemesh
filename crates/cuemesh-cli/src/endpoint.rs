@@ -27,6 +27,10 @@ pub struct Endpoint {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// Version of the local graceful takeover marker protocol understood by
+    /// this daemon. Missing means a legacy peer that must be stopped manually.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_api_version: Option<String>,
 }
 
 impl Endpoint {
@@ -69,6 +73,7 @@ pub fn publish(
         api_version: Some("v1".into()),
         version: Some(env!("CARGO_PKG_VERSION").into()),
         started_at: Some(chrono::Utc::now().to_rfc3339()),
+        takeover_api_version: Some(crate::takeover::TAKEOVER_API_VERSION.into()),
     };
     write_private_json(path, &entry)?;
     Ok(Publication {

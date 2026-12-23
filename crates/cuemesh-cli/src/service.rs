@@ -162,6 +162,9 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     let resolved_profile =
         resolve_profile_for_args(&home, &directory.team.plugins, &args.profile, &args.patches)?;
     let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
+    let takeover_request = home.takeover_request();
+    let endpoint_path = home.endpoint();
+    let worker_pid = std::process::id();
     let store = database.open().await?;
     let automatic = directory.files.is_empty();
     let mut state = AppState::new(
@@ -196,7 +199,12 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
             })
         },
         state,
-        async move { shutdown::requested(&mut stopping).await },
+        async move {
+            tokio::select! {
+                () = shutdown::requested(&mut stopping) => {}
+                () = crate::takeover::wait_for_worker(takeover_request, endpoint_path, worker_pid) => {}
+            }
+        },
         |state, address| {
             let publication = endpoint::publish(
                 &home.endpoint(),

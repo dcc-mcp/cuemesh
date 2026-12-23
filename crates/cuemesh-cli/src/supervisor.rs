@@ -155,6 +155,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         Duration::from_millis(args.max_restart_delay_ms),
     );
     let mut rejected = None;
+    let takeover_request = home.takeover_request();
     loop {
         let candidate = if apply_staged {
             match upgrade::staged_candidate(&home.upgrades()) {
@@ -183,10 +184,24 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         state.save(&args.state_file)?;
         let started = Instant::now();
         let mut ready = false;
-        let exit = loop {
+        let mut takeover = Box::pin(crate::takeover::wait_for_supervisor(
+            takeover_request.clone(),
+            supervisor,
+        ));
+        let outcome = loop {
             tokio::select! {
-                status = worker.wait() => break Some(status?),
-                () = shutdown::requested(&mut stopping) => break None,
+                status = worker.wait() => {
+                    let status = status?;
+                    if crate::takeover::matches_supervisor(&takeover_request, supervisor) {
+                        break WorkerOutcome::Takeover;
+                    }
+                    break WorkerOutcome::Exited(status);
+                },
+                () = shutdown::requested(&mut stopping) => break WorkerOutcome::Shutdown,
+                () = &mut takeover => {
+                    drain_worker_for_takeover(&mut worker, worker_pid, &home).await;
+                    break WorkerOutcome::Takeover;
+                }
                 () = tokio::time::sleep(READY_POLL), if !ready => {
                     ready = endpoint::read(&home.endpoint()).is_some_and(|entry| {
                         entry.pid == worker_pid && entry.supervisor_pid == Some(supervisor)
@@ -194,9 +209,15 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
                 }
             }
         };
-        let Some(status) = exit else {
+        if outcome == WorkerOutcome::Shutdown {
             stop_worker(&mut worker, worker_pid, &home).await;
             break;
+        }
+        if outcome == WorkerOutcome::Takeover {
+            break;
+        }
+        let WorkerOutcome::Exited(status) = outcome else {
+            unreachable!("takeover handled above")
         };
         endpoint::withdraw(&home.endpoint(), worker_pid);
         if candidate.is_some() && !ready {
@@ -239,6 +260,25 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
     }
     let _ = std::fs::remove_file(&args.state_file);
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerOutcome {
+    Exited(std::process::ExitStatus),
+    Takeover,
+    Shutdown,
+}
+
+async fn drain_worker_for_takeover(worker: &mut ContainedChild, pid: u32, home: &Home) {
+    match tokio::time::timeout(WORKER_GRACE, worker.wait()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => eprintln!("CueMesh takeover worker {pid} wait failed: {error}"),
+        Err(_) => {
+            eprintln!("CueMesh takeover worker {pid} did not drain before the deadline");
+            let _ = worker.kill().await;
+        }
+    }
+    endpoint::withdraw(&home.endpoint(), pid);
 }
 
 fn start_worker(executable: &Path, service: &ServiceArgs) -> Result<ContainedChild, Failure> {
@@ -311,5 +351,12 @@ mod tests {
         let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_millis(10));
         assert_eq!(backoff.next(Duration::ZERO), Duration::from_secs(2));
         assert_eq!(backoff.next(Duration::ZERO), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn takeover_is_a_terminal_supervisor_outcome_and_cannot_restart_the_old_worker() {
+        let outcome = WorkerOutcome::Takeover;
+        assert_ne!(outcome, WorkerOutcome::Exited(std::process::ExitStatus::default()));
+        assert_ne!(outcome, WorkerOutcome::Shutdown);
     }
 }

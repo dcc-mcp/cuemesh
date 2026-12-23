@@ -51,15 +51,120 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
     let service = &args.service;
     service.validate()?;
     shutdown::follow(service.owner_pid)?;
-    if is_held(&lock_path(&args.state_file))? {
-        return Err(Failure::AlreadyRunning(format!(
-            "CueMesh daemon is already running{}",
-            running_pid(&args.state_file)
-        )));
-    }
+    let lock = lock_path(&args.state_file);
+    let current_exe = std::env::current_exe()?;
+    let takeover = if is_held(&lock)? {
+        let state = SupervisorState::load(&args.state_file).map_err(|error| {
+            Failure::AlreadyRunning(format!(
+                "CueMesh daemon is already running, but its state is unavailable: {error}"
+            ))
+        })?;
+        let existing = endpoint::read(&home.endpoint())
+            .filter(endpoint::Endpoint::is_live)
+            .ok_or_else(|| {
+                Failure::AlreadyRunning(format!(
+                    "CueMesh daemon is already running{}",
+                    running_pid(&args.state_file)
+                ))
+            })?;
+        match crate::takeover::decide(env!("CARGO_PKG_VERSION"), &existing, &state)
+            .map_err(Failure::AlreadyRunning)?
+        {
+            crate::takeover::Decision::Adopt => {
+                println!("CueMesh daemon already running on {}", existing.bind);
+                return Ok(());
+            }
+            crate::takeover::Decision::Yield => {
+                return Err(Failure::AlreadyRunning(format!(
+                    "CueMesh daemon {} is newer than this binary {}",
+                    existing.version.as_deref().unwrap_or("unknown"),
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            crate::takeover::Decision::Takeover => {
+                let request = crate::takeover::Request {
+                    target_supervisor_pid: state.pid,
+                    target_worker_pid: existing.pid,
+                    target_instance_id: existing.instance_id.clone().unwrap_or_default(),
+                    candidate_version: env!("CARGO_PKG_VERSION").into(),
+                    protocol: crate::takeover::TAKEOVER_API_VERSION.into(),
+                    nonce: format!(
+                        "{}-{}",
+                        std::process::id(),
+                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                    ),
+                };
+                crate::takeover::write(&home.takeover_request(), &request)?;
+                if !released(&lock, START_TIMEOUT).await? {
+                    crate::takeover::remove(&home.takeover_request());
+                    return Err(Failure::runtime(
+                        "CueMesh daemon did not release its supervisor lock for takeover",
+                    ));
+                }
+                crate::takeover::remove(&home.takeover_request());
+                Some(state)
+            }
+        }
+    } else {
+        None
+    };
     let log_path = home.daemon_log();
     let log = open_log(&log_path)?;
-    let mut command = std::process::Command::new(std::env::current_exe()?);
+    let mut supervisor = spawn_supervisor(&current_exe, &args, &log)?;
+    let pid = supervisor.id();
+    println!("CueMesh daemon started: pid {pid}");
+    println!("State: {}", args.state_file.display());
+    println!("Log: {}", log_path.display());
+    let deadline = Instant::now() + START_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(status) = supervisor.try_wait()? {
+            if let Some(previous) = takeover.as_ref() {
+                let message = recover_previous_supervisor(
+                    previous,
+                    &args,
+                    &log,
+                    &home,
+                    &lock,
+                )
+                .await?;
+                return Err(Failure::runtime(format!(
+                    "new CueMesh supervisor exited with {status}; {message}"
+                )));
+            }
+            let context = format!(
+                "the CueMesh supervisor exited with {status}; see {}",
+                log_path.display()
+            );
+            return Err(Failure::from_exit_code(status.code(), &context)
+                .unwrap_or_else(|| Failure::runtime(context)));
+        }
+        if let Some(ready) = endpoint::read(&home.endpoint())
+            .filter(|entry| entry.supervisor_pid == Some(pid) && entry.is_live())
+        {
+            println!("CueMesh listening on http://{}", ready.bind);
+            return Ok(());
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    if let Some(previous) = takeover.as_ref() {
+        let _ = cuemesh_lifecycle::request_exit(pid);
+        let _ = released(&lock, STOP_TIMEOUT).await?;
+        let message = recover_previous_supervisor(previous, &args, &log, &home, &lock).await?;
+        return Err(Failure::runtime(format!(
+            "new CueMesh supervisor did not become ready; {message}"
+        )));
+    }
+    eprintln!("CueMesh supervisor has started and is waiting for the listener");
+    Ok(())
+}
+
+fn spawn_supervisor(
+    executable: &Path,
+    args: &SuperviseArgs,
+    log: &File,
+) -> Result<std::process::Child, Failure> {
+    let service = &args.service;
+    let mut command = std::process::Command::new(executable);
     command
         .args([
             "supervise",
@@ -82,7 +187,7 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         .env_remove("CUEMESH_OWNER_PID")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log);
+        .stderr(log.try_clone()?);
     for patch in &service.patches {
         command.arg("--patch").arg(patch);
     }
@@ -106,31 +211,46 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         None => command.env_remove("CUEMESH_TOKEN"),
     };
     detach(&mut command);
-    let mut supervisor = command.spawn()?;
+    command.spawn().map_err(Failure::from)
+}
+
+async fn recover_previous_supervisor(
+    previous: &SupervisorState,
+    args: &SuperviseArgs,
+    log: &File,
+    home: &Home,
+    lock: &Path,
+) -> Result<&'static str, Failure> {
+    if !previous.binary.is_file() {
+        return Ok("previous binary is unavailable and recovery was not attempted");
+    }
+    let current = std::env::current_exe()?.canonicalize().ok();
+    let old = previous.binary.canonicalize().ok();
+    if current.is_some() && current == old {
+        return Ok("previous binary is the same path and recovery was not attempted");
+    }
+    let mut supervisor = spawn_supervisor(&previous.binary, args, log)?;
     let pid = supervisor.id();
-    println!("CueMesh daemon started: pid {pid}");
-    println!("State: {}", args.state_file.display());
-    println!("Log: {}", log_path.display());
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         if let Some(status) = supervisor.try_wait()? {
-            let context = format!(
-                "the CueMesh supervisor exited with {status}; see {}",
-                log_path.display()
-            );
-            return Err(Failure::from_exit_code(status.code(), &context)
-                .unwrap_or_else(|| Failure::runtime(context)));
+            return Ok(if status.success() {
+                "previous supervisor exited before readiness"
+            } else {
+                "previous supervisor failed before readiness"
+            });
         }
-        if let Some(ready) = endpoint::read(&home.endpoint())
+        if endpoint::read(&home.endpoint())
             .filter(|entry| entry.supervisor_pid == Some(pid) && entry.is_live())
+            .is_some()
         {
-            println!("CueMesh listening on http://{}", ready.bind);
-            return Ok(());
+            return Ok("previous supervisor recovered and became ready");
         }
         tokio::time::sleep(POLL).await;
     }
-    eprintln!("CueMesh supervisor has started and is waiting for the listener");
-    Ok(())
+    let _ = cuemesh_lifecycle::request_exit(pid);
+    let _ = released(lock, STOP_TIMEOUT).await?;
+    Ok("previous supervisor recovery did not become ready")
 }
 
 #[cfg(windows)]

@@ -67,6 +67,7 @@ owner and never contains a credential.
 | `started_at` | RFC 3339 start time of the service. |
 | `owner_pid` | Present when the service follows an owner process. |
 | `supervisor_pid` | Present when a supervisor started the service. |
+| `takeover_api_version` | Present as `v1` when the daemon supports version-aware graceful takeover. |
 
 A record can outlive a crashed service. Treat it as a candidate: require a
 loopback `bind` for automatic connection, then compare `pid` with
@@ -112,7 +113,13 @@ supervisor exits with the same code and keeps its state file for inspection.
 `cuemesh daemon start` starts a supervisor in the background, writes its output
 to `CUEMESH_HOME/logs/cuemesh.daemon.log` and waits up to 20 seconds for the
 listener. It does not keep the caller's output pipes open. A second
-`daemon start` exits with code 75. `daemon status` prints the state file with
+`daemon start` adopts a healthy same-version peer. An older candidate yields to
+a newer peer with exit code 75. A newer candidate requests a scoped graceful
+takeover only from a peer that advertises `takeover_api_version: "v1"`. The
+worker drains active requests before the old supervisor exits. If the new
+candidate fails readiness, the previous compatible supervisor is started again
+when its binary is still available. Legacy peers without the takeover field
+require an explicit stop before replacement. `daemon status` prints the state file with
 `running`, `status`, `endpoint` and `log`. `restarts`, `worker_pid` and
 `last_exit` describe the service. `daemon stop` asks the supervisor to stop,
 forces it after 15 seconds and removes stale records when no supervisor runs.
