@@ -3838,6 +3838,7 @@ pub(crate) fn prompt_context(context: &Value) -> Value {
     let fields: &[&str] = match context["kind"].as_str() {
         Some("dcc") => &[
             "gateway_session",
+            "requested_dcc_skill",
             "file",
             "file_state",
             "scene",
