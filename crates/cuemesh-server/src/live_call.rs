@@ -18,7 +18,20 @@ const LIVE_CONFIG_SCOPE: &str = "live:config";
 const DEFAULT_VOICE: &str = "juniper";
 const DEFAULT_ALWAYS_UI: &[&str] = &["delete", "overwrite", "format", "publish", "payment"];
 
-const DISABLED_VOICE_FEATURES: &[(&str, bool)] = &[
+/// First Codex CLI release with the v3 WebRTC realtime protocol used by live
+/// calls (`version: "v3"`, `transport: { type: "webrtc" }`). Upstream added it
+/// in openai/codex#33261; the v3 startup path was validated against 0.145.0.
+const MIN_CODEX_LIVE_CALL_VERSION: (u64, u64, u64) = (0, 145, 0);
+
+/// Thread-scoped feature overrides for the ephemeral live-voice thread.
+///
+/// Codex releases before 0.153 gate `thread/realtime/start` on the thread's
+/// `realtime_conversation` feature. Because a per-thread `features` map
+/// replaces the user's global `[features]` table, the flag has to be restated
+/// here rather than inherited from `[features]` in `config.toml`. Newer Codex
+/// releases keep the key as a no-op compatibility setting.
+const LIVE_THREAD_FEATURES: &[(&str, bool)] = &[
+    ("realtime_conversation", true),
     ("shell_tool", false),
     ("apply_patch_freeform", false),
     ("unified_exec", false),
@@ -32,6 +45,9 @@ const DISABLED_VOICE_FEATURES: &[(&str, bool)] = &[
 #[derive(Debug, Clone)]
 pub enum LiveCallError {
     AuthRequired(String),
+    /// The local Codex CLI predates the v3 WebRTC realtime protocol that live
+    /// calls depend on. Users must upgrade their Codex installation.
+    CodexTooOld(String),
     DccTargetChanged,
     ProviderMisconfigured(String),
     CallInProgress(String),
@@ -47,6 +63,7 @@ impl LiveCallError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::AuthRequired(_) => "auth_required",
+            Self::CodexTooOld(_) => "codex_outdated",
             Self::DccTargetChanged => "dcc_target_changed",
             Self::ProviderMisconfigured(_) => "provider_misconfigured",
             Self::CallInProgress(_) => "call_in_progress",
@@ -62,6 +79,7 @@ impl LiveCallError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
+            Self::CodexTooOld(_) => StatusCode::PRECONDITION_FAILED,
             Self::ProviderMisconfigured(_) | Self::CallInProgress(_) | Self::DccTargetChanged => {
                 StatusCode::CONFLICT
             }
@@ -78,6 +96,7 @@ impl LiveCallError {
         match self {
             Self::DccTargetChanged => "Select the active DCC instance and start a new call",
             Self::AuthRequired(m)
+            | Self::CodexTooOld(m)
             | Self::ProviderMisconfigured(m)
             | Self::CallInProgress(m)
             | Self::BadOffer(m)
@@ -551,6 +570,41 @@ pub fn evaluate_codex_preflight(account: &Value, _config: &Value) -> Result<(), 
     Ok(())
 }
 
+/// Extract the Codex CLI version from an app-server `initialize` response's
+/// `userAgent`. Codex formats it as
+/// `<originator>/<codex-version> (<os>) ...`; the leading token is enough.
+fn parse_codex_user_agent_version(user_agent: &str) -> Option<(u64, u64, u64)> {
+    let product = user_agent.split_whitespace().next()?;
+    let version = product.rsplit_once('/')?.1;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split('-').next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn codex_live_call_unsupported_error() -> LiveCallError {
+    LiveCallError::CodexTooOld(format!(
+        "Codex CLI is too old for live calls: live voice needs the v3 WebRTC realtime API \
+         (Codex CLI {}.{}.{} or newer). Run `npm install -g @openai/codex@latest` (or update \
+         your Codex installation), then restart DCC Buddy.",
+        MIN_CODEX_LIVE_CALL_VERSION.0, MIN_CODEX_LIVE_CALL_VERSION.1, MIN_CODEX_LIVE_CALL_VERSION.2
+    ))
+}
+
+/// Translate the failures an old Codex CLI reports for the v3 realtime API
+/// into one actionable error instead of the raw JSON-RPC message.
+fn codex_realtime_start_error(method: &str, message: &str) -> Option<LiveCallError> {
+    if method != "thread/realtime/start" {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    (message.contains("does not support realtime conversation")
+        || lower.contains("method not found")
+        || lower.contains("unknown method"))
+    .then(codex_live_call_unsupported_error)
+}
+
 /// Default production backend: prefers Codex subscription WebRTC, then falls
 /// back to user-supplied Gemini / OpenAI keys when `provider == "auto"`.
 #[derive(Default)]
@@ -596,22 +650,44 @@ impl DefaultLiveCallBackend {
             next_id: 1,
         };
 
-        proc.call(
-            "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "cuemesh-live",
-                    "title": "CueMesh Live",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "experimentalApi": true,
-                    "requestAttestation": false
-                }
-            }),
-        )
-        .await?;
+        let initialize = proc
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "cuemesh-live",
+                        "title": "CueMesh Live",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "experimentalApi": true,
+                        "requestAttestation": false
+                    }
+                }),
+            )
+            .await?;
         proc.notify("initialized", json!({})).await?;
+
+        if let Some(version) = initialize
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .and_then(parse_codex_user_agent_version)
+        {
+            if version < MIN_CODEX_LIVE_CALL_VERSION {
+                return Err(LiveCallError::CodexTooOld(format!(
+                    "Codex CLI {}.{}.{} is too old for live calls. Live voice needs the v3 \
+                     WebRTC realtime API added in Codex CLI {}.{}.{}; run `npm install -g \
+                     @openai/codex@latest` (or update your Codex installation), then restart \
+                     DCC Buddy.",
+                    version.0,
+                    version.1,
+                    version.2,
+                    MIN_CODEX_LIVE_CALL_VERSION.0,
+                    MIN_CODEX_LIVE_CALL_VERSION.1,
+                    MIN_CODEX_LIVE_CALL_VERSION.2
+                )));
+            }
+        }
 
         // Upfront preflight: distinguish auth_required vs provider_misconfigured
         // BEFORE attempting thread/realtime/start.
@@ -624,7 +700,7 @@ impl DefaultLiveCallBackend {
         evaluate_codex_preflight(&account, &config)?;
 
         let mut features = serde_json::Map::new();
-        for (name, enabled) in DISABLED_VOICE_FEATURES {
+        for (name, enabled) in LIVE_THREAD_FEATURES {
             features.insert((*name).to_owned(), json!(enabled));
         }
         let thread = proc
@@ -937,6 +1013,9 @@ impl CodexLiveRpc {
                         }
                         if msg.contains("401") || msg.to_lowercase().contains("unauthorized") {
                             return Err(LiveCallError::AuthRequired(msg.to_owned()));
+                        }
+                        if let Some(error) = codex_realtime_start_error(method, msg) {
+                            return Err(error);
                         }
                         return Err(LiveCallError::Upstream(format!("{method}: {msg}")));
                     }
@@ -3849,6 +3928,73 @@ agents:
             &json!({ "config": { "model_provider": "openai" } }),
         )
         .expect("official chatgpt config should pass");
+    }
+
+    #[test]
+    fn codex_live_call_requires_the_v3_webrtc_protocol() {
+        assert_eq!(
+            parse_codex_user_agent_version(
+                "cuemesh-live/0.114.0 (Windows 10.0.22631; x86_64) unknown (cuemesh-live; 0.14.1)"
+            ),
+            Some((0, 114, 0))
+        );
+        assert_eq!(
+            parse_codex_user_agent_version("cuemesh-live/0.180.0 (Windows 10)"),
+            Some((0, 180, 0))
+        );
+        assert_eq!(
+            parse_codex_user_agent_version("codex/0.179.0-alpha.5.1 (Windows 10)"),
+            Some((0, 179, 0))
+        );
+        assert_eq!(parse_codex_user_agent_version("not-a-user-agent"), None);
+        assert!((0, 114, 0) < MIN_CODEX_LIVE_CALL_VERSION);
+        assert!((0, 145, 0) >= MIN_CODEX_LIVE_CALL_VERSION);
+        assert!((0, 180, 0) >= MIN_CODEX_LIVE_CALL_VERSION);
+
+        // The per-thread feature table must restate the realtime opt-in for
+        // Codex releases that still gate `thread/realtime/start`, while tools
+        // stay disabled so the voice thread cannot execute anything itself.
+        assert!(LIVE_THREAD_FEATURES.contains(&("realtime_conversation", true)));
+        for disabled in [
+            "shell_tool",
+            "apply_patch_freeform",
+            "unified_exec",
+            "web_search_request",
+            "web_search_cached",
+            "view_image",
+        ] {
+            assert!(LIVE_THREAD_FEATURES.contains(&(disabled, false)));
+        }
+    }
+
+    #[test]
+    fn old_codex_realtime_start_error_is_actionable() {
+        let err = codex_realtime_start_error(
+            "thread/realtime/start",
+            "thread 01a2a19c-35a1-7601-8590-e865722b731c does not support realtime conversation",
+        )
+        .expect("old Codex realtime failure must be classified");
+        assert_eq!(err.code(), "codex_outdated");
+        assert_eq!(err.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(err
+            .message()
+            .contains("npm install -g @openai/codex@latest"));
+        assert!(err.message().contains("0.145.0"));
+
+        let method_missing = codex_realtime_start_error(
+            "thread/realtime/start",
+            "unknown method: thread/realtime/start",
+        )
+        .expect("a Codex without the realtime method must be classified");
+        assert_eq!(method_missing.code(), "codex_outdated");
+
+        // Other RPC failures must keep their original error path.
+        assert!(codex_realtime_start_error(
+            "thread/start",
+            "does not support realtime conversation"
+        )
+        .is_none());
+        assert!(codex_realtime_start_error("thread/realtime/start", "upstream boom").is_none());
     }
 
     #[test]
