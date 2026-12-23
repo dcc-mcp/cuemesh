@@ -152,6 +152,9 @@ pub struct AppState {
     personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
+    // Shared across account scopes. A queued writer prevents new claims while
+    // already claimed tasks keep their read permits through durable completion.
+    scheduler_gate: Arc<tokio::sync::RwLock<()>>,
     sync: sync::SyncRuntime,
     pub(crate) mobile_pair_tickets: Arc<Mutex<HashMap<String, web_chat::MobilePairTicket>>>,
     pub(crate) paired_mobile_sessions: Arc<Mutex<Vec<web_chat::PairedMobileSession>>>,
@@ -260,6 +263,17 @@ fn entrypoint_cwd(entrypoint: &cuemesh_manifest::Entrypoint) -> Option<String> {
 }
 
 impl AppState {
+    /// On timeout resume claiming work. On success keep the guard until the
+    /// listener and scheduler have shut down.
+    pub async fn drain_for_takeover(
+        &self,
+        budget: Duration,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        timeout(budget, self.scheduler_gate.clone().write_owned())
+            .await
+            .ok()
+    }
+
     /// Select an operator-owned gateway registry without mutating process-wide
     /// environment variables in an embedded host.
     pub fn with_gateway_file(mut self, path: std::path::PathBuf) -> Self {
@@ -490,6 +504,7 @@ impl AppState {
             personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
+            scheduler_gate: Default::default(),
             sync,
             mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
             paired_mobile_sessions: Arc::new(Mutex::new(Vec::new())),
@@ -1487,11 +1502,13 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
     })
 }
 
-async fn get_daemon_status(State(state): State<AppState>) -> Json<Value> {
+async fn get_daemon_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let draining = state.scheduler_gate.try_read().is_err();
     Json(json!({
         "product": "CueMesh",
         "version": env!("CARGO_PKG_VERSION"),
-        "status": "running",
+        "status": if draining { "draining" } else { "running" },
+        "owner_authenticated": has_api_token(&state, &headers) || state.allows_anonymous_owner(),
         "pid": std::process::id(),
         "started_at": state.started_at,
         "owner_pid": state.owner_pid,

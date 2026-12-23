@@ -134,7 +134,7 @@ enum BackupCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(failure) => {
             eprintln!("cuemesh: {failure}");
             ExitCode::from(failure.code())
@@ -142,7 +142,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Failure> {
+async fn run(cli: Cli) -> Result<ExitCode, Failure> {
     match cli.command {
         Command::ServicePackage(args) => service_package::run(args).await?,
         Command::Evolution { command } => {
@@ -196,11 +196,11 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Paths => print_paths()?,
         Command::Mcp(args) => mcp_stdio::run(args, cli.url).await?,
         Command::Check { dir } => check(&dir)?,
-        Command::Serve(args) => service::serve(args).await?,
+        Command::Serve(args) => return service::serve(args).await,
         Command::Daemon { command } => daemon::run(command).await?,
         Command::Supervise(args) => supervisor::supervise(args).await?,
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_paths() -> Result<(), Failure> {

@@ -40,119 +40,90 @@ pub async fn run(command: Command) -> Result<(), Failure> {
     }
 }
 
-fn running_pid(state_file: &Path) -> String {
-    SupervisorState::load(state_file)
-        .map(|state| format!(" with pid {}", state.pid))
-        .unwrap_or_default()
-}
-
 async fn start(args: SuperviseArgs) -> Result<(), Failure> {
+    use crate::takeover::{self, Decision, Handoff};
     let home = Home::current();
-    let service = &args.service;
-    service.validate()?;
-    shutdown::follow(service.owner_pid)?;
+    args.service.validate()?;
+    shutdown::follow(args.service.owner_pid)?;
+    let _startup = takeover::serialize(&home)?;
     let lock = lock_path(&args.state_file);
-    let current_exe = std::env::current_exe()?;
-    let takeover = if is_held(&lock)? {
-        let state = SupervisorState::load(&args.state_file).map_err(|error| {
-            Failure::AlreadyRunning(format!(
-                "CueMesh daemon is already running, but its state is unavailable: {error}"
-            ))
-        })?;
-        let existing = endpoint::read(&home.endpoint())
-            .filter(endpoint::Endpoint::is_live)
-            .ok_or_else(|| {
-                Failure::AlreadyRunning(format!(
-                    "CueMesh daemon is already running{}",
-                    running_pid(&args.state_file)
-                ))
-            })?;
-        match crate::takeover::decide(env!("CARGO_PKG_VERSION"), &existing, &state)
-            .map_err(Failure::AlreadyRunning)?
-        {
-            crate::takeover::Decision::Adopt => {
-                println!("CueMesh daemon already running on {}", existing.bind);
+    let request = if is_held(&lock)? {
+        match takeover::decide(&home, &args).await? {
+            Decision::Adopt(bind) => {
+                println!("CueMesh daemon already running on {bind}");
                 return Ok(());
             }
-            crate::takeover::Decision::Yield => {
-                return Err(Failure::AlreadyRunning(format!(
-                    "CueMesh daemon {} is newer than this binary {}",
-                    existing.version.as_deref().unwrap_or("unknown"),
-                    env!("CARGO_PKG_VERSION")
-                )));
-            }
-            crate::takeover::Decision::Takeover => {
-                let request = crate::takeover::Request {
-                    target_supervisor_pid: state.pid,
-                    target_worker_pid: existing.pid,
-                    target_instance_id: existing.instance_id.clone().unwrap_or_default(),
-                    candidate_version: env!("CARGO_PKG_VERSION").into(),
-                    protocol: crate::takeover::TAKEOVER_API_VERSION.into(),
-                    nonce: format!(
-                        "{}-{}",
-                        std::process::id(),
-                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-                    ),
-                };
-                crate::takeover::write(&home.takeover_request(), &request)?;
-                if !released(&lock, START_TIMEOUT).await? {
-                    crate::takeover::remove(&home.takeover_request());
-                    return Err(Failure::runtime(
-                        "CueMesh daemon did not release its supervisor lock for takeover",
-                    ));
-                }
-                crate::takeover::remove(&home.takeover_request());
-                Some(state)
-            }
+            Decision::Replace(request) => Some(request),
         }
     } else {
         None
     };
+
+    let current_exe = std::env::current_exe()?;
     let log_path = home.daemon_log();
     let log = open_log(&log_path)?;
-    let mut supervisor = spawn_supervisor(&current_exe, &args, &log)?;
-    let pid = supervisor.id();
-    println!("CueMesh daemon started: pid {pid}");
-    println!("State: {}", args.state_file.display());
-    println!("Log: {}", log_path.display());
+    let mut handoff = match request {
+        Some(request) => Some(Handoff::begin(&home, &lock, request).await?),
+        None => None,
+    };
+    let launch = async {
+        let mut child = spawn_supervisor(&current_exe, &args, &log, handoff.is_some())?;
+        let pid = child.id();
+        println!("CueMesh daemon started: pid {pid}");
+        println!("State: {}", args.state_file.display());
+        println!("Log: {}", log_path.display());
+        wait_ready(&home, &args, pid, Some(&mut child), handoff.is_some()).await
+    }
+    .await;
+    if let (Err(failure), Some(request)) = (&launch, &mut handoff) {
+        let previous = request.rollback(&home, &lock)?;
+        wait_ready(&home, &args, previous, None, true)
+            .await
+            .map_err(|err| Failure::runtime(format!(
+                "takeover failed ({failure}), recovery unavailable ({err}). Check database compatibility and the daemon log"
+            )))?;
+        return Err(Failure::runtime(format!(
+            "takeover failed ({failure}), previous service restored"
+        )));
+    }
+    launch
+}
+
+async fn wait_ready(
+    home: &Home,
+    args: &SuperviseArgs,
+    pid: u32,
+    mut child: Option<&mut std::process::Child>,
+    strict: bool,
+) -> Result<(), Failure> {
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
-        if let Some(status) = supervisor.try_wait()? {
-            if let Some(previous) = takeover.as_ref() {
-                let message = recover_previous_supervisor(
-                    previous,
-                    &args,
-                    &log,
-                    &home,
-                    &lock,
-                )
-                .await?;
-                return Err(Failure::runtime(format!(
-                    "new CueMesh supervisor exited with {status}; {message}"
-                )));
+        if let Some(child) = child.as_mut() {
+            if let Some(status) = child.try_wait()? {
+                let context = format!(
+                    "CueMesh supervisor exited with {status}, see {}",
+                    home.daemon_log().display()
+                );
+                return Err(Failure::from_exit_code(status.code(), &context)
+                    .unwrap_or_else(|| Failure::runtime(context)));
             }
-            let context = format!(
-                "the CueMesh supervisor exited with {status}; see {}",
-                log_path.display()
-            );
-            return Err(Failure::from_exit_code(status.code(), &context)
-                .unwrap_or_else(|| Failure::runtime(context)));
+        } else if !cuemesh_lifecycle::is_alive(pid) {
+            return Err(Failure::runtime(
+                "previous supervisor exited before readiness",
+            ));
         }
-        if let Some(ready) = endpoint::read(&home.endpoint())
+        if let Some(ep) = endpoint::read(&home.endpoint())
             .filter(|entry| entry.supervisor_pid == Some(pid) && entry.is_live())
         {
-            println!("CueMesh listening on http://{}", ready.bind);
-            return Ok(());
+            if !strict || crate::takeover::healthy(&ep, args.service.token()).await {
+                println!("CueMesh listening on http://{}", ep.bind);
+                return Ok(());
+            }
         }
         tokio::time::sleep(POLL).await;
     }
-    if let Some(previous) = takeover.as_ref() {
-        let _ = cuemesh_lifecycle::request_exit(pid);
-        let _ = released(&lock, STOP_TIMEOUT).await?;
-        let message = recover_previous_supervisor(previous, &args, &log, &home, &lock).await?;
-        return Err(Failure::runtime(format!(
-            "new CueMesh supervisor did not become ready; {message}"
-        )));
+    if strict {
+        return Err(Failure::runtime("CueMesh failed its readiness deadline"));
     }
     eprintln!("CueMesh supervisor has started and is waiting for the listener");
     Ok(())
@@ -162,6 +133,7 @@ fn spawn_supervisor(
     executable: &Path,
     args: &SuperviseArgs,
     log: &File,
+    replacing: bool,
 ) -> Result<std::process::Child, Failure> {
     let service = &args.service;
     let mut command = std::process::Command::new(executable);
@@ -210,47 +182,12 @@ fn spawn_supervisor(
         Some(token) => command.env("CUEMESH_TOKEN", token),
         None => command.env_remove("CUEMESH_TOKEN"),
     };
+    command.env_remove("CUEMESH_TAKEOVER_START");
+    if replacing {
+        command.env("CUEMESH_TAKEOVER_START", "1");
+    }
     detach(&mut command);
     command.spawn().map_err(Failure::from)
-}
-
-async fn recover_previous_supervisor(
-    previous: &SupervisorState,
-    args: &SuperviseArgs,
-    log: &File,
-    home: &Home,
-    lock: &Path,
-) -> Result<&'static str, Failure> {
-    if !previous.binary.is_file() {
-        return Ok("previous binary is unavailable and recovery was not attempted");
-    }
-    let current = std::env::current_exe()?.canonicalize().ok();
-    let old = previous.binary.canonicalize().ok();
-    if current.is_some() && current == old {
-        return Ok("previous binary is the same path and recovery was not attempted");
-    }
-    let mut supervisor = spawn_supervisor(&previous.binary, args, log)?;
-    let pid = supervisor.id();
-    let deadline = Instant::now() + START_TIMEOUT;
-    while Instant::now() < deadline {
-        if let Some(status) = supervisor.try_wait()? {
-            return Ok(if status.success() {
-                "previous supervisor exited before readiness"
-            } else {
-                "previous supervisor failed before readiness"
-            });
-        }
-        if endpoint::read(&home.endpoint())
-            .filter(|entry| entry.supervisor_pid == Some(pid) && entry.is_live())
-            .is_some()
-        {
-            return Ok("previous supervisor recovered and became ready");
-        }
-        tokio::time::sleep(POLL).await;
-    }
-    let _ = cuemesh_lifecycle::request_exit(pid);
-    let _ = released(lock, STOP_TIMEOUT).await?;
-    Ok("previous supervisor recovery did not become ready")
 }
 
 #[cfg(windows)]
@@ -319,6 +256,7 @@ fn status(state_file: &Path) -> Result<(), Failure> {
 
 async fn stop(state_file: &Path) -> Result<(), Failure> {
     let home = Home::current();
+    let _startup = crate::takeover::serialize(&home)?;
     let lock = lock_path(state_file);
     let state = SupervisorState::load(state_file).ok();
     if !is_held(&lock)? {

@@ -22,7 +22,10 @@ fn helper() {
 }
 
 fn sleeper() -> Child {
-    Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
         .args(["helper", "--exact", "--test-threads", "1"])
         .env(SLEEPER, "1")
         .stdin(Stdio::null())
@@ -60,12 +63,17 @@ impl Home {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cuemesh"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         command
             .args(args)
             .env("CUEMESH_HOME", self.path())
             .env("CUEMESH_DIR", self.manifests())
             .env("CUEMESH_DATABASE_URL", self.path().join("cuemesh.db"))
             .env("CUEMESH_TOKEN", TOKEN)
+            .env("CUEMESH_ACCOUNTS_DIR", self.path().join("accounts"))
+            .env("CUEMESH_PERSONAL_DIR", self.path().join("personal"))
+            .env_remove("CUEMESH_AUTO_UPGRADE")
             .env_remove("CUEMESH_OWNER_PID")
             .env_remove("CUEMESH_SUPERVISOR_PID")
             .env_remove("CUEMESH_CORS_ORIGINS")
@@ -277,7 +285,7 @@ fn the_handshake_reports_version_and_owner_bindings() {
     assert_eq!(entry["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(entry["token_required"], true);
     assert!(entry["started_at"].is_string());
-    assert_eq!(entry["takeover_api_version"], "v1");
+    assert!(entry["takeover_api_version"].is_null());
     let raw = std::fs::read_to_string(home.endpoint_file()).unwrap();
     assert!(
         !raw.contains(TOKEN),
@@ -315,61 +323,6 @@ fn a_second_service_for_the_same_home_is_refused() {
         entry["pid"],
         "the record must stay with the first service"
     );
-}
-
-#[test]
-fn an_older_candidate_yields_to_a_newer_running_peer() {
-    use cuemesh_lifecycle::InstanceLock;
-
-    let home = Home::new();
-    let state_file = home.path().join("run").join("cuemesh.daemon.json");
-    std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
-    let supervisor_pid = std::process::id();
-    let worker_pid = supervisor_pid;
-    std::fs::write(
-        &state_file,
-        serde_json::json!({
-            "product":"CueMesh",
-            "pid":supervisor_pid,
-            "mode":"local",
-            "bind":"127.0.0.1:0",
-            "dir":home.manifests(),
-            "database":home.path().join("cuemesh.db"),
-            "binary":env!("CARGO_BIN_EXE_cuemesh"),
-            "started_at":"now",
-            "worker_pid":worker_pid,
-            "restarts":0
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        home.endpoint_file(),
-        serde_json::json!({
-            "product":"CueMesh",
-            "pid":worker_pid,
-            "instance_id":"newer-instance",
-            "mode":"local",
-            "bind":"127.0.0.1:7474",
-            "token_required":true,
-            "supervisor_pid":supervisor_pid,
-            "api_version":"v1",
-            "version":"99.0.0",
-            "takeover_api_version":"v1"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let _lock = InstanceLock::acquire(
-        &home
-            .path()
-            .join("run")
-            .join("cuemesh.daemon.json.lock"),
-    )
-    .unwrap();
-    let output = home.output(&["daemon", "start", "--bind", "127.0.0.1:0"]);
-    assert_eq!(output.status.code(), Some(75));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("newer"));
 }
 
 #[test]
@@ -505,10 +458,14 @@ fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
     );
 
     let again = home.output(&["daemon", "start", "--bind", "127.0.0.1:0"]);
-    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
-    assert_eq!(home.endpoint().unwrap()["pid"], running["endpoint"]["pid"]);
-
+    let unchanged = home.endpoint();
     let stop = home.output(&["daemon", "stop"]);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(unchanged.unwrap()["pid"], running["endpoint"]["pid"]);
     assert!(
         stop.status.success(),
         "{}",
@@ -527,44 +484,62 @@ fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
 }
 
 #[test]
-fn takeover_marker_drains_the_worker_and_old_supervisor_does_not_respawn() {
+fn concurrent_daemon_starts_share_one_authenticated_listener() {
     let home = Home::new();
-    let start = home.output(&["daemon", "start", "--bind", "127.0.0.1:0"]);
-    assert!(start.status.success(), "{}", String::from_utf8_lossy(&start.stderr));
-    let running = wait_for("running daemon", || {
-        serde_json::from_slice(&home.output(&["daemon", "status"]).stdout)
-            .ok()
-            .filter(|status: &serde_json::Value| status["running"] == true && status["endpoint"].is_object())
-    });
-    let supervisor_pid = running["pid"].as_u64().unwrap() as u32;
-    let worker_pid = running["worker_pid"].as_u64().unwrap() as u32;
-    let marker = home.path().join("run").join("cuemesh.takeover.json");
-    std::fs::write(
-        &marker,
-        serde_json::json!({
-            "target_supervisor_pid": supervisor_pid,
-            "target_worker_pid": worker_pid,
-            "target_instance_id": running["endpoint"]["instance_id"],
-            "candidate_version": "0.15.0",
-            "protocol": "v1",
-            "nonce": "test-takeover"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let stopped = wait_for("supervisor to drain", || {
-        serde_json::from_slice(&home.output(&["daemon", "status"]).stdout)
-            .ok()
-            .filter(|status: &serde_json::Value| status["running"] == false)
-    });
-    assert_eq!(stopped["running"], false);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(home.endpoint().is_none(), "old worker must not respawn");
-    assert!(!home.path().join("run").join("cuemesh.daemon.json").exists());
+    let args = ["daemon", "start", "--bind", "127.0.0.1:0"];
+    let start = || {
+        home.command(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let pair = [start(), start()];
+    let results = pair.map(|child| child.wait_with_output().unwrap());
+    let peer = home.endpoint().unwrap();
+    let wrong = home
+        .command(&args)
+        .env("CUEMESH_TOKEN", "unrelated")
+        .output()
+        .unwrap();
+    let missing = home
+        .command(&args)
+        .env_remove("CUEMESH_TOKEN")
+        .output()
+        .unwrap();
+    let mut legacy = peer.clone();
+    legacy["takeover_api_version"] = serde_json::Value::Null;
+    std::fs::write(home.endpoint_file(), legacy.to_string()).unwrap();
+    let unsupported = home.output(&args);
+    legacy["takeover_api_version"] = "v2".into();
+    std::fs::write(home.endpoint_file(), legacy.to_string()).unwrap();
+    let incompatible = home.output(&args);
+    std::fs::write(home.endpoint_file(), peer.to_string()).unwrap();
+    let other = Home::new();
+    let separate = other.output(&args);
+    let independent = other.endpoint();
+    let unchanged = home.endpoint();
+    let _ = other.output(&["daemon", "stop"]);
+    let _ = home.output(&["daemon", "stop"]);
+    for result in &results {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains(&bind_of(&peer)));
+    }
+    assert_eq!(wrong.status.code(), Some(75));
+    assert_eq!(missing.status.code(), Some(75));
+    assert_eq!(unsupported.status.code(), Some(75));
+    assert_eq!(incompatible.status.code(), Some(75));
+    assert_eq!(unchanged.unwrap(), peer);
+    assert!(separate.status.success());
+    assert_ne!(independent.unwrap()["instance_id"], peer["instance_id"]);
 }
 
 #[test]
-fn staged_candidate_readiness_failure_recovers_the_previous_worker() {
+fn invalid_staged_executable_falls_back_at_spawn() {
     use sha2::{Digest, Sha256};
 
     let home = Home::new();
@@ -603,7 +578,7 @@ fn staged_candidate_readiness_failure_recovers_the_previous_worker() {
     );
     let entry = wait_for("recovered worker endpoint", || {
         home.endpoint().filter(|entry| {
-            entry["supervisor_pid"] == serde_json::Value::from(supervisor.0.id())
+            entry["supervisor_pid"] == supervisor.0.id()
                 && entry["version"] == env!("CARGO_PKG_VERSION")
         })
     });

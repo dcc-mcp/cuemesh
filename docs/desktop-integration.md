@@ -112,14 +112,32 @@ supervisor exits with the same code and keeps its state file for inspection.
 
 `cuemesh daemon start` starts a supervisor in the background, writes its output
 to `CUEMESH_HOME/logs/cuemesh.daemon.log` and waits up to 20 seconds for the
-listener. It does not keep the caller's output pipes open. A second
-`daemon start` adopts a healthy same-version peer. An older candidate yields to
-a newer peer with exit code 75. A newer candidate requests a scoped graceful
-takeover only from a peer that advertises `takeover_api_version: "v1"`. The
-worker drains active requests before the old supervisor exits. If the new
-candidate fails readiness, the previous compatible supervisor is started again
-when its binary is still available. Legacy peers without the takeover field
-require an explicit stop before replacement. `daemon status` prints the state file with
+listener. It does not keep the caller's output pipes open.
+
+Concurrent starts serialize per home. A matching local daemon with
+`takeover_api_version: "v1"` must answer an owner-authorized status probe
+with the published worker, supervisor, instance and version. Keep the same
+home, state file, file-backed SQLite database, owner, profile, manifest
+directory, permissions and launch settings. The loopback port can change
+on upgrade. Legacy peers, direct services, remote listeners, PostgreSQL
+and opt-in staged upgrades require a controlled stop/start for replacement.
+
+A same-version start reuses the healthy listener. An older candidate yields
+with exit code 75. For a newer candidate the worker pauses scheduler claims
+and reports `draining`. Active runs have 10 seconds to finish. If they need
+longer the original service resumes scheduling and the upgrade fails.
+Otherwise the worker shuts down and exits with Sidecar Kit code 42. Only
+after both locks are released can the replacement start.
+
+The original supervisor waits without a worker during readiness checks.
+It retires on success. On launch or readiness failure, the caller requests
+one recovery with the original in-memory settings only when both locks are
+free. The original worker checks the SQLite schema under the service lock
+before publishing. An incompatible schema leaves the daemon stopped.
+Even a successful recovery returns a nonzero upgrade result. Inspect
+`daemon status` before retrying.
+
+`daemon status` prints the state file with
 `running`, `status`, `endpoint` and `log`. `restarts`, `worker_pid` and
 `last_exit` describe the service. `daemon stop` asks the supervisor to stop,
 forces it after 15 seconds and removes stale records when no supervisor runs.
@@ -133,6 +151,7 @@ stopped supervisor.
 | Code | Meaning |
 | --- | --- |
 | 0 | Normal exit, including shutdown on request or owner exit. |
+| 42 | A supervised worker drained for a newer local daemon. No crash restart. |
 | 1 | Runtime failure, for example a database or port error. |
 | 2 | Invalid command-line usage. |
 | 75 | Another process already owns this home or state file. |

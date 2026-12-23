@@ -73,7 +73,9 @@ pub fn publish(
         api_version: Some("v1".into()),
         version: Some(env!("CARGO_PKG_VERSION").into()),
         started_at: Some(chrono::Utc::now().to_rfc3339()),
-        takeover_api_version: Some(crate::takeover::TAKEOVER_API_VERSION.into()),
+        takeover_api_version: (crate::takeover::supervised_locally(mode, bind, owner_pid)
+            && std::env::var_os("CUEMESH_DAEMON_SCOPE").is_some())
+            .then(|| crate::takeover::TAKEOVER_API_VERSION.into()),
     };
     write_private_json(path, &entry)?;
     Ok(Publication {
