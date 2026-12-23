@@ -602,7 +602,23 @@ fn codex_realtime_start_error(method: &str, message: &str) -> Option<LiveCallErr
     (message.contains("does not support realtime conversation")
         || lower.contains("method not found")
         || lower.contains("unknown method"))
-    .then(codex_live_call_unsupported_error)
+        .then(codex_live_call_unsupported_error)
+}
+
+/// Classify a Codex app-server JSON-RPC error response. The realtime-start
+/// capability failure is checked first because the legacy message embeds the
+/// thread UUID, which can coincidentally contain "401" or "429".
+fn codex_rpc_error(method: &str, message: &str) -> LiveCallError {
+    if let Some(error) = codex_realtime_start_error(method, message) {
+        return error;
+    }
+    if message.contains("429") || message.to_lowercase().contains("rate limit") {
+        return LiveCallError::RateLimited(message.to_owned());
+    }
+    if message.contains("401") || message.to_lowercase().contains("unauthorized") {
+        return LiveCallError::AuthRequired(message.to_owned());
+    }
+    LiveCallError::Upstream(format!("{method}: {message}"))
 }
 
 /// Default production backend: prefers Codex subscription WebRTC, then falls
@@ -1008,16 +1024,7 @@ impl CodexLiveRpc {
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("codex RPC error");
-                        if msg.contains("429") || msg.to_lowercase().contains("rate limit") {
-                            return Err(LiveCallError::RateLimited(msg.to_owned()));
-                        }
-                        if msg.contains("401") || msg.to_lowercase().contains("unauthorized") {
-                            return Err(LiveCallError::AuthRequired(msg.to_owned()));
-                        }
-                        if let Some(error) = codex_realtime_start_error(method, msg) {
-                            return Err(error);
-                        }
-                        return Err(LiveCallError::Upstream(format!("{method}: {msg}")));
+                        return Err(codex_rpc_error(method, msg));
                     }
                     return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -3987,6 +3994,26 @@ agents:
         )
         .expect("a Codex without the realtime method must be classified");
         assert_eq!(method_missing.code(), "codex_outdated");
+
+        // A thread UUID can contain digit runs like "401"/"429"; the capability
+        // classification must win over the numeric auth/rate-limit heuristics.
+        let uuid_with_429 = codex_rpc_error(
+            "thread/realtime/start",
+            "thread 01a2a19c-401b-4290-8590-e865722b731c does not support realtime conversation",
+        );
+        assert_eq!(uuid_with_429.code(), "codex_outdated");
+        assert_eq!(
+            codex_rpc_error("thread/start", "HTTP 429 rate limit").code(),
+            "rate_limited"
+        );
+        assert_eq!(
+            codex_rpc_error("thread/start", "401 unauthorized").code(),
+            "auth_required"
+        );
+        assert_eq!(
+            codex_rpc_error("thread/realtime/start", "upstream boom").code(),
+            "upstream_error"
+        );
 
         // Other RPC failures must keep their original error path.
         assert!(codex_realtime_start_error(
