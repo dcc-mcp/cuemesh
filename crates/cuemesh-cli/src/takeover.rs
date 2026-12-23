@@ -71,6 +71,17 @@ pub fn scope(args: &SuperviseArgs) -> Option<String> {
         return None;
     }
     let absolute = |p: &Path| std::path::absolute(p).ok();
+    let paths = |entries: &[PathBuf]| {
+        entries
+            .iter()
+            .map(|p| absolute(p))
+            .collect::<Option<Vec<_>>>()
+    };
+    let web_dir = service
+        .web_dir()
+        .map(std::path::absolute)
+        .transpose()
+        .ok()?;
     let settings = json!([
         absolute(Home::current().root())?,
         absolute(&args.state_file)?,
@@ -78,10 +89,10 @@ pub fn scope(args: &SuperviseArgs) -> Option<String> {
         absolute(&service.dir)?,
         bind.ip(),
         service.profile,
-        service.patches,
-        service.skills_dirs,
+        paths(&service.patches)?,
+        paths(&service.skills_dirs)?,
         service.web_enabled(),
-        service.web_dir(),
+        web_dir,
         args.restart_delay_ms,
         args.max_restart_delay_ms,
     ]);

@@ -539,6 +539,30 @@ fn concurrent_daemon_starts_share_one_authenticated_listener() {
 }
 
 #[test]
+fn daemon_rejects_same_relative_options_from_a_different_directory() {
+    let home = Home::new();
+    let a = home.path().join("first");
+    let b = home.path().join("second");
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+    }
+    let args = [
+        "daemon",
+        "start",
+        "--bind",
+        "127.0.0.1:0",
+        "--skills-dir",
+        "tools",
+    ];
+    let first = home.command(&args).current_dir(&a).output().unwrap();
+    let second = home.command(&args).current_dir(&b).output().unwrap();
+    let stop = home.output(&["daemon", "stop"]);
+    assert!(stop.status.success());
+    assert!(first.status.success());
+    assert_eq!(second.status.code(), Some(75));
+}
+
+#[test]
 fn invalid_staged_executable_falls_back_at_spawn() {
     use sha2::{Digest, Sha256};
 

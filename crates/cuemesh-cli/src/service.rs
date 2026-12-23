@@ -194,7 +194,7 @@ pub async fn serve(args: ServiceArgs) -> Result<std::process::ExitCode, Failure>
     // The channel retains the write permit across listener shutdown. A normal
     // stop closes the channel without an eviction receipt.
     let (evict, mut eviction) = tokio::sync::oneshot::channel();
-    serve_until_ready(
+    let result = serve_until_ready(
         async {
             TcpListener::bind(address).await.map_err(|error| {
                 std::io::Error::new(error.kind(), format!("cannot listen on {address}: {error}"))
@@ -205,6 +205,9 @@ pub async fn serve(args: ServiceArgs) -> Result<std::process::ExitCode, Failure>
             tokio::select! {
                 () = shutdown::requested(&mut stopping) => {}
                 permit = crate::takeover::drain(takeover_request, &worker, owner_pid) => {
+                    // The normal signal path arms its own deadline. Arm this
+                    // one only after the active runs have finished.
+                    cuemesh_lifecycle::exit_after(SHUTDOWN_DEADLINE, sidecarkit::EXIT_EVICTED);
                     let _ = evict.send(permit);
                 }
             }
@@ -222,11 +225,15 @@ pub async fn serve(args: ServiceArgs) -> Result<std::process::ExitCode, Failure>
             Ok(publication)
         },
     )
-    .await?;
+    .await;
     cuemesh_lifecycle::kill_all();
     Ok(if eviction.try_recv().is_ok() {
+        if result.is_err() {
+            eprintln!("CueMesh cleanup failed after drain, retiring this worker");
+        }
         std::process::ExitCode::from(sidecarkit::EXIT_EVICTED as u8)
     } else {
+        result?;
         std::process::ExitCode::SUCCESS
     })
 }
