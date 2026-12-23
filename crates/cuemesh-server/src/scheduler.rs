@@ -217,6 +217,9 @@ pub(super) fn start(
                         && lanes.available_permits() > 0
                         && account_lanes.available_permits() > 0
                     {
+                        let Ok(claim) = state.scheduler_gate.clone().try_read_owned() else {
+                            break;
+                        };
                         // Each claim carries its own deadline: a claim that waited on
                         // a database lock must not shorten the next run's lease.
                         let lease_until = timestamp_after_seconds(LEASE_SECONDS);
@@ -245,6 +248,7 @@ pub(super) fn start(
                         };
                         let lane_state = scoped.clone();
                         let lane = tokio::spawn(async move {
+                            let _claim = claim;
                             let _permit = permit;
                             let _account_permit = account_permit;
                             execute_task(&lane_state, task).await;

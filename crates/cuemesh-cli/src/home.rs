@@ -56,6 +56,10 @@ impl Home {
         self.run().join("cuemesh.service.lock")
     }
 
+    pub fn takeover_request(&self) -> PathBuf {
+        self.run().join("cuemesh.takeover.json")
+    }
+
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }

@@ -40,26 +40,103 @@ pub async fn run(command: Command) -> Result<(), Failure> {
     }
 }
 
-fn running_pid(state_file: &Path) -> String {
-    SupervisorState::load(state_file)
-        .map(|state| format!(" with pid {}", state.pid))
-        .unwrap_or_default()
-}
-
 async fn start(args: SuperviseArgs) -> Result<(), Failure> {
+    use crate::takeover::{self, Decision, Handoff};
     let home = Home::current();
-    let service = &args.service;
-    service.validate()?;
-    shutdown::follow(service.owner_pid)?;
-    if is_held(&lock_path(&args.state_file))? {
-        return Err(Failure::AlreadyRunning(format!(
-            "CueMesh daemon is already running{}",
-            running_pid(&args.state_file)
-        )));
-    }
+    args.service.validate()?;
+    shutdown::follow(args.service.owner_pid)?;
+    let _startup = takeover::serialize(&home)?;
+    let lock = lock_path(&args.state_file);
+    let request = if is_held(&lock)? {
+        match takeover::decide(&home, &args).await? {
+            Decision::Adopt(bind) => {
+                println!("CueMesh daemon already running on {bind}");
+                return Ok(());
+            }
+            Decision::Replace(request) => Some(request),
+        }
+    } else {
+        None
+    };
+
+    let current_exe = std::env::current_exe()?;
     let log_path = home.daemon_log();
     let log = open_log(&log_path)?;
-    let mut command = std::process::Command::new(std::env::current_exe()?);
+    let mut handoff = match request {
+        Some(request) => Some(Handoff::begin(&home, &lock, request).await?),
+        None => None,
+    };
+    let launch = async {
+        let mut child = spawn_supervisor(&current_exe, &args, &log, handoff.is_some())?;
+        let pid = child.id();
+        println!("CueMesh daemon started: pid {pid}");
+        println!("State: {}", args.state_file.display());
+        println!("Log: {}", log_path.display());
+        wait_ready(&home, &args, pid, Some(&mut child), handoff.is_some()).await
+    }
+    .await;
+    if let (Err(failure), Some(request)) = (&launch, &mut handoff) {
+        let previous = request.rollback(&home, &lock)?;
+        wait_ready(&home, &args, previous, None, true)
+            .await
+            .map_err(|err| Failure::runtime(format!(
+                "takeover failed ({failure}), recovery unavailable ({err}). Check database compatibility and the daemon log"
+            )))?;
+        return Err(Failure::runtime(format!(
+            "takeover failed ({failure}), previous service restored"
+        )));
+    }
+    launch
+}
+
+async fn wait_ready(
+    home: &Home,
+    args: &SuperviseArgs,
+    pid: u32,
+    mut child: Option<&mut std::process::Child>,
+    strict: bool,
+) -> Result<(), Failure> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(child) = child.as_mut() {
+            if let Some(status) = child.try_wait()? {
+                let context = format!(
+                    "CueMesh supervisor exited with {status}, see {}",
+                    home.daemon_log().display()
+                );
+                return Err(Failure::from_exit_code(status.code(), &context)
+                    .unwrap_or_else(|| Failure::runtime(context)));
+            }
+        } else if !cuemesh_lifecycle::is_alive(pid) {
+            return Err(Failure::runtime(
+                "previous supervisor exited before readiness",
+            ));
+        }
+        if let Some(ep) = endpoint::read(&home.endpoint())
+            .filter(|entry| entry.supervisor_pid == Some(pid) && entry.is_live())
+        {
+            if !strict || crate::takeover::healthy(&ep, args.service.token()).await {
+                println!("CueMesh listening on http://{}", ep.bind);
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    if strict {
+        return Err(Failure::runtime("CueMesh failed its readiness deadline"));
+    }
+    eprintln!("CueMesh supervisor has started and is waiting for the listener");
+    Ok(())
+}
+
+fn spawn_supervisor(
+    executable: &Path,
+    args: &SuperviseArgs,
+    log: &File,
+    replacing: bool,
+) -> Result<std::process::Child, Failure> {
+    let service = &args.service;
+    let mut command = std::process::Command::new(executable);
     command
         .args([
             "supervise",
@@ -82,7 +159,7 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         .env_remove("CUEMESH_OWNER_PID")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log);
+        .stderr(log.try_clone()?);
     for patch in &service.patches {
         command.arg("--patch").arg(patch);
     }
@@ -105,32 +182,12 @@ async fn start(args: SuperviseArgs) -> Result<(), Failure> {
         Some(token) => command.env("CUEMESH_TOKEN", token),
         None => command.env_remove("CUEMESH_TOKEN"),
     };
-    detach(&mut command);
-    let mut supervisor = command.spawn()?;
-    let pid = supervisor.id();
-    println!("CueMesh daemon started: pid {pid}");
-    println!("State: {}", args.state_file.display());
-    println!("Log: {}", log_path.display());
-    let deadline = Instant::now() + START_TIMEOUT;
-    while Instant::now() < deadline {
-        if let Some(status) = supervisor.try_wait()? {
-            let context = format!(
-                "the CueMesh supervisor exited with {status}; see {}",
-                log_path.display()
-            );
-            return Err(Failure::from_exit_code(status.code(), &context)
-                .unwrap_or_else(|| Failure::runtime(context)));
-        }
-        if let Some(ready) = endpoint::read(&home.endpoint())
-            .filter(|entry| entry.supervisor_pid == Some(pid) && entry.is_live())
-        {
-            println!("CueMesh listening on http://{}", ready.bind);
-            return Ok(());
-        }
-        tokio::time::sleep(POLL).await;
+    command.env_remove("CUEMESH_TAKEOVER_START");
+    if replacing {
+        command.env("CUEMESH_TAKEOVER_START", "1");
     }
-    eprintln!("CueMesh supervisor has started and is waiting for the listener");
-    Ok(())
+    detach(&mut command);
+    command.spawn().map_err(Failure::from)
 }
 
 #[cfg(windows)]
@@ -199,6 +256,7 @@ fn status(state_file: &Path) -> Result<(), Failure> {
 
 async fn stop(state_file: &Path) -> Result<(), Failure> {
     let home = Home::current();
+    let _startup = crate::takeover::serialize(&home)?;
     let lock = lock_path(state_file);
     let state = SupervisorState::load(state_file).ok();
     if !is_held(&lock)? {

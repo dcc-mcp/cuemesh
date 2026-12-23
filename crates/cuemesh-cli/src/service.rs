@@ -145,7 +145,7 @@ impl ServiceArgs {
     }
 }
 
-pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
+pub async fn serve(args: ServiceArgs) -> Result<std::process::ExitCode, Failure> {
     let home = Home::current();
     let (address, database) = args.validate()?;
     let owner = shutdown::follow(args.owner_pid)?;
@@ -162,6 +162,7 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
     let resolved_profile =
         resolve_profile_for_args(&home, &directory.team.plugins, &args.profile, &args.patches)?;
     let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
+    let takeover_request = home.takeover_request();
     let store = database.open().await?;
     let automatic = directory.files.is_empty();
     let mut state = AppState::new(
@@ -189,14 +190,28 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
         std::fs::create_dir_all(&workspace)?;
         state = state.with_local_runtime_defaults(workspace);
     }
-    serve_until_ready(
+    let worker = state.clone();
+    // The channel retains the write permit across listener shutdown. A normal
+    // stop closes the channel without an eviction receipt.
+    let (evict, mut eviction) = tokio::sync::oneshot::channel();
+    let result = serve_until_ready(
         async {
             TcpListener::bind(address).await.map_err(|error| {
                 std::io::Error::new(error.kind(), format!("cannot listen on {address}: {error}"))
             })
         },
         state,
-        async move { shutdown::requested(&mut stopping).await },
+        async move {
+            tokio::select! {
+                () = shutdown::requested(&mut stopping) => {}
+                permit = crate::takeover::drain(takeover_request, &worker, owner_pid) => {
+                    // The normal signal path arms its own deadline. Arm this
+                    // one only after the active runs have finished.
+                    cuemesh_lifecycle::exit_after(SHUTDOWN_DEADLINE, sidecarkit::EXIT_EVICTED);
+                    let _ = evict.send(permit);
+                }
+            }
+        },
         |state, address| {
             let publication = endpoint::publish(
                 &home.endpoint(),
@@ -210,9 +225,17 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
             Ok(publication)
         },
     )
-    .await?;
+    .await;
     cuemesh_lifecycle::kill_all();
-    Ok(())
+    Ok(if eviction.try_recv().is_ok() {
+        if result.is_err() {
+            eprintln!("CueMesh cleanup failed after drain, retiring this worker");
+        }
+        std::process::ExitCode::from(sidecarkit::EXIT_EVICTED as u8)
+    } else {
+        result?;
+        std::process::ExitCode::SUCCESS
+    })
 }
 
 pub fn resolve_profile_for_args(

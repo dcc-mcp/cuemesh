@@ -8,6 +8,7 @@ on:
       - 'Cargo.*'
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
+      - 'tests/e2e/daemon-takeover.py'
       - 'tests/e2e/dispatcher/**'
       - 'tests/e2e/buddy-voice.py'
       - 'examples/gateway/**'
@@ -32,6 +33,7 @@ on:
       - 'Cargo.*'
       - 'crates/**'
       - 'tests/e2e/leader-restart.py'
+      - 'tests/e2e/daemon-takeover.py'
       - 'tests/e2e/dispatcher/**'
       - 'tests/e2e/buddy-voice.py'
       - 'examples/gateway/**'
@@ -58,6 +60,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-daemon:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: vx-org/vx@d5ebd674ac95464372c1860d1655f30116dfb790 # v0.9.38
+        with:
+          version: '0.9.38'
+          github-token: ''
+          cache: 'false'
+      - run: vx just test-daemon-takeover
+
   rust-contracts:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

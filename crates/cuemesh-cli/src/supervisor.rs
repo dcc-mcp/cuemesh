@@ -79,6 +79,8 @@ pub struct SupervisorState {
     pub dir: PathBuf,
     pub database: String,
     pub binary: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_scope: Option<String>,
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid: Option<u32>,
@@ -124,7 +126,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
     let (address, database) = service.validate()?;
     let owner = shutdown::follow(service.owner_pid)?;
     let lock = lock_path(&args.state_file);
-    let _lock = InstanceLock::acquire(&lock)
+    let mut ownership = InstanceLock::acquire(&lock)
         .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
     let executable = std::env::current_exe()?;
     // Serialize with `upgrade swap`: cleanup must never delete the `.old`
@@ -139,6 +141,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         dir: service.dir.clone(),
         database: database.label(),
         binary: executable.clone(),
+        takeover_scope: crate::takeover::scope(&args),
         started_at: chrono::Utc::now().to_rfc3339(),
         owner_pid: owner.as_ref().map(cuemesh_lifecycle::Owner::pid),
         worker_pid: None,
@@ -155,6 +158,7 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         Duration::from_millis(args.max_restart_delay_ms),
     );
     let mut rejected = None;
+    let mut strict_start = std::env::var_os("CUEMESH_TAKEOVER_START").is_some();
     loop {
         let candidate = if apply_staged {
             match upgrade::staged_candidate(&home.upgrades()) {
@@ -168,15 +172,21 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
             None
         };
         let (mut worker, candidate) = match candidate {
-            Some(path) => match start_worker(&path, service) {
+            Some(path) => match start_worker(&path, service, None) {
                 Ok(worker) => (worker, Some(path)),
                 Err(error) => {
                     eprintln!("CueMesh upgrade failed to launch: {error}");
                     rejected = Some(path);
-                    (start_worker(&executable, service)?, None)
+                    (
+                        start_worker(&executable, service, state.takeover_scope.as_deref())?,
+                        None,
+                    )
                 }
             },
-            None => (start_worker(&executable, service)?, None),
+            None => (
+                start_worker(&executable, service, state.takeover_scope.as_deref())?,
+                None,
+            ),
         };
         let worker_pid = worker.id().unwrap_or_default();
         state.worker_pid = Some(worker_pid);
@@ -188,9 +198,15 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
                 status = worker.wait() => break Some(status?),
                 () = shutdown::requested(&mut stopping) => break None,
                 () = tokio::time::sleep(READY_POLL), if !ready => {
-                    ready = endpoint::read(&home.endpoint()).is_some_and(|entry| {
-                        entry.pid == worker_pid && entry.supervisor_pid == Some(supervisor)
-                    });
+                    if let Some(ep) = endpoint::read(&home.endpoint()).filter(|entry|
+                        entry.pid == worker_pid && entry.supervisor_pid == Some(supervisor)) {
+                        ready = !strict_start || crate::takeover::healthy(&ep, service.token()).await;
+                        if ready { strict_start = false; }
+                    }
+                    if strict_start && started.elapsed() > Duration::from_secs(14) {
+                        stop_worker(&mut worker, worker_pid, &home).await;
+                        return Err(Failure::runtime("replacement worker missed readiness deadline"));
+                    }
                 }
             }
         };
@@ -204,11 +220,32 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
             rejected = candidate;
         }
         if status.code() == Some(sidecarkit::EXIT_EVICTED) {
-            eprintln!(
-                "CueMesh serve exited with EXIT_EVICTED ({}); stopping supervisor without restart",
-                sidecarkit::EXIT_EVICTED
-            );
-            break;
+            // Only the worker that actually drained can evict this generation.
+            // Never fall through into crash recovery, even if the marker is stale.
+            let path = home.takeover_request();
+            let Some(request) = crate::takeover::eviction(&path, worker_pid) else {
+                break;
+            };
+            std::fs::remove_file(&args.state_file)?;
+            drop(ownership);
+            tokio::select! {
+                () = shutdown::requested(&mut stopping) => return Ok(()),
+                rollback = crate::takeover::rollback_requested(&path, request) => {
+                    if !rollback { return Ok(()); }
+                }
+            }
+            ownership = InstanceLock::acquire(&lock)
+                .map_err(|error| Failure::lock(error, "A CueMesh supervisor", &lock))?;
+            if cuemesh_lifecycle::is_held(&home.service_lock())? {
+                return Err(Failure::runtime("service lock held, cannot recover"));
+            }
+            // The original worker checks the SQLite schema under its service
+            // lock before any migration or publication. Never loop on refusal.
+            strict_start = true;
+            continue;
+        }
+        if strict_start {
+            return Err(Failure::runtime("worker exited before takeover readiness"));
         }
         let fatal = Failure::from_exit_code(status.code(), "CueMesh serve stopped");
         let delay = if fatal.is_some() {
@@ -241,7 +278,11 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
     Ok(())
 }
 
-fn start_worker(executable: &Path, service: &ServiceArgs) -> Result<ContainedChild, Failure> {
+fn start_worker(
+    executable: &Path,
+    service: &ServiceArgs,
+    scope: Option<&str>,
+) -> Result<ContainedChild, Failure> {
     let supervisor = std::process::id().to_string();
     let mut command = Command::new(executable);
     command
@@ -280,6 +321,12 @@ fn start_worker(executable: &Path, service: &ServiceArgs) -> Result<ContainedChi
         Some(token) => command.env("CUEMESH_TOKEN", token),
         None => command.env_remove("CUEMESH_TOKEN"),
     };
+    command
+        .env_remove("CUEMESH_TAKEOVER_START")
+        .env_remove("CUEMESH_DAEMON_SCOPE");
+    if let Some(scope) = scope {
+        command.env("CUEMESH_DAEMON_SCOPE", scope);
+    }
     ContainedChild::spawn(&mut command).map_err(|error| {
         Failure::runtime(format!("cannot start {}: {error}", executable.display()))
     })

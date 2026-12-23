@@ -22,6 +22,10 @@ test: test-rust test-python
 test-rust:
     vx cargo test --workspace --locked
 
+test-daemon-takeover:
+    vx cargo test --locked -p cuemesh-cli -- --test-threads=1
+    vx python -B tests/e2e/daemon-takeover.py
+
 test-python:
     vx uv run --project python --locked --python "{{`vx python -c "import sys; print(sys.executable)"`}}" python -m unittest discover -s python/tests -v
 

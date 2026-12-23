@@ -22,7 +22,10 @@ fn helper() {
 }
 
 fn sleeper() -> Child {
-    Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
         .args(["helper", "--exact", "--test-threads", "1"])
         .env(SLEEPER, "1")
         .stdin(Stdio::null())
@@ -60,12 +63,17 @@ impl Home {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cuemesh"));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         command
             .args(args)
             .env("CUEMESH_HOME", self.path())
             .env("CUEMESH_DIR", self.manifests())
             .env("CUEMESH_DATABASE_URL", self.path().join("cuemesh.db"))
             .env("CUEMESH_TOKEN", TOKEN)
+            .env("CUEMESH_ACCOUNTS_DIR", self.path().join("accounts"))
+            .env("CUEMESH_PERSONAL_DIR", self.path().join("personal"))
+            .env_remove("CUEMESH_AUTO_UPGRADE")
             .env_remove("CUEMESH_OWNER_PID")
             .env_remove("CUEMESH_SUPERVISOR_PID")
             .env_remove("CUEMESH_CORS_ORIGINS")
@@ -277,6 +285,7 @@ fn the_handshake_reports_version_and_owner_bindings() {
     assert_eq!(entry["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(entry["token_required"], true);
     assert!(entry["started_at"].is_string());
+    assert!(entry["takeover_api_version"].is_null());
     let raw = std::fs::read_to_string(home.endpoint_file()).unwrap();
     assert!(
         !raw.contains(TOKEN),
@@ -449,9 +458,14 @@ fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
     );
 
     let again = home.output(&["daemon", "start", "--bind", "127.0.0.1:0"]);
-    assert_eq!(again.status.code(), Some(75));
-
+    let unchanged = home.endpoint();
     let stop = home.output(&["daemon", "stop"]);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(unchanged.unwrap()["pid"], running["endpoint"]["pid"]);
     assert!(
         stop.status.success(),
         "{}",
@@ -467,6 +481,133 @@ fn the_daemon_starts_once_reports_status_and_stops_its_tree() {
         TcpStream::connect(&bind).is_err(),
         "the worker must have stopped"
     );
+}
+
+#[test]
+fn concurrent_daemon_starts_share_one_authenticated_listener() {
+    let home = Home::new();
+    let args = ["daemon", "start", "--bind", "127.0.0.1:0"];
+    let start = || {
+        home.command(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let pair = [start(), start()];
+    let results = pair.map(|child| child.wait_with_output().unwrap());
+    let peer = home.endpoint().unwrap();
+    let wrong = home
+        .command(&args)
+        .env("CUEMESH_TOKEN", "unrelated")
+        .output()
+        .unwrap();
+    let missing = home
+        .command(&args)
+        .env_remove("CUEMESH_TOKEN")
+        .output()
+        .unwrap();
+    let mut legacy = peer.clone();
+    legacy["takeover_api_version"] = serde_json::Value::Null;
+    std::fs::write(home.endpoint_file(), legacy.to_string()).unwrap();
+    let unsupported = home.output(&args);
+    legacy["takeover_api_version"] = "v2".into();
+    std::fs::write(home.endpoint_file(), legacy.to_string()).unwrap();
+    let incompatible = home.output(&args);
+    std::fs::write(home.endpoint_file(), peer.to_string()).unwrap();
+    let other = Home::new();
+    let separate = other.output(&args);
+    let independent = other.endpoint();
+    let unchanged = home.endpoint();
+    let _ = other.output(&["daemon", "stop"]);
+    let _ = home.output(&["daemon", "stop"]);
+    for result in &results {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains(&bind_of(&peer)));
+    }
+    assert_eq!(wrong.status.code(), Some(75));
+    assert_eq!(missing.status.code(), Some(75));
+    assert_eq!(unsupported.status.code(), Some(75));
+    assert_eq!(incompatible.status.code(), Some(75));
+    assert_eq!(unchanged.unwrap(), peer);
+    assert!(separate.status.success());
+    assert_ne!(independent.unwrap()["instance_id"], peer["instance_id"]);
+}
+
+#[test]
+fn daemon_rejects_same_relative_options_from_a_different_directory() {
+    let home = Home::new();
+    let a = home.path().join("first");
+    let b = home.path().join("second");
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+    }
+    let args = [
+        "daemon",
+        "start",
+        "--bind",
+        "127.0.0.1:0",
+        "--skills-dir",
+        "tools",
+    ];
+    let first = home.command(&args).current_dir(&a).output().unwrap();
+    let second = home.command(&args).current_dir(&b).output().unwrap();
+    let stop = home.output(&["daemon", "stop"]);
+    assert!(stop.status.success());
+    assert!(first.status.success());
+    assert_eq!(second.status.code(), Some(75));
+}
+
+#[test]
+fn invalid_staged_executable_falls_back_at_spawn() {
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let upgrades = home.path().join("upgrades");
+    std::fs::create_dir_all(&upgrades).unwrap();
+    let invalid = b"not a Windows executable";
+    let mut digest = Sha256::new();
+    digest.update(invalid);
+    let sha = hex::encode(digest.finalize());
+    std::fs::write(
+        upgrades.join(format!("cuemesh-{sha}{}", std::env::consts::EXE_SUFFIX)),
+        invalid,
+    )
+    .unwrap();
+    std::fs::write(
+        upgrades.join("staged.json"),
+        serde_json::json!({"sha256":sha}).to_string(),
+    )
+    .unwrap();
+
+    let state = home.path().join("supervisor.json");
+    let state_arg = state.to_string_lossy().into_owned();
+    let mut supervisor = Running(
+        home.command(&[
+            "supervise",
+            "--bind",
+            "127.0.0.1:0",
+            "--state-file",
+            &state_arg,
+        ])
+        .env("CUEMESH_AUTO_UPGRADE", "apply")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let entry = wait_for("recovered worker endpoint", || {
+        home.endpoint().filter(|entry| {
+            entry["supervisor_pid"] == supervisor.0.id()
+                && entry["version"] == env!("CARGO_PKG_VERSION")
+        })
+    });
+    assert_eq!(entry["product"], "CueMesh");
+    assert!(supervisor.0.try_wait().unwrap().is_none());
 }
 
 #[test]
