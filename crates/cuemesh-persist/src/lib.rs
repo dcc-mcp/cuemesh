@@ -298,6 +298,13 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         fingerprint: &str,
     ) -> Result<bool, PersistError>;
 
+    /// Read a stored idempotency receipt without admitting a run.
+    async fn prompt_request(
+        &self,
+        session: &str,
+        key: &str,
+    ) -> Result<Option<(TaskRecord, String)>, PersistError>;
+
     async fn enqueue_task(
         &self,
         task: &TaskRecord,
@@ -1213,6 +1220,14 @@ impl Store for RelationalStore {
         fingerprint: &str,
     ) -> Result<bool, PersistError> {
         handoff::wake(&*self.connection()?, task, items, key, fingerprint)
+    }
+
+    async fn prompt_request(
+        &self,
+        session: &str,
+        key: &str,
+    ) -> Result<Option<(TaskRecord, String)>, PersistError> {
+        turns::prompt_request(&*self.read_connection()?, session, key)
     }
 
     async fn enqueue_task(
