@@ -244,3 +244,35 @@ fn different_home_scopes_never_evict() {
     kill(&mut first);
     kill(&mut second);
 }
+
+#[test]
+fn endpoint_reports_the_candidate_version() {
+    if !require_windows() {
+        return;
+    }
+    let fixture = Fixture::new("endpoint-version");
+    let mut running = start_service(&fixture.home, "0.15.0", "newer");
+    assert_eq!(endpoint(&fixture.home).unwrap()["version"], "0.15.0");
+    kill(&mut running);
+}
+
+#[test]
+fn incompatible_schema_is_reported_before_eviction() {
+    if !require_windows() {
+        return;
+    }
+    let fixture = Fixture::new("schema-guard");
+    let mut old = start_service(&fixture.home, "0.14.1", "older");
+    let data = fixture.home.join("data");
+    fs::create_dir_all(&data).unwrap();
+    {
+        let db = rusqlite::Connection::open(data.join("cuemesh.db")).unwrap();
+        db.pragma_update(None, "user_version", cuemesh_cli_lib::takeover::SUPPORTED_STATE_SCHEMA as i32 + 1).unwrap();
+    }
+    let (status, stderr) = run_candidate(&fixture.home, "0.15.0");
+    assert!(!status.success());
+    assert!(stderr.contains("refusing unsafe recovery"), "{stderr}");
+    assert_eq!(endpoint(&fixture.home).unwrap()["pid"], u64::from(old.id()));
+    assert!(old.try_wait().unwrap().is_none());
+    kill(&mut old);
+}

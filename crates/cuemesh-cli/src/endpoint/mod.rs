@@ -54,6 +54,7 @@ pub fn publish(
     mode: &str,
     token_required: bool,
     owner_pid: Option<u32>,
+    version: &str,
 ) -> io::Result<Publication> {
     let entry = Endpoint {
         product: "CueMesh".into(),
@@ -67,7 +68,7 @@ pub fn publish(
             .and_then(|pid| pid.parse().ok()),
         owner_pid,
         api_version: Some("v1".into()),
-        version: Some(env!("CARGO_PKG_VERSION").into()),
+        version: Some(version.to_owned()),
         started_at: Some(chrono::Utc::now().to_rfc3339()),
     };
     write_private_json(path, &entry)?;

@@ -8,6 +8,7 @@
 //! writer, older candidates yield to newer ones, and strictly newer candidates
 //! request a graceful drain before acquiring the older service's lock.
 
+use crate::database::Database;
 use crate::endpoint::{self, Endpoint};
 use crate::failure::Failure;
 use crate::home::Home;
@@ -32,7 +33,7 @@ const SERVICE_NAME: &str = "cuemesh";
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(40);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Negotiation fields persisted beside the per-home service lock.
 ///
@@ -97,14 +98,23 @@ pub enum Decision {
     /// A newer version already serves this scope; yield without touching it.
     #[allow(dead_code)]
     Yield(PeerIdentity),
-    /// An older compatible version drained and released its lock.
-    TookOver { evicted: u32 },
+    /// An older compatible version drained and released its lock; the
+    /// candidate continues to hold the service lock.
+    TookOver { evicted: u32, lock: InstanceLock },
 }
 
 /// The result of startup arbitration, holding the service lock when started.
 #[derive(Debug)]
 pub struct Arbitration {
     decision: Decision,
+    /// The lease-backed identity of an evicted peer, when recovery is needed.
+    evicted_lease: Option<Lease>,
+}
+
+impl Arbitration {
+    pub fn evicted_lease(&self) -> Option<&Lease> {
+        self.evicted_lease.as_ref()
+    }
 }
 
 impl Arbitration {
@@ -127,24 +137,37 @@ pub fn paths(home: &Home) -> (PathBuf, PathBuf) {
     )
 }
 
-/// Sidecar Kit spec bound to this home and protocol generation.
+/// Control endpoint bound to this exact home and protocol generation.
 ///
 /// On Windows, `ipckit` maps endpoint names to global named pipes
 /// (`\\.\pipe\...`), so the endpoint embeds a hash of the canonical home path:
 /// independent homes never share a control channel. Unix uses a socket inside
 /// the home's `run` directory, which is already isolated by the filesystem.
-pub fn spec_for(home: &Home, version: &str) -> ServiceSpec {
-    let spec = ServiceSpec::parse(SERVICE_NAME, version, PROTOCOL_MAJOR)
-        .expect("the built-in service specification is valid")
-        .with_runtime_dir(home.root().join("run"));
-    if cfg!(windows) {
+pub fn control_endpoint(home: &Home) -> String {
+    let base = if cfg!(windows) {
         let digest = sha2::Sha256::digest(canonical(home).as_bytes());
         let short: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        spec.with_endpoint(format!("cuemesh-v{PROTOCOL_MAJOR}-{short}"))
+        format!("cuemesh-v{PROTOCOL_MAJOR}-{short}")
     } else {
-        let control = home.root().join("run").join("cuemesh.service.control");
-        spec.with_endpoint(control.to_string_lossy().into_owned())
+        home.root()
+            .join("run")
+            .join(format!("cuemesh-v{PROTOCOL_MAJOR}.ctl.sock"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    if base.ends_with(".sock") {
+        base
+    } else {
+        format!("{base}-ctl")
     }
+}
+
+/// Sidecar Kit spec bound to this home and protocol generation.
+pub fn spec_for(home: &Home, version: &str) -> ServiceSpec {
+    ServiceSpec::parse(SERVICE_NAME, version, PROTOCOL_MAJOR)
+        .expect("the built-in service specification is valid")
+        .with_runtime_dir(home.root().join("run"))
+        .with_endpoint(control_endpoint(home))
 }
 
 /// Sidecar Kit election policy for CueMesh: explicit drain only, no force-kill.
@@ -161,13 +184,18 @@ fn canonical(home: &Home) -> String {
     std::fs::canonicalize(home.root())
         .unwrap_or_else(|_| home.root().to_owned())
         .to_string_lossy()
-        .into_owned()
+        .trim_start_matches(r"\\?\")
+        .to_owned()
 }
 
 fn same_home(left: &str, right: &str) -> bool {
     left == right
-        || std::fs::canonicalize(left).ok().as_deref() == Some(Path::new(right))
-        || std::fs::canonicalize(right).ok().as_deref() == Some(Path::new(left))
+        || std::fs::canonicalize(left)
+            .ok()
+            .is_some_and(|path| path.to_string_lossy().trim_start_matches(r"\\?\") == right)
+        || std::fs::canonicalize(right)
+            .ok()
+            .is_some_and(|path| path.to_string_lossy().trim_start_matches(r"\\?\") == left)
 }
 
 fn protocol_of(api_version: Option<&str>) -> Option<u32> {
@@ -206,8 +234,8 @@ fn live_peer(home: &Home, transport: &dyn ControlTransport) -> Result<Option<Pee
             return Ok(None);
         }
     }
-    let spec = spec_for(home, &lease.version);
-    let Some(probed) = transport.probe(&spec.layout().control_endpoint, PROBE_TIMEOUT) else {
+    let control = control_endpoint(home);
+    let Some(probed) = transport.probe(&control, PROBE_TIMEOUT) else {
         return Ok(None);
     };
     if probed.protocol_major != PROTOCOL_MAJOR
@@ -223,12 +251,17 @@ fn live_peer(home: &Home, transport: &dyn ControlTransport) -> Result<Option<Pee
 }
 
 /// Decide whether a candidate starting in `home` may write, adopt, or yield.
-pub fn arbitrate(home: &Home, version: &str) -> Result<Arbitration, Failure> {
+pub fn arbitrate(
+    home: &Home,
+    version: &str,
+    database: Option<&Database>,
+) -> Result<Arbitration, Failure> {
     arbitrate_with(
         home,
         &IpcKitControlTransport::new(),
         std::process::id(),
         Some(version),
+        database,
     )
 }
 
@@ -239,113 +272,113 @@ pub fn arbitrate_with(
     transport: &dyn ControlTransport,
     candidate_pid: u32,
     candidate_version: Option<&str>,
+    database: Option<&Database>,
 ) -> Result<Arbitration, Failure> {
     let (lock_path, lease_path) = paths(home);
     let version = candidate_version.unwrap_or(env!("CARGO_PKG_VERSION"));
+    let control = control_endpoint(home);
     let mut local = spec_for(home, version).current_identity();
     local.pid = candidate_pid;
     let policy = policy();
 
-    loop {
-        if let Some(peer) = live_peer(home, transport)? {
-            match compare_peers(&local, &peer.identity, &policy) {
-                Err(sidecarkit::SidecarError::ProtocolMismatch { .. }) => {
-                    return Err(incompatible_conflict(&lock_path));
-                }
-                Ok(PeerComparison::YieldToNewer) => {
-                    return Ok(Arbitration {
-                        decision: Decision::Yield(peer.identity),
-                    });
-                }
-                Ok(PeerComparison::Adopt) => {
-                    return Ok(Arbitration {
-                        decision: Decision::Adopt(peer.identity),
-                    });
-                }
-                Ok(PeerComparison::DevTakeover) => return Err(legacy_conflict(&lock_path)),
-                Err(error) => return Err(Failure::runtime(error)),
-                Ok(PeerComparison::EvictOlder) => {
-                    let reason = eviction_reason(&local.version.to_string(), candidate_pid);
-                    let spec = spec_for(home, &peer.lease.version);
-                    let _ = transport.request_shutdown(
-                        &spec.layout().control_endpoint,
-                        reason.clone(),
-                        DRAIN_TIMEOUT,
-                        PROBE_TIMEOUT.max(Duration::from_millis(250)),
-                    );
-                    let mut exited = !is_alive(peer.identity.pid);
-                    let deadline = Instant::now() + DRAIN_TIMEOUT;
-                    while !exited && Instant::now() < deadline {
-                        std::thread::sleep(LOCK_RETRY_INTERVAL);
-                        exited = !is_alive(peer.identity.pid);
-                    }
-                    if !exited {
-                        return Err(Failure::AlreadyRunning(format!(
-                            "the older CueMesh service (pid {}) did not drain within {}ms; stop it explicitly",
-                            peer.identity.pid,
-                            DRAIN_TIMEOUT.as_millis()
-                        )));
-                    }
-                    wait_for_release(&lock_path, LOCK_WAIT_TIMEOUT)?;
-                    endpoint::withdraw(&home.endpoint(), peer.identity.pid);
-                    let _lock = match acquire_with_wait(&lock_path, LOCK_WAIT_TIMEOUT) {
-                        Ok(lock) => lock,
-                        Err(_) => return Err(legacy_conflict(&lock_path)),
-                    };
-                    clear_lease(home, peer.identity.pid);
-                    return Ok(Arbitration {
-                        decision: Decision::TookOver {
-                            evicted: peer.identity.pid,
-                        },
-                    });
-                }
-            }
-        }
-
-        // No negotiable peer: take the per-home lock. An incompatible protocol
-        // generation or legacy holder keeps its lock and fails closed with 75.
-        let lock = match InstanceLock::acquire(&lock_path) {
-            Ok(lock) => lock,
-            Err(LockError::Held) => return Err(legacy_conflict(&lock_path)),
-            Err(error) => return Err(Failure::lock(error, "A CueMesh service", &lock_path)),
-        };
-
-        // Re-check after acquiring the lock in case a peer finished startup.
-        if let Some(peer) = live_peer(home, transport)? {
-            drop(lock);
-            match compare_peers(&local, &peer.identity, &policy) {
-                Ok(PeerComparison::YieldToNewer) => {
-                    return Ok(Arbitration {
-                        decision: Decision::Yield(peer.identity),
-                    });
-                }
-                Ok(PeerComparison::Adopt) => {
-                    return Ok(Arbitration {
-                        decision: Decision::Adopt(peer.identity),
-                    });
-                }
-                Ok(PeerComparison::EvictOlder) => continue,
-                Ok(PeerComparison::DevTakeover) | Err(_) => {
-                    return Err(incompatible_conflict(&lock_path))
-                }
-            }
-        }
-
-        if let Some(existing) = Lease::load(&lease_path) {
-            if !existing.compatible_with(home) {
-                drop(lock);
+    if let Some(peer) = live_peer(home, transport)? {
+        match compare_peers(&local, &peer.identity, &policy) {
+            Err(sidecarkit::SidecarError::ProtocolMismatch { .. }) => {
                 return Err(incompatible_conflict(&lock_path));
             }
-            if existing.pid != candidate_pid && is_alive(existing.pid) {
-                drop(lock);
-                return Err(legacy_conflict(&lock_path));
+            Ok(PeerComparison::YieldToNewer) => {
+                return Ok(Arbitration {
+                    decision: Decision::Yield(peer.identity),
+                    evicted_lease: None,
+                });
+            }
+            Ok(PeerComparison::Adopt) => {
+                return Ok(Arbitration {
+                    decision: Decision::Adopt(peer.identity),
+                    evicted_lease: None,
+                });
+            }
+            Ok(PeerComparison::DevTakeover) | Err(_) => {
+                return Err(incompatible_conflict(&lock_path));
+            }
+            Ok(PeerComparison::EvictOlder) => {
+                // Check state compatibility before asking a healthy older
+                // writer to drain, so an incompatible schema never causes
+                // an unnecessary eviction.
+                if let Some(database) = database {
+                    recovery_is_safe(database)?;
+                }
+                let reason = eviction_reason(&local.version.to_string(), candidate_pid);
+                let accepted = transport
+                    .request_shutdown(
+                        &control,
+                        reason,
+                        DRAIN_TIMEOUT,
+                        PROBE_TIMEOUT.max(Duration::from_millis(250)),
+                    )
+                    .unwrap_or(false);
+                // An immediate rejection means the peer refused shutdown;
+                // fail closed instead of waiting out the full drain timeout.
+                if !accepted {
+                    return Err(Failure::AlreadyRunning(format!(
+                        "the older CueMesh service (pid {}) refused graceful takeover; stop it explicitly",
+                        peer.identity.pid
+                    )));
+                }
+                let mut exited = !is_alive(peer.identity.pid);
+                let deadline = Instant::now() + DRAIN_TIMEOUT;
+                while !exited && Instant::now() < deadline {
+                    std::thread::sleep(LOCK_RETRY_INTERVAL);
+                    exited = !is_alive(peer.identity.pid);
+                }
+                if !exited {
+                    return Err(Failure::AlreadyRunning(format!(
+                        "the older CueMesh service (pid {}) did not drain within {}ms; stop it explicitly",
+                        peer.identity.pid,
+                        DRAIN_TIMEOUT.as_millis()
+                    )));
+                }
+                endpoint::withdraw(&home.endpoint(), peer.identity.pid);
+                clear_lease(home, peer.identity.pid);
+                // Take the OS-guarded lock only after the old writer has exited,
+                // then hand it directly to the caller with no TOCTOU window.
+                let lock = match acquire_with_wait(&lock_path, LOCK_WAIT_TIMEOUT) {
+                    Ok(lock) => lock,
+                    Err(_) => return Err(legacy_conflict(&lock_path)),
+                };
+                return Ok(Arbitration {
+                    decision: Decision::TookOver {
+                        evicted: peer.identity.pid,
+                        lock,
+                    },
+                    evicted_lease: Some(peer.lease),
+                });
             }
         }
-
-        return Ok(Arbitration {
-            decision: Decision::Start { lock },
-        });
     }
+
+    let lock = match acquire_with_wait(&lock_path, LOCK_WAIT_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(LockError::Held) => {
+            return Err(if lease_incompatible(home) {
+                incompatible_conflict(&lock_path)
+            } else {
+                legacy_conflict(&lock_path)
+            })
+        }
+        Err(error) => return Err(Failure::lock(error, "A CueMesh service", &lock_path)),
+    };
+
+    if let Some(existing) = Lease::load(&lease_path) {
+        if !existing.compatible_with(home) {
+            return Err(incompatible_conflict(&lock_path));
+        }
+    }
+
+    Ok(Arbitration {
+        decision: Decision::Start { lock },
+        evicted_lease: None,
+    })
 }
 
 /// The current SQLite schema version of `home`'s database, when readable.
@@ -364,38 +397,69 @@ pub fn state_schema(database_path: &Path) -> Option<u32> {
     u32::try_from(version).ok()
 }
 
-/// Whether a candidate may safely start from `home`'s existing state.
-pub fn recovery_is_safe(home: &Home) -> Result<(), Failure> {
-    let path = home.database();
-    match state_schema(&path) {
-        Some(schema) if schema <= SUPPORTED_STATE_SCHEMA => Ok(()),
-        Some(schema) => Err(Failure::runtime(format!(
-            "CueMesh state schema {schema} is newer than supported schema {SUPPORTED_STATE_SCHEMA}; refusing unsafe recovery"
-        ))),
-        None => Err(Failure::runtime(format!(
-            "cannot verify the CueMesh state schema at {}; refusing unsafe recovery",
-            path.display()
-        ))),
+/// Whether a candidate may safely start from `database`'s existing state.
+pub fn recovery_is_safe(database: &Database) -> Result<(), Failure> {
+    match database {
+        Database::Sqlite(path) => match state_schema(path) {
+            Some(schema) if schema <= SUPPORTED_STATE_SCHEMA => Ok(()),
+            Some(schema) => Err(Failure::runtime(format!(
+                "CueMesh state schema {schema} is newer than supported schema {SUPPORTED_STATE_SCHEMA}; refusing unsafe recovery"
+            ))),
+            None => Err(Failure::runtime(format!(
+                "cannot verify the CueMesh state schema at {}; refusing unsafe recovery",
+                path.display()
+            ))),
+        },
+        // Schema compatibility is a SQLite recovery guard; Postgres migrations
+        // are owned by the server layer.
+        Database::Postgres(_) => Ok(()),
     }
+}
+
+/// Whether an on-disk lease or endpoint forbids takeover because its protocol
+/// generation is incompatible with this binary. Used to distinguish an
+/// incompatible holder from a legacy one when the OS lock is held.
+fn lease_incompatible(home: &Home) -> bool {
+    let (_, lease_path) = paths(home);
+    if let Some(lease) = Lease::load(&lease_path) {
+        if lease.protocol_major != PROTOCOL_MAJOR
+            || lease.identity.protocol_major != PROTOCOL_MAJOR
+            || lease.api_version != "v1"
+            || !same_home(&lease.home, &canonical(home))
+        {
+            return true;
+        }
+    }
+    endpoint::read(&home.endpoint())
+        .is_some_and(|entry| protocol_of(entry.api_version.as_deref()).is_none())
+}
+
+/// Ownership of the per-home service lock after startup arbitration.
+#[derive(Debug)]
+pub struct StartupLease {
+    pub lock: InstanceLock,
+    /// Set only after taking over an older writer; used if readiness fails.
+    pub evicted: Option<Lease>,
 }
 
 /// Handle a candidate's startup arbitration outcome.
 ///
-/// Returns `Ok(Some(lock))` when the caller owns the service lock, or
+/// Returns `Ok(Some(lease))` when the caller owns the service lock, or
 /// `Ok(None)` after adopting/yielding to an existing valid writer.
-pub fn resolve_startup(home: &Home, version: &str) -> Result<Option<InstanceLock>, Failure> {
-    let arbitration = arbitrate(home, version)?;
+pub fn resolve_startup(
+    home: &Home,
+    version: &str,
+    database: &Database,
+) -> Result<Option<StartupLease>, Failure> {
+    let arbitration = arbitrate(home, version, Some(database))?;
+    let evicted = arbitration.evicted_lease().cloned();
     match arbitration.into_decision() {
-        Decision::Start { lock } => Ok(Some(lock)),
-        Decision::TookOver { evicted } => match recovery_is_safe(home) {
-            Ok(()) => {
-                println!("CueMesh took over this CUEMESH_HOME from pid {evicted}");
-                Ok(Some(InstanceLock::acquire(&paths(home).0).map_err(
-                    |error| Failure::lock(error, "A CueMesh service", &paths(home).0),
-                )?))
-            }
-            Err(error) => Err(error),
-        },
+        Decision::Start { lock } => Ok(Some(StartupLease { lock, evicted: None })),
+        Decision::TookOver { evicted: pid, lock } => {
+            recovery_is_safe(database)?;
+            println!("CueMesh took over this CUEMESH_HOME from pid {pid}");
+            Ok(Some(StartupLease { lock, evicted }))
+        }
         Decision::Adopt(peer) => {
             if !is_alive(peer.pid) || !endpoint_of(home).is_some_and(|e| e.pid == peer.pid) {
                 return Err(legacy_conflict(&paths(home).0));
@@ -414,6 +478,40 @@ pub fn resolve_startup(home: &Home, version: &str) -> Result<Option<InstanceLock
             Ok(None)
         }
     }
+}
+
+/// Restore the previous compatible worker when a candidate fails to become
+/// ready after a takeover. Returns the child handle to wait on, if any.
+pub fn recover_previous_worker(
+    home: &Home,
+    previous: &Lease,
+    database: &Database,
+) -> Result<Option<std::process::Child>, Failure> {
+    recovery_is_safe(database)?;
+    if !is_alive(previous.pid) {
+        return Ok(None);
+    }
+    let executable = std::env::current_exe().map_err(Failure::runtime)?;
+    let child = std::process::Command::new(executable)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--database",
+            &database.label(),
+        ])
+        .env("CUEMESH_HOME", home.root())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            Failure::runtime(format!(
+                "cannot restart the previous CueMesh service (pid {}): {error}",
+                previous.pid
+            ))
+        })?;
+    Ok(Some(child))
 }
 
 fn endpoint_of(home: &Home) -> Option<Endpoint> {
@@ -465,23 +563,6 @@ fn acquire_with_wait(path: &Path, timeout: Duration) -> Result<InstanceLock, Loc
     }
 }
 
-fn wait_for_release(path: &Path, timeout: Duration) -> Result<(), Failure> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if !cuemesh_lifecycle::is_held(path).map_err(Failure::runtime)? {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(Failure::AlreadyRunning(format!(
-                "the previous CueMesh service did not release {} within {}ms; stop it explicitly",
-                path.display(),
-                timeout.as_millis()
-            )));
-        }
-        std::thread::sleep(LOCK_RETRY_INTERVAL);
-    }
-}
-
 /// Persist the lease identifying this service as the writer for `home`.
 pub fn write_lease(home: &Home, lease: &Lease) -> Result<(), Failure> {
     let (_, lease_path) = paths(home);
@@ -501,6 +582,14 @@ pub fn clear_lease(home: &Home, pid: u32) {
 /// Exit code a worker uses when evicted by a compatible newer version.
 pub fn eviction_exit_code() -> i32 {
     EXIT_EVICTED
+}
+
+/// Whether an evicted worker should exit without starting a service.
+pub fn is_eviction(reason: Option<ShutdownReason>) -> bool {
+    matches!(
+        reason,
+        Some(ShutdownReason::EvictedByNewer { .. } | ShutdownReason::DevTakeover { .. })
+    )
 }
 
 /// Shutdown reason sent to a peer during a graceful takeover.
@@ -618,7 +707,9 @@ mod tests {
     fn no_peer_or_lease_admits_one_writer_per_home() {
         let home = isolated_home("start-home");
         let transport = MockControlTransport::default();
-        let first = arbitrate_with(&home, &transport, std::process::id(), None).unwrap();
+        let database = Database::parse(&home.database().to_string_lossy()).unwrap();
+        let first =
+            arbitrate_with(&home, &transport, std::process::id(), None, Some(&database)).unwrap();
         assert!(matches!(first.decision(), Decision::Start { .. }));
         let held = cuemesh_lifecycle::is_held(&paths(&home).0).unwrap();
         assert!(held);
@@ -637,9 +728,10 @@ mod tests {
             state_schema(&home.database()),
             Some(SUPPORTED_STATE_SCHEMA + 1)
         );
-        assert!(recovery_is_safe(&home).is_err());
+        let database = Database::parse(&home.database().to_string_lossy()).unwrap();
+        assert!(recovery_is_safe(&database).is_err());
         db_pragma(&home.database(), SUPPORTED_STATE_SCHEMA);
-        assert!(recovery_is_safe(&home).is_ok());
+        assert!(recovery_is_safe(&database).is_ok());
     }
 
     fn db_pragma(path: &Path, version: u32) {

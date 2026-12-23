@@ -155,20 +155,19 @@ pub async fn serve_with_version(args: ServiceArgs, version: &str) -> Result<(), 
     let owner_pid = owner.as_ref().map(cuemesh_lifecycle::Owner::pid);
     // Arbitrate before taking the service lock, so a candidate never blocks
     // the existing writer's protocol-major control channel.
-    let _lock = match takeover::resolve_startup(&home, version)? {
-        Some(lock) => lock,
+    let startup = match takeover::resolve_startup(&home, version, &database)? {
+        Some(lease) => lease,
         None => return Ok(()),
     };
+    let _lock = startup.lock;
+    let previous = startup.evicted;
     let lease = takeover::Lease::for_service(&home, std::process::id(), owner_pid, version)?;
     takeover::write_lease(&home, &lease)?;
     let shutdown_signal = ShutdownSignal::new();
     // The control server is bound before serving so a compatible newer binary
     // can always ask this writer to drain gracefully.
     let control = ControlServer::start(
-        takeover::spec_for(&home, &lease.version)
-            .layout()
-            .control_endpoint
-            .clone(),
+        takeover::control_endpoint(&home),
         lease.identity.clone(),
         shutdown_signal.clone(),
     )
@@ -188,9 +187,20 @@ pub async fn serve_with_version(args: ServiceArgs, version: &str) -> Result<(), 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
+    let finish_evicted = || {
+        let _ = &control;
+        takeover::clear_lease(&home, std::process::id());
+        cuemesh_lifecycle::kill_all();
+        std::process::exit(takeover::eviction_exit_code());
+    };
     let store = tokio::select! {
         result = database.open() => result?,
-        () = shutdown::requested(&mut stopping_for_control) => return Ok(()),
+        () = shutdown::requested(&mut stopping_for_control) => {
+            if takeover::is_eviction(shutdown_signal.reason()) {
+                finish_evicted();
+            }
+            return Ok(());
+        },
     };
     let automatic = directory.files.is_empty();
     let mut state = AppState::new(
@@ -218,7 +228,7 @@ pub async fn serve_with_version(args: ServiceArgs, version: &str) -> Result<(), 
         std::fs::create_dir_all(&workspace)?;
         state = state.with_local_runtime_defaults(workspace);
     }
-    serve_until_ready(
+    let served = serve_until_ready(
         async {
             TcpListener::bind(address).await.map_err(|error| {
                 std::io::Error::new(error.kind(), format!("cannot listen on {address}: {error}"))
@@ -239,22 +249,40 @@ pub async fn serve_with_version(args: ServiceArgs, version: &str) -> Result<(), 
                 args.mode.name(),
                 args.token().is_some(),
                 owner_pid,
+                version,
             )?;
             println!("CueMesh listening on http://{address}");
             Ok(publication)
         },
     )
-    .await?;
+    .await;
+    if takeover::is_eviction(shutdown_signal.reason()) {
+        finish_evicted();
+    }
+    if served.is_ok() {
+        return Ok(());
+    }
+    let error = served.unwrap_err();
+    // Release the lock before attempting to restore an earlier worker.
+    drop(_lock);
     control.stop();
     takeover::clear_lease(&home, std::process::id());
     cuemesh_lifecycle::kill_all();
-    if matches!(
-        shutdown_signal.reason(),
-        Some(sidecarkit::identity::ShutdownReason::EvictedByNewer { .. })
-    ) {
-        std::process::exit(takeover::eviction_exit_code());
+    if let Some(previous) = previous {
+        if let Some(mut child) = takeover::recover_previous_worker(&home, &previous, &database)? {
+            println!(
+                "CueMesh candidate failed readiness; restored previous compatible service (pid {})",
+                previous.pid
+            );
+            let status = tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .map_err(Failure::runtime)??;
+            return Err(Failure::runtime(format!(
+                "candidate failed to become ready ({error}); previous service exited with {status}"
+            )));
+        }
     }
-    Ok(())
+    Err(Failure::runtime(error))
 }
 
 pub fn resolve_profile_for_args(

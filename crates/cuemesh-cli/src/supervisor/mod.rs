@@ -207,7 +207,12 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
             }
         };
         let Some(status) = exit else {
-            if takeover_in_progress.is_none() {
+            if takeover_in_progress.is_some() {
+                // A newer owner now controls this home. Reap the old worker
+                // without stopping it: `ContainedChild::drop` would kill the
+                // whole job/tree before the evicted worker finishes draining.
+                let _ = worker.wait().await;
+            } else {
                 stop_worker(&mut worker, worker_pid, &home).await;
             }
             break;

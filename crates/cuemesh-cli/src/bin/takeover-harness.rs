@@ -9,7 +9,6 @@ use cuemesh_cli_lib::home::Home;
 use cuemesh_cli_lib::service::{self, RunMode, ServiceArgs};
 use cuemesh_cli_lib::shutdown;
 use cuemesh_cli_lib::takeover;
-use sidecarkit::identity::ShutdownReason;
 use sidecarkit::transport::{ControlServer, ShutdownSignal};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,19 +44,17 @@ async fn main() {
     let (address, database) = args.validate().unwrap();
     let mut stopping = shutdown::on_request(None, Duration::from_secs(10)).unwrap();
 
-    let _lock = match takeover::resolve_startup(&std_home, &version).unwrap() {
-        Some(lock) => lock,
+    let startup = match takeover::resolve_startup(&std_home, &version, &database).unwrap() {
+        Some(lease) => lease,
         None => return,
     };
+    let _lock = startup.lock;
     let lease =
         takeover::Lease::for_service(&std_home, std::process::id(), None, &version).unwrap();
     takeover::write_lease(&std_home, &lease).unwrap();
     let signal = ShutdownSignal::new();
     let control = ControlServer::start(
-        takeover::spec_for(&std_home, &version)
-            .layout()
-            .control_endpoint
-            .clone(),
+        takeover::control_endpoint(&std_home),
         lease.identity.clone(),
         signal.clone(),
     )
@@ -71,10 +68,20 @@ async fn main() {
         }
         let _ = trigger.send(true);
     });
+    let finish_evicted = || {
+        let _ = &control;
+        takeover::clear_lease(&std_home, std::process::id());
+        std::process::exit(takeover::eviction_exit_code());
+    };
     let store = tokio::select! {
         result = database.open() => result.unwrap(),
-        () = shutdown::requested(&mut stopping) => return,
-        () = shutdown::requested(&mut evicted) => return,
+        () = shutdown::requested(&mut stopping) => {
+            if takeover::is_eviction(signal.reason()) {
+                finish_evicted();
+            }
+            return;
+        },
+        () = shutdown::requested(&mut evicted) => finish_evicted(),
     };
     let state = cuemesh_server::AppState::new(
         cuemesh_core::Directory::new(service::empty_manifest_set()),
@@ -84,6 +91,9 @@ async fn main() {
         None,
     )
     .unwrap();
+    if takeover::is_eviction(signal.reason()) {
+        finish_evicted();
+    }
     let serve = cuemesh_server::serve_until_ready(
         async {
             tokio::net::TcpListener::bind(address)
@@ -111,13 +121,14 @@ async fn main() {
                 "local",
                 false,
                 None,
+                &version,
             )
         },
     );
     let _ = serve.await;
     control.stop();
     takeover::clear_lease(&std_home, std::process::id());
-    if matches!(signal.reason(), Some(ShutdownReason::EvictedByNewer { .. })) {
+    if takeover::is_eviction(signal.reason()) {
         std::process::exit(takeover::eviction_exit_code());
     }
 }

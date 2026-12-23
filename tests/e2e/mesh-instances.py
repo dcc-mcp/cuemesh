@@ -52,7 +52,7 @@ def check_home(exe, root, client):
     env.update(CUEMESH_HOME=str(root), CUEMESH_TOKEN=client.token)
     duplicate = subprocess.run([exe, "serve", "--bind", "127.0.0.1:0"], env=env,
                                cwd=root, capture_output=True, timeout=10)
-    assert duplicate.returncode == 75
+    assert duplicate.returncode == 0, duplicate.stderr
     assert json.loads(path.read_text(encoding="utf-8")) == record
     stale_home = root / "stale"
     (stale_home / "run").mkdir(parents=True)
