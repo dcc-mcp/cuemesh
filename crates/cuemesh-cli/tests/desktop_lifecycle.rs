@@ -301,19 +301,20 @@ fn the_handshake_reports_version_and_owner_bindings() {
 }
 
 #[test]
-fn a_second_service_for_the_same_home_is_refused() {
+fn a_second_service_for_the_same_home_adopts_the_running_writer() {
     let home = Home::new();
-    let first = Running(home.serve(&[]));
+    let mut first = Running(home.serve(&[]));
     let entry = home.endpoint_of(first.0.id());
     let second = home.output(&["serve", "--bind", "127.0.0.1:0"]);
-    assert_eq!(second.status.code(), Some(75));
-    let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(stderr.contains("already running"), "{stderr}");
+    assert!(second.status.success());
+    let output = String::from_utf8_lossy(&second.stdout);
+    assert!(output.contains("adopting it"), "{output}");
     assert_eq!(
         home.endpoint().unwrap()["pid"],
         entry["pid"],
         "the record must stay with the first service"
     );
+    assert!(first.0.try_wait().unwrap().is_none());
 }
 
 #[test]

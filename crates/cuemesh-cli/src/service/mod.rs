@@ -3,11 +3,12 @@ use crate::endpoint;
 use crate::failure::Failure;
 use crate::home::{default_database, default_manifests, Home};
 use crate::shutdown;
+use crate::takeover;
 use clap::{Args, ValueEnum};
 use cuemesh_core::Directory;
-use cuemesh_lifecycle::InstanceLock;
 use cuemesh_manifest::{ComposeError, ManifestSet, TeamManifest, TeamMetadata};
 use cuemesh_server::{serve_until_ready, validate_bind, AppState};
+use sidecarkit::transport::{ControlServer, ShutdownSignal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -145,24 +146,52 @@ impl ServiceArgs {
     }
 }
 
-pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
+/// Serve with a candidate version; tests pass an explicit version to simulate
+/// separate releases without rebuilding the workspace for each binary.
+pub async fn serve_with_version(args: ServiceArgs, version: &str) -> Result<(), Failure> {
     let home = Home::current();
     let (address, database) = args.validate()?;
     let owner = shutdown::follow(args.owner_pid)?;
     let owner_pid = owner.as_ref().map(cuemesh_lifecycle::Owner::pid);
-    let lock_path = home.service_lock();
-    let _lock = InstanceLock::acquire(&lock_path).map_err(|error| {
-        let holder = endpoint::read(&home.endpoint())
-            .filter(endpoint::Endpoint::is_live)
-            .map(|entry| format!("A CueMesh service (pid {} on {})", entry.pid, entry.bind))
-            .unwrap_or_else(|| "A CueMesh service".into());
-        Failure::lock(error, &holder, &lock_path)
-    })?;
+    // Arbitrate before taking the service lock, so a candidate never blocks
+    // the existing writer's protocol-major control channel.
+    let _lock = match takeover::resolve_startup(&home, version)? {
+        Some(lock) => lock,
+        None => return Ok(()),
+    };
+    let lease = takeover::Lease::for_service(&home, std::process::id(), owner_pid, version)?;
+    takeover::write_lease(&home, &lease)?;
+    let shutdown_signal = ShutdownSignal::new();
+    // The control server is bound before serving so a compatible newer binary
+    // can always ask this writer to drain gracefully.
+    let control = ControlServer::start(
+        takeover::spec_for(&home, &lease.version)
+            .layout()
+            .control_endpoint
+            .clone(),
+        lease.identity.clone(),
+        shutdown_signal.clone(),
+    )
+    .map_err(Failure::runtime)?;
     let directory = load_manifests(args.mode, &args.dir, &default_manifests())?;
     let resolved_profile =
         resolve_profile_for_args(&home, &directory.team.plugins, &args.profile, &args.patches)?;
     let mut stopping = shutdown::on_request(owner, SHUTDOWN_DEADLINE)?;
-    let store = database.open().await?;
+    let evicted = shutdown_signal.clone();
+    let (trigger, mut stopping_for_control) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            if evicted.is_triggered() {
+                let _ = trigger.send(true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let store = tokio::select! {
+        result = database.open() => result?,
+        () = shutdown::requested(&mut stopping_for_control) => return Ok(()),
+    };
     let automatic = directory.files.is_empty();
     let mut state = AppState::new(
         Directory::new(directory),
@@ -196,7 +225,12 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
             })
         },
         state,
-        async move { shutdown::requested(&mut stopping).await },
+        async move {
+            tokio::select! {
+                () = shutdown::requested(&mut stopping) => {}
+                () = shutdown::requested(&mut stopping_for_control) => {}
+            }
+        },
         |state, address| {
             let publication = endpoint::publish(
                 &home.endpoint(),
@@ -211,7 +245,15 @@ pub async fn serve(args: ServiceArgs) -> Result<(), Failure> {
         },
     )
     .await?;
+    control.stop();
+    takeover::clear_lease(&home, std::process::id());
     cuemesh_lifecycle::kill_all();
+    if matches!(
+        shutdown_signal.reason(),
+        Some(sidecarkit::identity::ShutdownReason::EvictedByNewer { .. })
+    ) {
+        std::process::exit(takeover::eviction_exit_code());
+    }
     Ok(())
 }
 
@@ -234,11 +276,7 @@ pub fn load_manifests_for_dump(dir: &Path) -> Result<ManifestSet, Failure> {
     load_manifests(RunMode::Local, dir, &default_manifests())
 }
 
-fn load_manifests(
-    mode: RunMode,
-    dir: &Path,
-    default_dir: &Path,
-) -> Result<ManifestSet, Failure> {
+fn load_manifests(mode: RunMode, dir: &Path, default_dir: &Path) -> Result<ManifestSet, Failure> {
     match ManifestSet::load(dir) {
         Ok(set) => Ok(set),
         Err(ComposeError::DirectoryMissing(_)) if is_default_local(mode, dir, default_dir) => {
@@ -250,9 +288,7 @@ fn load_manifests(
         // errors below are deliberately not treated as an empty workspace: only
         // the specific "directory exists but contains no CueMesh documents" case
         // is recovered here.
-        Err(ComposeError::NoManifests(_))
-            if matches!(mode, RunMode::Local) && dir.is_dir() =>
-        {
+        Err(ComposeError::NoManifests(_)) if matches!(mode, RunMode::Local) && dir.is_dir() => {
             Ok(empty_manifest_set())
         }
         Err(error) => Err(Failure::configuration(error)),
@@ -263,7 +299,7 @@ fn is_default_local(mode: RunMode, dir: &Path, default_dir: &Path) -> bool {
     matches!(mode, RunMode::Local) && dir == default_dir
 }
 
-fn empty_manifest_set() -> ManifestSet {
+pub fn empty_manifest_set() -> ManifestSet {
     ManifestSet {
         files: Vec::new(),
         team: TeamManifest {
@@ -298,8 +334,7 @@ mod tests {
         let base = tempdir().unwrap();
         let default_dir = base.path().join("manifests");
         assert!(!default_dir.exists());
-        let set =
-            load_manifests(RunMode::Local, &default_dir, &default_dir).unwrap();
+        let set = load_manifests(RunMode::Local, &default_dir, &default_dir).unwrap();
         assert!(default_dir.is_dir());
         assert!(set.files.is_empty());
     }
@@ -390,8 +425,7 @@ mod tests {
         assert_eq!(from_env.service.web_dir(), Some(Path::new("/srv/env-web")));
 
         // Explicit CLI flag overrides CUEMESH_WEB_ENABLED env var.
-        let cli_override =
-            Wrapper::try_parse_from(["cuemesh", "--web-enabled", "false"]).unwrap();
+        let cli_override = Wrapper::try_parse_from(["cuemesh", "--web-enabled", "false"]).unwrap();
         assert_eq!(cli_override.service.web_enabled(), Some(false));
 
         std::env::set_var("CUEMESH_WEB_ENABLED", "");

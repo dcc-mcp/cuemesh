@@ -3,6 +3,7 @@ use crate::failure::Failure;
 use crate::home::{default_daemon_state, Home};
 use crate::service::ServiceArgs;
 use crate::shutdown;
+use crate::takeover;
 use crate::upgrade;
 use clap::Args;
 use cuemesh_lifecycle::{ContainedChild, InstanceLock};
@@ -183,19 +184,32 @@ pub async fn supervise(args: SuperviseArgs) -> Result<(), Failure> {
         state.save(&args.state_file)?;
         let started = Instant::now();
         let mut ready = false;
+        let mut takeover_in_progress = None;
         let exit = loop {
             tokio::select! {
                 status = worker.wait() => break Some(status?),
                 () = shutdown::requested(&mut stopping) => break None,
                 () = tokio::time::sleep(READY_POLL), if !ready => {
-                    ready = endpoint::read(&home.endpoint()).is_some_and(|entry| {
-                        entry.pid == worker_pid && entry.supervisor_pid == Some(supervisor)
-                    });
+                    if let Some(_entry) = endpoint::read(&home.endpoint())
+                        .filter(|entry| entry.pid == worker_pid && entry.supervisor_pid == Some(supervisor))
+                    {
+                        ready = true;
+                        continue;
+                    }
+                    // A newer candidate may take over from another supervisor in
+                    // the same home; hand this worker to the new owner instead of
+                    // respawning an evicted process.
+                    if let Some(replacement) = takeover::active_supervisor(&home, worker_pid) {
+                        takeover_in_progress = Some(replacement);
+                        break None;
+                    }
                 }
             }
         };
         let Some(status) = exit else {
-            stop_worker(&mut worker, worker_pid, &home).await;
+            if takeover_in_progress.is_none() {
+                stop_worker(&mut worker, worker_pid, &home).await;
+            }
             break;
         };
         endpoint::withdraw(&home.endpoint(), worker_pid);

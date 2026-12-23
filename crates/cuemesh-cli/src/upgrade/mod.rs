@@ -144,8 +144,7 @@ pub fn run(command: Command, directory: &Path) -> Result<(), Box<dyn std::error:
         let staged = stage_for_swap(&source, &active, &sha256)?;
         let result = (|| -> Result<_, Box<dyn std::error::Error>> {
             let _lock = InstanceLock::acquire(&swap_lock_path(&active))?;
-            let receipt =
-                sidecarkit::AtomicBinarySwap::apply_staged(&active, &staged, &sha256)?;
+            let receipt = sidecarkit::AtomicBinarySwap::apply_staged(&active, &staged, &sha256)?;
             Ok(receipt)
         })();
         let _ = fs::remove_file(&staged);
@@ -297,7 +296,10 @@ mod tests {
         // A swap holds the shared lock, as it does across the whole swap + rollback.
         let _swap_lock = InstanceLock::acquire(&swap_lock_path(&active)).unwrap();
         assert!(!cleanup_old_if_idle(&active));
-        assert!(backup.exists(), "backup must survive while a swap is in progress");
+        assert!(
+            backup.exists(),
+            "backup must survive while a swap is in progress"
+        );
 
         drop(_swap_lock);
         assert!(cleanup_old_if_idle(&active));

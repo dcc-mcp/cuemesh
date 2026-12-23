@@ -5,9 +5,17 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+name = "cuemesh_cli_lib"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cuemesh"
 path = "src/main.rs"
+
+[[bin]]
+name = "takeover-harness"
+path = "src/bin/takeover-harness.rs"
 
 [features]
 web-chat = ["cuemesh-server/web-chat"]
@@ -17,6 +25,8 @@ clap.workspace = true
 chrono.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+semver = "1"
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

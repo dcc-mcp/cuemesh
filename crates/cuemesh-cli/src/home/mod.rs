@@ -28,6 +28,11 @@ impl Home {
         }
     }
 
+    /// Construct a home at an explicit root (used by isolated takeover tests).
+    pub fn from_root_for_test(root: PathBuf) -> Self {
+        Self { root }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

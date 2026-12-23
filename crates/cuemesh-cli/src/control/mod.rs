@@ -203,7 +203,10 @@ pub enum Runtimes {
         id: String,
         #[arg(long)]
         format: Option<String>,
-        #[arg(long, help = "MCP surface mode: 'super-agent' (/mcp/super-agent) or 'legacy' (/mcp)")]
+        #[arg(
+            long,
+            help = "MCP surface mode: 'super-agent' (/mcp/super-agent) or 'legacy' (/mcp)"
+        )]
         mode: Option<String>,
         #[arg(long)]
         apply: bool,

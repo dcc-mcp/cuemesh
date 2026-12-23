@@ -1,20 +1,14 @@
-mod control;
-mod daemon;
-mod database;
-mod endpoint;
-mod failure;
-mod home;
-mod mcp_stdio;
-mod service;
-mod service_package;
-mod shutdown;
-mod supervisor;
-mod upgrade;
-
 use clap::{Parser, Subcommand};
+use cuemesh_cli_lib::control;
+use cuemesh_cli_lib::daemon;
+use cuemesh_cli_lib::failure::Failure;
+use cuemesh_cli_lib::home::{default_manifests, Home};
+use cuemesh_cli_lib::mcp_stdio;
+use cuemesh_cli_lib::service;
+use cuemesh_cli_lib::service_package;
+use cuemesh_cli_lib::supervisor;
+use cuemesh_cli_lib::upgrade;
 use cuemesh_manifest::ManifestSet;
-use failure::Failure;
-use home::{default_manifests, Home};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -195,7 +189,9 @@ async fn run(cli: Cli) -> Result<(), Failure> {
         Command::Paths => print_paths()?,
         Command::Mcp(args) => mcp_stdio::run(args, cli.url).await?,
         Command::Check { dir } => check(&dir)?,
-        Command::Serve(args) => service::serve(args).await?,
+        Command::Serve(args) => {
+            service::serve_with_version(args, env!("CARGO_PKG_VERSION")).await?
+        }
         Command::Daemon { command } => daemon::run(command).await?,
         Command::Supervise(args) => supervisor::supervise(args).await?,
     }

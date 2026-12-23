@@ -258,7 +258,12 @@ mod security_tests {
         assert_eq!(
             unsafe {
                 windows_sys::Win32::Security::SetFileSecurityW(
-                    active.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>().as_ptr(),
+                    active
+                        .as_os_str()
+                        .encode_wide()
+                        .chain([0])
+                        .collect::<Vec<_>>()
+                        .as_ptr(),
                     windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
                     descriptor,
                 )
@@ -270,6 +275,9 @@ mod security_tests {
         let before = file_dacl_descriptor(&active).unwrap();
         copy_file_dacl(&active, &staged).unwrap();
         let after = file_dacl_descriptor(&staged).unwrap();
-        assert_eq!(before, after, "staged binary must keep the active binary's DACL");
+        assert_eq!(
+            before, after,
+            "staged binary must keep the active binary's DACL"
+        );
     }
 }
