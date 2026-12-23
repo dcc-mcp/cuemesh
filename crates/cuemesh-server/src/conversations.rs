@@ -416,6 +416,7 @@ pub(super) async fn prepare_turn(
     }
     sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, context.as_ref()).await?;
+    dcc_context::confirm_turn_skill(state, context.as_ref()).await?;
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
