@@ -61,6 +61,30 @@ pub(crate) fn tenant_for(
     Ok(id)
 }
 
+/// Resolve the advertised execution target of a node before dispatching work.
+/// SSH and sandbox nodes require a declared node identity; a local mesh node
+/// is never a substitute for an isolated remote workspace.
+fn execution_target_of(node: &MeshNodeDescriptor) -> Option<&str> {
+    node.capabilities
+        .iter()
+        .find_map(|cap| cap.strip_prefix("execution_node:"))
+        .filter(|target| !target.trim().is_empty())
+}
+
+/// Whether the selected node exposes an interactive desktop on the exact
+/// instance, as opposed to CLI/headless-only execution.
+fn desktop_capability_of(node: &MeshNodeDescriptor) -> &'static str {
+    if node
+        .capabilities
+        .iter()
+        .any(|cap| cap == "desktop:interactive")
+    {
+        "interactive_desktop"
+    } else {
+        "headless"
+    }
+}
+
 /// Build the complete tenant-scoped node roster: local workstation + live Relay tunnels +
 /// offline federation peers.
 pub async fn list_mesh_nodes(state: &AppState, tenant_id: &str) -> Vec<MeshNodeDescriptor> {
@@ -89,7 +113,10 @@ pub async fn list_mesh_nodes(state: &AppState, tenant_id: &str) -> Vec<MeshNodeD
         arch: std::env::consts::ARCH.to_string(),
         tags: cfg.tags.clone(),
         runtimes,
-        capabilities: vec![format!("os:{}", std::env::consts::OS)],
+        capabilities: vec![
+            format!("os:{}", std::env::consts::OS),
+            "execution_node:local".to_string(),
+        ],
         live_dcc_sessions: Vec::new(),
         transports: vec![NodeTransportKind::Local],
         status: NodeStatus::Online,
@@ -234,6 +261,9 @@ pub async fn execute_local_mesh_request(
                         status: "failed".to_string(),
                         output: None,
                         error: Some(format!("failed to ensure personal session: {err}")),
+                        execution_node: None,
+                        desktop_capability: None,
+                        local_fallback: None,
                     };
                 }
             }
@@ -293,6 +323,9 @@ pub async fn execute_local_mesh_request(
                         "goal": req.goal,
                     })),
                     error: None,
+                    execution_node: None,
+                    desktop_capability: None,
+                    local_fallback: None,
                 },
                 Err(err) => MeshDispatchResult {
                     ok: false,
@@ -305,6 +338,9 @@ pub async fn execute_local_mesh_request(
                     status: "failed".to_string(),
                     output: None,
                     error: Some(err.to_string()),
+                    execution_node: None,
+                    desktop_capability: None,
+                    local_fallback: None,
                 },
             }
         }
@@ -329,6 +365,9 @@ pub async fn execute_local_mesh_request(
                     status: "completed".to_string(),
                     output: Some(out),
                     error: None,
+                    execution_node: None,
+                    desktop_capability: None,
+                    local_fallback: None,
                 },
                 Err(err) => MeshDispatchResult {
                     ok: false,
@@ -341,6 +380,9 @@ pub async fn execute_local_mesh_request(
                     status: "failed".to_string(),
                     output: None,
                     error: Some(err),
+                    execution_node: None,
+                    desktop_capability: None,
+                    local_fallback: None,
                 },
             }
         }
@@ -363,6 +405,9 @@ fn rejected(node: &str, local: bool, status: &str, reason: &str) -> MeshDispatch
         status: status.into(),
         output: None,
         error: Some(reason.into()),
+        execution_node: None,
+        desktop_capability: None,
+        local_fallback: None,
     }
 }
 
@@ -424,14 +469,63 @@ async fn dispatch_from_roster(
             )
         }
     };
-    let reject =
-        |code: &str, reason: &str| rejected(&target.node_id, target.is_local, code, reason);
+    let reject = |code: &str, reason: &str, execution_node: Option<&str>| {
+        let mut res = rejected(&target.node_id, target.is_local, code, reason);
+        res.execution_node = execution_node.map(str::to_owned);
+        res.desktop_capability = Some("unavailable".into());
+        res.local_fallback = Some(false);
+        res
+    };
     if req.expected_instance_id.is_some() && req.expected_instance_id != target.instance_id {
         return reject(
             "instance_changed",
             "Refresh the mesh roster before dispatch",
+            execution_target_of(target),
         );
     }
+
+    // Pin the exact execution node before any action. A remote scope
+    // (SSH host or sandbox instance) must never be silently served from the
+    // desktop's local runtime or workspace.
+    let advertised = execution_target_of(target);
+    let remote_requested = req
+        .execution_node
+        .as_deref()
+        .map(|node| node != "local")
+        .unwrap_or(false);
+    if target.is_local && (remote_requested || req.workspace.is_some() || req.mcp_endpoint.is_some())
+    {
+        return reject(
+            "execution_node_unavailable",
+            "Requested remote execution node or scoped workspace is unavailable on the local node; no local fallback",
+            req.execution_node.as_deref(),
+        );
+    }
+    if let Some(requested) = req.execution_node.as_deref() {
+        if advertised != Some(requested) {
+            return reject(
+                "execution_node_mismatch",
+                "Selected node does not advertise the requested execution target",
+                advertised,
+            );
+        }
+    }
+    let pinned_node = if target.is_local {
+        "local".to_string()
+    } else {
+        match advertised {
+            Some(node) => node.to_string(),
+            None => {
+                return reject(
+                    "execution_node_unavailable",
+                    "Selected remote node does not declare an SSH or sandbox execution target",
+                    None,
+                )
+            }
+        }
+    };
+    let pinned_reject =
+        |code: &str, reason: &str| reject(code, reason, Some(pinned_node.as_str()));
 
     // Enforce PolicyEngine boundary before executing cross-machine dispatch.
     let policy_engine = PolicyEngine::default();
@@ -446,7 +540,7 @@ async fn dispatch_from_roster(
         chrono::Utc::now(),
     );
     if policy_outcome.decision == PolicyDecision::Deny {
-        return reject(
+        return pinned_reject(
             "denied",
             &format!(
                 "policy denied mesh dispatch (rule={:?})",
@@ -455,27 +549,32 @@ async fn dispatch_from_roster(
         );
     }
 
+    let desktop_capability = desktop_capability_of(target).to_string();
     if target.is_local {
-        return execute_local_mesh_request(
+        let mut res = execute_local_mesh_request(
             state,
             &req,
             target.node_id.clone(),
             target.alias.clone(),
         )
         .await;
+        res.execution_node = Some(pinned_node);
+        res.desktop_capability = Some(desktop_capability);
+        res.local_fallback = Some(false);
+        return res;
     }
 
     if target.status != NodeStatus::Online {
-        return reject("offline", "Selected node is offline");
+        return pinned_reject("offline", "Selected node is offline");
     }
 
     // Send on the exact tunnel we checked. A new alias match must never
     // replace a node that disconnected after resolution.
     let Some(tunnel) = state.relay_hub.get(tenant_id, &target.node_id).await else {
-        return reject("offline", "Selected node disconnected");
+        return pinned_reject("offline", "Selected node disconnected");
     };
     if tunnel.meta.instance_id != target.instance_id {
-        return reject(
+        return pinned_reject(
             "instance_changed",
             "Selected node reconnected with a different instance",
         );
@@ -489,7 +588,7 @@ async fn dispatch_from_roster(
         )
         .await
     {
-        Ok((409, body)) if body["status"] == "instance_changed" => reject(
+        Ok((409, body)) if body["status"] == "instance_changed" => pinned_reject(
             "instance_changed",
             "The receiving service rejected the stale instance",
         ),
@@ -501,6 +600,9 @@ async fn dispatch_from_roster(
                 if remote_res.resolved_alias.is_none() {
                     remote_res.resolved_alias = target.alias.clone();
                 }
+                remote_res.execution_node = Some(pinned_node);
+                remote_res.desktop_capability = Some(desktop_capability.clone());
+                remote_res.local_fallback = Some(false);
                 remote_res
             } else {
                 MeshDispatchResult {
@@ -514,6 +616,9 @@ async fn dispatch_from_roster(
                     status: "completed".to_string(),
                     output: Some(body),
                     error: None,
+                    execution_node: Some(pinned_node),
+                    desktop_capability: Some(desktop_capability.clone()),
+                    local_fallback: Some(false),
                 }
             }
         }
@@ -528,6 +633,9 @@ async fn dispatch_from_roster(
             status: format!("http_{status}"),
             output: Some(body),
             error: Some(format!("Remote node returned HTTP {status}")),
+            execution_node: Some(pinned_node),
+            desktop_capability: Some(desktop_capability),
+            local_fallback: Some(false),
         },
         Err(err) => MeshDispatchResult {
             ok: false,
@@ -540,6 +648,9 @@ async fn dispatch_from_roster(
             status: "transport_error".to_string(),
             output: None,
             error: Some(err),
+            execution_node: Some(pinned_node),
+            desktop_capability: Some(desktop_capability),
+            local_fallback: Some(false),
         },
     }
 }
@@ -669,5 +780,71 @@ mod routing_tests {
             assert_eq!(resolve(&nodes, "node:gpu"), Err("node_not_found"));
             nodes.reverse();
         }
+    }
+
+    fn dispatch_request(target_node: &str) -> MeshDispatchRequest {
+        serde_json::from_value(json!({
+            "target_node": target_node,
+            "goal": "verify execution target pinning",
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_execution_never_falls_back_to_local() {
+        use cuemesh_persist::SqliteStore;
+        use cuemesh_core::Directory;
+        use cuemesh_manifest::ManifestSet;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
+        )
+        .unwrap();
+        let store: Arc<dyn cuemesh_persist::Store> =
+            Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = crate::AppState::new(
+            Directory::new(ManifestSet::load(dir.path()).unwrap()),
+            store,
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap();
+
+        // A pinned SSH/sandbox node cannot be satisfied by the local desktop.
+        let mut req = dispatch_request("local");
+        req.execution_node = Some("ssh:lab-linux".into());
+        req.workspace = Some("/tmp/task-owned".into());
+        let res = dispatch_from_roster(&state, "default", &[], req).await;
+        assert_eq!(res.status, "node_not_found");
+        assert_ne!(res.status, "completed");
+
+        // Requesting a remote workspace on the local node reports unavailability
+        // explicitly instead of executing against the desktop checkout.
+        let nodes = vec![node("desk", true)];
+        let mut req = dispatch_request("local");
+        req.workspace = Some("/tmp/task-owned".into());
+        let res = dispatch_from_roster(&state, "default", &nodes, req).await;
+        assert_eq!(res.status, "execution_node_unavailable");
+        assert_eq!(res.local_fallback, Some(false));
+        assert!(!res.ok);
+    }
+
+    #[test]
+    fn execution_target_requires_explicit_capability() {
+        let mut ssh = node("lab", false);
+        ssh.status = NodeStatus::Online;
+        ssh.capabilities = vec!["os:linux".into(), "execution_node:ssh:lab-linux".into()];
+        assert_eq!(execution_target_of(&ssh), Some("ssh:lab-linux"));
+        assert_eq!(desktop_capability_of(&ssh), "headless");
+        assert!(NodeTransportKind::CloudRelay.is_remote_execution());
+        assert!(!NodeTransportKind::Local.is_remote_execution());
+
+        ssh.capabilities.push("desktop:interactive".into());
+        assert_eq!(desktop_capability_of(&ssh), "interactive_desktop");
     }
 }
