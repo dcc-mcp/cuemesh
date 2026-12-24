@@ -329,7 +329,7 @@ pub(crate) async fn dispatch_tool(
         "cuemesh_cancel" => call_super_cancel(state, &args)
             .await
             .map_err(|e| e.to_string()),
-        "cuemesh_approve" => call_super_approve(state, &args)
+        "cuemesh_approve" => call_super_approve(state, principal, &args)
             .await
             .map_err(|e| e.to_string()),
         "cuemesh_evolution" => call_super_evolution(state, &args)
@@ -1170,7 +1170,21 @@ async fn call_super_cancel(state: &AppState, args: &Value) -> Result<Value, Serv
     Ok(conversations::prompt_run(&cancelled))
 }
 
-async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, ServerError> {
+fn require_human_approval_actor(
+    principal: Option<&cuemesh_core::platform::Principal>,
+) -> Result<String, ServerError> {
+    let principal = principal.ok_or(ServerError::Forbidden)?;
+    if !principal.has_role("owner") {
+        return Err(ServerError::Forbidden);
+    }
+    Ok(principal.subject_id.clone())
+}
+
+async fn call_super_approve(
+    state: &AppState,
+    principal: Option<&cuemesh_core::platform::Principal>,
+    args: &Value,
+) -> Result<Value, ServerError> {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "list" => {
@@ -1194,6 +1208,7 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
             }))
         }
         "decide" => {
+            let actor = require_human_approval_actor(principal)?;
             let approval_id = args
                 .get("approval_id")
                 .and_then(Value::as_str)
@@ -1249,11 +1264,7 @@ async fn call_super_approve(state: &AppState, args: &Value) -> Result<Value, Ser
             } else {
                 "denied".into()
             };
-            approval.decided_by = args
-                .get("decided_by")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| Some("mcp-client".into()));
+            approval.decided_by = Some(actor);
             approval.decided_at = Some(crate::now());
             if !state.store.decide_pending_approval(&approval).await? {
                 return Err(ServerError::Conflict("approval already decided".into()));
@@ -2551,8 +2562,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "session_id": { "type": "string" },
                     "approval_id": { "type": "string" },
                     "option_id": { "type": "string" },
-                    "decision": { "type": "string", "enum": ["allow", "deny"] },
-                    "decided_by": { "type": "string" }
+                    "decision": { "type": "string", "enum": ["allow", "deny"] }
                 },
                 "additionalProperties": false
             }
@@ -2734,7 +2744,12 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
                     "tool": { "type": "string" },
                     "arguments": { "type": "object" },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "execution_node": { "type": "string", "description": "Pinned execution target (local, ssh:<host>, sandbox:<instance>); must match the selected node." },
+                    "runtime_version": { "type": "string", "description": "Required versioned remote runtime." },
+                    "workspace": { "type": "string", "description": "Task-owned remote workspace path." },
+                    "dcc_instance_id": { "type": "string", "description": "Exact DCC gateway/instance bound to the run." },
+                    "mcp_endpoint": { "type": "string", "description": "Scoped loopback MCP endpoint retaining authentication." }
                 }
             }
         }),
@@ -2757,7 +2772,12 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                                 "goal": { "type": "string" },
                                 "mode": { "type": "string", "enum": ["agent", "mcp_tool", "dcc_action"] },
                                 "tool": { "type": "string" },
-                                "arguments": { "type": "object" }
+                                "arguments": { "type": "object" },
+                                "execution_node": { "type": "string" },
+                                "runtime_version": { "type": "string" },
+                                "workspace": { "type": "string" },
+                                "dcc_instance_id": { "type": "string" },
+                                "mcp_endpoint": { "type": "string" }
                             }
                         }
                     }

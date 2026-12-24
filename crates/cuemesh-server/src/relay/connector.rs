@@ -333,7 +333,10 @@ async fn run_single_tunnel_session(
         alias: cfg.alias.clone(),
         os: std::env::consts::OS.to_string(),
         tags: cfg.tags.clone(),
-        capabilities: vec![format!("os:{}", std::env::consts::OS)],
+        capabilities: vec![
+            format!("os:{}", std::env::consts::OS),
+            "execution_node:relay-peer".to_string(),
+        ],
         runtimes,
         live_dcc_sessions: Vec::new(),
     });

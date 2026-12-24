@@ -3249,14 +3249,17 @@ async fn list_approvals(
 #[derive(Deserialize)]
 struct DecideApprovalRequest {
     decision: String,
-    decided_by: String,
 }
 
 async fn decide_approval(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
+    if !principal.has_role("owner") {
+        return Err(ServerError::Forbidden);
+    }
     if request.decision != "allow" && request.decision != "deny" {
         return Err(ServerError::InvalidRequest(
             "decision must be allow or deny".to_string(),
@@ -3274,7 +3277,7 @@ async fn decide_approval(
     }
     approval.status = request.decision;
     approval.decided_at = Some(now());
-    approval.decided_by = Some(request.decided_by);
+    approval.decided_by = Some(principal.subject_id.clone());
     if !state.store.decide_pending_approval(&approval).await? {
         return Err(ServerError::Conflict("approval already decided".into()));
     }
@@ -6545,6 +6548,9 @@ pub fn validate_bind(mode: &str, bind: &str, token: Option<&str>) -> Result<Sock
     }
     Ok(address)
 }
+
+#[cfg(test)]
+mod node_contract_tests;
 
 #[cfg(test)]
 mod tests {

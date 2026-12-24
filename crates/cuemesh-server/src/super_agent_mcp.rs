@@ -1349,7 +1349,6 @@ pub(crate) fn super_agent_tool_descriptors_for(state: &AppState) -> Vec<Value> {
                     ("session_id", s_str()),
                     ("approval_id", s_str()),
                     ("option_id", s_str()),
-                    ("decided_by", s_str()),
                     ("limit", json!({ "type": "integer", "minimum": 1, "maximum": 100 })),
                 ]),
                 "additionalProperties": false
