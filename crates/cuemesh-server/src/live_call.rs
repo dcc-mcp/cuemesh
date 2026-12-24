@@ -2500,6 +2500,7 @@ async fn submit_live_input(
                     "approvalId": pending.approval_id,
                     "runId": pending.run_id,
                     "decision": "denied",
+                    "decided_by": actor,
                     "risk": risk.as_str(),
                     "rawTranscript": text,
                     "source": "voice",

@@ -113,6 +113,11 @@ impl RelayHub {
         list
     }
 
+    #[cfg(test)]
+    pub(crate) async fn insert_tunnel_for_test(&self, tunnel: ActiveTunnel) -> bool {
+        self.register(tunnel).await
+    }
+
     /// First live owner wins. Two processes configured with the same node ID
     /// cannot take turns silently replacing each other's connection.
     async fn register(&self, tunnel: ActiveTunnel) -> bool {

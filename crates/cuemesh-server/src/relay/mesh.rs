@@ -577,6 +577,12 @@ async fn dispatch_from_roster(
     };
     let pinned_reject = |code: &str, reason: &str| reject(code, reason, Some(pinned_node.as_str()));
 
+    // Pin the inferred target on the outbound request before any remote work is
+    // enqueued. Otherwise a worker that accepts `execution_node: None` can
+    // execute tools/tasks with side effects before the hub detects the mismatch.
+    let mut remote_req = req.clone();
+    remote_req.execution_node = Some(pinned_node.clone());
+
     // Enforce PolicyEngine boundary before executing cross-machine dispatch.
     let policy_engine = PolicyEngine::default();
     let policy_outcome = policy_engine.evaluate(
@@ -629,7 +635,7 @@ async fn dispatch_from_roster(
             RelayRequestKind::MeshExecute,
             "POST",
             MESH_LOCAL_EXECUTE_PATH,
-            json!(req),
+            json!(remote_req),
         )
         .await
     {
@@ -811,6 +817,7 @@ pub async fn http_local_execute(
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+    use std::sync::Arc;
 
     fn node(id: &str, local: bool) -> MeshNodeDescriptor {
         serde_json::from_value(json!({
@@ -908,5 +915,117 @@ mod routing_tests {
 
         ssh.capabilities.push("desktop:interactive".into());
         assert_eq!(desktop_capability_of(&ssh), "interactive_desktop");
+    }
+
+    /// Install a fake tunnel whose worker records the outbound request and
+    /// rejects it without executing any side-effecting task or tool.
+    async fn install_contract_probe_tunnel(
+        state: &AppState,
+        node_id: &str,
+        instance_id: &str,
+        advertised_target: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<serde_json::Value> {
+        use crate::relay::hub::{ActiveTunnel, PendingRelayReply};
+        use crate::relay::types::{HostedTunnelPeer, RelayFrame, MESH_LOCAL_EXECUTE_PATH};
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        use chrono::Utc;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<RelayFrame>();
+        let (probe_tx, probe_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+        let tunnel = ActiveTunnel {
+            meta: HostedTunnelPeer {
+                tenant_id: "default".to_string(),
+                node_id: node_id.to_string(),
+                alias: None,
+                instance_id: Some(instance_id.to_string()),
+                node_label: "Lab".to_string(),
+                hostname: "shared-host".to_string(),
+                agent_uid: "agent".to_string(),
+                os: "linux".to_string(),
+                tags: Vec::new(),
+                capabilities: vec![format!("execution_node:{advertised_target}")],
+                runtimes: Vec::new(),
+                live_dcc_sessions: Vec::new(),
+                connected_at: Utc::now().to_rfc3339(),
+            },
+            tx,
+            pending: Default::default(),
+        };
+        let pending = tunnel.pending.clone();
+        let node_id = node_id.to_string();
+        assert!(state.relay_hub.insert_tunnel_for_test(tunnel).await);
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let RelayFrame::HttpRequest {
+                    request_id,
+                    path_and_query,
+                    body_base64,
+                    ..
+                } = frame
+                else {
+                    continue;
+                };
+                if path_and_query != MESH_LOCAL_EXECUTE_PATH {
+                    continue;
+                }
+                let bytes = BASE64.decode(body_base64).unwrap_or_default();
+                let req: MeshDispatchRequest =
+                    serde_json::from_slice(&bytes).expect("valid mesh request");
+                probe_tx
+                    .send(json!({
+                        "execution_node": req.execution_node,
+                        "workspace": req.workspace,
+                    }))
+                    .ok();
+                let rejection = rejected(&node_id, false, "execution_node_unavailable", "probe");
+                let body = serde_json::to_vec(&rejection).unwrap_or_default();
+                if let Some(ch) = pending.lock().await.remove(&request_id) {
+                    let _ = ch.send(PendingRelayReply::Buffered {
+                        status: 400,
+                        headers: Vec::new(),
+                        body,
+                    });
+                }
+            }
+        });
+        probe_rx
+    }
+
+    #[tokio::test]
+    async fn inferred_execution_node_is_pinned_before_remote_dispatch() {
+        use cuemesh_core::Directory;
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
+        )
+        .unwrap();
+        let store: Arc<dyn cuemesh_persist::Store> = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = crate::AppState::new(
+            Directory::new(ManifestSet::load(dir.path()).unwrap()),
+            store,
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap();
+        let mut probe =
+            install_contract_probe_tunnel(&state, "lab", "probe-instance", "ssh:lab-linux").await;
+
+        // The caller omits `execution_node`; the hub must still pin the inferred
+        // target on the outbound request before any worker side effects occur.
+        let mut req = dispatch_request("lab");
+        req.execution_node = None;
+        let nodes = list_mesh_nodes(&state, "default").await;
+        let res = dispatch_from_roster(&state, "default", &nodes, req).await;
+        assert_eq!(res.status, "http_400");
+        assert_eq!(res.execution_node.as_deref(), Some("ssh:lab-linux"));
+        let outbound = probe.try_recv().expect("worker received the request");
+        assert_eq!(outbound["execution_node"], "ssh:lab-linux");
     }
 }
