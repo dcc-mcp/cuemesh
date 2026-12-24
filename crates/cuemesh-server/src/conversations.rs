@@ -355,48 +355,20 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    // Resolve a persisted receipt before live DCC skill checks: a reconnect retry
-    // whose accepted run was followed by a skill unload must return the original
-    // run without re-admitting or executing it. Conflicting payloads still 409.
-    if let Some(key) = key {
-        if let Some((task, _)) = state.store.prompt_request(&session.id, key).await? {
-            let context = with_dcc_lock(request.context);
-            if let Some((ref objective, ref limits)) = admission.goal {
-                let bound = state.store.goal_for_run(&task.id).await?;
-                if bound
-                    .as_ref()
-                    .is_none_or(|(goal, _)| goal.objective != *objective || goal.limits != *limits)
-                {
-                    return Err(ServerError::Conflict(
-                        "idempotency key already used for a different run".into(),
-                    ));
+    let prepared = match prepare_turn(state, session, request, admission).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // A concurrent reconnect retry can reach the live skill check after the
+            // original run committed and its skill unloaded. Fall back to the stored
+            // receipt only when the store's fingerprint check accepts the replay.
+            if let Some(key) = key {
+                if let Some((task, _)) = state.store.prompt_request(&session.id, key).await? {
+                    return Ok(task);
                 }
-            } else if state.store.goal_for_run(&task.id).await?.is_some() {
-                return Err(ServerError::Conflict(
-                    "idempotency key already used for a different run".into(),
-                ));
             }
-            let same_turn = request.content == task.prompt
-                && request.source == task.source
-                && request.thread_id.unwrap_or_else(|| session.id.clone())
-                    == task.thread_id.as_deref().unwrap_or_default()
-                && request.max_attempts == task.max_attempts
-                && context == task.context
-                && request
-                    .run_after
-                    .as_deref()
-                    .map(utc_timestamp)
-                    .transpose()?
-                    == (task.run_after != task.created_at).then(|| task.run_after.clone());
-            if same_turn {
-                return Ok(task);
-            }
-            return Err(ServerError::Conflict(
-                "idempotency key already used for a different run".into(),
-            ));
+            return Err(error);
         }
-    }
-    let prepared = prepare_turn(state, session, request, admission).await?;
+    };
     let (task, provenance) = prepared.commit(state, key, admission).await?;
     super::session_provenance::record_provenance_if_absent(state, provenance).await?;
     state.scheduler_notify.notify_one();

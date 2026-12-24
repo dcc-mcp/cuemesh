@@ -115,11 +115,16 @@ pub(super) async fn confirm_turn_skill(
     if ctx["kind"] != "dcc" || ctx["attrs"]["dcc_lock"] != id {
         return Err(invalid());
     }
-    state
+    match state
         .dcc_mcp_adapter
         .confirm_instance_skill(app, id, pid, skill)
         .await
-        .map_err(|_| invalid())
+    {
+        Ok(()) => Ok(()),
+        // Unloaded and foreign skills are admission errors; gateway failures are upstream.
+        Err(AdapterError::Unsupported(_)) => Err(invalid()),
+        Err(error) => Err(ServerError::Adapter(error)),
+    }
 }
 
 /// Reconfirm the exact process before allowing an operation that was waiting for review.
