@@ -1668,26 +1668,27 @@ impl CatalogSlot {
     }
 }
 
-fn codex_models_cache_fallback() -> Vec<Model> {
+fn codex_home_dir() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()) {
+        return Some(std::path::PathBuf::from(explicit));
+    }
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let Some(path) = std::env::var_os(home).map(|p| {
-        std::path::PathBuf::from(p)
-            .join(".codex")
-            .join("models_cache.json")
-    }) else {
-        return Vec::new();
-    };
+    std::env::var_os(home)
+        .filter(|p| !p.is_empty())
+        .map(|p| std::path::PathBuf::from(p).join(".codex"))
+}
+
+fn parse_codex_models_file(path: &std::path::Path, out: &mut Vec<Model>, seen: &mut std::collections::HashSet<String>) {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
+        return;
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
+        return;
     };
     let Some(arr) = parsed.get("models").and_then(Value::as_array) else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
-    for (idx, item) in arr.iter().enumerate() {
+    for item in arr {
         let vis = item
             .get("visibility")
             .and_then(Value::as_str)
@@ -1698,9 +1699,13 @@ fn codex_models_cache_fallback() -> Vec<Model> {
         let Some(slug) = item.get("slug").and_then(Value::as_str) else {
             continue;
         };
+        if slug.is_empty() || slug.len() > 200 || !seen.insert(slug.to_string()) {
+            continue;
+        }
         let display = item
             .get("display_name")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or(slug)
             .to_string();
         let default_effort = item
@@ -1740,13 +1745,37 @@ fn codex_models_cache_fallback() -> Vec<Model> {
         out.push(Model {
             model: slug.to_string(),
             display_name: display,
-            is_default: idx == 0,
+            is_default: out.is_empty(),
             hidden: false,
             default_reasoning_effort: default_effort,
             supported_reasoning_efforts: efforts,
         });
     }
+}
+
+/// Read visible local Codex models from `magpie-desktop-models.json` (proxy/gateway
+/// catalog) merged with Codex's `models_cache.json`, deduplicated by slug.
+fn local_catalog_models() -> Vec<Model> {
+    let Some(dir) = codex_home_dir() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for filename in ["magpie-desktop-models.json", "models_cache.json"] {
+        parse_codex_models_file(&dir.join(filename), &mut out, &mut seen);
+    }
     out
+}
+
+pub(super) fn local_catalog_entries() -> Vec<(String, String)> {
+    local_catalog_models()
+        .into_iter()
+        .map(|m| (m.model, m.display_name))
+        .collect()
+}
+
+fn codex_models_cache_fallback() -> Vec<Model> {
+    local_catalog_models()
 }
 
 async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, ServerError> {
@@ -1779,7 +1808,16 @@ async fn catalog(entry: &cuemesh_manifest::Entrypoint) -> Result<Vec<Model>, Ser
     .await;
 
     match live {
-        Ok(models) if !models.is_empty() => Ok(models),
+        Ok(mut models) if !models.is_empty() => {
+            let mut seen: std::collections::HashSet<String> =
+                models.iter().map(|m| m.model.clone()).collect();
+            for extra in local_catalog_models() {
+                if seen.insert(extra.model.clone()) {
+                    models.push(extra);
+                }
+            }
+            Ok(models)
+        }
         Err(err) => {
             let fallback = codex_models_cache_fallback();
             if !fallback.is_empty() {

@@ -3555,6 +3555,44 @@ async fn acp_request_inner(
                 let mut process = process_arc.lock().await;
                 process.output.clear();
                 if request.method == "session/prompt" {
+                    if let Some(requested_model) = delta_sink
+                        .and_then(|sink| sink.task.options_json.as_deref())
+                        .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
+                        .and_then(|opts| opts.model)
+                        .filter(|m| !m.trim().is_empty())
+                    {
+                        let current_model = process
+                            .config_options
+                            .iter()
+                            .find(|opt| opt["id"] == "model")
+                            .and_then(|opt| opt["currentValue"].as_str());
+                        if current_model != Some(requested_model.as_str()) {
+                            let set_req = if process.legacy_model_option {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": format!("cuemesh-model-{}", Uuid::new_v4().simple()),
+                                    "method": "session/set_model",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "modelId": requested_model
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": format!("cuemesh-model-{}", Uuid::new_v4().simple()),
+                                    "method": "session/set_config_option",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "configId": "model",
+                                        "value": requested_model
+                                    }
+                                })
+                            };
+                            let _ = acp_send_request(&mut process, set_req, 10_000, None).await;
+                            process.output.clear();
+                        }
+                    }
                     session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
                     // Same ordering on an already connected runtime: the marker is the
                     // last durable write before the prompt bytes leave the process.

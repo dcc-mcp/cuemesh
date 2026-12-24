@@ -482,6 +482,13 @@ impl RuntimeDefinition {
         if self.id == "claude-code" {
             entry.extra.insert("tools".into(), json!(""));
         }
+        if matches!(
+            self.id,
+            "claude-code" | "codex" | "workbuddy" | "opencode" | "qwen-code" | "gemini-cli"
+        ) {
+            entry.extra.insert("discover_models".into(), json!(true));
+            entry.extra.insert("runtime_id".into(), json!(self.id));
+        }
         entry
             .extra
             .insert("local_runtime_default".into(), json!(true));
@@ -935,6 +942,10 @@ pub(super) fn find_claude_command(program: &str) -> Option<PathBuf> {
 struct ClaudeSettings {
     #[serde(default, rename = "modelPicker")]
     model_picker: Option<ClaudeModelPicker>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    env: std::collections::HashMap<String, Value>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -943,7 +954,17 @@ struct ClaudeModelPicker {
     options: Vec<ClaudeModel>,
 }
 
-#[derive(Clone, serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
+struct ClaudeAdditionalOption {
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(super) struct ClaudeModel {
     pub model: String,
     pub label: Option<String>,
@@ -961,6 +982,63 @@ const CANONICAL_CLAUDE_MODELS: [(&str, &str); 6] = [
     ("haiku", "Haiku (Fast Alias)"),
 ];
 
+const CLAUDE_DEFAULT_MODEL_ENV_KEYS: [&str; 4] = [
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+];
+
+fn valid_discovered_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "default"
+        && !id.starts_with('-')
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+}
+
+fn push_unique_model(
+    out: &mut Vec<ClaudeModel>,
+    seen: &mut std::collections::HashSet<String>,
+    model: impl Into<String>,
+    label: Option<String>,
+) {
+    let id = model.into().trim().to_owned();
+    if !valid_discovered_model_id(&id) || !seen.insert(id.clone()) {
+        return;
+    }
+    let clean_label = label
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control));
+    out.push(ClaudeModel {
+        model: id,
+        label: clean_label,
+    });
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    if file
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > max_bytes
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var_os(key)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Read the model list from Claude Code's local model picker.
 ///
 /// The model allowlist must reflect the actual picker catalog (or models
@@ -969,52 +1047,270 @@ const CANONICAL_CLAUDE_MODELS: [(&str, &str); 6] = [
 /// capabilities* for a model pattern (`pattern=cap1,-cap2`, wildcards allowed);
 /// its keys are not model IDs and may name retired models, so they must not be
 /// treated as selectable models.
+#[cfg(test)]
 fn models_from_settings_bytes(bytes: &[u8]) -> Vec<ClaudeModel> {
+    models_from_claude_sources(bytes, &[])
+}
+
+fn models_from_claude_sources(settings_bytes: &[u8], claude_json_bytes: &[u8]) -> Vec<ClaudeModel> {
     let mut out: Vec<ClaudeModel> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    if let Ok(settings) = serde_json::from_slice::<ClaudeSettings>(bytes) {
+    if let Ok(settings) = serde_json::from_slice::<ClaudeSettings>(settings_bytes) {
         if let Some(picker) = settings.model_picker {
             for opt in picker.options {
-                if seen.insert(opt.model.clone()) {
-                    out.push(opt);
+                push_unique_model(&mut out, &mut seen, opt.model, opt.label);
+            }
+        }
+        if let Some(model) = settings.model {
+            push_unique_model(&mut out, &mut seen, model, None);
+        }
+        for key in CLAUDE_DEFAULT_MODEL_ENV_KEYS {
+            if let Some(val) = settings.env.get(key).and_then(Value::as_str) {
+                push_unique_model(&mut out, &mut seen, val, None);
+            }
+        }
+    }
+    if !claude_json_bytes.is_empty() {
+        if let Ok(root) = serde_json::from_slice::<Value>(claude_json_bytes) {
+            if let Some(items) = root
+                .get("additionalModelOptionsCache")
+                .and_then(Value::as_array)
+            {
+                for raw in items {
+                    if let Ok(opt) = serde_json::from_value::<ClaudeAdditionalOption>(raw.clone()) {
+                        let id = if !opt.value.is_empty() {
+                            opt.value
+                        } else {
+                            opt.model
+                        };
+                        push_unique_model(&mut out, &mut seen, id, opt.label);
+                    }
                 }
             }
         }
     }
     for (id, label) in CANONICAL_CLAUDE_MODELS {
-        if seen.insert(id.to_string()) {
-            out.push(ClaudeModel {
-                model: id.to_string(),
-                label: Some(label.to_string()),
-            });
-        }
+        push_unique_model(&mut out, &mut seen, id, Some(label.to_string()));
     }
     out
 }
 
 pub(super) fn claude_models() -> Vec<ClaudeModel> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
     let config = env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            env::var_os(home).map(|path| PathBuf::from(path).join(".claude"))
-        });
-    let Some(file) = config.and_then(|path| std::fs::File::open(path.join("settings.json")).ok())
-    else {
-        return models_from_settings_bytes(&[]);
-    };
-    const MAX_BYTES: usize = 1024 * 1024;
-    let mut bytes = Vec::new();
-    if file
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > MAX_BYTES
-    {
-        return models_from_settings_bytes(&[]);
+        .or_else(|| user_home_dir().map(|path| path.join(".claude")));
+    let settings_bytes = config
+        .as_ref()
+        .and_then(|path| read_bounded_bytes(&path.join("settings.json"), MAX_BYTES))
+        .unwrap_or_default();
+    let claude_json_bytes = user_home_dir()
+        .and_then(|home| read_bounded_bytes(&home.join(".claude.json"), 4 * 1024 * 1024))
+        .unwrap_or_default();
+    models_from_claude_sources(&settings_bytes, &claude_json_bytes)
+}
+
+fn parse_codebuddy_models(settings_bytes: &[u8], models_bytes: &[u8]) -> Vec<ClaudeModel> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(root) = serde_json::from_slice::<Value>(settings_bytes) {
+        if let Some(model) = root.get("model").and_then(Value::as_str) {
+            push_unique_model(&mut out, &mut seen, model, None);
+        }
     }
-    models_from_settings_bytes(&bytes)
+    if let Ok(root) = serde_json::from_slice::<Value>(models_bytes) {
+        let items = root
+            .get("models")
+            .and_then(Value::as_array)
+            .or_else(|| root.as_array());
+        for item in items.into_iter().flatten() {
+            if let Some(s) = item.as_str() {
+                push_unique_model(&mut out, &mut seen, s, None);
+            } else if let Some(obj) = item.as_object() {
+                let id = obj
+                    .get("id")
+                    .or_else(|| obj.get("model"))
+                    .or_else(|| obj.get("slug"))
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str);
+                let label = obj
+                    .get("displayName")
+                    .or_else(|| obj.get("display_name"))
+                    .or_else(|| obj.get("label"))
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(id) = id {
+                    push_unique_model(&mut out, &mut seen, id, label);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_opencode_models(bytes: &[u8]) -> Vec<ClaudeModel> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+        return out;
+    };
+    for key in ["model", "small_model"] {
+        if let Some(model) = root.get(key).and_then(Value::as_str) {
+            push_unique_model(&mut out, &mut seen, model, None);
+        }
+    }
+    if let Some(providers) = root.get("provider").and_then(Value::as_object) {
+        for (provider_id, provider_cfg) in providers {
+            if let Some(models) = provider_cfg.get("models").and_then(Value::as_object) {
+                for (model_id, entry) in models {
+                    let full_id = if model_id.contains('/') {
+                        model_id.clone()
+                    } else {
+                        format!("{provider_id}/{model_id}")
+                    };
+                    let label = entry
+                        .get("name")
+                        .or_else(|| entry.get("label"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    push_unique_model(&mut out, &mut seen, full_id, label);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_qwen_models(settings_bytes: &[u8], registry_bytes: &[u8]) -> Vec<ClaudeModel> {
+    const MAX_MODELS: usize = 128;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(root) = serde_json::from_slice::<Value>(settings_bytes) {
+        if let Some(name) = root
+            .pointer("/model/name")
+            .or_else(|| root.get("model"))
+            .and_then(Value::as_str)
+        {
+            push_unique_model(&mut out, &mut seen, name, None);
+        }
+        if let Some(providers) = root.get("modelProviders").and_then(Value::as_object) {
+            for items in providers.values().filter_map(Value::as_array) {
+                for item in items {
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        let label = item
+                            .get("name")
+                            .or_else(|| item.get("label"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        push_unique_model(&mut out, &mut seen, id, label);
+                    }
+                }
+            }
+        }
+    }
+    if out.len() < MAX_MODELS {
+        if let Ok(root) = serde_json::from_slice::<Value>(registry_bytes) {
+            if let Some(models) = root.get("models").and_then(Value::as_object) {
+                for (id, entry) in models {
+                    if out.len() >= MAX_MODELS {
+                        break;
+                    }
+                    let label = entry
+                        .get("name")
+                        .or_else(|| entry.get("displayName"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    push_unique_model(&mut out, &mut seen, id.clone(), label);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_gemini_models(magpie_bytes: &[u8], settings_bytes: &[u8]) -> Vec<ClaudeModel> {
+    const MAX_MODELS: usize = 128;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for bytes in [magpie_bytes, settings_bytes] {
+        let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        if let Some(model) = root
+            .get("model")
+            .and_then(Value::as_str)
+            .or_else(|| root.pointer("/model/name").and_then(Value::as_str))
+        {
+            push_unique_model(&mut out, &mut seen, model, None);
+        }
+        if let Some(custom) = root
+            .pointer("/customModelsConfig/customModels")
+            .and_then(Value::as_object)
+        {
+            for (id, entry) in custom {
+                if out.len() >= MAX_MODELS {
+                    break;
+                }
+                let label = entry
+                    .get("displayName")
+                    .or_else(|| entry.get("label"))
+                    .or_else(|| entry.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                push_unique_model(&mut out, &mut seen, id.clone(), label);
+            }
+        }
+    }
+    out
+}
+
+/// Discover public, non-secret local model catalogs configured for built-in ACP
+/// agents (including gateway/proxy catalogs such as Magpie).
+pub(super) fn local_acp_models(runtime_id: &str) -> Vec<ClaudeModel> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let Some(home) = user_home_dir() else {
+        return Vec::new();
+    };
+    match runtime_id {
+        "workbuddy" | "codebuddy" | "workbuddy-code" | "codebuddy-code" => {
+            let dir = home.join(".codebuddy");
+            let settings = read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES)
+                .unwrap_or_default();
+            let models =
+                read_bounded_bytes(&dir.join("models.json"), MAX_BYTES).unwrap_or_default();
+            parse_codebuddy_models(&settings, &models)
+        }
+        "opencode" => {
+            let bytes = read_bounded_bytes(
+                &home.join(".config").join("opencode").join("opencode.json"),
+                MAX_BYTES,
+            )
+            .unwrap_or_default();
+            parse_opencode_models(&bytes)
+        }
+        "qwen-code" => {
+            let dir = home.join(".qwen");
+            let settings = read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES)
+                .unwrap_or_default();
+            let registry = read_bounded_bytes(&dir.join("model-registry.json"), MAX_BYTES)
+                .unwrap_or_default();
+            parse_qwen_models(&settings, &registry)
+        }
+        "gemini-cli" => {
+            let dir = home.join(".gemini");
+            let magpie = read_bounded_bytes(
+                &dir.join("antigravity-cli").join("magpie-settings.json"),
+                MAX_BYTES,
+            )
+            .unwrap_or_default();
+            let settings = read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES)
+                .unwrap_or_default();
+            parse_gemini_models(&magpie, &settings)
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn executable(path: &Path) -> bool {
@@ -1279,5 +1575,73 @@ mod tests {
         assert_eq!(grok.agent_type, AgentType::CloudBot);
         assert_eq!(grok.provider.as_deref(), Some("xai"));
         assert!(grok.entrypoints.contains_key("acp"));
+    }
+
+    #[test]
+    fn builtin_local_runtimes_enable_model_discovery_and_parse_proxy_catalogs() {
+        let agents = LocalDiscovery::agents(Path::new("."));
+        for id in [
+            "claude-code",
+            "codex",
+            "workbuddy",
+            "opencode",
+            "qwen-code",
+            "gemini-cli",
+        ] {
+            let entry = agents
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.entrypoints.get("acp"))
+                .expect("builtin runtime entrypoint");
+            assert_eq!(
+                entry.extra.get("discover_models").and_then(Value::as_bool),
+                Some(true),
+                "{id} must enable discover_models"
+            );
+        }
+
+        // Claude merges modelPicker, explicit default env models, and additionalModelOptionsCache
+        let claude = models_from_claude_sources(
+            r#"{
+                "modelPicker": { "options": [
+                    {"model": "auto/gpt-6-astra", "label": "GPT-6-Astra · routing group"},
+                    {"model": "workbuddy/claude-sonnet-5-5[1m]", "label": "Claude Sonnet 5.5 · WorkBuddy"}
+                ]},
+                "env": {
+                    "ANTHROPIC_SMALL_FAST_MODEL": "hy-eval/hy4-flash",
+                    "CLAUDE_CODE_MODEL_CAPABILITIES": "retired-only=effort"
+                }
+            }"#
+            .as_bytes(),
+            br#"{"additionalModelOptionsCache":[{"value":"claude-fable-5[1m]","label":"Fable"}]}"#,
+        );
+        let ids: Vec<_> = claude.iter().map(|m| m.model.as_str()).collect();
+        assert!(ids.contains(&"auto/gpt-6-astra"));
+        assert!(ids.contains(&"workbuddy/claude-sonnet-5-5[1m]"));
+        assert!(ids.contains(&"hy-eval/hy4-flash"));
+        assert!(ids.contains(&"claude-fable-5[1m]"));
+        assert!(!ids.contains(&"retired-only"));
+
+        let cb = parse_codebuddy_models(
+            br#"{"model":"deepseek-v4.1-flash"}"#,
+            br#"{"models":[{"id":"deepseek-v4-pro","displayName":"DeepSeek V4 Pro"}]}"#,
+        );
+        assert_eq!(cb.len(), 2);
+        assert_eq!(cb[0].model, "deepseek-v4.1-flash");
+        assert_eq!(cb[1].model, "deepseek-v4-pro");
+
+        let oc = parse_opencode_models(
+            br#"{"provider":{"hy":{"models":{"hy4-dev":{"name":"HY4 Dev"}}}}}"#,
+        );
+        assert_eq!(oc.len(), 1);
+        assert_eq!(oc[0].model, "hy/hy4-dev");
+
+        let gm = parse_gemini_models(
+            br#"{"model":"magpie/hy-eval/hy4-flash","customModelsConfig":{"customModels":{"magpie/auto/gpt-6-astra":{"displayName":"GPT-6 Astra"}}}}"#,
+            b"{}",
+        );
+        assert_eq!(gm.len(), 2);
+        assert_eq!(gm[0].model, "magpie/hy-eval/hy4-flash");
+        assert_eq!(gm[1].model, "magpie/auto/gpt-6-astra");
     }
 }

@@ -117,34 +117,125 @@ pub(super) fn catalog_in_team(
     catalog(agent)
 }
 
+fn discover_enabled(entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
+    entrypoint
+        .extra
+        .get("discover_models")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn declared_or_discovered_generic_models(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    agent_id: Option<&str>,
+) -> Vec<runtime_discovery::ClaudeModel> {
+    let plain = |model: &str| runtime_discovery::ClaudeModel {
+        model: model.to_owned(),
+        label: None,
+    };
+    let models = if let Some(declared) = entrypoint.extra.get("models").and_then(Value::as_array) {
+        declared
+            .iter()
+            .filter_map(Value::as_str)
+            .map(plain)
+            .collect()
+    } else if discover_enabled(entrypoint) {
+        let runtime_id = entrypoint
+            .extra
+            .get("runtime_id")
+            .and_then(Value::as_str)
+            .or(agent_id)
+            .unwrap_or_default();
+        runtime_discovery::local_acp_models(runtime_id)
+    } else {
+        Vec::new()
+    };
+    let mut seen = HashSet::new();
+    models
+        .into_iter()
+        .filter(|item| {
+            let id = &item.model;
+            !id.is_empty()
+                && id != "default"
+                && !id.starts_with('-')
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+                && seen.insert(id.clone())
+        })
+        .collect()
+}
+
+fn format_model_labels(models: &[runtime_discovery::ClaudeModel]) -> BTreeMap<&str, &str> {
+    models
+        .iter()
+        .filter_map(|item| {
+            let label = item.label.as_deref().map(str::trim)?;
+            (!label.is_empty() && label.len() <= 160 && !label.chars().any(char::is_control))
+                .then_some((item.model.as_str(), label))
+        })
+        .collect()
+}
+
 pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
     let Some(entrypoint) = agent.entrypoints.get("acp") else {
         return json!({"models": [], "efforts": [], "tiers": []});
     };
     if codex_app_server::matches(entrypoint) {
-        let models = if entrypoint
+        let (models, model_labels): (Vec<String>, BTreeMap<String, String>) = if entrypoint
             .extra
             .get("models")
             .and_then(Value::as_array)
             .is_some()
         {
-            allowed_models(entrypoint)
-                .into_iter()
-                .map(|item| item.model)
-                .collect::<Vec<_>>()
+            (
+                allowed_models(entrypoint)
+                    .into_iter()
+                    .map(|item| item.model)
+                    .collect(),
+                BTreeMap::new(),
+            )
+        } else if discover_enabled(entrypoint) || runtime_discovery::is_automatic(entrypoint) {
+            let discovered = codex_app_server::local_catalog_entries();
+            let labels = discovered
+                .iter()
+                .filter_map(|(model, display_name)| {
+                    let label = display_name.trim();
+                    (!label.is_empty()
+                        && label.len() <= 160
+                        && !label.chars().any(char::is_control))
+                    .then_some((model.clone(), label.to_owned()))
+                })
+                .collect();
+            (
+                discovered.into_iter().map(|(model, _)| model).collect(),
+                labels,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), BTreeMap::new())
         };
         return json!({
             "models": models,
-            "model_labels": {},
+            "model_labels": model_labels,
             "efforts": EFFORT,
             "tiers": ["standard"],
             "fast_models": [],
         });
     }
     if !is_claude_cli(entrypoint) {
-        return json!({"models": [], "efforts": [], "tiers": []});
+        let models = declared_or_discovered_generic_models(entrypoint, Some(&agent.id));
+        if models.is_empty() {
+            return json!({"models": [], "efforts": [], "tiers": []});
+        }
+        let labels = format_model_labels(&models);
+        return json!({
+            "models": models.iter().map(|item| &item.model).collect::<Vec<_>>(),
+            "model_labels": labels,
+            "efforts": [],
+            "tiers": ["standard"],
+            "fast_models": [],
+        });
     }
     let models = allowed_models(entrypoint);
     let fast = fast_models(entrypoint, &models);
@@ -153,14 +244,7 @@ pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
     } else {
         &["standard"][..]
     };
-    let labels: BTreeMap<_, _> = models
-        .iter()
-        .filter_map(|item| {
-            let label = item.label.as_deref().map(str::trim)?;
-            (!label.is_empty() && label.len() <= 160 && !label.chars().any(char::is_control))
-                .then_some((&item.model, label))
-        })
-        .collect();
+    let labels = format_model_labels(&models);
     json!({"models": models.iter().map(|item| &item.model).collect::<Vec<_>>(), "model_labels":labels,
         "efforts": EFFORT, "tiers": tiers, "fast_models": fast})
 }
@@ -308,13 +392,12 @@ impl RunOptions {
                         "Tier is unavailable for this agent".into(),
                     ));
                 }
-            } else {
+            } else if is_claude_cli(entrypoint) {
                 let models = allowed_models(entrypoint);
-                if !is_claude_cli(entrypoint)
-                    || self
-                        .model
-                        .as_deref()
-                        .is_some_and(|model| !models.iter().any(|item| item.model == model))
+                if self
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| !models.iter().any(|item| item.model == model))
                     || self
                         .effort
                         .as_deref()
@@ -326,6 +409,20 @@ impl RunOptions {
                                     fast_models(entrypoint, &models).contains(&model)
                                 }))
                     })
+                {
+                    return Err(ServerError::InvalidRequest(
+                        "Model, effort or tier is unavailable for this agent".into(),
+                    ));
+                }
+            } else {
+                let models = declared_or_discovered_generic_models(entrypoint, None);
+                if models.is_empty()
+                    || self
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| !models.iter().any(|item| item.model == model))
+                    || self.effort.is_some()
+                    || self.tier.as_deref().is_some_and(|tier| tier != "standard")
                 {
                     return Err(ServerError::InvalidRequest(
                         "Model, effort or tier is unavailable for this agent".into(),
