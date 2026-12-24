@@ -300,6 +300,7 @@ pub(super) fn prompt_request<'a>(
     }
 }
 
+#[derive(Clone)]
 pub(super) struct TurnRequest<'a> {
     pub content: &'a str,
     pub context: Option<Value>,
@@ -355,14 +356,22 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let prepared = match prepare_turn(state, session, request, admission).await {
+    let prepared = match prepare_turn(state, session, request.clone(), admission).await {
         Ok(prepared) => prepared,
         Err(error) => {
             // A concurrent reconnect retry can reach the live skill check after the
-            // original run committed and its skill unloaded. Fall back to the stored
-            // receipt only when the store's fingerprint check accepts the replay.
+            // original run committed and its skill unloaded. Resolve the receipt in
+            // the admission transaction so the fingerprint, goal, options, schedule
+            // and parent lineage contracts still hold; genuine conflicts stay 409.
             if let Some(key) = key {
-                if let Some((task, _)) = state.store.prompt_request(&session.id, key).await? {
+                let encoded = encode_turn(state, session, &request, admission).await?;
+                if let Some((task, provenance)) = state
+                    .store
+                    .replay_task(&encoded.task, key, &encoded.fingerprint, admission)
+                    .await?
+                {
+                    super::session_provenance::record_provenance_if_absent(state, provenance)
+                        .await?;
                     return Ok(task);
                 }
             }
@@ -416,7 +425,7 @@ pub(super) async fn prepare_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
-    let context = with_dcc_lock(request.context);
+    let context = with_dcc_lock(request.context.clone());
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
     if context
@@ -430,6 +439,19 @@ pub(super) async fn prepare_turn(
     sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, context.as_ref()).await?;
     dcc_context::confirm_turn_skill(state, context.as_ref()).await?;
+    encode_turn(state, session, &request, admission).await
+}
+
+/// Encode a validated turn into its deterministic fingerprint and task payload.
+/// Shared with the idempotent replay fallback so a receipt is resolved against
+/// the exact admission contract (options, goal, context, schedule) of the retry.
+async fn encode_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: &TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+) -> Result<PreparedTurn, ServerError> {
+    let context = with_dcc_lock(request.context.clone());
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
@@ -509,9 +531,13 @@ pub(super) async fn prepare_turn(
     let timestamp = now();
     let scheduled = request
         .run_after
-        .map(|value| utc_timestamp(&value))
+        .as_deref()
+        .map(utc_timestamp)
         .transpose()?;
-    let thread_id = request.thread_id.unwrap_or_else(|| session.id.clone());
+    let thread_id = request
+        .thread_id
+        .clone()
+        .unwrap_or_else(|| session.id.clone());
     let mut input = vec![
         json!(request.content),
         json!(request.source),

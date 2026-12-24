@@ -814,6 +814,27 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn replay_task(
+        &self,
+        task: &TaskRecord,
+        key: &str,
+        fingerprint: &str,
+        admission: &Admission,
+    ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
+        let task = task.to_owned();
+        let key = key.to_owned();
+        let fingerprint = fingerprint.to_owned();
+        let admission = admission.to_owned();
+        dispatch!(
+            self,
+            Store::replay_task,
+            &task,
+            key.as_str(),
+            fingerprint.as_str(),
+            &admission
+        )
+    }
+
     async fn commit_run_batch(
         &self,
         runs: &[(TaskRecord, Admission)],
