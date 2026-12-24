@@ -671,7 +671,6 @@ async fn dispatch_from_roster(
                 res.ok = false;
                 res.status = "node_contract_mismatch".to_string();
                 res.desktop_capability = Some("unavailable".to_string());
-                res.local_fallback = Some(false);
                 res.error = Some(
                     "Remote node did not confirm the pinned execution target; no local fallback"
                         .to_string(),

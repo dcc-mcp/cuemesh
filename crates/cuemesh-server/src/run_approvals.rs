@@ -54,6 +54,7 @@ pub(crate) struct ApprovalOptionView {
 #[serde(deny_unknown_fields)]
 pub(super) struct DecideRunApprovalInput {
     option_id: String,
+    account_id: Option<String>,
 }
 
 // Each registration has its own identity, even if a run and approval ID are reused.
@@ -551,11 +552,12 @@ pub(super) async fn decide(
     Json(input): Json<DecideRunApprovalInput>,
 ) -> Result<Json<Value>, ServerError> {
     let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
     conversations::identifier(&input.option_id, "option_id")?;
-    state
+    target
         .pending_run_approvals
         .resolve_pending_with_decision(
-            &state,
+            &target,
             &run_id,
             &approval_id,
             Some(&input.option_id),
