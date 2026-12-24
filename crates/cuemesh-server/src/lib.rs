@@ -153,6 +153,7 @@ pub struct AppState {
     wecom_connections: Arc<Mutex<HashMap<String, WecomConnection>>>,
     personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
+    pub(crate) event_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     // Shared across account scopes. A queued writer prevents new claims while
     // already claimed tasks keep their read permits through durable completion.
@@ -516,6 +517,7 @@ impl AppState {
             wecom_connections: Arc::new(Mutex::new(HashMap::new())),
             personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
+            event_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
             scheduler_gate: Default::default(),
             sync,
@@ -2779,9 +2781,16 @@ struct DeltaSink<'a> {
     approvals: &'a run_approvals::PendingRunApprovals,
     media: Option<&'a images::publication::Turn>,
     privacy: &'a stream_privacy::Stream<'a>,
+    notify: Option<&'a Notify>,
 }
 
 impl DeltaSink<'_> {
+    fn wake(&self) {
+        if let Some(notify) = self.notify {
+            notify.notify_waiters();
+        }
+    }
+
     /// Only a definitive provider result can clear dispatch uncertainty.
     async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
         let message = self.privacy.complete(message);
@@ -2798,6 +2807,7 @@ impl DeltaSink<'_> {
             );
             // A rejected write leaves the store's reconciliation fence intact.
             let _ = self.store.append_prompt_delta(self.task, &ev).await;
+            self.wake();
         }
         ServerError::ProviderTurnFailed(message)
     }
@@ -3010,6 +3020,7 @@ async fn prompt_acp_session(
         approvals: &state.pending_run_approvals,
         media: Some(media),
         privacy: &stream_privacy::Stream::new(state),
+        notify: Some(&state.event_notify),
     };
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
@@ -4667,6 +4678,7 @@ pub(crate) async fn emit_tool_event(
         if !sink.store.append_prompt_delta(sink.task, &ev).await? {
             return Err(ServerError::InvalidRequest("run stopped".into()));
         }
+        sink.wake();
     }
     Ok(())
 }
@@ -4693,6 +4705,7 @@ async fn emit_prompt_delta(sink: Option<DeltaSink<'_>>, delta: &str) -> Result<(
         if !sink.store.append_prompt_delta(sink.task, &delta).await? {
             return Err(ServerError::InvalidRequest("run stopped".into()));
         }
+        sink.wake();
     }
     Ok(())
 }

@@ -509,6 +509,8 @@ pub struct NegotiateRequest {
     pub provider: String,
     pub voice: String,
     pub voice_model: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub session_id: String,
     pub system_prompt: String,
 }
@@ -719,20 +721,24 @@ impl DefaultLiveCallBackend {
         for (name, enabled) in LIVE_THREAD_FEATURES {
             features.insert((*name).to_owned(), json!(enabled));
         }
-        let thread = proc
-            .call(
-                "thread/start",
-                json!({
-                    "ephemeral": true,
-                    "environments": [],
-                    "sandbox": "read-only",
-                    "approvalPolicy": "never",
-                    "modelProvider": "openai",
-                    "developerInstructions": req.system_prompt,
-                    "config": { "features": features },
-                }),
-            )
-            .await?;
+        let mut thread_config = serde_json::Map::new();
+        thread_config.insert("features".to_owned(), Value::Object(features));
+        if let Some(ref effort) = req.effort {
+            thread_config.insert("model_reasoning_effort".to_owned(), json!(effort));
+        }
+        let mut thread_params = json!({
+            "ephemeral": true,
+            "environments": [],
+            "sandbox": "read-only",
+            "approvalPolicy": "never",
+            "modelProvider": "openai",
+            "developerInstructions": req.system_prompt,
+            "config": Value::Object(thread_config),
+        });
+        if let Some(ref model) = req.model {
+            thread_params["model"] = json!(model);
+        }
+        let thread = proc.call("thread/start", thread_params).await?;
         let thread_id = thread["thread"]["id"]
             .as_str()
             .ok_or_else(|| {
@@ -1887,6 +1893,11 @@ pub(super) async fn create_session(
     .await;
     let prompt_preview: String = system_prompt.chars().take(600).collect();
 
+    let (negotiate_model, negotiate_effort) = if session.agent_id == "codex" {
+        (initial_model.clone(), initial_effort.clone())
+    } else {
+        (None, None)
+    };
     let negotiated = state
         .live_calls
         .backend
@@ -1895,6 +1906,8 @@ pub(super) async fn create_session(
             provider,
             voice,
             voice_model: voice_model.clone(),
+            model: negotiate_model,
+            effort: negotiate_effort,
             session_id: session.id.clone(),
             system_prompt,
         })

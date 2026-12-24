@@ -703,6 +703,7 @@ pub(super) async fn request_cancel(state: &AppState, id: &str) -> Result<TaskRec
         .cancel_task(id, &now())
         .await?
         .ok_or_else(|| ServerError::NotFound(id.into()))?;
+    state.event_notify.notify_waiters();
     state.pending_run_approvals.cancel_for_run(id).await;
     // The store cancelled request_cancel descendants in the same transaction;
     // release any approval prompt they were waiting on as well.
@@ -749,6 +750,9 @@ pub(super) async fn await_output(
     task: &TaskRecord,
 ) -> Result<Option<String>, ServerError> {
     loop {
+        let notified = state.event_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let task = state
             .store
             .get_task(&task.id)
@@ -767,7 +771,12 @@ pub(super) async fn await_output(
                         .unwrap_or_else(|| format!("run was {}", task.status)),
                 ));
             }
-            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            _ => {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
         }
     }
 }
@@ -832,6 +841,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         .store
         .finish_claimed_task(&task, output.as_ref(), usage.as_ref())
         .await;
+    state.event_notify.notify_waiters();
     if let Err(error) = &committed {
         eprintln!("CueMesh could not persist run completion: {error}");
     } else {
@@ -1089,6 +1099,12 @@ pub(super) fn subscribe(
     let (send, receive) = mpsc::channel(32);
     tokio::spawn(async move {
         loop {
+            // Register the waiter BEFORE querying SQLite so any delta/completion
+            // published concurrently wakes this subscriber immediately without
+            // waiting for the fallback poll interval.
+            let notified = state.event_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let finished = if let Some(id) = &run_id {
                 match state.store.get_task(id).await {
                     Ok(task) => task.is_none_or(|task| terminal(&task.status)),
@@ -1109,7 +1125,8 @@ pub(super) fn subscribe(
                 Ok(events) if events.is_empty() => {
                     tokio::select! {
                         _ = send.closed() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        _ = notified => {}
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                     }
                 }
                 Ok(events) => {
@@ -1197,5 +1214,75 @@ mod tests {
         assert_eq!(with_dcc_lock(Some(other.clone())).unwrap(), other);
         let bare = json!({"kind": "dcc", "app": "maya"});
         assert_eq!(with_dcc_lock(Some(bare.clone())).unwrap(), bare);
+    }
+
+    #[tokio::test]
+    async fn subscribe_wakes_immediately_on_event_notify_without_polling_delay() {
+        use futures_util::StreamExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: sse-test
+agents:
+  - id: local
+    type: model-api
+    provider: fixture
+    model: fixture
+    entrypoints:
+      model:
+        base_url: http://127.0.0.1:9/v1
+        protocol: chat
+        stream: false
+        allow_private_base_url: true
+    capabilities:
+      sessions: supported
+"#,
+        )
+        .unwrap();
+        let db = Arc::new(cuemesh_persist::SqliteStore::open(&dir.path().join("sse.db")).unwrap());
+        db.migrate().await.unwrap();
+        let state = AppState::new(
+            crate::Directory::new(cuemesh_manifest::ManifestSet::load(dir.path()).unwrap()),
+            db,
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap();
+
+        let session = new_session("local");
+        state.store.upsert_session(&session).await.unwrap();
+        let mut stream = subscribe(state.clone(), session.id.clone(), None, -1);
+
+        // Give the subscriber task time to run its initial empty query and park on `notified`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let started = Instant::now();
+        let ev = crate::event(
+            &session.id,
+            "prompt.delta",
+            json!({"run_id": "run_fast", "delta": "c 50 50\n"}),
+        );
+        state.store.append_event(&ev).await.unwrap();
+        state.event_notify.notify_waiters();
+
+        let received = tokio::time::timeout(Duration::from_millis(120), stream.next())
+            .await
+            .expect("event_notify should wake SSE subscriber before the 250ms fallback poll")
+            .expect("stream yielded an item")
+            .expect("storage succeeded");
+        let elapsed = started.elapsed();
+        assert_eq!(received.event_type, "prompt.delta");
+        assert_eq!(received.data["delta"], "c 50 50\n");
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "expected immediate wakeup (< 120ms), got {elapsed:?}"
+        );
     }
 }
