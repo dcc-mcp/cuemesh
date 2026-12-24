@@ -471,8 +471,7 @@ async fn super_agent_mcp_cuts_schema_bloat_and_drives_full_headless_workflow() {
         "sa_run",
         json!({
             "action": "approve",
-            "approval_id": approval_id,
-            "decided_by": "headless-reviewer"
+            "approval_id": approval_id
         }),
     )
     .await;

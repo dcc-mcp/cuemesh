@@ -194,6 +194,42 @@ pub fn compile_mesh_roster_context_sync(state: &AppState) -> String {
     )
 }
 
+/// Node-contract fields supported by this workstation's local worker.
+///
+/// A local worker never impersonates an SSH host or a sandbox guest, and it
+/// does not consume a versioned remote runtime, task-owned remote workspace,
+/// DCC instance binding or forwarded MCP endpoint. Reject any such scope
+/// explicitly instead of silently executing against the desktop's own tools.
+fn local_node_contract_error(req: &MeshDispatchRequest) -> Option<(&'static str, &'static str)> {
+    if let Some(node) = req.execution_node.as_deref().filter(|s| !s.trim().is_empty()) {
+        if node != "local" {
+            return Some((
+                "execution_node_unavailable",
+                "This worker is a local node and cannot satisfy an SSH or sandbox execution target; no local fallback",
+            ));
+        }
+    }
+    if req.runtime_version.is_some()
+        || req.workspace.is_some()
+        || req.dcc_instance_id.is_some()
+        || req.mcp_endpoint.is_some()
+    {
+        return Some((
+            "unsupported_node_contract",
+            "Local worker does not support runtime_version, workspace, dcc_instance_id or mcp_endpoint; no local fallback",
+        ));
+    }
+    None
+}
+
+/// Fill the node-contract receipt on every result returned by a local worker.
+fn with_local_receipt(mut res: MeshDispatchResult, execution_node: &str) -> MeshDispatchResult {
+    res.execution_node = Some(execution_node.to_owned());
+    res.desktop_capability = Some("headless".to_owned());
+    res.local_fallback = Some(false);
+    res
+}
+
 /// Execute a mesh dispatch request directly on THIS workstation.
 pub async fn execute_local_mesh_request(
     state: &AppState,
@@ -201,16 +237,25 @@ pub async fn execute_local_mesh_request(
     resolved_node_id: String,
     resolved_alias: Option<String>,
 ) -> MeshDispatchResult {
+    if let Some((status, reason)) = local_node_contract_error(req) {
+        return with_local_receipt(
+            rejected(&resolved_node_id, true, status, reason),
+            "local",
+        );
+    }
     if req
         .expected_instance_id
         .as_ref()
         .is_some_and(|id| id != &state.instance_id)
     {
-        return rejected(
-            &resolved_node_id,
-            true,
-            "instance_changed",
-            "Refresh the mesh roster",
+        return with_local_receipt(
+            rejected(
+                &resolved_node_id,
+                true,
+                "instance_changed",
+                "Refresh the mesh roster",
+            ),
+            "local",
         );
     }
     let agent_id = req
@@ -229,7 +274,7 @@ pub async fn execute_local_mesh_request(
         })
         .unwrap_or_else(|| "default".to_string());
 
-    match req.mode {
+    let result = match req.mode {
         MeshDispatchMode::Agent => {
             let session_id = crate::personal::personal_session_id(&agent_id);
             if state
@@ -250,21 +295,24 @@ pub async fn execute_local_mesh_request(
                     closed_at: None,
                 };
                 if let Err(err) = state.store.upsert_session(&session).await {
-                    return MeshDispatchResult {
-                        ok: false,
-                        resolved_node_id,
-                        resolved_alias,
-                        resolved_instance_id: Some(state.instance_id.clone()),
-                        transport: NodeTransportKind::Local,
-                        task_id: None,
-                        session_id: Some(session_id),
-                        status: "failed".to_string(),
-                        output: None,
-                        error: Some(format!("failed to ensure personal session: {err}")),
-                        execution_node: None,
-                        desktop_capability: None,
-                        local_fallback: None,
-                    };
+                    return with_local_receipt(
+                        MeshDispatchResult {
+                            ok: false,
+                            resolved_node_id,
+                            resolved_alias,
+                            resolved_instance_id: Some(state.instance_id.clone()),
+                            transport: NodeTransportKind::Local,
+                            task_id: None,
+                            session_id: Some(session_id),
+                            status: "failed".to_string(),
+                            output: None,
+                            error: Some(format!("failed to ensure personal session: {err}")),
+                            execution_node: None,
+                            desktop_capability: None,
+                            local_fallback: None,
+                        },
+                        "local",
+                    );
                 }
             }
             let ts = now();
@@ -386,7 +434,8 @@ pub async fn execute_local_mesh_request(
                 },
             }
         }
-    }
+    };
+    with_local_receipt(result, "local")
 }
 
 fn rejected(node: &str, local: bool, status: &str, reason: &str) -> MeshDispatchResult {
@@ -549,19 +598,14 @@ async fn dispatch_from_roster(
         );
     }
 
-    let desktop_capability = desktop_capability_of(target).to_string();
     if target.is_local {
-        let mut res = execute_local_mesh_request(
+        return execute_local_mesh_request(
             state,
             &req,
             target.node_id.clone(),
             target.alias.clone(),
         )
         .await;
-        res.execution_node = Some(pinned_node);
-        res.desktop_capability = Some(desktop_capability);
-        res.local_fallback = Some(false);
-        return res;
     }
 
     if target.status != NodeStatus::Online {
@@ -593,16 +637,21 @@ async fn dispatch_from_roster(
             "The receiving service rejected the stale instance",
         ),
         Ok((status, body)) if status < 400 => {
-            if let Ok(mut remote_res) = serde_json::from_value::<MeshDispatchResult>(body.clone()) {
+            let mut res = if let Ok(mut remote_res) =
+                serde_json::from_value::<MeshDispatchResult>(body.clone())
+            {
                 remote_res.transport = NodeTransportKind::CloudRelay;
                 remote_res.resolved_node_id = target.node_id.clone();
                 remote_res.resolved_instance_id = target.instance_id.clone();
                 if remote_res.resolved_alias.is_none() {
                     remote_res.resolved_alias = target.alias.clone();
                 }
-                remote_res.execution_node = Some(pinned_node);
-                remote_res.desktop_capability = Some(desktop_capability.clone());
-                remote_res.local_fallback = Some(false);
+                if remote_res.execution_node.is_none() {
+                    remote_res.execution_node = Some(pinned_node.clone());
+                }
+                if remote_res.desktop_capability.is_none() {
+                    remote_res.desktop_capability = Some(desktop_capability_of(target).to_string());
+                }
                 remote_res
             } else {
                 MeshDispatchResult {
@@ -616,11 +665,26 @@ async fn dispatch_from_roster(
                     status: "completed".to_string(),
                     output: Some(body),
                     error: None,
-                    execution_node: Some(pinned_node),
-                    desktop_capability: Some(desktop_capability.clone()),
-                    local_fallback: Some(false),
+                    execution_node: Some(pinned_node.clone()),
+                    desktop_capability: Some(desktop_capability_of(target).to_string()),
+                    local_fallback: None,
                 }
+            };
+            // Verify the worker's receipt rather than overwriting it. A worker
+            // that ignores the pinned contract must not be reported as satisfied.
+            if res.execution_node.as_deref() != Some(pinned_node.as_str())
+                || res.local_fallback != Some(false)
+            {
+                res.ok = false;
+                res.status = "node_contract_mismatch".to_string();
+                res.desktop_capability = Some("unavailable".to_string());
+                res.local_fallback = Some(false);
+                res.error = Some(
+                    "Remote node did not confirm the pinned execution target; no local fallback"
+                        .to_string(),
+                );
             }
+            res
         }
         Ok((status, body)) => MeshDispatchResult {
             ok: false,
@@ -634,7 +698,7 @@ async fn dispatch_from_roster(
             output: Some(body),
             error: Some(format!("Remote node returned HTTP {status}")),
             execution_node: Some(pinned_node),
-            desktop_capability: Some(desktop_capability),
+            desktop_capability: Some("unavailable".into()),
             local_fallback: Some(false),
         },
         Err(err) => MeshDispatchResult {
@@ -649,7 +713,7 @@ async fn dispatch_from_roster(
             output: None,
             error: Some(err),
             execution_node: Some(pinned_node),
-            desktop_capability: Some(desktop_capability),
+            desktop_capability: Some("unavailable".into()),
             local_fallback: Some(false),
         },
     }
@@ -739,6 +803,11 @@ pub async fn http_local_execute(
         StatusCode::OK
     } else if res.status == "instance_changed" {
         StatusCode::CONFLICT
+    } else if matches!(
+        res.status.as_str(),
+        "execution_node_unavailable" | "unsupported_node_contract"
+    ) {
+        StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };

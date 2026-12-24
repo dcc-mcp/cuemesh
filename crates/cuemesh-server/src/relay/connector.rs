@@ -53,7 +53,7 @@ impl RelayRuntimeState {
 }
 
 fn relay_config_path(state: &AppState) -> PathBuf {
-    crate::personal::workspace_root(state, "voxy-lead").join("relay.json")
+    crate::personal::workspace_root_for_state(state, "voxy-lead").join("relay.json")
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -107,6 +107,10 @@ pub fn load_relay_config(state: &AppState) -> RelayConfig {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| cuemesh_core::platform::DEFAULT_TENANT_ID.to_string()),
         alias: std::env::var("CUEMESH_NODE_ALIAS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        execution_node: std::env::var("CUEMESH_EXECUTION_NODE")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
@@ -322,6 +326,18 @@ async fn run_single_tunnel_session(
         .into_iter()
         .map(|a| a.id)
         .collect();
+    let mut capabilities = vec![
+        format!("os:{}", std::env::consts::OS),
+        "execution_node:local".to_string(),
+    ];
+    if let Some(target) = cfg
+        .execution_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|target| !target.is_empty() && *target != "local")
+    {
+        capabilities = vec![format!("os:{}", std::env::consts::OS), format!("execution_node:{target}")];
+    }
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayFrame>();
     let _ = out_tx.send(RelayFrame::Hello {
         node_id: node_id.to_string(),
@@ -333,10 +349,7 @@ async fn run_single_tunnel_session(
         alias: cfg.alias.clone(),
         os: std::env::consts::OS.to_string(),
         tags: cfg.tags.clone(),
-        capabilities: vec![
-            format!("os:{}", std::env::consts::OS),
-            "execution_node:relay-peer".to_string(),
-        ],
+        capabilities,
         runtimes,
         live_dcc_sessions: Vec::new(),
     });
@@ -498,6 +511,11 @@ async fn execute_mesh_request(state: &AppState, body: &[u8]) -> (u16, Vec<u8>) {
                 200
             } else if res.status == "instance_changed" {
                 409
+            } else if matches!(
+                res.status.as_str(),
+                "execution_node_unavailable" | "unsupported_node_contract"
+            ) {
+                400
             } else {
                 500
             };

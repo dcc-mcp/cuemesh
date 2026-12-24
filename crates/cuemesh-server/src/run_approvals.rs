@@ -173,6 +173,7 @@ pub(crate) struct PreparedApproval {
     chosen: String,
     value: Option<String>,
     source: &'static str,
+    decided_by: String,
 }
 
 impl PendingRunApprovals {
@@ -240,6 +241,7 @@ impl PendingRunApprovals {
     /// Resolve a pending ACP run approval while enforcing agreement with an
     /// explicit `allow` / `deny` decision. Rejects mismatched `option_id`
     /// selections (e.g. passing an allow option to `sa_run(deny)`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_pending_with_decision(
         &self,
         state: &AppState,
@@ -248,6 +250,7 @@ impl PendingRunApprovals {
         option_id: Option<&str>,
         decision: Option<&str>,
         source: &'static str,
+        actor: &str,
     ) -> Result<Option<String>, ServerError> {
         self.resolve_pending_with_value(
             state,
@@ -257,6 +260,7 @@ impl PendingRunApprovals {
             decision,
             None,
             source,
+            actor,
         )
         .await
     }
@@ -271,6 +275,7 @@ impl PendingRunApprovals {
         decision: Option<&str>,
         value: Option<&str>,
         source: &'static str,
+        actor: &str,
     ) -> Result<Option<String>, ServerError> {
         let Some(prepared) = self
             .prepare_decision_with_value(
@@ -281,6 +286,7 @@ impl PendingRunApprovals {
                 decision,
                 value,
                 source,
+                actor,
             )
             .await?
         else {
@@ -289,6 +295,7 @@ impl PendingRunApprovals {
         self.commit_decision(state, prepared).await.map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_decision(
         &self,
         state: &AppState,
@@ -297,6 +304,7 @@ impl PendingRunApprovals {
         option_id: Option<&str>,
         decision: Option<&str>,
         source: &'static str,
+        actor: &str,
     ) -> Result<Option<PreparedApproval>, ServerError> {
         self.prepare_decision_with_value(
             state,
@@ -306,6 +314,7 @@ impl PendingRunApprovals {
             decision,
             None,
             source,
+            actor,
         )
         .await
     }
@@ -320,6 +329,7 @@ impl PendingRunApprovals {
         decision: Option<&str>,
         value: Option<&str>,
         source: &'static str,
+        actor: &str,
     ) -> Result<Option<PreparedApproval>, ServerError> {
         let guard = self.0.lock().await;
         let key = (run_id.to_owned(), approval_id.to_owned());
@@ -409,6 +419,7 @@ impl PendingRunApprovals {
             chosen,
             value: accepted_value,
             source,
+            decided_by: actor.to_owned(),
         }))
     }
 
@@ -433,6 +444,7 @@ impl PendingRunApprovals {
                     "approval_id": slot.key.1,
                     "option_id": prepared.chosen,
                     "source": prepared.source,
+                    "decided_by": prepared.decided_by,
                 }),
             );
             // A lost receipt must not produce a second durable decision on retry.
@@ -1052,9 +1064,11 @@ pub(super) async fn request_pi_ui_request(
 
 pub(super) async fn decide(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path((run_id, approval_id)): Path<(String, String)>,
     Json(input): Json<DecideRunApprovalInput>,
 ) -> Result<Json<Value>, ServerError> {
+    let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
     conversations::identifier(&input.option_id, "option_id")?;
     state
         .pending_run_approvals
@@ -1066,6 +1080,7 @@ pub(super) async fn decide(
             None,
             input.value.as_deref(),
             "http",
+            &actor,
         )
         .await?
         .ok_or_else(|| ServerError::NotFound(approval_id.clone()))?;
@@ -1074,6 +1089,7 @@ pub(super) async fn decide(
         "approval_id": approval_id,
         "option_id": input.option_id,
         "status": "resolved",
+        "decided_by": actor,
     })))
 }
 
@@ -1092,6 +1108,45 @@ pub(super) async fn list_for_session(
         "session_id": session.id,
         "approvals": approvals,
     })))
+}
+
+#[cfg(test)]
+impl PendingRunApprovals {
+    /// Register a live pending run approval for contract tests.
+    pub(crate) async fn register_test_approval(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+    ) -> tokio::sync::oneshot::Receiver<String> {
+        let key = (run_id.to_owned(), approval_id.to_owned());
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let expires_at_unix = Utc::now().timestamp() + APPROVAL_TTL_SECS;
+        let entry = PendingApprovalEntry {
+            slot: ApprovalSlot::new(key.clone()),
+            session_id: "session_gate".into(),
+            attempt: 1,
+            bound_call: None,
+            title: "export scene".into(),
+            detail: "human approval required".into(),
+            expires_at: Utc::now().to_rfc3339(),
+            expires_at_unix,
+            options: vec![
+                ApprovalOptionView {
+                    id: "allow_once".into(),
+                    label: "Allow once".into(),
+                    kind: Some("allow_once".into()),
+                },
+                ApprovalOptionView {
+                    id: "reject_once".into(),
+                    label: "Reject".into(),
+                    kind: Some("reject_once".into()),
+                },
+            ],
+            sender,
+        };
+        self.0.lock().await.insert(key, entry);
+        receiver
+    }
 }
 
 #[cfg(test)]

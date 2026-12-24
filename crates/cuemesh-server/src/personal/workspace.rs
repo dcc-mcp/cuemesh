@@ -41,6 +41,12 @@ pub fn personal_session_id(agent_id: &str) -> String {
 }
 
 pub fn personal_base_dir(state: &AppState) -> PathBuf {
+    personal_base_dir_for_state(state)
+}
+
+/// Resolve the personal base directory from a state, honoring its scoped
+/// override before process-wide environment variables.
+pub(crate) fn personal_base_dir_for_state(state: &AppState) -> PathBuf {
     if let Some(override_dir) = &state.personal_dir_override {
         return override_dir.clone();
     }
@@ -66,17 +72,24 @@ pub fn personal_base_dir(state: &AppState) -> PathBuf {
 }
 
 pub fn workspace_root(state: &AppState, agent_id: &str) -> PathBuf {
-    let base = personal_base_dir(state);
+    personal_base_dir_for_state(state).join(workspace_folder(agent_id))
+}
+
+/// Scope-aware workspace root used by host-level relay configuration.
+pub(crate) fn workspace_root_for_state(state: &AppState, agent_id: &str) -> PathBuf {
+    personal_base_dir_for_state(state).join(workspace_folder(agent_id))
+}
+
+fn workspace_folder(agent_id: &str) -> String {
     let safe_id: String = agent_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let folder = if safe_id.is_empty() {
+    if safe_id.is_empty() {
         "default".to_string()
     } else {
         safe_id
-    };
-    base.join(folder)
+    }
 }
 
 pub fn append_trace_event(
