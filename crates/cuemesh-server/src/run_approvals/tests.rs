@@ -101,7 +101,15 @@ async fn approval_state(store: SqliteStore) -> AppState {
 async fn prepare_decline(state: &AppState) -> PreparedApproval {
     state
         .pending_run_approvals
-        .prepare_decision(state, "run_1", "appr_1", None, Some("deny"), "test")
+        .prepare_decision(
+            state,
+            "run_1",
+            "appr_1",
+            None,
+            Some("deny"),
+            "test",
+            "local-owner",
+        )
         .await
         .unwrap()
         .unwrap()

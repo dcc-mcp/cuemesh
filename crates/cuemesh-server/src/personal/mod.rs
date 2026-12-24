@@ -43,7 +43,7 @@ pub use workspace::{
 };
 pub(crate) use workspace::{
     atomic_write, ensure_workspace_dirs, file_mtime_iso, load_autonomy_tasks, load_episodes,
-    load_sensor_state, save_autonomy_tasks, save_episodes,
+    load_sensor_state, save_autonomy_tasks, save_episodes, workspace_root_for_state,
 };
 
 use crate::AppState;

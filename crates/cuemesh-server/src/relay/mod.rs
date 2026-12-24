@@ -127,6 +127,25 @@ async fn put_relay_config(
             Some(trimmed.to_string())
         };
     }
+    if let Some(node) = patch.execution_node {
+        let trimmed = node.trim();
+        if !trimmed.is_empty()
+            && trimmed != "local"
+            && !trimmed.starts_with("ssh:")
+            && !trimmed.starts_with("sandbox:")
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid execution_node"})),
+            )
+                .into_response();
+        }
+        cfg.execution_node = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
     if let Some(tags) = patch.tags {
         cfg.tags = tags
             .into_iter()

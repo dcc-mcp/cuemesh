@@ -214,7 +214,15 @@ async fn run_approval_checks_the_current_pid_before_allowing() {
     assert!(refused["error"].is_string());
     assert!(state
         .pending_run_approvals
-        .resolve_pending_with_decision(&state, &run, &approval, None, Some("allow"), "mcp")
+        .resolve_pending_with_decision(
+            &state,
+            &run,
+            &approval,
+            None,
+            Some("allow"),
+            "mcp",
+            "local-owner",
+        )
         .await
         .is_err());
     // Rejecting the request is still safe after the process has gone away.

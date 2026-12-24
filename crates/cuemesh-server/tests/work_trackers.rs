@@ -358,7 +358,7 @@ async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_
         &app,
         Method::POST,
         &format!("/api/v1/approvals/{approval_id}"),
-        Some(json!({ "decision": "allow", "decided_by": "supervisor" })),
+        Some(json!({ "decision": "allow" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

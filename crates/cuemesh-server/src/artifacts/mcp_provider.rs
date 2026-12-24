@@ -1170,7 +1170,7 @@ async fn call_super_cancel(state: &AppState, args: &Value) -> Result<Value, Serv
     Ok(conversations::prompt_run(&cancelled))
 }
 
-fn require_human_approval_actor(
+pub(crate) fn require_human_approval_actor(
     principal: Option<&cuemesh_core::platform::Principal>,
 ) -> Result<String, ServerError> {
     let principal = principal.ok_or(ServerError::Forbidden)?;
@@ -1234,6 +1234,7 @@ async fn call_super_approve(
                         option_id,
                         decision,
                         "mcp",
+                        &actor,
                     )
                     .await?
                 {
@@ -1241,7 +1242,8 @@ async fn call_super_approve(
                         "resolved": true,
                         "run_id": run_id,
                         "approval_id": approval_id,
-                        "option_id": chosen_option
+                        "option_id": chosen_option,
+                        "decided_by": actor,
                     }));
                 }
             }
