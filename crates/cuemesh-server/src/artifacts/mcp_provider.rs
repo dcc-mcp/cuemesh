@@ -1231,11 +1231,9 @@ async fn call_super_approve(
         }
         "decide" => {
             let actor = require_human_approval_actor(principal)?;
-            let target = crate::owner_approval_scope(
-                state,
-                args.get("account_id").and_then(Value::as_str),
-            )
-            .await?;
+            let target =
+                crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
+                    .await?;
             let approval_id = args
                 .get("approval_id")
                 .and_then(Value::as_str)

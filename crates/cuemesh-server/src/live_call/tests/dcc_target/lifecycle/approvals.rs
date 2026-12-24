@@ -97,6 +97,125 @@ async fn voice_approval_decisions_require_an_owner_principal() {
 }
 
 #[tokio::test]
+async fn server_transcription_pump_cannot_approve_without_the_callers_principal() {
+    let (inner, _, _) = StubBackend::ok("v=0\r\n");
+    let (tx, rx) = mpsc::unbounded_channel();
+    accounts::set_test_live_call_backend(Arc::new(Transcripts {
+        inner,
+        input: Mutex::new(Some(rx)),
+    }));
+    let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+    let mut state = test_state_with_accounts_dir(
+        StubBackend::ok("v=0\r\n").0,
+        accounts_dir.path().to_path_buf(),
+    )
+    .await;
+    let (_pid, worker) = registry(&mut state).await;
+    let (_, account_token) = state
+        .accounts
+        .create_account(
+            "voice-agent",
+            None,
+            std::collections::BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    assert!(!state
+        .accounts
+        .authenticate_token(&account_token)
+        .unwrap()
+        .has_role("owner"));
+    let app = router(state.clone());
+
+    let created = async {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/dcc-sessions")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {account_token}"))
+                    .body(Body::from(
+                        json!({
+                            "sdp": "v=0\r\n",
+                            "permissionMode": "read-only",
+                            "dccTarget": {"app":"blender","instanceId":"second","pid":712}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+    .await;
+    let created_status = created.status();
+    let created_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created_status, StatusCode::OK);
+    let call_id = created_body["callId"].as_str().unwrap().to_owned();
+    let session_id = created_body["sessionId"].as_str().unwrap().to_owned();
+
+    let scoped = state.for_account_id("voice-agent").await.unwrap();
+    let call = scoped.live_calls.calls.lock().await[&call_id].clone();
+    let mut events = call.events_tx.subscribe();
+    let mut rx = scoped
+        .pending_run_approvals
+        .register_test_approval_for_call(
+            "run_server_utterance",
+            "appr_server_utterance",
+            Some(&session_id),
+            Some(&call_id),
+        )
+        .await;
+    let at = now();
+    let task: cuemesh_core::TaskRecord = serde_json::from_value(json!({
+        "id": "run_server_utterance", "session_id": session_id, "agent_id": "voxy",
+        "kind": "dcc", "source": "live", "prompt": "export scene",
+        "context": {"kind":"dcc", "app":"blender", "attrs":{
+            "call_id": call_id, "gateway_session": "second", "pid": 712}},
+        "status": "running", "attempts": 0, "max_attempts": 1,
+        "run_after": at, "created_at": at, "updated_at": at,
+    }))
+    .unwrap();
+    scoped.store.enqueue_task(&task, None).await.unwrap();
+
+    enable_voice(&scoped).await;
+    tx.send("yes".into()).unwrap();
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            match events.recv().await {
+                Ok(event)
+                    if event.event == "live.transcript.rejected"
+                        && event.data["source"] == "server" =>
+                {
+                    break event;
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(observed.data["code"], "forbidden");
+    assert!(observed.data["utteranceId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("srv_")));
+    assert!(rx.try_recv().is_err(), "approval must remain pending");
+    assert!(scoped
+        .pending_run_approvals
+        .peek_for_call(&session_id, Some(&call_id))
+        .await
+        .is_some());
+    worker.abort();
+}
+
+#[tokio::test]
 async fn unknown_options_require_a_card_and_voice_denial_cancels() {
     for negative in ["no", "abort"] {
         let (state, call, _, _guard) = fixture().await;

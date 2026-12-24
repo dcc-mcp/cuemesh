@@ -54,17 +54,11 @@ async fn build_app() -> (axum::Router, tempfile::TempDir) {
     let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
     store.migrate().await.expect("migrate");
 
-    let state = AppState::new(
-        Directory::new(set),
-        store,
-        "local",
-        "127.0.0.1:4318",
-        None,
-    )
-    .expect("state")
-    .with_resolved_profile(resolved)
-    .with_manifest_directory(manifest_dir)
-    .with_runtimes_directory(runtimes_dir);
+    let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:4318", None)
+        .expect("state")
+        .with_resolved_profile(resolved)
+        .with_manifest_directory(manifest_dir)
+        .with_runtimes_directory(runtimes_dir);
 
     (router(state), dir)
 }
@@ -117,7 +111,8 @@ async fn call_mcp_tool(app: &axum::Router, name: &str, arguments: Value) -> Valu
 }
 
 #[tokio::test]
-async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_populate_needs_you() {
+async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_populate_needs_you()
+{
     let (app, _dir) = build_app().await;
 
     // Spin up a single mock upstream HTTP server simulating:
@@ -268,7 +263,12 @@ async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_
     }
 
     // 2. Verify `cuemesh_tracker(action="list_trackers")` discovers all 4 trackers.
-    let trackers = call_mcp_tool(&app, "cuemesh_tracker", json!({ "action": "list_trackers" })).await;
+    let trackers = call_mcp_tool(
+        &app,
+        "cuemesh_tracker",
+        json!({ "action": "list_trackers" }),
+    )
+    .await;
     assert_eq!(trackers["count"], json!(4));
 
     // 3. Query `dcc-mcp-fpt` -> AYON hierarchy + `status_state: "blocked"` + `dcc_app: "unreal"`.
@@ -286,7 +286,13 @@ async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_
     assert_eq!(fpt_item["folder"]["path"], json!("/shot/sh010"));
 
     // 4. Query `kitsu` -> `status_state: "review"` + Kitsu preview representation attached!
-    let (st, kitsu_items) = send_json(&app, Method::GET, "/api/v1/trackers/studio-kitsu/items", None).await;
+    let (st, kitsu_items) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/trackers/studio-kitsu/items",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(kitsu_items["items"][0]["status_state"], json!("review"));
     assert_eq!(kitsu_items["items"][0]["dcc_app"], json!("houdini"));
@@ -296,7 +302,13 @@ async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_
     );
 
     // 5. Query `ayon` -> custom `status_map` maps `"dir_check"` -> `"review"` & preserves folder path.
-    let (st, ayon_items) = send_json(&app, Method::GET, "/api/v1/trackers/studio-ayon/items", None).await;
+    let (st, ayon_items) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/trackers/studio-ayon/items",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ayon_items["items"][0]["status_state"], json!("review"));
     assert_eq!(
@@ -305,10 +317,19 @@ async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_
     );
 
     // 6. Query `multica` -> normalizes `ENG-42` cleanly.
-    let (st, multica_items) = send_json(&app, Method::GET, "/api/v1/trackers/team-multica/items", None).await;
+    let (st, multica_items) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/trackers/team-multica/items",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(multica_items["items"][0]["external_id"], json!("ENG-42"));
-    assert_eq!(multica_items["items"][0]["status_state"], json!("in_progress"));
+    assert_eq!(
+        multica_items["items"][0]["status_state"],
+        json!("in_progress")
+    );
 
     // 7. Safe write discipline: `transition` defaults to `dry_run: true` (zero mutation).
     let dry = call_mcp_tool(
@@ -343,7 +364,10 @@ async fn unified_work_trackers_normalize_fpt_kitsu_ayon_multica_gate_writes_and_
     )
     .await;
     assert_eq!(gated["status"], json!("requires_approval"));
-    let approval_id = gated["approval_id"].as_str().expect("approval_id").to_owned();
+    let approval_id = gated["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_owned();
 
     let needs_you = call_mcp_tool(&app, "cuemesh_tracker", json!({ "action": "needs_you" })).await;
     assert!(needs_you["counts"]["approvals"].as_u64().unwrap() >= 1);

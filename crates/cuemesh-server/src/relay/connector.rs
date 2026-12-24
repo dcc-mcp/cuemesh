@@ -336,7 +336,10 @@ async fn run_single_tunnel_session(
         .map(str::trim)
         .filter(|target| !target.is_empty() && *target != "local")
     {
-        capabilities = vec![format!("os:{}", std::env::consts::OS), format!("execution_node:{target}")];
+        capabilities = vec![
+            format!("os:{}", std::env::consts::OS),
+            format!("execution_node:{target}"),
+        ];
     }
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayFrame>();
     let _ = out_tx.send(RelayFrame::Hello {

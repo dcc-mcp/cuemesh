@@ -4,6 +4,7 @@ async fn call_fixture(state: &AppState) -> Arc<ActiveCall> {
     let session = open_session_for_agent(state, "voxy").await.unwrap();
     let Json(created) = create_session(
         accounts::ScopedState(state.clone()),
+        axum::Extension(cuemesh_core::platform::Principal::local_owner()),
         Json(
             serde_json::from_value(json!({
                 "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",

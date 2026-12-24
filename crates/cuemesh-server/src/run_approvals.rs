@@ -1121,14 +1121,26 @@ impl PendingRunApprovals {
         run_id: &str,
         approval_id: &str,
     ) -> tokio::sync::oneshot::Receiver<String> {
+        self.register_test_approval_for_call(run_id, approval_id, None, None)
+            .await
+    }
+
+    /// Register a pending run approval bound to a specific session and live call.
+    pub(crate) async fn register_test_approval_for_call(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        session_id: Option<&str>,
+        bound_call: Option<&str>,
+    ) -> tokio::sync::oneshot::Receiver<String> {
         let key = (run_id.to_owned(), approval_id.to_owned());
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let expires_at_unix = Utc::now().timestamp() + APPROVAL_TTL_SECS;
         let entry = PendingApprovalEntry {
             slot: ApprovalSlot::new(key.clone()),
-            session_id: "session_gate".into(),
+            session_id: session_id.unwrap_or("session_gate").into(),
             attempt: 1,
-            bound_call: None,
+            bound_call: bound_call.map(str::to_owned),
             title: "export scene".into(),
             detail: "human approval required".into(),
             expires_at: Utc::now().to_rfc3339(),

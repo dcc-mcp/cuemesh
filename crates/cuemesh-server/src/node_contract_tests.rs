@@ -139,7 +139,12 @@ async fn agent_cannot_self_approve_via_mcp_or_http() {
     // Isolated account credentials are agent-facing and must not decide approvals.
     let (_account, agent_token) = state
         .accounts
-        .create_account("assistant-agent", None, std::collections::BTreeMap::new(), false)
+        .create_account(
+            "assistant-agent",
+            None,
+            std::collections::BTreeMap::new(),
+            false,
+        )
         .unwrap();
     let args = json!({
         "action": "decide",
@@ -149,9 +154,17 @@ async fn agent_cannot_self_approve_via_mcp_or_http() {
     });
     let res = mcp_call(&app, "/mcp", &agent_token, "cuemesh_approve", args).await;
     assert_eq!(res["result"]["isError"], true, "unexpected response: {res}");
-    assert!(res.to_string().contains("forbidden"), "unexpected response: {res}");
+    assert!(
+        res.to_string().contains("forbidden"),
+        "unexpected response: {res}"
+    );
 
-    let still_pending = state.store.get_approval("apr_human_gate").await.unwrap().unwrap();
+    let still_pending = state
+        .store
+        .get_approval("apr_human_gate")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(still_pending.status, "pending");
     assert_eq!(still_pending.decided_by, None);
 
@@ -170,20 +183,35 @@ async fn agent_cannot_self_approve_via_mcp_or_http() {
         .unwrap();
     assert_eq!(http.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        state.store.get_approval("apr_human_gate").await.unwrap().unwrap().status,
+        state
+            .store
+            .get_approval("apr_human_gate")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "pending"
     );
 
     // Owner decision succeeds and records the authenticated principal, not a
     // caller-supplied actor.
-    let res = mcp_call(&app, "/mcp", OWNER_TOKEN, "cuemesh_approve", json!({
-        "action": "decide",
-        "approval_id": "apr_human_gate",
-        "decision": "allow",
-        "decided_by": "spoofed-actor"
-    }))
+    let res = mcp_call(
+        &app,
+        "/mcp",
+        OWNER_TOKEN,
+        "cuemesh_approve",
+        json!({
+            "action": "decide",
+            "approval_id": "apr_human_gate",
+            "decision": "allow",
+            "decided_by": "spoofed-actor"
+        }),
+    )
     .await;
-    assert_eq!(res["result"]["isError"], false, "unexpected response: {res}");
+    assert_eq!(
+        res["result"]["isError"], false,
+        "unexpected response: {res}"
+    );
     let decided = &res["result"]["structuredContent"]["approval"];
     assert_eq!(decided["status"], "approved");
     assert_eq!(decided["decided_by"], "local-owner");
@@ -194,7 +222,12 @@ async fn agent_cannot_resolve_run_approval_via_http_or_super_agent() {
     let (_dir, state) = fixture().await;
     let (_account, agent_token) = state
         .accounts
-        .create_account("assistant-agent", None, std::collections::BTreeMap::new(), false)
+        .create_account(
+            "assistant-agent",
+            None,
+            std::collections::BTreeMap::new(),
+            false,
+        )
         .unwrap();
     let app = router(state.clone());
 
@@ -230,7 +263,10 @@ async fn agent_cannot_resolve_run_approval_via_http_or_super_agent() {
     )
     .await;
     assert_eq!(res["result"]["isError"], true, "unexpected response: {res}");
-    assert!(res.to_string().contains("forbidden"), "unexpected response: {res}");
+    assert!(
+        res.to_string().contains("forbidden"),
+        "unexpected response: {res}"
+    );
     assert!(rx.try_recv().is_err(), "approval must remain pending");
 
     let inspect = state
@@ -320,7 +356,10 @@ async fn owner_can_resolve_isolated_account_run_approval_via_http_and_mcp() {
         }),
     )
     .await;
-    assert_eq!(res["result"]["isError"], false, "unexpected response: {res}");
+    assert_eq!(
+        res["result"]["isError"], false,
+        "unexpected response: {res}"
+    );
     assert_eq!(mcp_rx.await.unwrap(), "allow_once");
 }
 
@@ -330,12 +369,14 @@ async fn owner_can_decide_isolated_account_approval_via_http_and_mcp() {
     let app = router(state.clone());
     let (account, agent_token) = state
         .accounts
-        .create_account("approved-agent", None, std::collections::BTreeMap::new(), false)
+        .create_account(
+            "approved-agent",
+            None,
+            std::collections::BTreeMap::new(),
+            false,
+        )
         .unwrap();
-    let scoped = state
-        .for_account_id(&account.id)
-        .await
-        .unwrap();
+    let scoped = state.for_account_id(&account.id).await.unwrap();
     pending_approval(&scoped, "apr_isolated_http").await;
     pending_approval(&scoped, "apr_isolated_mcp").await;
 
@@ -354,7 +395,13 @@ async fn owner_can_decide_isolated_account_approval_via_http_and_mcp() {
     .await;
     assert_eq!(res["result"]["isError"], true, "unexpected response: {res}");
     assert_eq!(
-        scoped.store.get_approval("apr_isolated_http").await.unwrap().unwrap().status,
+        scoped
+            .store
+            .get_approval("apr_isolated_http")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "pending"
     );
 
@@ -414,13 +461,22 @@ async fn owner_can_decide_isolated_account_approval_via_http_and_mcp() {
         }),
     )
     .await;
-    assert_eq!(res["result"]["isError"], false, "unexpected response: {res}");
+    assert_eq!(
+        res["result"]["isError"], false,
+        "unexpected response: {res}"
+    );
     assert_eq!(
         res["result"]["structuredContent"]["approval"]["decided_by"],
         "local-owner"
     );
     assert_eq!(
-        scoped.store.get_approval("apr_isolated_mcp").await.unwrap().unwrap().status,
+        scoped
+            .store
+            .get_approval("apr_isolated_mcp")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "approved"
     );
 }

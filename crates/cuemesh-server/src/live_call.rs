@@ -941,6 +941,10 @@ impl LiveCallBackend for DefaultLiveCallBackend {
         req: NegotiateRequest,
     ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some(backend) = crate::accounts::test_live_call_backend() {
+                return backend.negotiate(req).await;
+            }
             match req.provider.as_str() {
                 "codex" => self.negotiate_codex(&req).await,
                 "openai" => self.negotiate_openai(&req).await,
@@ -1742,6 +1746,7 @@ async fn build_live_voice_prompt(
 /// binding as an unknown field in an ordinary session request.
 pub(super) async fn create_dcc_session(
     state: accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
     if req.dcc_target.is_none() {
@@ -1749,11 +1754,12 @@ pub(super) async fn create_dcc_session(
             "dccTarget is required".into(),
         ));
     }
-    create_session(state, Json(req)).await
+    create_session(state, axum::Extension(principal), Json(req)).await
 }
 
 pub(super) async fn create_session(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
     if state.live_calls.is_shutting_down() {
@@ -1975,6 +1981,7 @@ pub(super) async fn create_session(
 
     if let Some(mut server_utts) = negotiated.server_utterances {
         let pump_state = state.clone();
+        let pump_principal = principal;
         let pump_call_id = call_id.clone();
         let source = Arc::downgrade(&active);
         tokio::spawn(async move {
@@ -1982,7 +1989,7 @@ pub(super) async fn create_session(
                 let utt_id = format!("srv_{}", Uuid::new_v4().simple());
                 let result = post_utterance(
                     accounts::ScopedState(pump_state.clone()),
-                    axum::Extension(cuemesh_core::platform::Principal::local_owner()),
+                    axum::Extension(pump_principal.clone()),
                     Path(pump_call_id.clone()),
                     Json(UtteranceRequest {
                         text,
@@ -2484,7 +2491,8 @@ async fn submit_live_input(
                 let actor =
                     crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
                 if let Some(opt_id) = pending.deny_option_id.as_deref() {
-                    call.decide(&state, &pending, opt_id, "deny", &actor).await?;
+                    call.decide(&state, &pending, opt_id, "deny", &actor)
+                        .await?;
                 } else if call.cancel_pending(&state, &pending.run_id).await? == 0 {
                     return Err(LiveCallError::NotFound("approval already resolved".into()));
                 }
@@ -3903,7 +3911,10 @@ mod tests {
         }
     }
 
-    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+    async fn test_state_with_accounts_dir(
+        backend: Arc<dyn LiveCallBackend>,
+        accounts_dir: std::path::PathBuf,
+    ) -> AppState {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("team.cuemesh.yaml"),
@@ -3927,10 +3938,16 @@ agents:
         store.migrate().await.expect("migrate");
         let mut state =
             AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
+        state.accounts.set_base_dir(accounts_dir);
         Arc::get_mut(&mut state.scope)
             .expect("test state scope must be uniquely owned")
             .live_calls = LiveCallRegistry::with_backend(backend);
         state
+    }
+
+    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+        let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+        test_state_with_accounts_dir(backend, accounts_dir.path().to_path_buf()).await
     }
 
     #[test]

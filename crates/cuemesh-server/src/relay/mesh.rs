@@ -201,7 +201,11 @@ pub fn compile_mesh_roster_context_sync(state: &AppState) -> String {
 /// DCC instance binding or forwarded MCP endpoint. Reject any such scope
 /// explicitly instead of silently executing against the desktop's own tools.
 fn local_node_contract_error(req: &MeshDispatchRequest) -> Option<(&'static str, &'static str)> {
-    if let Some(node) = req.execution_node.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(node) = req
+        .execution_node
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         if node != "local" {
             return Some((
                 "execution_node_unavailable",
@@ -238,10 +242,7 @@ pub async fn execute_local_mesh_request(
     resolved_alias: Option<String>,
 ) -> MeshDispatchResult {
     if let Some((status, reason)) = local_node_contract_error(req) {
-        return with_local_receipt(
-            rejected(&resolved_node_id, true, status, reason),
-            "local",
-        );
+        return with_local_receipt(rejected(&resolved_node_id, true, status, reason), "local");
     }
     if req
         .expected_instance_id
@@ -542,7 +543,8 @@ async fn dispatch_from_roster(
         .as_deref()
         .map(|node| node != "local")
         .unwrap_or(false);
-    if target.is_local && (remote_requested || req.workspace.is_some() || req.mcp_endpoint.is_some())
+    if target.is_local
+        && (remote_requested || req.workspace.is_some() || req.mcp_endpoint.is_some())
     {
         return reject(
             "execution_node_unavailable",
@@ -573,8 +575,7 @@ async fn dispatch_from_roster(
             }
         }
     };
-    let pinned_reject =
-        |code: &str, reason: &str| reject(code, reason, Some(pinned_node.as_str()));
+    let pinned_reject = |code: &str, reason: &str| reject(code, reason, Some(pinned_node.as_str()));
 
     // Enforce PolicyEngine boundary before executing cross-machine dispatch.
     let policy_engine = PolicyEngine::default();
@@ -854,9 +855,9 @@ mod routing_tests {
 
     #[tokio::test]
     async fn remote_execution_never_falls_back_to_local() {
-        use cuemesh_persist::SqliteStore;
         use cuemesh_core::Directory;
         use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -865,8 +866,7 @@ mod routing_tests {
             "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: local }\nagents: []\n",
         )
         .unwrap();
-        let store: Arc<dyn cuemesh_persist::Store> =
-            Arc::new(SqliteStore::open_memory().unwrap());
+        let store: Arc<dyn cuemesh_persist::Store> = Arc::new(SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
         let state = crate::AppState::new(
             Directory::new(ManifestSet::load(dir.path()).unwrap()),

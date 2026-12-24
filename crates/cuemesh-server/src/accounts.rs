@@ -1144,6 +1144,24 @@ pub(crate) async fn delete_account(
     ))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE_CALL_BACKEND: std::cell::RefCell<
+        Option<Arc<dyn crate::live_call::LiveCallBackend>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Override the live-call transport for tests that exercise account-scoped HTTP routes.
+#[cfg(test)]
+pub(crate) fn set_test_live_call_backend(backend: Arc<dyn crate::live_call::LiveCallBackend>) {
+    TEST_LIVE_CALL_BACKEND.with(|slot| *slot.borrow_mut() = Some(backend));
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_call_backend() -> Option<Arc<dyn crate::live_call::LiveCallBackend>> {
+    TEST_LIVE_CALL_BACKEND.with(|slot| slot.borrow().clone())
+}
+
 #[allow(dead_code)]
 pub(crate) fn noop_audit_sink() -> Arc<dyn AuditSink> {
     Arc::new(NoopAuditSink)
