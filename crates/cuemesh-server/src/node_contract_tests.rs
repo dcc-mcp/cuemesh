@@ -18,6 +18,48 @@ use tower::ServiceExt;
 
 const OWNER_TOKEN: &str = "context-owner-token";
 
+async fn insert_running_task(state: &AppState, run_id: &str) {
+    let ts = crate::now();
+    let lease_until = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    let session = crate::SessionRecord {
+        id: "session_gate".into(),
+        agent_id: "default".into(),
+        status: "open".into(),
+        created_at: ts.clone(),
+        updated_at: ts.clone(),
+        closed_at: None,
+    };
+    state.store.upsert_session(&session).await.unwrap();
+    state
+        .store
+        .upsert_task(&crate::TaskRecord {
+            id: run_id.into(),
+            session_id: Some("session_gate".into()),
+            agent_id: "default".into(),
+            kind: "prompt".into(),
+            source: "test".into(),
+            thread_id: None,
+            worker_id: None,
+            execution_dir: None,
+            options_json: None,
+            context: None,
+            prompt: "verify run approval".into(),
+            status: "running".into(),
+            attempts: 1,
+            max_attempts: 3,
+            run_after: ts.clone(),
+            lease_until: Some(lease_until),
+            lease_owner: Some("test-worker".into()),
+            lease_generation: 0,
+            last_error: None,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            completed_at: None,
+        })
+        .await
+        .unwrap();
+}
+
 async fn fixture() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -196,6 +238,90 @@ async fn agent_cannot_resolve_run_approval_via_http_or_super_agent() {
         .peek_for_call("session_gate", None)
         .await;
     assert_eq!(inspect.unwrap().approval_id, "appr_gate");
+}
+
+#[tokio::test]
+async fn owner_can_resolve_isolated_account_run_approval_via_http_and_mcp() {
+    let (_dir, state) = fixture().await;
+    let app = router(state.clone());
+    let (account, agent_token) = state
+        .accounts
+        .create_account("run-agent", None, std::collections::BTreeMap::new(), false)
+        .unwrap();
+    let app_scope = state.for_account_id(&account.id).await.unwrap();
+    let mut http_rx = app_scope
+        .pending_run_approvals
+        .register_test_approval("run_isolated_http", "appr_isolated_http")
+        .await;
+    insert_running_task(&app_scope, "run_isolated_http").await;
+    let mcp_rx = app_scope
+        .pending_run_approvals
+        .register_test_approval("run_isolated_mcp", "appr_isolated_mcp")
+        .await;
+    insert_running_task(&app_scope, "run_isolated_mcp").await;
+
+    // Isolated account credentials cannot self-resolve their own run approval.
+    let http = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/runs/run_isolated_http/approvals/appr_isolated_http")
+                .header(header::AUTHORIZATION, format!("Bearer {agent_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"option_id": "allow_once", "account_id": account.id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http.status(), StatusCode::FORBIDDEN);
+    assert!(http_rx.try_recv().is_err(), "approval must remain pending");
+
+    // Owner can resolve the isolated runtime approval via explicit `account_id`.
+    let http = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/runs/run_isolated_http/approvals/appr_isolated_http")
+                .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"option_id": "allow_once", "account_id": account.id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = http.status();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(http.into_body(), 1_048_576)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "status={status} body={body}");
+    assert_eq!(body["status"], "resolved", "{body}");
+    assert_eq!(http_rx.await.unwrap(), "allow_once");
+
+    let res = mcp_call(
+        &app,
+        "/mcp",
+        OWNER_TOKEN,
+        "cuemesh_approve",
+        json!({
+            "action": "decide",
+            "run_id": "run_isolated_mcp",
+            "approval_id": "appr_isolated_mcp",
+            "option_id": "allow_once",
+            "account_id": account.id
+        }),
+    )
+    .await;
+    assert_eq!(res["result"]["isError"], false, "unexpected response: {res}");
+    assert_eq!(mcp_rx.await.unwrap(), "allow_once");
 }
 
 #[tokio::test]

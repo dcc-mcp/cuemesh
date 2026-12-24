@@ -1252,10 +1252,10 @@ async fn call_super_approve(
             }
             if let Some(run_id) = args.get("run_id").and_then(Value::as_str) {
                 let option_id = args.get("option_id").and_then(Value::as_str);
-                if let Some(chosen_option) = state
+                if let Some(chosen_option) = target
                     .pending_run_approvals
                     .resolve_pending_with_decision(
-                        state,
+                        &target,
                         run_id,
                         approval_id,
                         option_id,

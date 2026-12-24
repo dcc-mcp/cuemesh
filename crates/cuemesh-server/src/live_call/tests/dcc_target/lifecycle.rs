@@ -33,6 +33,7 @@ async fn say(
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
     post_utterance(
         accounts::ScopedState(state.clone()),
+        axum::Extension(cuemesh_core::platform::Principal::local_owner()),
         Path(call.call_id.clone()),
         Json(serde_json::from_value(json!({"text":text, "utteranceId":id})).unwrap()),
     )

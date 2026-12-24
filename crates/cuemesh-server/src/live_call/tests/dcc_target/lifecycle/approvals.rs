@@ -47,6 +47,56 @@ async fn enable_voice(state: &AppState) {
 }
 
 #[tokio::test]
+async fn voice_approval_decisions_require_an_owner_principal() {
+    let (state, call, _, _guard) = fixture().await;
+    let (_, agent_token) = state
+        .accounts
+        .create_account(
+            "voice-agent",
+            None,
+            std::collections::BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+    enable_voice(&state).await;
+    let (_, _, waiting) = pending_options(
+        &state,
+        &call,
+        json!([{"optionId":"yes","name":"Yes"},{"optionId":"no","name":"No"}]),
+    )
+    .await;
+    let peek = state
+        .pending_run_approvals
+        .peek_for_call(&call.session_id, Some(&call.call_id))
+        .await
+        .unwrap();
+    let agent_principal = state.accounts.authenticate_token(&agent_token).unwrap();
+
+    for (id, text) in [("voice_agent_allow", "yes"), ("voice_agent_deny", "no")] {
+        let err = post_utterance(
+            accounts::ScopedState(state.clone()),
+            axum::Extension(agent_principal.clone()),
+            axum::extract::Path(call.call_id.clone()),
+            Json(serde_json::from_value(json!({"text":text, "utteranceId":id})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        assert_eq!(err.code(), "forbidden");
+    }
+    assert_eq!(
+        state
+            .pending_run_approvals
+            .peek_for_call(&call.session_id, Some(&call.call_id))
+            .await
+            .unwrap()
+            .approval_id,
+        peek.approval_id
+    );
+    drop(waiting);
+}
+
+#[tokio::test]
 async fn unknown_options_require_a_card_and_voice_denial_cancels() {
     for negative in ["no", "abort"] {
         let (state, call, _, _guard) = fixture().await;
@@ -128,7 +178,7 @@ async fn pid_change_after_initial_verification_returns_conflict() {
         .unwrap();
     registry.0.store(713, Ordering::SeqCst);
     let error = call
-        .decide(&state, &peek, "accept", "allow")
+        .decide(&state, &peek, "accept", "allow", "local-owner")
         .await
         .unwrap_err();
     assert_eq!(error.status(), StatusCode::CONFLICT);
@@ -174,7 +224,7 @@ async fn slow_gateway_does_not_block_stop_or_hangup() {
         );
         let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let _worker_guard = Guard(Arc::new(AtomicU32::new(0)), worker);
-        let mut decision = Box::pin(call.decide(&state, &peek, "accept", "allow"));
+        let mut decision = Box::pin(call.decide(&state, &peek, "accept", "allow", "local-owner"));
         tokio::select! {
             biased;
             _ = &mut decision => panic!("gateway should be waiting"),
