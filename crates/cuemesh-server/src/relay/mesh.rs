@@ -645,12 +645,6 @@ async fn dispatch_from_roster(
                 if remote_res.resolved_alias.is_none() {
                     remote_res.resolved_alias = target.alias.clone();
                 }
-                if remote_res.execution_node.is_none() {
-                    remote_res.execution_node = Some(pinned_node.clone());
-                }
-                if remote_res.desktop_capability.is_none() {
-                    remote_res.desktop_capability = Some(desktop_capability_of(target).to_string());
-                }
                 remote_res
             } else {
                 MeshDispatchResult {
@@ -664,8 +658,8 @@ async fn dispatch_from_roster(
                     status: "completed".to_string(),
                     output: Some(body),
                     error: None,
-                    execution_node: Some(pinned_node.clone()),
-                    desktop_capability: Some(desktop_capability_of(target).to_string()),
+                    execution_node: None,
+                    desktop_capability: None,
                     local_fallback: None,
                 }
             };

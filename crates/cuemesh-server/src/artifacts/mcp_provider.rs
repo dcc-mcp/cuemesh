@@ -1209,6 +1209,11 @@ async fn call_super_approve(
         }
         "decide" => {
             let actor = require_human_approval_actor(principal)?;
+            let target = crate::owner_approval_scope(
+                state,
+                args.get("account_id").and_then(Value::as_str),
+            )
+            .await?;
             let approval_id = args
                 .get("approval_id")
                 .and_then(Value::as_str)
@@ -1250,7 +1255,7 @@ async fn call_super_approve(
             let decision = decision.ok_or_else(|| {
                 ServerError::InvalidRequest("decision ('allow' or 'deny') is required".into())
             })?;
-            let mut approval = state
+            let mut approval = target
                 .store
                 .get_approval(approval_id)
                 .await?
@@ -1268,7 +1273,7 @@ async fn call_super_approve(
             };
             approval.decided_by = Some(actor);
             approval.decided_at = Some(crate::now());
-            if !state.store.decide_pending_approval(&approval).await? {
+            if !target.store.decide_pending_approval(&approval).await? {
                 return Err(ServerError::Conflict("approval already decided".into()));
             }
             Ok(json!({ "approval": approval }))
@@ -2564,7 +2569,8 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "session_id": { "type": "string" },
                     "approval_id": { "type": "string" },
                     "option_id": { "type": "string" },
-                    "decision": { "type": "string", "enum": ["allow", "deny"] }
+                    "decision": { "type": "string", "enum": ["allow", "deny"] },
+                    "account_id": { "type": "string", "description": "Isolated account scope to resolve after owner authentication." }
                 },
                 "additionalProperties": false
             }

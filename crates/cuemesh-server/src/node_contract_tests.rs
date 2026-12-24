@@ -35,7 +35,8 @@ async fn fixture() -> (tempfile::TempDir, AppState) {
         Some(OWNER_TOKEN.to_owned()),
     )
     .unwrap()
-    .with_manifest_directory(dir.path().to_owned());
+    .with_manifest_directory(dir.path().to_owned())
+    .with_accounts_directory(dir.path().join("accounts"));
     (dir, state)
 }
 
@@ -195,6 +196,107 @@ async fn agent_cannot_resolve_run_approval_via_http_or_super_agent() {
         .peek_for_call("session_gate", None)
         .await;
     assert_eq!(inspect.unwrap().approval_id, "appr_gate");
+}
+
+#[tokio::test]
+async fn owner_can_decide_isolated_account_approval_via_http_and_mcp() {
+    let (_dir, state) = fixture().await;
+    let app = router(state.clone());
+    let (account, agent_token) = state
+        .accounts
+        .create_account("approved-agent", None, std::collections::BTreeMap::new(), false)
+        .unwrap();
+    let scoped = state
+        .for_account_id(&account.id)
+        .await
+        .unwrap();
+    pending_approval(&scoped, "apr_isolated_http").await;
+    pending_approval(&scoped, "apr_isolated_mcp").await;
+
+    // Agent credentials still cannot decide their own isolated approval.
+    let res = mcp_call(
+        &app,
+        "/mcp",
+        &agent_token,
+        "cuemesh_approve",
+        json!({
+            "action": "decide",
+            "approval_id": "apr_isolated_http",
+            "decision": "allow"
+        }),
+    )
+    .await;
+    assert_eq!(res["result"]["isError"], true, "unexpected response: {res}");
+    assert_eq!(
+        scoped.store.get_approval("apr_isolated_http").await.unwrap().unwrap().status,
+        "pending"
+    );
+
+    // Without an explicit account scope, the owner cannot see the isolated record.
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/approvals/apr_isolated_http")
+                .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"decision": "allow"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Owner resolves via explicit `account_id` over HTTP.
+    let http = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/approvals/apr_isolated_http")
+                .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"decision": "allow", "account_id": account.id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http.status(), StatusCode::OK);
+    let decided = scoped
+        .store
+        .get_approval("apr_isolated_http")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.status, "allow");
+    assert_eq!(decided.decided_by.as_deref(), Some("local-owner"));
+
+    // Owner resolves the same scope over MCP `cuemesh_approve`.
+    let res = mcp_call(
+        &app,
+        "/mcp",
+        OWNER_TOKEN,
+        "cuemesh_approve",
+        json!({
+            "action": "decide",
+            "approval_id": "apr_isolated_mcp",
+            "decision": "allow",
+            "account_id": account.id
+        }),
+    )
+    .await;
+    assert_eq!(res["result"]["isError"], false, "unexpected response: {res}");
+    assert_eq!(
+        res["result"]["structuredContent"]["approval"]["decided_by"],
+        "local-owner"
+    );
+    assert_eq!(
+        scoped.store.get_approval("apr_isolated_mcp").await.unwrap().unwrap().status,
+        "approved"
+    );
 }
 
 #[tokio::test]
