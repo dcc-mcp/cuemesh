@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.15.0](https://github.com/dcc-mcp/cuemesh/compare/v0.14.1...v0.15.0) (2026-12-24)
+
+
+### Features
+
+* **runtime:** reclaim delivered task-owned Git worktrees ([0dc36f2](https://github.com/dcc-mcp/cuemesh/commit/0dc36f244c653fd728148e4366bdf0ff03c4b164))
+* **runtime:** reclaim delivered task-owned Git worktrees ([9ce78ca](https://github.com/dcc-mcp/cuemesh/commit/9ce78ca00c43f357d201869418d6a2ed1f5456eb))
+* **scheduler:** allow explicit IANA timezone on agent prompt schedules ([#167](https://github.com/dcc-mcp/cuemesh/issues/167)) ([4175957](https://github.com/dcc-mcp/cuemesh/commit/4175957c362446abfa3b2b04eb0d92e1cd01d9c6))
+
+
+### Bug Fixes
+
+* add version-aware daemon takeover ([be1ebee](https://github.com/dcc-mcp/cuemesh/commit/be1ebeeee0310adf9c3a44bb36fc7d38ec21eab1))
+* add version-aware daemon takeover ([7e01b9f](https://github.com/dcc-mcp/cuemesh/commit/7e01b9fe5513a2a884d65f9da6aafcbb8fd365b3))
+* bound daemon cleanup and compare resolved launch paths ([5df4f39](https://github.com/dcc-mcp/cuemesh/commit/5df4f3953d99378cd2fef2dc3a50889fa1bc8305))
+* **e2e:** rewrite prerelease versions in copied lockfile ([25b989e](https://github.com/dcc-mcp/cuemesh/commit/25b989e98a6950b513d2162a00e5fdfacece680d))
+* **live-call:** classify unsupported Codex before numeric auth checks ([fd3a3ee](https://github.com/dcc-mcp/cuemesh/commit/fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf))
+* **live-call:** reject stale Codex CLI and enable realtime thread feature ([431abf7](https://github.com/dcc-mcp/cuemesh/commit/431abf722e50865c61b1c893d1b139a5ac7e8693))
+* **runtime:** close fail-open worktree reclaim and delivery proof gaps ([5c024ec](https://github.com/dcc-mcp/cuemesh/commit/5c024ec5f7979147458ffbbb497982b2d3379294))
+* **runtime:** fail closed on worktree ownership and artifact containment ([9d4b777](https://github.com/dcc-mcp/cuemesh/commit/9d4b777d0d8a936f992957cc0b7f6a32826854b4))
+* **runtime:** harden worktree registration, ownership checks and report scanning ([46b30de](https://github.com/dcc-mcp/cuemesh/commit/46b30de68e4c8f205c2dfe85fe76fc58d4c5f1d4))
+* verify daemon ownership and drain active runs before takeover ([8e9d538](https://github.com/dcc-mcp/cuemesh/commit/8e9d538642fe13b4b25a5da8a8882b56ded29461))
+
 ## [0.14.1](https://github.com/dcc-mcp/cuemesh/compare/v0.14.0...v0.14.1) (2026-12-21)
 
 
