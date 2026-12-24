@@ -59,6 +59,7 @@ jobs:
           vx lock --check
           vx just check-ci-plan
           vx just check-crate-boundaries
+          rustup component add rustfmt
       - name: Check formatting of changed Rust files
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
         env:

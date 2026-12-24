@@ -25,7 +25,9 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch 'PostgreSQL\) (\d+)' -or [int]$Ma
 }
 $cargo = (Get-Command cargo -CommandType Application).Source
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-$scratch = (Resolve-Path -LiteralPath $ScratchParent).ProviderPath
+# Resolve-Path can retain a trailing separator for a directory on Unix. The
+# cleanup guard compares normalized paths or rejects its own valid scratch dir.
+$scratch = [System.IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $ScratchParent).ProviderPath)
 $leaf = 'cuemesh-feed-pg-' + [Guid]::NewGuid().ToString('N')
 $root = Join-Path $scratch $leaf
 $data = Join-Path $root 'data'
@@ -119,7 +121,7 @@ port = $port
         if ($LASTEXITCODE -ne 0) { throw "Could not stop owned cluster; retained for cleanup: $root" }
     }
     if (Test-Path -LiteralPath $root) {
-        $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
+        $resolved = [System.IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $root).ProviderPath)
         if ((Split-Path -Parent $resolved) -ne $scratch -or (Split-Path -Leaf $resolved) -ne $leaf) {
             throw 'Unexpected scratch directory. Skipping cleanup.'
         }
