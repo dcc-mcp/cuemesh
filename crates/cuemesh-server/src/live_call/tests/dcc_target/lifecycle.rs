@@ -11,12 +11,19 @@ impl Drop for Guard {
 }
 
 async fn fixture() -> (AppState, Arc<ActiveCall>, Arc<Transcripts>, Guard) {
+    let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+    fixture_with_accounts_dir(accounts_dir.path().to_path_buf()).await
+}
+
+async fn fixture_with_accounts_dir(
+    accounts_dir: std::path::PathBuf,
+) -> (AppState, Arc<ActiveCall>, Arc<Transcripts>, Guard) {
     let (inner, _, _) = StubBackend::ok("v=0\r\n");
     let backend = Arc::new(Transcripts {
         inner,
         input: Mutex::new(None),
     });
-    let mut state = test_state(backend.clone()).await;
+    let mut state = test_state_with_accounts_dir(backend.clone(), accounts_dir).await;
     let (pid, worker) = registry(&mut state).await;
     let room = open_session_for_agent(&state, "voxy").await.unwrap().id;
     let (status, data) = request(&state, "POST", BOUND, offer(&room)).await;

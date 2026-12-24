@@ -1210,9 +1210,13 @@ async fn call_super_approve(
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "list" => {
+            require_human_approval_actor(principal)?;
+            let target =
+                crate::owner_approval_scope(state, args.get("account_id").and_then(Value::as_str))
+                    .await?;
             let run_filter = args.get("run_id").and_then(Value::as_str);
             let session_filter = args.get("session_id").and_then(Value::as_str);
-            let durable: Vec<cuemesh_core::ApprovalRecord> = state
+            let durable: Vec<cuemesh_core::ApprovalRecord> = target
                 .store
                 .list_approvals()
                 .await?
@@ -1220,7 +1224,7 @@ async fn call_super_approve(
                 .filter(|item| run_filter.is_none_or(|run| item.run_id.as_deref() == Some(run)))
                 .collect();
             let pending_run = if let Some(sid) = session_filter {
-                state.pending_run_approvals.for_session(sid).await
+                target.pending_run_approvals.for_session(sid).await
             } else {
                 Vec::new()
             };

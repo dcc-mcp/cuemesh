@@ -3368,7 +3368,11 @@ async fn decide_approval(
             "approval is already decided".to_string(),
         ));
     }
-    approval.status = request.decision;
+    approval.status = if request.decision == "allow" {
+        "approved".into()
+    } else {
+        "denied".into()
+    };
     approval.decided_at = Some(now());
     approval.decided_by = Some(principal.subject_id.clone());
     if !target.store.decide_pending_approval(&approval).await? {

@@ -48,7 +48,9 @@ async fn enable_voice(state: &AppState) {
 
 #[tokio::test]
 async fn voice_approval_decisions_require_an_owner_principal() {
-    let (state, call, _, _guard) = fixture().await;
+    let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+    let (state, call, _, _guard) =
+        fixture_with_accounts_dir(accounts_dir.path().to_path_buf()).await;
     let (_, agent_token) = state
         .accounts
         .create_account(

@@ -444,7 +444,7 @@ async fn owner_can_decide_isolated_account_approval_via_http_and_mcp() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decided.status, "allow");
+    assert_eq!(decided.status, "approved");
     assert_eq!(decided.decided_by.as_deref(), Some("local-owner"));
 
     // Owner resolves the same scope over MCP `cuemesh_approve`.
@@ -479,6 +479,41 @@ async fn owner_can_decide_isolated_account_approval_via_http_and_mcp() {
             .status,
         "approved"
     );
+
+    // Owner `list` respects the same `account_id` scope and owner gate.
+    let denied = mcp_call(
+        &app,
+        "/mcp",
+        &agent_token,
+        "cuemesh_approve",
+        json!({"action": "list", "account_id": account.id}),
+    )
+    .await;
+    assert_eq!(
+        denied["result"]["isError"], true,
+        "unexpected response: {denied}"
+    );
+    let listed = mcp_call(
+        &app,
+        "/mcp",
+        OWNER_TOKEN,
+        "cuemesh_approve",
+        json!({"action": "list", "account_id": account.id}),
+    )
+    .await;
+    assert_eq!(
+        listed["result"]["isError"], false,
+        "unexpected response: {listed}"
+    );
+    let approvals = listed["result"]["structuredContent"]["approvals"]
+        .as_array()
+        .unwrap();
+    assert!(approvals
+        .iter()
+        .any(|item| item["id"] == "apr_isolated_http" && item["status"] == "approved"));
+    assert!(approvals
+        .iter()
+        .any(|item| item["id"] == "apr_isolated_mcp" && item["status"] == "approved"));
 }
 
 #[tokio::test]
