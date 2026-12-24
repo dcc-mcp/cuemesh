@@ -56,8 +56,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: cuemesh-rust-contracts-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer PR run supersedes its earlier attempt. A main run validates one
+  # exact commit and must not be cancelled by a later push.
+  group: cuemesh-rust-contracts-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows-daemon:

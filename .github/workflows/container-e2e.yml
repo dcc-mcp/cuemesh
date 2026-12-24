@@ -45,8 +45,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: container-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep commit validation on main independent of later pushes.
+  group: container-e2e-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   container-e2e:
@@ -56,12 +57,12 @@ jobs:
       run:
         working-directory: cuemesh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: cuemesh
           persist-credentials: false
       # Keep aligned with the pinned shared UI used by Desktop.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: try-auroraview/auroraview-agent-ui
           ref: 790a5a92b4b3e2a8d5606395859a6beb15e0cb5e
@@ -78,7 +79,7 @@ jobs:
           vx just install-web install-e2e build-web build-python-wheel
           vx just install-chromium --with-deps
       - name: Upload the CueMesh brand kit
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cuemesh-brand-kit
           path: cuemesh/docs/brand/cuemesh-brand-kit.zip
@@ -90,7 +91,7 @@ jobs:
           CUEMESH_E2E_EVIDENCE: e2e-receipt.json
           CUEMESH_E2E_IMAGE: cuemesh-container-e2e
         run: vx just test-container
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success()
         with:
           name: container-e2e-receipt

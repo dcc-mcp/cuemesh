@@ -26,6 +26,16 @@ test-daemon-takeover:
     vx cargo test --locked -p cuemesh-cli -- --test-threads=1
     vx python -B tests/e2e/daemon-takeover.py
 
+check-ci-plan:
+    vx python -m unittest tests.test_ci_plan -v
+
+check-crate-boundaries:
+    vx python -m unittest tests.test_crate_boundaries -v
+    vx python scripts/check_crate_boundaries.py
+
+check-rust-targets:
+    vx cargo check --locked --workspace --all-targets
+
 test-python:
     vx uv run --project python --locked --python "{{`vx python -c "import sys; print(sys.executable)"`}}" python -m unittest discover -s python/tests -v
 

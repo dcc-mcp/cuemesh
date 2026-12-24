@@ -262,7 +262,12 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError>;
     /// Atomically replace one key inside a task's context JSON without
     /// overwriting unrelated task fields changed by concurrent writers.
-    async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError>;
+    async fn patch_task_context(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), PersistError>;
 
     /// Record an early refusal without opening a child session. Admission rechecks.
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError>;
@@ -579,10 +584,8 @@ impl ReadPool {
         if connections.is_empty() {
             return None;
         }
-        let index = self
-            .next
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % connections.len();
+        let index =
+            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % connections.len();
         Some(
             connections[index]
                 .lock()
@@ -918,7 +921,9 @@ impl Store for RelationalStore {
     }
 
     async fn inbox_page(&self, filter: InboxFilter) -> Result<Value, PersistError> {
-        inbox::page(&mut *self.connection()?, filter)
+        // The page uses a deferred read transaction only. Keeping it on the
+        // writer would make every inbox refresh queue behind mutations.
+        inbox::page(&mut *self.read_connection()?, filter)
     }
 
     async fn inbox_item(&self, id: &str) -> Result<Value, PersistError> {
@@ -1411,7 +1416,12 @@ impl Store for RelationalStore {
         Ok(())
     }
 
-    async fn patch_task_context(&self, id: &str, key: &str, value: &Value) -> Result<(), PersistError> {
+    async fn patch_task_context(
+        &self,
+        id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), PersistError> {
         let connection = self.connection()?;
         let transaction = connection.begin(true)?;
         let current: Option<Option<String>> = transaction
@@ -2152,7 +2162,64 @@ mod tests {
         for task in tasks {
             assert_eq!(task.await.unwrap()["value"], json!(1));
         }
-        assert_eq!(store.reads.as_ref().unwrap().connections.len(), READ_CONNECTIONS);
+        assert_eq!(
+            store.reads.as_ref().unwrap().connections.len(),
+            READ_CONNECTIONS
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_only_inbox_and_work_queries_do_not_wait_for_the_writer() {
+        use crate::work::{WorkStore, Workspace};
+
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("reader-paths.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .save_workspace(&Workspace {
+                id: "studio".into(),
+                name: "Studio".into(),
+            })
+            .await
+            .unwrap();
+
+        let held_store = store.clone();
+        let (locked, locked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _writer = held_store.connection().unwrap();
+            locked.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let reader_store = store.clone();
+        let reader = tokio::spawn(async move {
+            let page = reader_store.inbox_page(InboxFilter::default()).await?;
+            let workspaces = reader_store.workspaces().await?;
+            let grants = reader_store.grants("studio").await?;
+            let items = reader_store.items("studio", "").await?;
+            let triggers = reader_store.triggers("studio").await?;
+            let sources = reader_store.event_sources("studio").await?;
+            Ok::<_, PersistError>((page, workspaces, grants, items, triggers, sources))
+        });
+        let result = tokio::time::timeout(Duration::from_secs(1), reader).await;
+
+        // Always release the writer before asserting so a failure cannot leave
+        // the worker blocked on the test's lock.
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        let (page, workspaces, grants, items, triggers, sources) = result
+            .expect("read-only store paths must not share the writer mutex")
+            .expect("reader task")
+            .expect("reader result");
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].id, "studio");
+        assert!(grants.is_empty());
+        assert!(items.is_empty());
+        assert!(triggers.is_empty());
+        assert!(sources.is_empty());
     }
 
     #[tokio::test]

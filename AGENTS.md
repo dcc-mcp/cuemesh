@@ -4,6 +4,8 @@ This repository is the unified local-first control plane for multi-agent orchest
 runtime adapters, MCP skills, and cross-client conversation federation.
 
 Read `START-HERE.md` and `docs/runtime-adapters.md` for architecture context.
+Read `docs/testing-and-gates.md` before changing tests, CI gates, process
+teardown or release evidence.
 
 ## Mandatory Extension Standards
 
