@@ -223,6 +223,76 @@ agents:
         serde_json::to_value(first_run).unwrap()
     );
 
+    // Even while the live skill is unloaded, a replay that changes options,
+    // context or schedule must still be rejected with 409 rather than returning
+    // the stored run. thread_id is not part of CreateRunRequest (ADR 0007).
+    for (label, altered) in [
+        (
+            "options",
+            json!({"content": "inspect the scene", "context": context(A, 111), "options": {"model": "haiku"}}),
+        ),
+        (
+            "schedule",
+            json!({"content": "inspect the scene", "context": context(A, 111), "run_after": "2027-01-01T00:00:00Z"}),
+        ),
+    ] {
+        let (status, conflict) = post(
+            &app,
+            "/api/v1/sessions/ses_dcc_replay/runs",
+            Some("reconnect"),
+            altered,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {conflict}");
+    }
+    let mut different_context = context(A, 111);
+    different_context["attrs"]["extra"] = json!("changed");
+    let (status, conflict) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("reconnect"),
+        json!({"content": "inspect the scene", "context": different_context}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
+    // A differing parent on the same key is rejected even when the live check fails.
+    gateway_state.a_installed.store(true, Ordering::SeqCst);
+    let (status, parent) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("parent-root"),
+        json!({"content": "root", "run_after": "2027-01-01T00:00:00Z"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{parent}");
+    let parent_id = parent["id"].as_str().unwrap().to_owned();
+    let (status, accepted) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("parent-link"),
+        json!({"content": "child A", "context": context(A, 111), "parent_run_id": parent_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let (status, other_parent) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("other-parent"),
+        json!({"content": "other", "run_after": "2027-01-01T00:00:00Z"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{other_parent}");
+    gateway_state.a_installed.store(false, Ordering::SeqCst);
+    let (status, conflict) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("parent-link"),
+        json!({"content": "child A", "context": context(A, 111), "parent_run_id": other_parent["id"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
     // A conflicting payload on the same key is still rejected with 409 once it
     // passes live checks; the server checks the receipt fingerprint, not the
     // current skill state, so the key cannot be reused for another run.

@@ -238,6 +238,76 @@ pub(super) fn enqueue(
     enqueue_in(transaction, task, idempotency, admission, handoff, None)
 }
 
+/// Resolve an existing receipt inside the admission write reservation, replaying
+/// its run and session provenance only when the submitted goal, parent lineage,
+/// options and schedule all match. A fingerprint mismatch is a 409, never a new
+/// run, even when the live DCC check could not complete.
+pub(super) fn replay(
+    connection: &mut Connection,
+    task: &TaskRecord,
+    key: &str,
+    fingerprint: &str,
+    admission: &crate::goals::Admission,
+) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = transaction
+        .query_row(
+            "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id=?1 AND key=?2",
+            params![task.session_id, key],
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .optional()?;
+    let Some((id, previous)) = receipt else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    if previous != fingerprint {
+        return Err(PersistError::Conflict(
+            "idempotency key already used for a different run",
+        ));
+    }
+    if let Some((parent, policy)) = admission.parent.as_ref() {
+        crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
+    }
+    // A submitted goal changes the fingerprint (and is rejected by create_session_run
+    // for children), so any explicit goal on a replay differs from the receipt.
+    if admission.goal.is_some() {
+        return Err(PersistError::Conflict(
+            "idempotency key already used for a different run",
+        ));
+    }
+    let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
+    // The receipt carries the original task's immutable configuration. Bind the
+    // session's write-once provenance to it if the first request failed after
+    // committing, so a later turn cannot capture its own settings instead.
+    let options = existing
+        .options_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let text_option = |field: &str| {
+        options
+            .as_ref()
+            .and_then(|options| options.get(field))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let binding = provenance::SessionProvenance {
+        schema_version: provenance::PROVENANCE_SCHEMA_VERSION,
+        session_id: existing.session_id.clone().unwrap_or_default(),
+        agent_id: existing.agent_id.clone(),
+        harness_id: None,
+        model: text_option("model"),
+        effort: text_option("effort"),
+        permission_mode: text_option("permission_mode"),
+        project_dir: existing.execution_dir.clone(),
+        bound_at: existing.created_at.clone(),
+    };
+    provenance::bind_in(&transaction, &existing, &binding)?;
+    transaction.commit()?;
+    Ok(Some((existing, binding)))
+}
+
 pub(super) fn remember_event(
     connection: &Connection,
     channel: &str,

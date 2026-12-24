@@ -352,6 +352,15 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         idempotency: Option<(&str, &str)>,
         admission: &Admission,
     ) -> Result<(TaskRecord, bool), PersistError>;
+    /// Resolve a stored receipt under the same write reservation as admission,
+    /// validating the submitted goal, options, schedule and parent lineage.
+    async fn replay_task(
+        &self,
+        task: &TaskRecord,
+        key: &str,
+        fingerprint: &str,
+        admission: &Admission,
+    ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError>;
     /// Commit all queued tasks, lineage, goals and orchestration state together.
     async fn commit_run_batch(
         &self,
@@ -1342,6 +1351,16 @@ impl Store for RelationalStore {
             Some(admission),
             None,
         )
+    }
+
+    async fn replay_task(
+        &self,
+        task: &TaskRecord,
+        key: &str,
+        fingerprint: &str,
+        admission: &Admission,
+    ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
+        turns::replay(&mut *self.connection()?, task, key, fingerprint, admission)
     }
 
     async fn commit_run_batch(
@@ -3362,5 +3381,132 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(next.id, "s1-turn2-fast");
+    }
+
+    #[tokio::test]
+    async fn replay_task_preserves_inherited_goal_and_repairs_provenance() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("replay.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .upsert_session(&SessionRecord {
+                id: "session".into(),
+                agent_id: "agent".into(),
+                status: "open".into(),
+                created_at: "2026-12-24T00:00:00+00:00".into(),
+                updated_at: "2026-12-24T00:00:00+00:00".into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+        let at = "2026-12-24T00:00:00+00:00";
+        let task = |id: &str| TaskRecord {
+            id: id.into(),
+            session_id: Some("session".into()),
+            agent_id: "agent".into(),
+            kind: "prompt".into(),
+            source: "web".into(),
+            thread_id: Some("session".into()),
+            worker_id: None,
+            execution_dir: None,
+            prompt: "inspect".into(),
+            options_json: Some(json!({"model": "sonnet"}).to_string()),
+            context: None,
+            status: "queued".into(),
+            attempts: 0,
+            max_attempts: 1,
+            run_after: at.into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 0,
+            waiting_reason: None,
+            last_error: None,
+            created_at: at.into(),
+            updated_at: at.into(),
+            completed_at: None,
+        };
+        let root = task("run_root");
+        store
+            .admit_task(
+                &root,
+                None,
+                &Admission {
+                    goal: Some(("ship".into(), GoalLimits::default())),
+                    parent: None,
+                },
+            )
+            .await
+            .unwrap();
+        let child = task("run_child");
+        store
+            .admit_task(
+                &child,
+                Some(("key", "fingerprint")),
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Same key and fingerprint under the tree's inherited goal replays the
+        // child and writes the missing write-once binding from its stored task.
+        let (replayed, binding) = store
+            .replay_task(
+                &task("run_ignored"),
+                "key",
+                "fingerprint",
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.id, "run_child");
+        assert_eq!(binding.model.as_deref(), Some("sonnet"));
+        assert_eq!(binding.bound_at, at);
+        let (_, stored) = store
+            .settings(&provenance::provenance_key("session"))
+            .await
+            .unwrap();
+        assert_eq!(provenance::extract_binding(&stored), Some(binding));
+
+        // Adding or changing an explicitly submitted goal is a conflict; a
+        // repeated replay of the inherited child stays idempotent.
+        for goal in [
+            Some(("other".into(), GoalLimits::default())),
+            Some(("ship".into(), GoalLimits::default())),
+        ] {
+            assert!(matches!(
+                store
+                    .replay_task(
+                        &task("run_ignored"),
+                        "key",
+                        "fingerprint",
+                        &Admission {
+                            goal,
+                            parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                        },
+                    )
+                    .await,
+                Err(PersistError::Conflict(_))
+            ));
+        }
+        assert!(store
+            .replay_task(
+                &task("run_ignored"),
+                "key",
+                "fingerprint",
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+            )
+            .await
+            .unwrap()
+            .is_some());
     }
 }
