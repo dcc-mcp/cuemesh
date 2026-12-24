@@ -561,7 +561,7 @@ fn transition(from: &str, to: &str) -> bool {
 impl WorkStore for SqliteStore {
     async fn workspaces(&self) -> Result<Vec<Workspace>, PersistError> {
         query_rows(
-            &*self.connection()?,
+            &*self.read_connection()?,
             "SELECT id,name FROM workspaces ORDER BY id",
             params![],
             |r| {
@@ -584,7 +584,7 @@ impl WorkStore for SqliteStore {
 
     async fn grants(&self, workspace: &str) -> Result<Vec<Grant>, PersistError> {
         query_rows(
-            &*self.connection()?,
+            &*self.read_connection()?,
             &format!("SELECT {GRANT} FROM work_grants WHERE workspace_id=?1 ORDER BY id"),
             [workspace],
             grant_row,
@@ -612,7 +612,7 @@ impl WorkStore for SqliteStore {
 
     async fn credential(&self, token: &str) -> Result<Option<Grant>, PersistError> {
         Ok(self
-            .connection()?
+            .read_connection()?
             .query_row(
                 &format!("SELECT {GRANT} FROM work_grants WHERE token_hash=?1 AND revoked=0"),
                 [token],
@@ -628,14 +628,17 @@ impl WorkStore for SqliteStore {
     }
 
     async fn items(&self, workspace: &str, after: &str) -> Result<Vec<WorkItem>, PersistError> {
-        let db = self.connection()?;
-        workspace_exists(&db, workspace)?;
-        query_rows(&db,&format!("SELECT {ITEM} FROM work_items WHERE workspace_id=?1 AND id>?2 ORDER BY id LIMIT 101"),
-            params![workspace,after],item_row)
+        let mut db = self.read_connection()?;
+        let transaction = db.transaction()?;
+        workspace_exists(&transaction, workspace)?;
+        let rows = query_rows(&transaction,&format!("SELECT {ITEM} FROM work_items WHERE workspace_id=?1 AND id>?2 ORDER BY id LIMIT 101"),
+            params![workspace,after],item_row)?;
+        transaction.commit()?;
+        Ok(rows)
     }
 
     async fn item(&self, workspace: &str, id: &str) -> Result<WorkItem, PersistError> {
-        item_at(&*self.connection()?, workspace, id)
+        item_at(&*self.read_connection()?, workspace, id)
     }
 
     async fn create_item(&self, item: NewItem, actor: &str) -> Result<WorkItem, PersistError> {
@@ -705,22 +708,28 @@ impl WorkStore for SqliteStore {
         id: &str,
         after: i64,
     ) -> Result<Vec<Value>, PersistError> {
-        let db = self.connection()?;
-        item_at(&db, workspace, id)?;
-        query_rows(&db,"SELECT seq,kind,actor_id,data,created_at FROM work_timeline WHERE item_id=?1 AND seq>?2 ORDER BY seq LIMIT 100",
+        let mut db = self.read_connection()?;
+        let transaction = db.transaction()?;
+        item_at(&transaction, workspace, id)?;
+        let rows = query_rows(&transaction,"SELECT seq,kind,actor_id,data,created_at FROM work_timeline WHERE item_id=?1 AND seq>?2 ORDER BY seq LIMIT 100",
             params![id,after],|r| Ok(serde_json::json!({"seq":r.get::<i64>(0)?,"kind":r.get::<String>(1)?,
-                "actor_id":r.get::<String>(2)?,"data":r.get::<Value>(3)?,"created_at":r.get::<String>(4)?})))
+                "actor_id":r.get::<String>(2)?,"data":r.get::<Value>(3)?,"created_at":r.get::<String>(4)?})))?;
+        transaction.commit()?;
+        Ok(rows)
     }
 
     async fn runs_for_item(&self, workspace: &str, id: &str) -> Result<Vec<String>, PersistError> {
-        let db = self.connection()?;
-        item_at(&db, workspace, id)?;
-        query_rows(
-            &db,
+        let mut db = self.read_connection()?;
+        let transaction = db.transaction()?;
+        item_at(&transaction, workspace, id)?;
+        let rows = query_rows(
+            &transaction,
             "SELECT run_id FROM work_runs WHERE item_id=?1 ORDER BY rowid DESC LIMIT 100",
             [id],
             |r| r.get(0),
-        )
+        )?;
+        transaction.commit()?;
+        Ok(rows)
     }
 
     async fn enqueue_item_run(
@@ -742,7 +751,7 @@ impl WorkStore for SqliteStore {
 
     async fn triggers(&self, workspace: &str) -> Result<Vec<Trigger>, PersistError> {
         query_rows(
-            &*self.connection()?,
+            &*self.read_connection()?,
             &format!("SELECT {TRIGGER} FROM work_triggers WHERE workspace_id=?1 ORDER BY id"),
             [workspace],
             trigger_row,
@@ -750,7 +759,7 @@ impl WorkStore for SqliteStore {
     }
 
     async fn trigger(&self, id: &str) -> Result<Trigger, PersistError> {
-        trigger_at(&*self.connection()?, id)
+        trigger_at(&*self.read_connection()?, id)
     }
 
     async fn create_trigger(&self, trigger: &Trigger) -> Result<(), PersistError> {
@@ -763,7 +772,7 @@ impl WorkStore for SqliteStore {
 
     async fn event_sources(&self, workspace: &str) -> Result<Vec<EventSource>, PersistError> {
         query_rows(
-            &*self.connection()?,
+            &*self.read_connection()?,
             &format!(
                 "SELECT {EVENT_SOURCE} FROM work_event_sources WHERE workspace_id=?1 ORDER BY id"
             ),
@@ -774,7 +783,7 @@ impl WorkStore for SqliteStore {
 
     async fn event_source(&self, id: &str) -> Result<EventSource, PersistError> {
         found(
-            self.connection()?
+            self.read_connection()?
                 .query_row(
                     &format!("SELECT {EVENT_SOURCE} FROM work_event_sources WHERE id=?1"),
                     [id],
@@ -812,7 +821,7 @@ impl WorkStore for SqliteStore {
         event_type: &str,
     ) -> Result<Vec<Trigger>, PersistError> {
         query_rows(
-            &*self.connection()?,
+            &*self.read_connection()?,
             &format!(
                 "SELECT {TRIGGER} FROM work_triggers WHERE workspace_id=?1 AND event_type=?2 AND enabled=1 ORDER BY id LIMIT 65"
             ),
@@ -838,12 +847,15 @@ impl WorkStore for SqliteStore {
         trigger: &str,
         after: &str,
     ) -> Result<Vec<Delivery>, PersistError> {
-        let db = self.connection()?;
-        if trigger_at(&db, trigger)?.workspace_id != workspace {
+        let mut db = self.read_connection()?;
+        let transaction = db.transaction()?;
+        if trigger_at(&transaction, trigger)?.workspace_id != workspace {
             return Err(PersistError::NotFound(trigger.into()));
         }
-        query_rows(&db,&format!("SELECT {DELIVERY} FROM work_deliveries WHERE trigger_id=?1 AND event_id>?2 ORDER BY event_id LIMIT 101"),
-            params![trigger,after],delivery_row)
+        let rows = query_rows(&transaction,&format!("SELECT {DELIVERY} FROM work_deliveries WHERE trigger_id=?1 AND event_id>?2 ORDER BY event_id LIMIT 101"),
+            params![trigger,after],delivery_row)?;
+        transaction.commit()?;
+        Ok(rows)
     }
 
     async fn delivery(
@@ -852,7 +864,7 @@ impl WorkStore for SqliteStore {
         event: &str,
         digest: &str,
     ) -> Result<Option<Delivery>, PersistError> {
-        find_delivery(&*self.connection()?, trigger, event, digest)
+        find_delivery(&*self.read_connection()?, trigger, event, digest)
     }
 
     async fn receive(
@@ -922,16 +934,19 @@ impl WorkStore for SqliteStore {
         workspace: &str,
         item: &str,
     ) -> Result<Vec<ArtifactVersion>, PersistError> {
-        let db = self.connection()?;
-        item_at(&db, workspace, item)?;
-        query_rows(
-            &db,
+        let mut db = self.read_connection()?;
+        let transaction = db.transaction()?;
+        item_at(&transaction, workspace, item)?;
+        let rows = query_rows(
+            &transaction,
             &format!(
                 "SELECT {VERSION} {VERSION_JOIN} WHERE a.item_id=?1 ORDER BY a.id,v.version DESC"
             ),
             [item],
             version_row,
-        )
+        )?;
+        transaction.commit()?;
+        Ok(rows)
     }
 
     async fn upload_artifact(

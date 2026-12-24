@@ -1,0 +1,145 @@
+name: Quality gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuemesh-quality-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      postgres: ${{ steps.plan.outputs.postgres }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: vx-org/vx@d5ebd674ac95464372c1860d1655f30116dfb790 # v0.9.38
+        with:
+          version: '0.9.38'
+          github-token: ''
+          cache: 'false'
+      - name: Decide which build-backed gates are required
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          vx python scripts/ci_plan.py --base "$BASE_SHA" --head "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+
+  static:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: vx-org/vx@d5ebd674ac95464372c1860d1655f30116dfb790 # v0.9.38
+        with:
+          version: '0.9.38'
+          github-token: ''
+          cache: 'false'
+      - name: Verify the locked toolchain, gate planner and crate boundaries
+        run: |
+          vx lock --check
+          vx just check-ci-plan
+          vx just check-crate-boundaries
+      - name: Check formatting of changed Rust files
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            echo "Base commit $BASE_SHA is unavailable for the changed-file format check" >&2
+            exit 1
+          fi
+          changed="$(git diff --name-only --diff-filter=ACMR "$BASE_SHA...$HEAD_SHA" -- '*.rs')"
+          if [ -n "$changed" ]; then
+            mapfile -t files <<< "$changed"
+            vx rustfmt --edition 2021 --config skip_children=true --check "${files[@]}"
+          else
+            echo "No changed Rust files"
+          fi
+      - name: Compile every workspace target
+        if: needs.plan.outputs.rust == 'true'
+        run: vx just check-rust-targets
+
+  postgres:
+    needs: plan
+    if: needs.plan.outputs.postgres == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: vx-org/vx@d5ebd674ac95464372c1860d1655f30116dfb790 # v0.9.38
+        with:
+          version: '0.9.38'
+          github-token: ''
+          cache: 'false'
+      - name: Install PostgreSQL 16 server tools
+        run: |
+          set -euo pipefail
+          pg_bin="$(pg_config --bindir 2>/dev/null || true)"
+          if [ -z "$pg_bin" ] || [ ! -x "$pg_bin/initdb" ]; then
+            sudo apt-get update
+            sudo apt-get install --yes postgresql-16
+            pg_bin=/usr/lib/postgresql/16/bin
+          fi
+          test -x "$pg_bin/initdb"
+          echo "PG_BIN=$pg_bin" >> "$GITHUB_ENV"
+      - name: Expose the locked Cargo toolchain to the PowerShell harness
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tool-bin"
+          cat > "$RUNNER_TEMP/tool-bin/cargo" <<'SH'
+          #!/usr/bin/env sh
+          exec vx cargo "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/tool-bin/cargo"
+          echo "$RUNNER_TEMP/tool-bin" >> "$GITHUB_PATH"
+      - name: Run PostgreSQL persistence, recovery and subscription contracts
+        run: pwsh -NoProfile -NonInteractive -File tests/e2e/feed-postgres.ps1 -PgBin "$PG_BIN"
+      - name: Run the cross-writer approval contract
+        run: pwsh -NoProfile -NonInteractive -File tests/e2e/feed-postgres.ps1 -PgBin "$PG_BIN" -EvolutionOnly
+
+  gate:
+    name: quality gate
+    if: always()
+    needs: [plan, static, postgres]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Require every planned gate to have passed
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          STATIC_RESULT: ${{ needs.static.result }}
+          POSTGRES_RESULT: ${{ needs.postgres.result }}
+          POSTGRES_REQUIRED: ${{ needs.plan.outputs.postgres }}
+        run: >-
+          python3 scripts/ci_plan.py --verdict
+          --plan-result "$PLAN_RESULT"
+          --static-result "$STATIC_RESULT"
+          --postgres-result "$POSTGRES_RESULT"
+          --postgres-required "$POSTGRES_REQUIRED"
