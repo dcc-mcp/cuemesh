@@ -43,6 +43,7 @@ $started = $false
 function Invoke-RustTest([string[]]$TestArgs, [string]$RequiredTest, [string]$Package = 'cuemesh-persist') {
     # Pass the disposable DSN to the child only. Do not fall back to an
     # externally configured DSN or change the caller's environment.
+    Write-Host "Running $Package test command: $($TestArgs -join ' ')"
     $info = [System.Diagnostics.ProcessStartInfo]::new($cargo)
     $info.WorkingDirectory = $repo
     $info.UseShellExecute = $false
