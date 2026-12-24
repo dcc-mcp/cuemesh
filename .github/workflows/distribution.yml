@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: cuemesh-distribution-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   bundle:
@@ -63,10 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: windows-latest, target: windows-x86_64 }
-          - { runner: ubuntu-22.04, target: linux-x86_64 }
-          - { runner: macos-15, target: macos-aarch64 }
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"runner":"windows-latest","target":"windows-x86_64"},{"runner":"ubuntu-22.04","target":"linux-x86_64"},{"runner":"macos-15","target":"macos-aarch64"}]' || '[{"runner":"windows-latest","target":"windows-x86_64"},{"runner":"ubuntu-22.04","target":"linux-x86_64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
