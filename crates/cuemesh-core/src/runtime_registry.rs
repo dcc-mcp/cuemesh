@@ -162,6 +162,9 @@ pub struct CustomRuntimeSpec {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_tags: Vec<String>,
+    /// Optional cap on concurrent scheduler runs for this custom runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_fallback: Option<CuaFallbackHint>,
     /// Protocol-specific configuration object. Must reference credentials via
@@ -317,9 +320,7 @@ fn reject_inline_secrets(value: &Value, path: &str) -> Result<(), String> {
                     if let Some(hmap) = v.as_object() {
                         for (hk, hv) in hmap {
                             if is_sensitive_header_name(hk) {
-                                let allowed = hv
-                                    .as_str()
-                                    .is_some_and(is_indirect_header_value);
+                                let allowed = hv.as_str().is_some_and(is_indirect_header_value);
                                 if !allowed {
                                     return Err(format!(
                                         "plaintext credential in header '{next_path}.{hk}' is forbidden; use 'secret_ref' or an indirect reference such as 'Bearer env:MY_TOKEN'"
@@ -390,6 +391,9 @@ impl CustomRuntimeSpec {
         }
         if self.capability_tags.len() > 32 {
             return Err("capability_tags may contain at most 32 entries".into());
+        }
+        if self.max_concurrent_runs == Some(0) {
+            return Err("max_concurrent_runs must be a positive integer".into());
         }
         let Some(cfg) = self.config.as_object() else {
             return Err("runtime config must be a JSON/YAML object".into());
@@ -698,6 +702,7 @@ impl CustomRuntimeSpec {
             description: self.description.clone(),
             instructions: non_empty_str(cfg, "instructions").map(str::to_owned),
             role: self.role.clone(),
+            max_concurrent_runs: self.max_concurrent_runs,
             tags,
             entrypoints,
             skills: Default::default(),
@@ -717,11 +722,7 @@ fn redact_url_userinfo(raw: &str) -> String {
             let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let authority = &rest[..authority_end];
             if let Some(at_idx) = authority.rfind('@') {
-                return format!(
-                    "{}<REDACTED>@{}",
-                    &raw[..scheme.len()],
-                    &rest[at_idx + 1..]
-                );
+                return format!("{}<REDACTED>@{}", &raw[..scheme.len()], &rest[at_idx + 1..]);
             }
         }
     }
@@ -741,9 +742,8 @@ fn redact_home_paths(value: &Value) -> Value {
                                 .iter()
                                 .map(|(hk, hv)| {
                                     if is_sensitive_header_name(hk) {
-                                        let keep = hv
-                                            .as_str()
-                                            .is_some_and(is_indirect_header_value);
+                                        let keep =
+                                            hv.as_str().is_some_and(is_indirect_header_value);
                                         if keep {
                                             (hk.clone(), redact_home_paths(hv))
                                         } else {
@@ -806,6 +806,7 @@ mod tests {
             description: None,
             role: None,
             capability_tags: vec![],
+            max_concurrent_runs: None,
             cua_fallback: None,
             config: json!({
                 "base_url": "https://api.example.internal/v1",
@@ -851,6 +852,7 @@ mod tests {
             description: Some("Private desktop Codex engine".into()),
             role: Some("vision-and-code".into()),
             capability_tags: vec!["coding".into(), "vision".into()],
+            max_concurrent_runs: None,
             cua_fallback: Some(CuaFallbackHint {
                 app_exe: r"C:\Users\alice\AppData\Local\Programs\Demo\Demo.exe".into(),
                 title_hint: Some("Demo".into()),
@@ -919,6 +921,7 @@ mod tests {
             description: None,
             role: None,
             capability_tags: vec![],
+            max_concurrent_runs: None,
             cua_fallback: None,
             config: json!({
                 "url": "https://mcp.example.com/sse",
@@ -960,6 +963,7 @@ mod tests {
             description: None,
             role: None,
             capability_tags: vec![],
+            max_concurrent_runs: None,
             cua_fallback: None,
             config: json!({
                 "driver": "jira",

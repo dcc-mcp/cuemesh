@@ -340,7 +340,7 @@ fn pg_parameters(values: &[Value]) -> Vec<Parameter<'_>> {
 }
 
 // Shared SQL uses numbered placeholders to preserve the existing SQLite bind order.
-fn pg_sql(sql: &str) -> String {
+pub(super) fn pg_sql(sql: &str) -> String {
     let mut output = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut quote = None;

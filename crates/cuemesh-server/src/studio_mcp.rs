@@ -190,9 +190,7 @@ async fn call_read_tool_output(scope: &Scope, args: &Value) -> Value {
     let target = args["id"].as_str().unwrap_or_default();
     let read_token = args["read_token"].as_str().unwrap_or_default();
     let session = scope.task.session_id.as_deref().unwrap_or_default();
-    let err = |message: &str| {
-        json!({"content":[{"type":"text","text":message}],"isError":true})
-    };
+    let err = |message: &str| json!({"content":[{"type":"text","text":message}],"isError":true});
     if target.is_empty() || read_token.is_empty() || session.is_empty() {
         return err("read_tool_output requires id, session and read_token");
     }
@@ -203,9 +201,12 @@ async fn call_read_tool_output(scope: &Scope, args: &Value) -> Value {
         read_token,
         file: args["file"].as_str(),
         start_line: args["start_line"].as_u64().unwrap_or(0) as usize,
-        end_line: args["end_line"].as_u64().map(|v| v as usize).unwrap_or_else(|| {
-            (args["start_line"].as_u64().unwrap_or(0) as usize).saturating_add(399)
-        }),
+        end_line: args["end_line"]
+            .as_u64()
+            .map(|v| v as usize)
+            .unwrap_or_else(|| {
+                (args["start_line"].as_u64().unwrap_or(0) as usize).saturating_add(399)
+            }),
         char_offset: args["char_offset"].as_u64().unwrap_or(0) as usize,
     };
     let store = match scope.state.tool_output_store() {
@@ -223,11 +224,7 @@ async fn call_read_tool_output(scope: &Scope, args: &Value) -> Value {
 /// Project a DCC tool result into the model-facing MCP payload and durable
 /// trace event. Kept as a separate function so the bounded-output, error and
 /// replay contract can be tested without a live DCC gateway.
-async fn finish_tool_call(
-    scope: &Scope,
-    name: &str,
-    result: Result<Value, ServerError>,
-) -> Value {
+async fn finish_tool_call(scope: &Scope, name: &str, result: Result<Value, ServerError>) -> Value {
     // Bound verbose textual output before it reaches the model turn. The full
     // sanitized text lives in a dedicated store; the trace event carries only
     // a reference, so replay never replays the log. Structured JSON results
@@ -354,6 +351,7 @@ mod tests {
             lease_until: Some("2099-12-21T00:00:00Z".into()),
             lease_owner: Some("test-owner".into()),
             lease_generation: 0,
+            waiting_reason: None,
             last_error: None,
             created_at: "2026-12-21T00:00:00Z".into(),
             updated_at: "2026-12-21T00:00:00Z".into(),
@@ -402,19 +400,27 @@ mod tests {
         assert_eq!(trace.data["tool_output_bounded"], json!(true));
         let reference = &trace.data["tool_output"];
         assert!(reference["id"].as_str().unwrap().starts_with("toolout_"));
-        assert!(!reference.to_string().contains("xxxxx"), "no full text in replay");
+        assert!(
+            !reference.to_string().contains("xxxxx"),
+            "no full text in replay"
+        );
 
         // An error result keeps isError=true and is not treated as a success.
-        let failed: Result<Value, ServerError> = Err(ServerError::InvalidRequest("bad scene".into()));
+        let failed: Result<Value, ServerError> =
+            Err(ServerError::InvalidRequest("bad scene".into()));
         let err_payload = finish_tool_call(&scope, "inspect_instance", failed).await;
         assert_eq!(err_payload["isError"], json!(true));
-        assert!(err_payload["content"][0]["text"].as_str().unwrap().contains("bad scene"));
+        assert!(err_payload["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("bad scene"));
     }
 
     #[tokio::test]
     async fn small_result_is_returned_verbatim() {
         let (_tmp, scope, _store) = fixture().await;
-        let payload = finish_tool_call(&scope, "inspect_instance", Ok(json!({"status":"ok"}))).await;
+        let payload =
+            finish_tool_call(&scope, "inspect_instance", Ok(json!({"status":"ok"}))).await;
         assert_eq!(payload["content"][0]["text"], json!("{\"status\":\"ok\"}"));
         assert_eq!(payload["isError"], json!(false));
     }
@@ -438,7 +444,10 @@ mod tests {
         assert_eq!(structured["request_id"], json!("req-9"));
         assert_eq!(structured["count"], json!(501));
         assert!(structured["objects"].as_array().unwrap().len() <= 65);
-        assert!(payload["content"][0]["text"].as_str().unwrap().contains("read_token"));
+        assert!(payload["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read_token"));
     }
 
     #[tokio::test]
@@ -503,7 +512,10 @@ mod tests {
         let payload = finish_tool_call(&scope, "list_skills", Ok(big_array)).await;
         assert_eq!(payload["isError"], json!(false));
         assert!(payload.get("structuredContent").is_none());
-        assert!(payload["content"][0]["text"].as_str().unwrap().contains("read_token"));
+        assert!(payload["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read_token"));
 
         // A large string result behaves the same way.
         let big_string = Value::String("z".repeat(20_000));
@@ -542,7 +554,10 @@ mod tests {
         assert_eq!(read["isError"], json!(false));
         assert_eq!(read["structuredContent"]["start_line"], json!(450));
         let page = read["structuredContent"]["lines"].as_array().unwrap();
-        assert!(!page.is_empty(), "default page past line 399 must not be empty");
+        assert!(
+            !page.is_empty(),
+            "default page past line 399 must not be empty"
+        );
         assert_eq!(page[0], json!("line-0450"));
     }
 }

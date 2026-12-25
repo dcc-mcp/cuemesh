@@ -146,11 +146,7 @@ impl RuntimeRegistry {
                 ServerError::Unavailable(format!("failed to serialize runtime spec: {e}"))
             })?;
             let final_path = dir.join(format!("{}.yaml", spec.id));
-            let tmp_path = dir.join(format!(
-                ".{}.{}.yaml.tmp",
-                spec.id,
-                Uuid::new_v4().simple()
-            ));
+            let tmp_path = dir.join(format!(".{}.{}.yaml.tmp", spec.id, Uuid::new_v4().simple()));
             std::fs::write(&tmp_path, yaml).map_err(|e| {
                 ServerError::Unavailable(format!("failed to write runtime spec: {e}"))
             })?;
@@ -179,11 +175,7 @@ impl RuntimeRegistry {
             return Err(ServerError::InvalidRequest("invalid runtime id".into()));
         }
         let _ = self.reload_from_disk();
-        let existed = self
-            .specs
-            .read()
-            .ok()
-            .is_some_and(|g| g.contains_key(id));
+        let existed = self.specs.read().ok().is_some_and(|g| g.contains_key(id));
         if !existed {
             return Ok(false);
         }
@@ -377,6 +369,7 @@ async fn upsert_runtime(
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let principal = require_host_admin(&state, principal.as_deref())?;
     let saved = state.custom_runtimes.upsert(spec)?;
+    crate::scheduler::Health::configure(&state).await;
     accounts::record_audit(
         &state,
         &principal,
@@ -415,10 +408,19 @@ struct PatchRuntimeInput {
     role: Option<String>,
     #[serde(default)]
     capability_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_max_concurrent_runs")]
+    max_concurrent_runs: Option<Option<usize>>,
     #[serde(default)]
     cua_fallback: Option<Option<CuaFallbackHint>>,
     #[serde(default)]
     config: Option<Value>,
+}
+
+fn present_max_concurrent_runs<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<usize>>, D::Error> {
+    use serde::Deserialize as _;
+    Option::<usize>::deserialize(input).map(Some)
 }
 
 async fn patch_runtime(
@@ -462,6 +464,9 @@ async fn patch_runtime(
     if let Some(tags) = input.capability_tags {
         spec.capability_tags = tags;
     }
+    if let Some(max_runs) = input.max_concurrent_runs {
+        spec.max_concurrent_runs = max_runs;
+    }
     if let Some(fallback) = input.cua_fallback {
         spec.cua_fallback = fallback;
     }
@@ -482,6 +487,7 @@ async fn patch_runtime(
         }
     }
     let saved = state.custom_runtimes.upsert(spec)?;
+    crate::scheduler::Health::configure(&state).await;
     accounts::record_audit(
         &state,
         &principal,
@@ -504,6 +510,7 @@ async fn delete_runtime(
     if !deleted {
         return Err(ServerError::NotFound(format!("custom runtime '{id}'")));
     }
+    crate::scheduler::Health::configure(&state).await;
     accounts::record_audit(
         &state,
         &principal,
@@ -549,10 +556,7 @@ async fn probe_runtime(
     Ok(Json(probe_runtime_by_id(&state, &id).await?))
 }
 
-pub(crate) async fn probe_runtime_by_id(
-    state: &AppState,
-    id: &str,
-) -> Result<Value, ServerError> {
+pub(crate) async fn probe_runtime_by_id(state: &AppState, id: &str) -> Result<Value, ServerError> {
     let spec = state
         .custom_runtimes
         .get(id)
@@ -1458,9 +1462,8 @@ fn apply_handshake_to_file(
     // applies never clobber an earlier recovery copy, and publish via a unique
     // temporary file + atomic rename.
     let (existing_content, backup_path) = if target_path.is_file() {
-        let original = std::fs::read_to_string(target_path).map_err(|e| {
-            ServerError::Unavailable(format!("failed to read target config: {e}"))
-        })?;
+        let original = std::fs::read_to_string(target_path)
+            .map_err(|e| ServerError::Unavailable(format!("failed to read target config: {e}")))?;
         let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
         let unique = &Uuid::new_v4().simple().to_string()[..8];
         let bak = PathBuf::from(format!(

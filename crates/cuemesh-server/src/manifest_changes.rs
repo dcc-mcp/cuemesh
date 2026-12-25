@@ -41,13 +41,16 @@ pub(super) async fn apply(
         )
         .into());
     }
-    let root = state.manifest_dir.ok_or_else(|| {
+    let root = state.manifest_dir.clone().ok_or_else(|| {
         ServerError::InvalidRequest("this instance has no writable manifest directory".into())
     })?;
-    tokio::task::spawn_blocking(move || write_change(&root, change))
+    let result = tokio::task::spawn_blocking(move || write_change(&root, change))
         .await
-        .map_err(|_| ServerError::InvalidRequest("Cuefile change worker failed".into()))?
-        .map(|(status, result)| (status, Json(result)))
+        .map_err(|_| ServerError::InvalidRequest("Cuefile change worker failed".into()))?;
+    if result.is_ok() {
+        scheduler::Health::configure_all(&state).await;
+    }
+    result.map(|(status, result)| (status, Json(result)))
 }
 
 fn invalid(message: impl Into<String>) -> ServerError {
@@ -186,8 +189,12 @@ fn write_change(root: &FilePath, change: Change) -> Result<(StatusCode, Value), 
         }
     };
 
-    let path = root.join(&record.path).canonicalize().map_err(io_error)?;
-    if !path.starts_with(root) {
+    let canonical_root = root.canonicalize().map_err(io_error)?;
+    let path = canonical_root
+        .join(&record.path)
+        .canonicalize()
+        .map_err(io_error)?;
+    if !path.starts_with(&canonical_root) {
         return Err(invalid("Cuefile is outside the configured directory"));
     }
     let original = fs::read(&path).map_err(io_error)?;
@@ -228,8 +235,8 @@ fn write_change(root: &FilePath, change: Change) -> Result<(StatusCode, Value), 
             agents.remove(position);
         }
     }
-    let validated =
-        ManifestSet::load_with_replacement(root, &path, &document).map_err(compose_error)?;
+    let validated = ManifestSet::load_with_replacement(&canonical_root, &path, &document)
+        .map_err(compose_error)?;
     let expected_active = validated.agent(&id).is_some();
     let remaining = validated
         .manifests_for(&id)

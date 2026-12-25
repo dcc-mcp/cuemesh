@@ -93,8 +93,12 @@ pub(super) async fn validate(state: &AppState, workflow: &TeamWorkflow) -> Resul
             }
             TeamAction::Prompt { instruction, .. } => {
                 validate_prompt(instruction)?;
-                if !agent.entrypoints.contains_key("acp") && agent.agent_type != AgentType::ModelApi {
-                    return Err(invalid(format!("Step {} requires an ACP or model-api agent", step.id)));
+                if !agent.entrypoints.contains_key("acp") && agent.agent_type != AgentType::ModelApi
+                {
+                    return Err(invalid(format!(
+                        "Step {} requires an ACP or model-api agent",
+                        step.id
+                    )));
                 }
             }
         }
@@ -374,6 +378,7 @@ pub(super) fn make_task(
         lease_until: None,
         lease_owner: None,
         lease_generation: 0,
+        waiting_reason: None,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,

@@ -6,7 +6,11 @@ use std::time::{Duration, Instant};
 // Append only. The two existing phases adopt every unversioned database,
 // including files left between phases by an earlier binary.
 type Step = fn(&Connection) -> Result<(), PersistError>;
-const STEPS: &[Step] = &[baseline, subscription_migration::upgrade_sqlite];
+const STEPS: &[Step] = &[
+    baseline,
+    subscription_migration::upgrade_sqlite,
+    task_waiting_reason,
+];
 
 fn version(connection: &rusqlite::Connection) -> Result<usize, PersistError> {
     let version: i32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -211,22 +215,10 @@ fn baseline(db: &Connection) -> Result<(), PersistError> {
         ("tasks", "execution_dir", "TEXT"),
         ("tasks", "options_json", "TEXT"),
         ("tasks", "context_json", "TEXT"),
+        ("tasks", "waiting_reason", "TEXT"),
         ("messages", "context_json", "TEXT"),
     ] {
-        let present = connection
-            .query_row(
-                "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1",
-                [table, name],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !present {
-            connection.execute(
-                &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
-                params![],
-            )?;
-        }
+        ensure_column(connection, table, name, definition)?;
     }
     inbox::migrate(connection)?;
     bots::migrate(connection)?;
@@ -249,6 +241,34 @@ fn baseline(db: &Connection) -> Result<(), PersistError> {
     if !has_usage_details {
         connection.execute_batch(include_str!("usage.sql"))?;
         usage::backfill(db)?;
+    }
+    Ok(())
+}
+
+fn task_waiting_reason(db: &Connection) -> Result<(), PersistError> {
+    let connection = db.sqlite().expect("SQLite migration");
+    ensure_column(connection, "tasks", "waiting_reason", "TEXT")
+}
+
+fn ensure_column(
+    connection: &rusqlite::Connection,
+    table: &str,
+    name: &str,
+    definition: &str,
+) -> Result<(), PersistError> {
+    let present = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1",
+            [table, name],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !present {
+        connection.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
+            params![],
+        )?;
     }
     Ok(())
 }

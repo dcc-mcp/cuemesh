@@ -23,8 +23,7 @@ mod federation;
 mod feishu;
 mod gateway;
 pub use gateway::validate_gateway_registry;
-mod memory_provider;
-mod super_agent;
+mod handoff;
 mod harness_runtime;
 mod images;
 mod inbox;
@@ -37,12 +36,13 @@ mod local_recall;
 mod manifest_changes;
 mod mcp_apps;
 mod mcp_skills;
+mod memory_provider;
 mod model_api;
 mod multica_feed;
 mod openmausbot;
 mod personal;
-mod plugins;
 mod plugin_capability;
+mod plugins;
 pub mod relay;
 mod run_approvals;
 mod run_options;
@@ -59,9 +59,9 @@ mod steer_tests;
 mod stream_privacy;
 mod studio;
 mod studio_mcp;
-mod handoff;
 mod subagents;
 mod subscriptions;
+mod super_agent;
 mod super_agent_mcp;
 mod superagent;
 mod surface_bridge;
@@ -73,8 +73,8 @@ mod turn_admission;
 mod web_chat;
 mod work;
 mod work_trackers;
-mod worktree_reclaim;
 mod workflows;
+mod worktree_reclaim;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -293,8 +293,19 @@ impl AppState {
     pub fn with_personal_directory(mut self, directory: std::path::PathBuf) -> Self {
         // Only callable during the builder chain while this state owns the
         // sole reference to its scope (before it is cloned into a router).
-        Arc::get_mut(&mut self.scope).expect("personal directory must be set before sharing state")
+        Arc::get_mut(&mut self.scope)
+            .expect("personal directory must be set before sharing state")
             .personal_dir_override = Some(directory);
+        self
+    }
+
+    /// Pin this state's artifact storage to an isolated directory without
+    /// mutating the process-wide `CUEMESH_ARTIFACTS_DIR` environment variable.
+    pub fn with_artifact_directory(mut self, directory: std::path::PathBuf) -> Self {
+        let scope = Arc::get_mut(&mut self.scope)
+            .expect("artifact directory must be set before sharing state");
+        scope.artifact_dir_override = Some(directory);
+        scope.artifact_store_cache = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -560,7 +571,6 @@ impl AppState {
         Ok(store)
     }
 
-
     /// Dedicated store for persisted tool outputs. It lives under the account's
     /// artifact root in its own namespace, so generic artifact listing, reads,
     /// supporting-file downloads and blob serving (all rooted at the parent
@@ -746,7 +756,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/computers", get(list_computers))
         .route("/api/v1/agents/{id}/routines", get(list_routines))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
-        .route("/api/v1/contexts/search", get(context_recall::search_handler))
+        .route(
+            "/api/v1/contexts/search",
+            get(context_recall::search_handler),
+        )
         .merge(context_recall::evolution::routes())
         .merge(evolution_engine::routes())
         .merge(harness_runtime::routes())
@@ -904,11 +917,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route(
             "/api/v1/runs/{id}/worktree",
-            post(register_task_worktree)
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    collaboration::require_instance_owner,
-                )),
+            post(register_task_worktree).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                collaboration::require_instance_owner,
+            )),
         )
         .route(
             "/api/v1/runs/{id}/worktree-reclaim",
@@ -1140,6 +1152,7 @@ where
         return Ok(());
     }
     let _publication = publish(&state, address)?;
+    scheduler::Health::configure(&state).await;
     let sync_handle = sync::spawn(&state);
     let scheduler_handle = scheduler::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
@@ -1195,8 +1208,12 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     // Never promote an app key to the implicit loopback owner.
-    if headers.get("authorization").is_some_and(|h|h.as_bytes().starts_with(b"Bearer cmgw_"))
-        || headers.get("x-api-key").is_some_and(|h|h.as_bytes().starts_with(b"cmgw_"))
+    if headers
+        .get("authorization")
+        .is_some_and(|h| h.as_bytes().starts_with(b"Bearer cmgw_"))
+        || headers
+            .get("x-api-key")
+            .is_some_and(|h| h.as_bytes().starts_with(b"cmgw_"))
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1691,6 +1708,7 @@ async fn list_runtimes(
     let discovery = local_runtime_discovery(&state, force_refresh).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
+    let effective_limits = scheduler::effective_limits(&state).await;
     let runtimes = directory
         .team()
         .agents
@@ -1715,6 +1733,7 @@ async fn list_runtimes(
                         protocol,
                         entrypoint,
                     );
+                    let max_concurrent_runs = effective_limits.get(&agent.id).copied();
                     let (transport, configured, controls) = if is_model_api {
                         let valid = directory.team().resolve_model_api(agent).is_ok();
                         (
@@ -1769,6 +1788,7 @@ async fn list_runtimes(
                             "configured": configured,
                             "available": availability.available,
                             "controls": controls,
+                            "max_concurrent_runs": max_concurrent_runs,
                         }),
                     )
                 })
@@ -2952,10 +2972,13 @@ async fn prompt_acp_session(
                 text.push_str("\n\n");
                 text.push_str(voice_note);
             }
-            blocks.insert(blocks.len().saturating_sub(1), json!({
-                "type": "text",
-                "text": text
-            }));
+            blocks.insert(
+                blocks.len().saturating_sub(1),
+                json!({
+                    "type": "text",
+                    "text": text
+                }),
+            );
         }
     }
     if let (Some(receipt), Some(blocks)) = (receipt, prompt.as_array_mut()) {
@@ -3071,7 +3094,10 @@ async fn register_task_worktree(
         .get_task(&id)
         .await?
         .ok_or_else(|| ServerError::NotFound(id.clone()))?;
-    let delivery = match (request.delivery_kind.as_deref(), request.delivery_proof.as_deref()) {
+    let delivery = match (
+        request.delivery_kind.as_deref(),
+        request.delivery_proof.as_deref(),
+    ) {
         (Some(kind), Some(proof)) => {
             let kind = worktree_reclaim::DeliveryKind::deserialize(kind.trim())
                 .ok_or_else(|| ServerError::InvalidRequest("unknown delivery kind".into()))?;
@@ -3848,9 +3874,10 @@ async fn spawn_agent_process(
     run_options: Option<&run_options::RunOptions>,
     call_lineage: Option<&(u32, Vec<String>)>,
 ) -> Result<AcpProcess, ServerError> {
-    let command = entrypoint.command.as_ref().ok_or_else(|| {
-        ServerError::InvalidRequest("ACP command must not be empty".to_string())
-    })?;
+    let command = entrypoint
+        .command
+        .as_ref()
+        .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".to_string()))?;
     let program = command
         .first()
         .ok_or_else(|| ServerError::InvalidRequest("ACP command must not be empty".into()))?;
@@ -6662,7 +6689,11 @@ channels:
             .unwrap();
 
         let handles = start_wecom_connectors(&state);
-        assert_eq!(handles.len(), 1, "only the default-owned connector may start");
+        assert_eq!(
+            handles.len(),
+            1,
+            "only the default-owned connector may start"
+        );
         for handle in handles {
             handle.abort();
             let _ = handle.await;
@@ -6676,7 +6707,9 @@ channels:
             },
         );
         let guest_state = state.for_account_id("guest").await.unwrap();
-        let guest_channels = list_channels(accounts::ScopedState(guest_state.clone())).await.0;
+        let guest_channels = list_channels(accounts::ScopedState(guest_state.clone()))
+            .await
+            .0;
         assert_eq!(guest_channels["channels"][0]["status"]["connected"], false);
         let error = send_channel_message(
             accounts::ScopedState(guest_state),
@@ -6688,7 +6721,9 @@ channels:
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, ServerError::InvalidRequest(message) if message.contains("not connected")));
+        assert!(
+            matches!(error, ServerError::InvalidRequest(message) if message.contains("not connected"))
+        );
     }
 
     /// Agents with a local command or endpoint must report availability on the
@@ -6725,9 +6760,7 @@ agents:
         let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
         let store = Arc::new(SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
-        let app = router(
-            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
-        );
+        let app = router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
 
         async fn get_json(app: &axum::Router, uri: &str) -> Value {
             let response = app
@@ -6785,8 +6818,14 @@ agents:
             .iter()
             .find(|r| r["agent_id"] == "endpoint-agent")
             .unwrap();
-        assert_eq!(runtime_missing["entrypoints"]["acp"]["available"], missing["available"]);
-        assert_eq!(runtime_endpoint["entrypoints"]["mcp"]["available"], endpoint["available"]);
+        assert_eq!(
+            runtime_missing["entrypoints"]["acp"]["available"],
+            missing["available"]
+        );
+        assert_eq!(
+            runtime_endpoint["entrypoints"]["mcp"]["available"],
+            endpoint["available"]
+        );
     }
 
     /// A relative command is spawned with `entrypoint.cwd`, so availability
@@ -6822,9 +6861,7 @@ agents:
         let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
         let store = Arc::new(SqliteStore::open_memory().unwrap());
         store.migrate().await.unwrap();
-        let app = router(
-            AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap(),
-        );
+        let app = router(AppState::new(directory, store, "local", "127.0.0.1:7474", None).unwrap());
         let response = app
             .oneshot(
                 Request::builder()
@@ -7835,7 +7872,10 @@ agents:
         assert_eq!(process.config_options[0]["currentValue"], "native-model");
         assert_eq!(process.config_options[1]["id"], "mode");
         assert_eq!(process.config_options[1]["currentValue"], "code");
-        assert_eq!(process.config_options[1]["options"][0]["description"], "Edit code");
+        assert_eq!(
+            process.config_options[1]["options"][0]["description"],
+            "Edit code"
+        );
         process.terminate().await;
     }
 }

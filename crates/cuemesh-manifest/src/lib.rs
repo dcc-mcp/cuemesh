@@ -308,6 +308,9 @@ pub struct AgentManifest {
     pub mcp_servers: BindingList<McpBinding>,
     #[serde(default)]
     pub capabilities: Capabilities,
+    /// Optional cap on concurrent scheduler runs targeting this runtime (agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runs: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -593,6 +596,8 @@ struct AgentDocument {
     #[serde(default)]
     tags: Option<Vec<String>>,
     #[serde(default)]
+    max_concurrent_runs: Option<usize>,
+    #[serde(default)]
     entrypoints: Option<BTreeMap<String, Entrypoint>>,
     #[serde(default)]
     skills: Option<BindingList<SkillBinding>>,
@@ -787,6 +792,15 @@ fn validate_document(path: &Path, document: &TeamDocument) -> Result<(), Compose
         }
     }
     for agent in &document.agents {
+        if agent.max_concurrent_runs == Some(0) {
+            return Err(ComposeError::InvalidDocument {
+                path: path.display().to_string(),
+                message: format!(
+                    "agent {} max_concurrent_runs must be a positive integer",
+                    agent.id
+                ),
+            });
+        }
         for (protocol, entrypoint) in agent.entrypoints.iter().flat_map(|items| items.iter()) {
             if entrypoint.command.is_some() && entrypoint.endpoint.is_some() {
                 return Err(ComposeError::EntrypointShapeConflict {
@@ -1325,6 +1339,10 @@ fn merge_agent(
         merge_optional(&mut existing.description, incoming.description);
         merge_optional(&mut existing.instructions, incoming.instructions);
         merge_optional(&mut existing.role, incoming.role);
+        merge_optional(
+            &mut existing.max_concurrent_runs,
+            incoming.max_concurrent_runs,
+        );
         if let Some(tags) = incoming.tags {
             for tag in tags {
                 if !existing.tags.iter().any(|item| item == &tag) {
@@ -1367,6 +1385,7 @@ fn merge_agent(
             description: incoming.description,
             instructions: incoming.instructions,
             role: incoming.role,
+            max_concurrent_runs: incoming.max_concurrent_runs,
             tags: incoming.tags.unwrap_or_default(),
             entrypoints: incoming.entrypoints.unwrap_or_default(),
             skills: incoming.skills.unwrap_or_default(),
@@ -2033,5 +2052,26 @@ agents:
             .unwrap();
         assert_eq!(gemini.protocol, ModelApiProtocol::Gemini);
         assert_eq!(gemini.protocol.as_str(), "gemini");
+    }
+
+    #[test]
+    fn max_concurrent_runs_validates_positive_integers_and_merges() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: limits\nagents:\n  - id: claude\n    type: claude\n    max_concurrent_runs: 2\n",
+        )
+        .unwrap();
+        let set = ManifestSet::load(dir.path()).unwrap();
+        assert_eq!(set.agent("claude").unwrap().max_concurrent_runs, Some(2));
+        fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata:\n  name: limits\nagents:\n  - id: claude\n    type: claude\n    max_concurrent_runs: 0\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            ManifestSet::load(dir.path()),
+            Err(ComposeError::InvalidDocument { .. })
+        ));
     }
 }

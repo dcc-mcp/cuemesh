@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("handoff_returns.sql"),
     include_str!("handoff_sender.sql"),
     include_str!("issues.sql"),
+    include_str!("postgres/009_task_waiting_reason.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -960,6 +961,56 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_runtimes: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        let now = now.to_owned();
+        let lease_until = lease_until.to_owned();
+        let lease_owner = lease_owner.to_owned();
+        let exclude_runtimes = exclude_runtimes.to_vec();
+        dispatch!(
+            self,
+            Store::claim_next_task_excluding,
+            &now,
+            &lease_until,
+            &lease_owner,
+            &exclude_runtimes
+        )
+    }
+
+    async fn sync_waiting_for_runtime_capacity(
+        &self,
+        now: &str,
+        saturated_runtimes: &[String],
+    ) -> Result<Vec<String>, PersistError> {
+        let now = now.to_owned();
+        let saturated_runtimes = saturated_runtimes.to_vec();
+        dispatch!(
+            self,
+            Store::sync_waiting_for_runtime_capacity,
+            &now,
+            &saturated_runtimes
+        )
+    }
+
+    async fn waiting_for_runtime_capacity_ids(&self) -> Result<Vec<String>, PersistError> {
+        dispatch!(self, Store::waiting_for_runtime_capacity_ids)
+    }
+
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let reason = reason.map(str::to_owned);
+        dispatch!(self, Store::set_task_waiting_reason, &id, reason.as_deref())
+    }
+
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError> {
         let now = now.to_owned();
         dispatch!(self, Store::recover_running_tasks, &now)
@@ -1115,7 +1166,10 @@ impl Store for PostgresStore {
         dispatch!(self, Store::list_approvals)
     }
 
-    async fn decide_pending_approval(&self, approval: &ApprovalRecord) -> Result<bool, PersistError> {
+    async fn decide_pending_approval(
+        &self,
+        approval: &ApprovalRecord,
+    ) -> Result<bool, PersistError> {
         let approval = approval.to_owned();
         dispatch!(self, Store::decide_pending_approval, &approval)
     }

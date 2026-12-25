@@ -34,8 +34,7 @@ use axum::http::request::Parts;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use cuemesh_core::platform::{
-    AuditEvent, AuditOutcome, AuditSink, AuthMethod, NoopAuditSink, Principal,
-    DEFAULT_WORKSPACE_ID,
+    AuditEvent, AuditOutcome, AuditSink, AuthMethod, NoopAuditSink, Principal, DEFAULT_WORKSPACE_ID,
 };
 use cuemesh_persist::RelationalStore;
 use hmac::{Hmac, Mac};
@@ -122,16 +121,15 @@ pub struct AccountScope {
     pub capability_key: Uuid,
     /// Per-account lane quota so a noisy account cannot starve the others.
     pub lanes: Arc<tokio::sync::Semaphore>,
+    /// Account-scoped per-runtime concurrency caps and active permit usage.
+    pub(crate) runtime_limits: scheduler::RuntimeLimits,
+    pub(crate) runtime_usage: scheduler::RuntimeUsage,
     /// A replay competes only with other experiments in this account.
     pub(crate) recall_experiment: Mutex<()>,
 }
 
 impl AccountScope {
-    pub(crate) fn new_root(
-        store: Arc<dyn Store>,
-        master_key: Uuid,
-        account_id: &str,
-    ) -> Arc<Self> {
+    pub(crate) fn new_root(store: Arc<dyn Store>, master_key: Uuid, account_id: &str) -> Arc<Self> {
         let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
         Arc::new(Self {
             account_id: account_id.to_string(),
@@ -153,6 +151,8 @@ impl AccountScope {
             inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             capability_key: derive_capability_key(master_key, account_id),
             lanes: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ACCOUNT_LANES)),
+            runtime_limits: Default::default(),
+            runtime_usage: Default::default(),
             recall_experiment: Mutex::new(()),
         })
     }
@@ -171,7 +171,8 @@ impl AccountScope {
 /// Derive a per-account HMAC key from the process master key so an artifact
 /// capability token minted for one account can never verify under another.
 pub(crate) fn derive_capability_key(master: Uuid, account_id: &str) -> Uuid {
-    let mut mac = Hmac::<Sha256>::new_from_slice(master.as_bytes()).expect("UUID is a valid HMAC key");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(master.as_bytes()).expect("UUID is a valid HMAC key");
     mac.update(b"cuemesh-artifact-cap-key-v1:");
     mac.update(account_id.as_bytes());
     let digest = mac.finalize().into_bytes();
@@ -309,11 +310,7 @@ impl AccountRegistry {
             if rec.revoked {
                 continue;
             }
-            if bool::from(
-                rec.token_hash
-                    .as_bytes()
-                    .ct_eq(candidate_hash.as_bytes()),
-            ) {
+            if bool::from(rec.token_hash.as_bytes().ct_eq(candidate_hash.as_bytes())) {
                 return Some(Principal {
                     subject_id: format!("account:{}", rec.id),
                     tenant_id: rec.id.clone(),
@@ -497,9 +494,11 @@ impl AccountRegistry {
             (view, inherit, generation)
         };
         if let Some(env) = envs.get_mut(id) {
-            *env.scope.account_secrets.write().map_err(|_| {
-                ServerError::Unavailable("account secrets lock poisoned".into())
-            })? = secrets;
+            *env.scope
+                .account_secrets
+                .write()
+                .map_err(|_| ServerError::Unavailable("account secrets lock poisoned".into()))? =
+                secrets;
             env.scope.set_inherits_host_secrets(inherit);
             *env = Arc::new(AccountEnv {
                 scope: env.scope.clone(),
@@ -524,12 +523,7 @@ impl AccountRegistry {
             rec.updated_at = now();
             save_records_to_dir(&base_dir, &guard)?;
         }
-        let account_scope = self
-            .envs
-            .lock()
-            .await
-            .get(id)
-            .map(|env| env.scope.clone());
+        let account_scope = self.envs.lock().await.get(id).map(|env| env.scope.clone());
         if let Some(scope) = account_scope {
             scope.live_calls.stop_all().await;
         }
@@ -553,9 +547,7 @@ impl AccountRegistry {
                 .records
                 .read()
                 .map_err(|_| ServerError::Unavailable("account registry lock poisoned".into()))?;
-            let rec = guard
-                .get(account_id)
-                .ok_or(ServerError::Unauthorized)?;
+            let rec = guard.get(account_id).ok_or(ServerError::Unauthorized)?;
             if rec.revoked {
                 return Err(ServerError::Unauthorized);
             }
@@ -579,7 +571,9 @@ impl AccountRegistry {
             (secrets, rec.inherit_host_secrets, rec.generation)
         };
 
-        let env = self.open_env(account_id, secrets, inherit, generation).await?;
+        let env = self
+            .open_env(account_id, secrets, inherit, generation)
+            .await?;
         self.publish_env(env).await
     }
 
@@ -627,6 +621,8 @@ impl AccountRegistry {
             inherit_host_secrets: Arc::new(std::sync::atomic::AtomicBool::new(inherit)),
             capability_key: derive_capability_key(self.master_key, account_id),
             lanes: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ACCOUNT_LANES)),
+            runtime_limits: Default::default(),
+            runtime_usage: Default::default(),
             recall_experiment: Mutex::new(()),
         });
 
@@ -883,9 +879,7 @@ pub(crate) async fn artifact_scope(
         return match state.for_principal(&principal).await {
             Ok(scoped) => {
                 request.extensions_mut().insert(principal);
-                request
-                    .extensions_mut()
-                    .insert(ScopedAppState(scoped));
+                request.extensions_mut().insert(ScopedAppState(scoped));
                 next.run(request).await
             }
             Err(err) => err.into_response(),
@@ -1029,9 +1023,7 @@ pub(crate) struct DeleteAccountQuery {
     confirm: Option<String>,
 }
 
-pub(crate) async fn get_me(
-    axum::Extension(principal): axum::Extension<Principal>,
-) -> Json<Value> {
+pub(crate) async fn get_me(axum::Extension(principal): axum::Extension<Principal>) -> Json<Value> {
     Json(json!({
         "account_id": principal.tenant_id,
         "subject_id": principal.subject_id,
@@ -1057,12 +1049,10 @@ pub(crate) async fn create_account(
     Json(req): Json<CreateAccountRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     require_owner(&principal)?;
-    let (account, token) = state.accounts.create_account(
-        &req.id,
-        req.label,
-        req.secrets,
-        req.inherit_host_secrets,
-    )?;
+    let (account, token) =
+        state
+            .accounts
+            .create_account(&req.id, req.label, req.secrets, req.inherit_host_secrets)?;
     record_audit(
         &state,
         &principal,
@@ -1149,7 +1139,9 @@ pub(crate) async fn delete_account(
         BTreeMap::from([("purged".into(), Value::Bool(query.purge))]),
     )
     .await;
-    Ok(Json(json!({ "id": id, "revoked": true, "purged": query.purge })))
+    Ok(Json(
+        json!({ "id": id, "revoked": true, "purged": query.purge }),
+    ))
 }
 
 #[allow(dead_code)]
@@ -1238,8 +1230,13 @@ agents:
     async fn harness_mutations_require_owner_and_audit_is_account_scoped() {
         let (_dir, state, app) = build_multi_account_app().await;
         let (_, alice) = req_json(
-            &app, "POST", "/api/v1/accounts", None, Some(json!({"id": "alice"})),
-        ).await;
+            &app,
+            "POST",
+            "/api/v1/accounts",
+            None,
+            Some(json!({"id": "alice"})),
+        )
+        .await;
         let token = alice["token"].as_str().unwrap();
         let plugins = "/api/v1/harness/plugins";
         let skills = "/api/v1/harness/plugins/skills-provider";
@@ -1253,15 +1250,26 @@ agents:
         }
         assert!(state.harness.kernel.is_enabled("skills-provider"));
         let principal = state.accounts.authenticate_token(token).unwrap();
-        record_audit(&state, &principal, "test.alice", "fixture", AuditOutcome::Allowed,
-                     BTreeMap::new()).await;
-        let (status, _) = req_json(
-            &app, "PATCH", skills, None, Some(json!({"enabled": false})),
-        ).await;
+        record_audit(
+            &state,
+            &principal,
+            "test.alice",
+            "fixture",
+            AuditOutcome::Allowed,
+            BTreeMap::new(),
+        )
+        .await;
+        let (status, _) =
+            req_json(&app, "PATCH", skills, None, Some(json!({"enabled": false}))).await;
         assert_eq!(status, StatusCode::OK);
         let (status, audit) = req_json(
-            &app, "GET", "/api/v1/harness/audit?limit=1", Some(token), None,
-        ).await;
+            &app,
+            "GET",
+            "/api/v1/harness/audit?limit=1",
+            Some(token),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(audit["count"], 1);
         assert_eq!(audit["events"][0]["action"], "test.alice");
@@ -1271,13 +1279,23 @@ agents:
     async fn desktop_snapshots_are_scoped_to_the_connected_account() {
         let (_dir, _state, app) = build_multi_account_app().await;
         let (_, account) = req_json(
-            &app, "POST", "/api/v1/accounts", None, Some(json!({"id":"alpha"})),
-        ).await;
+            &app,
+            "POST",
+            "/api/v1/accounts",
+            None,
+            Some(json!({"id":"alpha"})),
+        )
+        .await;
         let token = Some(account["token"].as_str().unwrap());
         let path = "/api/v1/client/state";
         let (status, _) = req_json(
-            &app, "POST", path, token, Some(json!({"appName":"studio-alpha"})),
-        ).await;
+            &app,
+            "POST",
+            path,
+            token,
+            Some(json!({"appName":"studio-alpha"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let (_, own) = req_json(&app, "GET", path, token, None).await;
         let (_, other) = req_json(&app, "GET", path, None, None).await;
@@ -1291,13 +1309,20 @@ agents:
         let (_dir, state, app) = build_multi_account_app().await;
         state.harness.add_skill_dirs(vec!["cli".into()]);
         for (dirs, expected) in [
-            (json!(["profile", "cli"]), vec![PathBuf::from("profile"), PathBuf::from("cli")]),
+            (
+                json!(["profile", "cli"]),
+                vec![PathBuf::from("profile"), PathBuf::from("cli")],
+            ),
             (json!([]), vec![PathBuf::from("cli")]),
         ] {
             let (status, _) = req_json(
-                &app, "PATCH", "/api/v1/harness/plugins/skills-provider", None,
+                &app,
+                "PATCH",
+                "/api/v1/harness/plugins/skills-provider",
+                None,
                 Some(json!({"config": {"dirs": dirs}})),
-            ).await;
+            )
+            .await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(state.harness.skill_dirs(), expected);
         }
@@ -1399,11 +1424,19 @@ agents:
         // 3. Non-owner account cannot administer other accounts
         let (st, _) = req_json(&app, "GET", "/api/v1/accounts", Some(&alice_tok), None).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        let (st, _) = req_json(&app, "DELETE", "/api/v1/accounts/bob", Some(&alice_tok), None).await;
+        let (st, _) = req_json(
+            &app,
+            "DELETE",
+            "/api/v1/accounts/bob",
+            Some(&alice_tok),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
 
         // 4. Per-account model-api secret isolation (alice available=true, bob available=false)
-        let (st, alice_agents) = req_json(&app, "GET", "/api/v1/agents", Some(&alice_tok), None).await;
+        let (st, alice_agents) =
+            req_json(&app, "GET", "/api/v1/agents", Some(&alice_tok), None).await;
         assert_eq!(st, StatusCode::OK);
         let alice_muse = alice_agents["agents"]
             .as_array()
@@ -1446,7 +1479,8 @@ agents:
         assert_eq!(st, StatusCode::CREATED);
 
         // Bob cannot list or access Alice's session or messages
-        let (st, bob_sessions) = req_json(&app, "GET", "/api/v1/sessions", Some(&bob_tok), None).await;
+        let (st, bob_sessions) =
+            req_json(&app, "GET", "/api/v1/sessions", Some(&bob_tok), None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(bob_sessions["sessions"].as_array().unwrap().len(), 0);
 
@@ -1546,11 +1580,25 @@ agents:
         let new_alice_tok = rotated["token"].as_str().unwrap().to_string();
         let (st, _) = req_json(&app, "GET", "/api/v1/accounts/me", Some(&alice_tok), None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
-        let (st, _) = req_json(&app, "GET", "/api/v1/accounts/me", Some(&new_alice_tok), None).await;
+        let (st, _) = req_json(
+            &app,
+            "GET",
+            "/api/v1/accounts/me",
+            Some(&new_alice_tok),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
 
         // Purge requires explicit confirmation
-        let (st, body) = req_json(&app, "DELETE", "/api/v1/accounts/bob?purge=true", None, None).await;
+        let (st, body) = req_json(
+            &app,
+            "DELETE",
+            "/api/v1/accounts/bob?purge=true",
+            None,
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         let (st, _) = req_json(
             &app,
@@ -1673,18 +1721,19 @@ agents:
     fn secrets_round_trip_through_encrypted_storage() {
         let mut secrets = BTreeMap::new();
         secrets.insert("MODEL_API_KEY".to_string(), "sk-secret-value".to_string());
-        let record = |secrets_enc: Option<String>, secrets: BTreeMap<String, String>| AccountRecord {
-            id: "alice".into(),
-            generation: Uuid::new_v4(),
-            label: None,
-            token_hash: "x".into(),
-            created_at: now(),
-            updated_at: now(),
-            revoked: false,
-            inherit_host_secrets: false,
-            secrets_enc,
-            secrets,
-        };
+        let record =
+            |secrets_enc: Option<String>, secrets: BTreeMap<String, String>| AccountRecord {
+                id: "alice".into(),
+                generation: Uuid::new_v4(),
+                label: None,
+                token_hash: "x".into(),
+                created_at: now(),
+                updated_at: now(),
+                revoked: false,
+                inherit_host_secrets: false,
+                secrets_enc,
+                secrets,
+            };
 
         // Without a key, encryption is skipped and the plaintext bundle is kept.
         assert!(encrypt_secrets_with(None, &secrets).unwrap().is_none());
@@ -1699,7 +1748,10 @@ agents:
             .unwrap()
             .expect("encrypted");
         assert!(!encoded.contains("sk-secret-value"));
-        assert_eq!(decrypt_secrets_with(None, &record(Some(encoded.clone()), BTreeMap::new())), None);
+        assert_eq!(
+            decrypt_secrets_with(None, &record(Some(encoded.clone()), BTreeMap::new())),
+            None
+        );
         assert_eq!(
             decrypt_secrets_with(key, &record(Some(encoded.clone()), BTreeMap::new())),
             Some(secrets.clone())
@@ -1707,7 +1759,10 @@ agents:
 
         // A different key must not decrypt it.
         assert_eq!(
-            decrypt_secrets_with(Some([9u8; 32]), &record(Some(encoded.clone()), BTreeMap::new())),
+            decrypt_secrets_with(
+                Some([9u8; 32]),
+                &record(Some(encoded.clone()), BTreeMap::new())
+            ),
             None
         );
 
@@ -1721,6 +1776,8 @@ agents:
         );
 
         // An empty bundle never produces ciphertext.
-        assert!(encrypt_secrets_with(key, &BTreeMap::new()).unwrap().is_none());
+        assert!(encrypt_secrets_with(key, &BTreeMap::new())
+            .unwrap()
+            .is_none());
     }
 }
