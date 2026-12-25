@@ -54,6 +54,7 @@ impl Sessions {
 pub(super) struct RuntimeSession {
     agent_id: Option<String>,
     upstream: Option<String>,
+    cwd: Option<String>,
     prompted: bool,
 }
 
@@ -65,22 +66,24 @@ impl RuntimeSession {
         session: &str,
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<String, ServerError> {
-        if let Some(upstream) = &self.upstream {
-            if self.agent_id.as_deref() == Some(agent.id.as_str()) {
-                return Ok(upstream.clone());
-            }
-            // A prior turn on this session ran on a different agent (e.g. after
-            // runtime fallback). Close the previous agent's process under its
-            // owning ID and reset `prompted` so the new runtime replays history.
-            let previous_agent = self.agent_id.clone().unwrap_or_else(|| agent.id.clone());
-            self.disconnect(state, &previous_agent, session).await;
-        }
         let bound = state.runtime_sessions.bound_task(session).await;
         let cwd = state.task_cwd(bound.as_ref(), entry).await.or_else(|| {
             managed_stdio(entry)
                 .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
                 .flatten()
         });
+        if let Some(upstream) = &self.upstream {
+            if self.agent_id.as_deref() == Some(agent.id.as_str()) && self.cwd == cwd {
+                return Ok(upstream.clone());
+            }
+            // A prior turn on this session ran on a different agent (e.g. after
+            // runtime fallback) or working directory (e.g. options probe or a
+            // non-worktree turn before a task worktree). Close the previous
+            // process under its owning ID and reset `prompted` so the new
+            // runtime replays history in the target cwd.
+            let previous_agent = self.agent_id.clone().unwrap_or_else(|| agent.id.clone());
+            self.disconnect(state, &previous_agent, session).await;
+        }
         let response = acp_request_inner(
             state,
             &agent.id,
@@ -105,6 +108,7 @@ impl RuntimeSession {
             .to_owned();
         self.agent_id = Some(agent.id.clone());
         self.upstream = Some(upstream.clone());
+        self.cwd = cwd;
         if managed_stdio(entry) {
             let replay = async {
                 let process = process(state, &agent.id, session, &upstream).await?;
@@ -136,6 +140,7 @@ impl RuntimeSession {
 
     pub(super) async fn disconnect(&mut self, state: &AppState, agent: &str, session: &str) {
         self.prompted = false;
+        self.cwd = None;
         let owner = self.agent_id.take();
         let owner_agent = owner.as_deref().unwrap_or(agent);
         if let Some(upstream) = self.upstream.take() {

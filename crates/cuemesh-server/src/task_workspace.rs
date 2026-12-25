@@ -163,10 +163,9 @@ pub(super) fn worktree_path(state: &AppState, task: &TaskRecord, checkout: &Path
 /// and model-api transports are excluded: their launch path does not consume
 /// the CueMesh-resolved task cwd.
 async fn runtime_capable(state: &AppState, entrypoint: &cuemesh_manifest::Entrypoint) -> bool {
-    let Some(discovery) = state.local_discovery.as_ref() else {
-        return false;
-    };
-    let _ = runtime_discovery::LocalDiscovery::snapshot(discovery, false).await;
+    if let Some(discovery) = state.local_discovery.as_ref() {
+        let _ = runtime_discovery::LocalDiscovery::snapshot(discovery, false).await;
+    }
     crate::session_runtime::managed_stdio(entrypoint)
 }
 
@@ -382,9 +381,15 @@ pub(super) async fn prepare(
     }
     let target = worktree_path(state, task, checkout);
     let Some(base) = base_commit(checkout) else {
-        return Err(ServerError::InvalidRequest(
-            "repository has no base commit for a worktree".into(),
-        ));
+        return handle_unavailable(
+            state,
+            task,
+            class,
+            "repository has no base commit for a worktree",
+            None,
+            details,
+        )
+        .await;
     };
     let record = load_record(state, task).await;
     let expected = record
@@ -437,7 +442,7 @@ pub(super) async fn prepare(
         )
         .await;
     }
-    let branch = format!("cuemesh/{}", sanitize(&task.id));
+    let branch = format!("task/{}", sanitize(&task.id));
     let result = git_in(
         checkout,
         &["worktree", "add", "-b", &branch, target_str.as_ref(), &base],
@@ -449,6 +454,7 @@ pub(super) async fn prepare(
                     .await
             {
                 let _ = git_in(checkout, &["worktree", "remove", target_str.as_ref()]);
+                let _ = git_in(checkout, &["branch", "-D", &branch]);
                 return Err(error);
             }
             details.insert("base_commit".into(), json!(base));
@@ -497,13 +503,17 @@ pub(super) async fn publish_delivery(
     if !is_git_worktree(checkout, &worktree) {
         return;
     }
-    let pinned_base = record.get("base_commit").and_then(Value::as_str);
-    if let (Some(base), Some(head)) = (pinned_base, base_commit(&worktree)) {
-        if head != base {
-            return;
-        }
+    let Some(pinned_base) = record.get("base_commit").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(head) = base_commit(&worktree) else {
+        return;
+    };
+    if head != pinned_base {
+        return;
     }
-    let Some(proof) = publish_delivery_receipt(state, task, &worktree, pinned_base, output) else {
+    let Some(proof) = publish_delivery_receipt(state, task, &worktree, Some(pinned_base), output)
+    else {
         return;
     };
     let _ = crate::worktree_reclaim::record_ownership(

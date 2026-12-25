@@ -817,54 +817,37 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     // A blocked write task ends as `failed` with the effective mode recorded.
     let lane_key =
         session_runtime::key(task.session_id.as_deref().unwrap_or_default(), &task).into_owned();
-    async fn fail_task(state: &AppState, task: &mut TaskRecord, error: String) {
-        task.status = "failed".into();
-        task.last_error = Some(error);
-        task.updated_at = now();
-        task.completed_at = Some(task.updated_at.clone());
-        let _ = state.store.finish_claimed_task(task, None, None).await;
-    }
-    let workspace = {
-        let directory = match custom_agents::for_agent(state, &task.agent_id).await {
-            Ok(directory) => directory,
-            Err(error) => {
-                fail_task(state, &mut task, error.to_string()).await;
-                return;
-            }
-        };
-        let agent = match directory.agent(&task.agent_id) {
-            Ok(agent) => agent,
-            Err(error) => {
-                fail_task(state, &mut task, error.to_string()).await;
-                return;
-            }
-        };
+    let prepared = async {
+        let directory = custom_agents::for_agent(state, &task.agent_id).await?;
+        let agent = directory.agent(&task.agent_id)?;
         match agent
             .entrypoints
             .get("acp")
             .filter(|_| !model_api::is_model_api_agent(agent))
         {
-            Some(entrypoint) => match task_workspace::prepare(state, &task, entrypoint).await {
-                Ok(workspace) => {
-                    state.runtime_sessions.bind_task(&lane_key, &task).await;
-                    workspace
-                }
-                Err(error) => {
-                    fail_task(state, &mut task, error.to_string()).await;
-                    return;
-                }
-            },
+            Some(entrypoint) => {
+                let workspace = task_workspace::prepare(state, &task, entrypoint).await?;
+                state.runtime_sessions.bind_task(&lane_key, &task).await;
+                Ok(workspace)
+            }
             None => {
                 state.runtime_sessions.bind_task(&lane_key, &task).await;
-                None
+                Ok(None)
             }
         }
-    };
-    let prepared_worktree = workspace.is_some();
-    if let Some(cwd) = workspace {
-        task.execution_dir = Some(cwd.to_string_lossy().into_owned());
     }
-    let outcome = work_attempt(state, &task).await;
+    .await;
+    let prepare_failed = prepared.is_err();
+    let (prepared_worktree, outcome) = match prepared {
+        Ok(workspace) => {
+            let prepared_worktree = workspace.is_some();
+            if let Some(cwd) = workspace {
+                task.execution_dir = Some(cwd.to_string_lossy().into_owned());
+            }
+            (prepared_worktree, work_attempt(state, &task).await)
+        }
+        Err(error) => (false, Err(error)),
+    };
     let timestamp = now();
     task.updated_at = timestamp.clone();
     if let Err(error) = &outcome {
@@ -909,6 +892,11 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
                 }
+                _ if prepare_failed => {
+                    task.last_error = Some(error_text);
+                    task.status = "failed".into();
+                    task.completed_at = Some(timestamp);
+                }
                 ServerError::ModelApi { retryable, .. } => {
                     task.last_error = Some(error_text);
                     if *retryable && task.attempts < task.max_attempts {
@@ -945,9 +933,6 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .disconnect(state, &task.agent_id, &lane_key)
             .await;
     }
-    if prepared_worktree && task.status == "completed" {
-        task_workspace::publish_delivery(state, &task, output.as_ref()).await;
-    }
     let committed = state
         .store
         .finish_claimed_task(&task, output.as_ref(), usage.as_ref())
@@ -965,6 +950,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .ok()
             .flatten()
             .is_some_and(|current| current.status == "completed");
+    if prepared_worktree && completed {
+        task_workspace::publish_delivery(state, &task, output.as_ref()).await;
+    }
     if matches!(committed, Ok(true)) && terminal(&task.status) {
         super::superagent::on_task_finished(state, &task).await;
     }

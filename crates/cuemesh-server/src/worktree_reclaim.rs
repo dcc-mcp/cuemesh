@@ -135,16 +135,26 @@ pub(crate) async fn record_ownership(
         "worktree": worktree.as_os_str().to_str().unwrap_or_default(),
         "delivery": delivery,
     });
-    let (revision, mut map) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
-    let object = map.as_object_mut().ok_or_else(|| {
-        ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
-    })?;
-    object.insert(worktree_key, entry);
-    state
-        .store
-        .replace_settings(OWNERSHIP_SETTINGS_KEY, revision, map)
-        .await?;
-    Ok(())
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        let (revision, mut map) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
+        let object = map.as_object_mut().ok_or_else(|| {
+            ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
+        })?;
+        object.insert(worktree_key.clone(), entry.clone());
+        match state
+            .store
+            .replace_settings(OWNERSHIP_SETTINGS_KEY, revision, map)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(cuemesh_persist::PersistError::StaleRevision) if attempt + 1 < MAX_ATTEMPTS => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(cuemesh_persist::PersistError::StaleRevision.into())
 }
 
 /// Return whether `task_id` currently owns a registered linked Git worktree.
@@ -451,7 +461,8 @@ fn verify_published_commit(checkout: &Path, worktree: &Path, proof: &str) -> Opt
         }
         // A task's own local branch is not proof of delivery; only refs published
         // outside the task branch namespace count (e.g. main, published/*, tags).
-        if reference.starts_with("refs/heads/task/") {
+        if reference.starts_with("refs/heads/task/") || reference.starts_with("refs/heads/cuemesh/")
+        {
             continue;
         }
         if git_ok(checkout, &["merge-base", "--is-ancestor", &head, reference])
@@ -942,5 +953,43 @@ mod tests {
             target
         ));
         assert!(!is_ignored_target("src/a.html", target));
+    }
+
+    #[test]
+    fn verify_published_commit_rejects_task_and_cuemesh_local_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = git_command(cwd, args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        run_git(&repo, &["config", "user.name", "Fixture"]);
+        fs::write(repo.join("README.md"), "initial\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "initial"]);
+
+        for prefix in ["cuemesh", "task"] {
+            let branch = format!("{prefix}/run-unpushed");
+            let worktree = dir.path().join(format!("wt-{prefix}"));
+            let worktree_str = worktree.to_string_lossy().into_owned();
+            run_git(&repo, &["worktree", "add", "-b", &branch, &worktree_str]);
+            fs::write(worktree.join(format!("{prefix}.txt")), "local\n").unwrap();
+            run_git(&worktree, &["add", "."]);
+            run_git(&worktree, &["commit", "-q", "-m", "local commit"]);
+            let head = run_git(&worktree, &["rev-parse", "HEAD"]);
+            let reason = verify_published_commit(&repo, &worktree, &head);
+            assert!(
+                reason.is_some(),
+                "local branch {branch} must not count as published"
+            );
+        }
     }
 }

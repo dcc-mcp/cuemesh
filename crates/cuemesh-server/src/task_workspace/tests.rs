@@ -714,3 +714,513 @@ agents:
     assert_ne!(proofs[0], proofs[1]);
     assert_clean(&repo);
 }
+
+#[tokio::test]
+async fn warm_session_reconnects_into_worktree_after_non_worktree_turn() {
+    let f = Fixture::open().await;
+    let first = f
+        .api(
+            "tasks",
+            json!({
+                "agent_id": "acp",
+                "prompt": "non-worktree turn",
+                "context": {"kind": "other", "app": "cuemesh", "task_class": "other"}
+            }),
+        )
+        .await;
+    let session_id = first["session_id"].as_str().unwrap().to_owned();
+    let claimed_first = f
+        .state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    conversations::execute_task(&f.state, claimed_first).await;
+    assert_eq!(
+        fs::read_to_string(&f.cwd_log).unwrap().trim(),
+        f.repo.to_string_lossy()
+    );
+
+    let second = f
+        .api(
+            "tasks",
+            json!({
+                "session_id": session_id,
+                "agent_id": "acp",
+                "prompt": "write in worktree",
+                "context": {"kind": "other", "app": "cuemesh", "task_class": "repository_write"}
+            }),
+        )
+        .await;
+    let claimed_second = f
+        .state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_second.id, second["id"]);
+    conversations::execute_task(&f.state, claimed_second.clone()).await;
+    let finished = f
+        .state
+        .store
+        .get_task(&claimed_second.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        finished.status,
+        "completed",
+        "{}",
+        finished.last_error.unwrap_or_default()
+    );
+    let mode = f.mode(&claimed_second.id).await;
+    let worktree = PathBuf::from(mode["cwd"].as_str().unwrap());
+    assert_ne!(worktree, f.repo);
+    assert_eq!(
+        fs::read_to_string(&f.cwd_log).unwrap().trim(),
+        worktree.to_string_lossy()
+    );
+    assert_clean(&f.repo);
+}
+
+#[tokio::test]
+async fn task_branch_uses_task_prefix_and_publish_delivery_fails_closed_without_base() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint();
+    let mut task = f.task("run_branch", "repository_write");
+    task.session_id = None;
+    f.state.store.upsert_task(&task).await.unwrap();
+    let cwd = task_workspace::prepare(&f.state, &task, &entry)
+        .await
+        .unwrap()
+        .expect("worktree created");
+    assert_eq!(
+        git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "task/run_branch"
+    );
+
+    let key = format!("task_workspace:{}", task.id);
+    let (revision, mut stored) = f.state.store.settings(&key).await.unwrap();
+    stored["workspace_mode"]
+        .as_object_mut()
+        .unwrap()
+        .remove("base_commit");
+    f.state
+        .store
+        .replace_settings(&key, revision, stored)
+        .await
+        .unwrap();
+    task_workspace::publish_delivery(&f.state, &task, None).await;
+    let (_, registry) = f.state.store.settings("task_worktrees").await.unwrap();
+    let owned = registry
+        .as_object()
+        .and_then(|map| map.values().find(|v| v["task_id"] == json!(task.id)))
+        .expect("owned worktree registered");
+    assert!(owned["delivery"].is_null());
+}
+
+#[tokio::test]
+async fn cancelled_task_does_not_publish_delivery_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready_file = dir.path().join("ready");
+    let go_file = dir.path().join("go");
+    let peer = dir.path().join("cancel_peer.cjs");
+    fs::write(
+        &peer,
+        r#"
+const {createInterface} = require('node:readline')
+const fs = require('node:fs')
+const send = value => console.log(JSON.stringify(value))
+createInterface({input:process.stdin}).on('line', line => {
+  const msg = JSON.parse(line)
+  const {id, method} = msg
+  if (method === 'initialize') return send({id, result:{protocolVersion:1, agentCapabilities:{}}})
+  if (method === 'session/new') return send({id, result:{sessionId:'cancel-session'}})
+  if (method === 'session/prompt') {
+    fs.writeFileSync(process.env.CUEMESH_TEST_READY, '1')
+    const wait = () => {
+      if (fs.existsSync(process.env.CUEMESH_TEST_GO)) {
+        return send({id, result:{stopReason:'end_turn'}})
+      }
+      setTimeout(wait, 20)
+    }
+    return wait()
+  }
+  if (method === 'initialized') return
+  send({id, error:{message:`unexpected method: ${method}`}})
+})
+"#,
+    )
+    .unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    fs::write(repo.join("README.md"), "initial\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    let manifests = dir.path().join("manifests");
+    fs::create_dir_all(&manifests).unwrap();
+    fs::write(
+        manifests.join("team.cuemesh.yaml"),
+        format!(
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: cancel-delivery-test
+agents:
+  - id: acp
+    type: generic
+    entrypoints:
+      acp:
+        command: ["node", {peer}]
+        cwd: {cwd}
+        env:
+          CUEMESH_TEST_READY: {ready}
+          CUEMESH_TEST_GO: {go}
+    capabilities:
+      sessions: supported
+      acp: supported
+"#,
+            peer = json!(peer),
+            cwd = json!(repo),
+            ready = json!(ready_file),
+            go = json!(go_file)
+        ),
+    )
+    .unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("test.db")).unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::new(
+        Directory::new(ManifestSet::load(&manifests).unwrap()),
+        store,
+        "local",
+        "127.0.0.1:0",
+        None,
+    )
+    .unwrap()
+    .with_personal_directory(dir.path().join("personal"))
+    .with_manifest_directory(manifests)
+    .with_accounts_directory(dir.path().join("accounts"))
+    .with_runtimes_directory(dir.path().join("runtimes"))
+    .with_local_runtime_defaults(dir.path().join("workspace"));
+    let app = router(state.clone());
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tasks")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "agent_id": "acp",
+                        "prompt": "cancel before commit",
+                        "context": {"kind": "other", "app": "cuemesh", "task_class": "repository_write"},
+                        "max_attempts": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let claimed = state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    let runner_state = state.clone();
+    let runner_task = claimed.clone();
+    let handle = tokio::spawn(async move {
+        conversations::execute_task(&runner_state, runner_task).await;
+    });
+
+    for _ in 0..100 {
+        if ready_file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ready_file.exists(), "peer never reached session/prompt");
+    // Bump lease generation so the running worker becomes stale before commit.
+    let mut fenced = state.store.get_task(&claimed.id).await.unwrap().unwrap();
+    fenced.status = "cancelled".into();
+    fenced.lease_generation += 1;
+    fenced.updated_at = now();
+    fenced.completed_at = Some(fenced.updated_at.clone());
+    state.store.upsert_task(&fenced).await.unwrap();
+    fs::write(&go_file, "1").unwrap();
+    handle.await.unwrap();
+
+    let finished = state.store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(finished.status, "cancelled");
+    let (_, registry) = state.store.settings("task_worktrees").await.unwrap();
+    let owned = registry
+        .as_object()
+        .and_then(|map| map.values().find(|v| v["task_id"] == json!(claimed.id)))
+        .expect("owned worktree registered");
+    assert!(
+        owned["delivery"].is_null(),
+        "stale cancelled run must not publish delivery receipt"
+    );
+}
+
+#[tokio::test]
+async fn blocked_write_task_routes_through_runtime_fallback_and_fails_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = dir.path().join("workspace_peer.cjs");
+    fs::write(&peer, include_str!("workspace_peer.cjs")).unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    fs::write(repo.join("README.md"), "initial\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    let cwd_log = dir.path().join("peer-cwd.txt");
+    let manifests = dir.path().join("manifests");
+    fs::create_dir_all(&manifests).unwrap();
+    fs::write(
+        manifests.join("team.cuemesh.yaml"),
+        format!(
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: fallback-workspace-test
+agents:
+  - id: acp_http
+    type: generic
+    entrypoints:
+      acp:
+        endpoint: "http://127.0.0.1:1"
+        cwd: {cwd}
+    capabilities:
+      sessions: supported
+      acp: supported
+  - id: acp_stdio
+    type: generic
+    entrypoints:
+      acp:
+        command: ["node", {peer}]
+        cwd: {cwd}
+        env:
+          CUEMESH_TEST_CWD_LOG: {cwd_log}
+    capabilities:
+      sessions: supported
+      acp: supported
+"#,
+            peer = json!(peer),
+            cwd = json!(repo),
+            cwd_log = json!(cwd_log)
+        ),
+    )
+    .unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("test.db")).unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::new(
+        Directory::new(ManifestSet::load(&manifests).unwrap()),
+        store,
+        "local",
+        "127.0.0.1:0",
+        None,
+    )
+    .unwrap()
+    .with_personal_directory(dir.path().join("personal"))
+    .with_manifest_directory(manifests)
+    .with_accounts_directory(dir.path().join("accounts"))
+    .with_runtimes_directory(dir.path().join("runtimes"))
+    .with_local_runtime_defaults(dir.path().join("workspace"));
+    let app = router(state.clone());
+
+    // 1. With a compatible fallback runtime, the blocked write task reroutes cleanly.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tasks")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "agent_id": "acp_http",
+                        "prompt": "fallback write",
+                        "runtime_fallback": ["acp_stdio"],
+                        "context": {"kind": "other", "app": "cuemesh", "task_class": "repository_write"},
+                        "max_attempts": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let claimed = state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    conversations::execute_task(&state, claimed.clone()).await;
+    let requeued = state.store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(requeued.agent_id, "acp_stdio");
+    assert_eq!(requeued.status, "queued");
+    assert_eq!(
+        requeued.context.as_ref().unwrap()["runtime_fallback_status"],
+        json!("fallback_dispatched")
+    );
+
+    let fallback_claim = state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fallback_claim.id, claimed.id);
+    assert_eq!(fallback_claim.agent_id, "acp_stdio");
+    conversations::execute_task(&state, fallback_claim).await;
+    let completed = state.store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(
+        completed.status,
+        "completed",
+        "{}",
+        completed.last_error.unwrap_or_default()
+    );
+    let (_, stored) = state
+        .store
+        .settings(&format!("task_workspace:{}", claimed.id))
+        .await
+        .unwrap();
+    assert_eq!(stored["workspace_mode"]["mode"], json!(MODE_WORKTREE));
+    assert_clean(&repo);
+
+    // 2. Without fallback, a blocked write task settles immediately as `failed` (not `retry_wait`).
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tasks")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "agent_id": "acp_http",
+                        "prompt": "blocked without fallback",
+                        "context": {"kind": "other", "app": "cuemesh", "task_class": "repository_write"},
+                        "max_attempts": 3
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let claimed = state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    conversations::execute_task(&state, claimed.clone()).await;
+    let failed = state.store.get_task(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+}
+
+#[tokio::test]
+async fn unborn_repo_records_fallback_and_blocked_modes() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint();
+    let unborn = f._dir.path().join("unborn");
+    fs::create_dir_all(&unborn).unwrap();
+    git(&unborn, &["init", "-q"]);
+
+    let mut read = f.task("run_unborn_read", "repository_read");
+    read.execution_dir = Some(unborn.to_string_lossy().into_owned());
+    assert_eq!(
+        task_workspace::prepare(&f.state, &read, &entry)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        f.mode("run_unborn_read").await["mode"],
+        json!(MODE_FALLBACK)
+    );
+
+    let mut write = f.task("run_unborn_write", "repository_write");
+    write.execution_dir = Some(unborn.to_string_lossy().into_owned());
+    let error = task_workspace::prepare(&f.state, &write, &entry)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ServerError::Unavailable(_)));
+    assert_eq!(
+        f.mode("run_unborn_write").await["mode"],
+        json!(MODE_BLOCKED)
+    );
+}
+
+#[tokio::test]
+async fn record_ownership_failure_rolls_back_worktree_and_branch() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint();
+    let (revision, _) = f.state.store.settings("task_worktrees").await.unwrap();
+    f.state
+        .store
+        .replace_settings("task_worktrees", revision, json!([]))
+        .await
+        .unwrap();
+
+    let task = f.task("run_rollback", "repository_write");
+    let target = task_workspace::worktree_path(&f.state, &task, &f.repo);
+    assert!(task_workspace::prepare(&f.state, &task, &entry)
+        .await
+        .is_err());
+    assert!(!target.exists(), "rolled-back worktree should be removed");
+    assert_eq!(
+        git(&f.repo, &["branch", "--list", "task/run_rollback"]),
+        "",
+        "rolled-back task branch should be deleted"
+    );
+
+    // Restoring the registry lets a retry create the worktree and branch cleanly.
+    let (revision, _) = f.state.store.settings("task_worktrees").await.unwrap();
+    f.state
+        .store
+        .replace_settings("task_worktrees", revision, json!({}))
+        .await
+        .unwrap();
+    let retried = task_workspace::prepare(&f.state, &task, &entry)
+        .await
+        .unwrap()
+        .expect("retry should succeed after rollback");
+    assert_eq!(retried, target);
+}
+
+#[tokio::test]
+async fn manifest_stdio_runtime_prepares_worktree_without_local_discovery() {
+    let f = Fixture::open().await;
+    let mut state = f.state.clone();
+    state.local_discovery = None;
+    let entry = f.entrypoint();
+    let task = f.task("run_no_discovery", "repository_write");
+    let worktree = task_workspace::prepare(&state, &task, &entry)
+        .await
+        .unwrap()
+        .expect("managed stdio runtime should not require local discovery");
+    assert_ne!(worktree, f.repo);
+    assert_eq!(
+        f.mode("run_no_discovery").await["mode"],
+        json!(MODE_WORKTREE)
+    );
+}
