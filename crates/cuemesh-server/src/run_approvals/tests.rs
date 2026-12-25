@@ -292,18 +292,92 @@ async fn dropping_the_write_future_releases_only_its_reservation() {
 }
 
 #[test]
-fn parses_pi_extension_ui_options() {
-    let options = parse_pi_ui_options(&json!({
-        "title": "Run command",
-        "message": "Allow `ls`?",
-        "options": [
-            {"value": "allow_once", "label": "Allow once"},
-            {"id": "deny", "name": "Deny"}
-        ]
-    }));
-    assert_eq!(options.len(), 2);
-    assert_eq!(options[0].id, "allow_once");
-    assert_eq!(options[0].label, "Allow once");
-    assert_eq!(options[1].id, "deny");
-    assert!(parse_pi_ui_options(&json!({"options": []})).is_empty());
+fn plans_pi_extension_ui_dialogs_and_skips_fire_and_forget_notifications() {
+    for method in [
+        "notify",
+        "setStatus",
+        "setWidget",
+        "setTitle",
+        "set_editor_text",
+    ] {
+        assert!(
+            plan_pi_ui_dialog(&json!({
+                "type": "extension_ui_request",
+                "id": "ui-1",
+                "method": method,
+                "message": "Heads up"
+            }))
+            .is_none(),
+            "{method} is fire-and-forget and must not open a pending dialog"
+        );
+    }
+
+    let select_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-2",
+        "method": "select",
+        "title": "Allow dangerous command?",
+        "options": ["Allow", "Block"]
+    }))
+    .expect("select dialog plan");
+    assert_eq!(select_plan.options.len(), 3);
+    assert_eq!(select_plan.options[0].id, "Allow");
+    assert_eq!(select_plan.options[1].id, "Block");
+    assert_eq!(select_plan.options[2].id, "cancel");
+    assert_eq!(
+        select_plan.replies["Allow"].clone().into_wire("ui-2"),
+        json!({"type": "extension_ui_response", "id": "ui-2", "value": "Allow"})
+    );
+    assert_eq!(
+        select_plan.replies["cancel"].clone().into_wire("ui-2"),
+        json!({"type": "extension_ui_response", "id": "ui-2", "cancelled": true})
+    );
+
+    let confirm_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-3",
+        "method": "confirm",
+        "title": "Clear session?",
+        "message": "All messages will be lost."
+    }))
+    .expect("confirm dialog plan");
+    assert_eq!(
+        confirm_plan.replies["confirm"].clone().into_wire("ui-3"),
+        json!({"type": "extension_ui_response", "id": "ui-3", "confirmed": true})
+    );
+    assert_eq!(
+        confirm_plan.replies["deny"].clone().into_wire("ui-3"),
+        json!({"type": "extension_ui_response", "id": "ui-3", "confirmed": false})
+    );
+    assert_eq!(
+        confirm_plan.replies["cancel"].clone().into_wire("ui-3"),
+        json!({"type": "extension_ui_response", "id": "ui-3", "cancelled": true})
+    );
+
+    let editor_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-4",
+        "method": "editor",
+        "title": "Edit",
+        "prefill": "hello"
+    }))
+    .expect("editor dialog plan");
+    assert_eq!(
+        editor_plan.replies["accept_prefill"]
+            .clone()
+            .into_wire("ui-4"),
+        json!({"type": "extension_ui_response", "id": "ui-4", "value": "hello"})
+    );
+
+    let input_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-5",
+        "method": "input",
+        "title": "Enter value"
+    }))
+    .expect("input dialog plan");
+    assert_eq!(
+        input_plan.replies["cancel"].clone().into_wire("ui-5"),
+        json!({"type": "extension_ui_response", "id": "ui-5", "cancelled": true})
+    );
 }

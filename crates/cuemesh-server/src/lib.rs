@@ -2898,8 +2898,14 @@ async fn prompt_acp_session(
         )
     };
     let opening = runtime.first_prompt();
+    let include_history = is_claude_cli(entrypoint)
+        || if native_pi {
+            !pi_rpc::has_saved_session(state, &runtime_key).await
+        } else {
+            opening
+        };
 
-    let mut prompt = if is_claude_cli(entrypoint) || native_pi || opening {
+    let mut prompt = if include_history {
         let messages = state.store.list_messages(session_id).await?;
         let raw_history = messages
             .iter()
@@ -3022,7 +3028,19 @@ async fn prompt_acp_session(
         privacy: &stream_privacy::Stream::new(state),
     };
     if native_pi {
-        return pi_rpc::prompt(state, &runtime_key, entrypoint, &prompt, sink).await;
+        let instructions = settings::instructions(state, agent).await?;
+        let result = pi_rpc::prompt(
+            state,
+            &runtime_key,
+            entrypoint,
+            instructions.as_deref(),
+            &prompt,
+            sink,
+            Some(user),
+        )
+        .await?;
+        runtime.prompt_succeeded();
+        return Ok(result);
     }
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;

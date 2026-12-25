@@ -541,53 +541,282 @@ pub(super) async fn request_acp_permission(
     }
 }
 
-fn parse_pi_ui_options(params: &Value) -> Vec<ApprovalOptionView> {
-    let Some(items) = params.get("options").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let value = item
-            .get("value")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let label = item
-            .get("label")
-            .or_else(|| item.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (Some(id), Some(label)) = (value, label) else {
-            continue;
-        };
-        out.push(ApprovalOptionView {
-            id: id.to_owned(),
-            label: label.to_owned(),
-            kind: item
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        });
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PiUiReplyKind {
+    Value(String),
+    Confirmed(bool),
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+struct PiUiPlan {
+    title: String,
+    detail: String,
+    options: Vec<ApprovalOptionView>,
+    replies: HashMap<String, PiUiReplyKind>,
+}
+
+impl PiUiReplyKind {
+    fn into_wire(self, request_id: &str) -> Value {
+        match self {
+            Self::Value(value) => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "value": value,
+            }),
+            Self::Confirmed(confirmed) => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "confirmed": confirmed,
+            }),
+            Self::Cancelled => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "cancelled": true,
+            }),
+        }
     }
-    out
+}
+
+fn is_pi_fire_and_forget_method(method: &str) -> bool {
+    matches!(
+        method,
+        "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text"
+    )
+}
+
+fn build_pi_select_options(
+    params: &Value,
+) -> (Vec<ApprovalOptionView>, HashMap<String, PiUiReplyKind>) {
+    let mut out = Vec::new();
+    let mut replies = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(items) = params.get("options").and_then(Value::as_array) {
+        for (index, item) in items.iter().enumerate() {
+            let (raw_value, label, kind) = if let Some(text) = item.as_str() {
+                let trimmed = text.trim();
+                let label = if trimmed.is_empty() {
+                    format!("Option {}", index + 1)
+                } else {
+                    trimmed.to_owned()
+                };
+                (text.to_owned(), label, None)
+            } else {
+                let Some(raw) = item
+                    .get("value")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let label = item
+                    .get("label")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| raw.trim());
+                if label.is_empty() {
+                    continue;
+                }
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (raw.to_owned(), label.to_owned(), kind)
+            };
+            let candidate = raw_value.trim();
+            let id = if conversations::identifier(candidate, "option_id").is_ok()
+                && !candidate.eq_ignore_ascii_case("cancel")
+                && !seen.contains(candidate)
+            {
+                candidate.to_owned()
+            } else {
+                let mut fallback = format!("option_{index}");
+                let mut suffix = index;
+                while seen.contains(&fallback) {
+                    suffix += 1;
+                    fallback = format!("option_{suffix}");
+                }
+                fallback
+            };
+            seen.insert(id.clone());
+            replies.insert(id.clone(), PiUiReplyKind::Value(raw_value));
+            out.push(ApprovalOptionView { id, label, kind });
+        }
+    }
+    (out, replies)
+}
+
+fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
+    let method = params
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("confirm");
+    if is_pi_fire_and_forget_method(method) {
+        return None;
+    }
+    let title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Approve pi extension request")
+        .to_owned();
+    let detail = params
+        .get("message")
+        .or_else(|| params.get("prefill"))
+        .or_else(|| params.get("placeholder"))
+        .or_else(|| params.get("detail"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    match method {
+        "confirm" => {
+            let options = vec![
+                ApprovalOptionView {
+                    id: "confirm".into(),
+                    label: "Confirm".into(),
+                    kind: Some("allow_once".into()),
+                },
+                ApprovalOptionView {
+                    id: "deny".into(),
+                    label: "Deny".into(),
+                    kind: Some("reject_once".into()),
+                },
+                ApprovalOptionView {
+                    id: "cancel".into(),
+                    label: "Cancel".into(),
+                    kind: Some("cancel".into()),
+                },
+            ];
+            let replies = HashMap::from([
+                ("confirm".into(), PiUiReplyKind::Confirmed(true)),
+                ("deny".into(), PiUiReplyKind::Confirmed(false)),
+                ("cancel".into(), PiUiReplyKind::Cancelled),
+            ]);
+            Some(PiUiPlan {
+                title,
+                detail,
+                options,
+                replies,
+            })
+        }
+        "select" => {
+            let (mut options, mut replies) = build_pi_select_options(params);
+            if options.is_empty() {
+                return Some(PiUiPlan {
+                    title,
+                    detail,
+                    options: Vec::new(),
+                    replies,
+                });
+            }
+            let cancel_id = if replies.contains_key("cancel") {
+                "__pi_cancel".to_owned()
+            } else {
+                "cancel".to_owned()
+            };
+            options.push(ApprovalOptionView {
+                id: cancel_id.clone(),
+                label: "Cancel".into(),
+                kind: Some("cancel".into()),
+            });
+            replies.insert(cancel_id, PiUiReplyKind::Cancelled);
+            Some(PiUiPlan {
+                title,
+                detail,
+                options,
+                replies,
+            })
+        }
+        "editor" => {
+            let mut options = Vec::new();
+            let mut replies = HashMap::new();
+            if let Some(prefill) = params.get("prefill").and_then(Value::as_str) {
+                options.push(ApprovalOptionView {
+                    id: "accept_prefill".into(),
+                    label: "Submit prefill".into(),
+                    kind: Some("allow_once".into()),
+                });
+                replies.insert(
+                    "accept_prefill".into(),
+                    PiUiReplyKind::Value(prefill.to_owned()),
+                );
+            } else {
+                options.push(ApprovalOptionView {
+                    id: "submit_empty".into(),
+                    label: "Submit empty".into(),
+                    kind: Some("allow_once".into()),
+                });
+                replies.insert("submit_empty".into(), PiUiReplyKind::Value(String::new()));
+            }
+            options.push(ApprovalOptionView {
+                id: "cancel".into(),
+                label: "Cancel".into(),
+                kind: Some("cancel".into()),
+            });
+            replies.insert("cancel".into(), PiUiReplyKind::Cancelled);
+            Some(PiUiPlan {
+                title,
+                detail,
+                options,
+                replies,
+            })
+        }
+        // `input` and any future interactive dialog methods require an explicit
+        // user decision and never resolve implicitly to an approval.
+        _ => {
+            let options = vec![
+                ApprovalOptionView {
+                    id: "submit_empty".into(),
+                    label: "Submit empty".into(),
+                    kind: Some("allow_once".into()),
+                },
+                ApprovalOptionView {
+                    id: "cancel".into(),
+                    label: "Cancel".into(),
+                    kind: Some("cancel".into()),
+                },
+            ];
+            let replies = HashMap::from([
+                ("submit_empty".into(), PiUiReplyKind::Value(String::new())),
+                ("cancel".into(), PiUiReplyKind::Cancelled),
+            ]);
+            Some(PiUiPlan {
+                title,
+                detail,
+                options,
+                replies,
+            })
+        }
+    }
 }
 
 /// Surface a pi `extension_ui_request` through the existing pending approval /
-/// input request path. Nothing is answered implicitly; a timeout or stopped run
-/// resolves to `None` so the runtime sees a cancellation.
+/// input request path. Fire-and-forget notifications (`notify`, `setStatus`,
+/// `setWidget`, `setTitle`, `set_editor_text`) return `Ok(None)` because Pi expects
+/// no response. Dialog methods (`select`, `confirm`, `input`, `editor`) block
+/// until resolved or expired and return a complete `extension_ui_response` frame.
 pub(super) async fn request_pi_ui_request(
     sink: DeltaSink<'_>,
     params: &Value,
 ) -> Result<Option<Value>, ServerError> {
-    let options = parse_pi_ui_options(params);
-    if options.is_empty() {
-        return Ok(Some(Value::Null));
-    }
-    let mut seen = std::collections::HashSet::new();
-    if options.iter().any(|option| !seen.insert(&option.id)) {
-        return Ok(Some(Value::Null));
+    let Some(plan) = plan_pi_ui_dialog(params) else {
+        return Ok(None);
+    };
+    let request_id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ServerError::InvalidRequest("pi extension_ui_request requires a string id".into())
+        })?;
+    if plan.options.is_empty() {
+        return Ok(Some(PiUiReplyKind::Cancelled.into_wire(request_id)));
     }
     let session_id = sink
         .task
@@ -595,20 +824,17 @@ pub(super) async fn request_pi_ui_request(
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     let approval_id = format!("appr_{}", Uuid::new_v4().simple());
-    let expires_dt = Utc::now() + ChronoDuration::seconds(APPROVAL_TTL_SECS);
+    let max_ttl = Duration::from_secs(APPROVAL_TTL_SECS as u64);
+    let wait_duration = params
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms).min(max_ttl))
+        .unwrap_or(max_ttl);
+    let ttl_ms = i64::try_from(wait_duration.as_millis()).unwrap_or(APPROVAL_TTL_SECS * 1000);
+    let expires_dt = Utc::now() + ChronoDuration::milliseconds(ttl_ms.max(1_000));
     let expires_at = expires_dt.to_rfc3339();
     let expires_at_unix = expires_dt.timestamp();
-    let title = params
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Approve pi extension request");
-    let detail = params
-        .get("message")
-        .or_else(|| params.get("detail"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
     let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
     let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
@@ -618,11 +844,11 @@ pub(super) async fn request_pi_ui_request(
             session_id: session_id.to_owned(),
             attempt: sink.task.attempts,
             bound_call: None,
-            title: title.to_owned(),
-            detail: detail.to_owned(),
+            title: plan.title.clone(),
+            detail: plan.detail.clone(),
             expires_at: expires_at.clone(),
             expires_at_unix,
-            options: options.clone(),
+            options: plan.options.clone(),
             sender,
         },
     );
@@ -638,10 +864,10 @@ pub(super) async fn request_pi_ui_request(
             "attempt": sink.task.attempts,
             "approval_id": approval_id,
             "provider": "pi-rpc",
-            "title": redact_secrets(title),
-            "detail": redact_secrets(detail),
+            "title": redact_secrets(&plan.title),
+            "detail": redact_secrets(&plan.detail),
             "expires_at": expires_at,
-            "options": options,
+            "options": plan.options,
         }),
     );
     if !sink
@@ -651,8 +877,15 @@ pub(super) async fn request_pi_ui_request(
     {
         return Err(ServerError::InvalidRequest("run stopped".into()));
     }
-    match timeout(Duration::from_secs(APPROVAL_TTL_SECS as u64), receiver).await {
-        Ok(Ok(selected)) => Ok(Some(Value::String(selected))),
+    match timeout(wait_duration, receiver).await {
+        Ok(Ok(selected)) => {
+            let reply = plan
+                .replies
+                .get(&selected)
+                .cloned()
+                .unwrap_or(PiUiReplyKind::Cancelled);
+            Ok(Some(reply.into_wire(request_id)))
+        }
         Ok(Err(_)) => Err(ServerError::InvalidRequest("run stopped".into())),
         Err(_) => {
             let expired = event(
@@ -664,7 +897,7 @@ pub(super) async fn request_pi_ui_request(
             if !sink.store.append_prompt_delta(sink.task, &expired).await? {
                 return Err(ServerError::InvalidRequest("run stopped".into()));
             }
-            Ok(None)
+            Ok(Some(PiUiReplyKind::Cancelled.into_wire(request_id)))
         }
     }
 }

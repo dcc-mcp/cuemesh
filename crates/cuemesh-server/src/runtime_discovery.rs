@@ -829,7 +829,14 @@ fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
             "@tencent-ai/codebuddy-code/bin/codebuddy"
         }
         "dsh" => "@deepseek-ai/dsh/lib/bin.js",
-        "pi" => "@earendil-works/pi-coding-agent/dist/cli.js",
+        "pi" => [
+            "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "@earendil-works/pi-coding-agent/dist/cli.js",
+            "@mariozechner/pi-coding-agent/dist/bundle/cli.js",
+            "@mariozechner/pi-coding-agent/dist/cli.js",
+        ]
+        .into_iter()
+        .find(|candidate| modules.join(candidate).is_file())?,
         "gemini" => "@google/gemini-cli/bundle/gemini.js",
         "copilot" => "@github/copilot/npm-loader.js",
         "qwen" => [
@@ -1189,26 +1196,9 @@ mod tests {
             ),
             (
                 fill(&[
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Available,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Available,
                 ]),
                 Ready("pi-acp"),
             ),
@@ -1305,6 +1295,31 @@ mod tests {
                 .agent_type,
             AgentType::OpenCode
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_npm_pi_entrypoints_across_current_and_legacy_packages() {
+        for rel in [
+            "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "@earendil-works/pi-coding-agent/dist/cli.js",
+            "@mariozechner/pi-coding-agent/dist/cli.js",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("pi.cmd");
+            std::fs::write(&shim, "@echo off\r\n").unwrap();
+            let fake_node = dir.path().join("node.exe");
+            std::fs::write(&fake_node, b"MZ").unwrap();
+            let cli = dir.path().join("node_modules").join(rel);
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "// pi cli").unwrap();
+
+            let cmd = npm_runtime_command("pi", &shim).expect("pi npm entrypoint should resolve");
+            let std_cmd = cmd.as_std();
+            assert_eq!(Path::new(std_cmd.get_program()), fake_node);
+            let args: Vec<_> = std_cmd.get_args().map(Path::new).collect();
+            assert_eq!(args, vec![cli.as_path()]);
+        }
     }
 
     #[test]
