@@ -15,6 +15,12 @@ pub struct BotConfig {
     pub input: BTreeMap<String, Value>,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(
+        default,
+        alias = "ignoreRateLimitHold",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_rate_limit_hold: Option<bool>,
 }
 
 #[derive(Clone, Serialize)]

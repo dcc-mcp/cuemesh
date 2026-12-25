@@ -602,7 +602,7 @@ fn codex_realtime_start_error(method: &str, message: &str) -> Option<LiveCallErr
     (message.contains("does not support realtime conversation")
         || lower.contains("method not found")
         || lower.contains("unknown method"))
-        .then(codex_live_call_unsupported_error)
+    .then(codex_live_call_unsupported_error)
 }
 
 /// Classify a Codex app-server JSON-RPC error response. The realtime-start

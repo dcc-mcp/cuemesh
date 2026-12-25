@@ -711,11 +711,7 @@ async fn read_accepted_model_receipt(
     session_id: &str,
     run_id: &str,
 ) -> (Option<String>, Option<String>) {
-    let Ok(events) = state
-        .store
-        .event_page(session_id, Some(run_id), -1)
-        .await
-    else {
+    let Ok(events) = state.store.event_page(session_id, Some(run_id), -1).await else {
         return (None, None);
     };
     for ev in events.iter().rev() {
@@ -1187,16 +1183,11 @@ pub(crate) async fn spawn_named_subagent(
             // resolve any previously created implicit parent BEFORE opening a
             // fresh session so retries remain strictly idempotent.
             let reused_parent = if let Some(ref ikey) = implicit_key_setting {
-                state
-                    .store
-                    .settings(ikey)
-                    .await
-                    .ok()
-                    .and_then(|(_, v)| {
-                        v.get("parent_session_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
+                state.store.settings(ikey).await.ok().and_then(|(_, v)| {
+                    v.get("parent_session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
             } else {
                 None
             };
@@ -1394,8 +1385,7 @@ pub(crate) async fn send_subagent_followup(
         effort: effective_effort.clone(),
         tier: None,
         permission_mode: None,
-        skill_ids: (!meta.effective_skill_ids.is_empty())
-            .then(|| meta.effective_skill_ids.clone()),
+        skill_ids: (!meta.effective_skill_ids.is_empty()).then(|| meta.effective_skill_ids.clone()),
         ignore_rate_limit_hold: None,
     };
 

@@ -268,6 +268,26 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         key: &str,
         value: &Value,
     ) -> Result<(), PersistError>;
+    /// Atomically defer an unclaimed queued/retry-wait task (`attempts = 0`) to
+    /// `until` and record `hold` under `context_key`, preserving its original
+    /// `run_after` lower bound and unrelated task/context fields.
+    async fn defer_queued_task(
+        &self,
+        id: &str,
+        at: &str,
+        until: &str,
+        context_key: &str,
+        hold: &Value,
+    ) -> Result<bool, PersistError>;
+    /// Atomically clear `context_key` on an unclaimed queued/retry-wait task
+    /// (`attempts = 0`) and make it due at `at` without moving `run_after`
+    /// earlier than its original requested start time.
+    async fn release_queued_task_hold(
+        &self,
+        id: &str,
+        at: &str,
+        context_key: &str,
+    ) -> Result<bool, PersistError>;
 
     /// Record an early refusal without opening a child session. Admission rechecks.
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError>;
@@ -1479,6 +1499,159 @@ impl Store for RelationalStore {
         Ok(())
     }
 
+    async fn defer_queued_task(
+        &self,
+        id: &str,
+        at: &str,
+        until: &str,
+        context_key: &str,
+        hold: &Value,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let current: Option<(String, i64, Option<String>, String, Option<String>)> = transaction
+            .query_row(
+                "SELECT status, attempts, lease_until, run_after, context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, attempts, lease_until, current_run_after, current_context)) = current
+        else {
+            return Ok(false);
+        };
+        if !matches!(status.as_str(), "queued" | "retry_wait")
+            || attempts != 0
+            || lease_until
+                .as_deref()
+                .is_some_and(|lease| timestamp_gt(lease, at))
+        {
+            return Ok(false);
+        }
+        let mut context: Value = current_context
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        if !context.is_object() {
+            context = Value::Object(Default::default());
+        }
+        let original_run_after = context
+            .get(context_key)
+            .and_then(Value::as_object)
+            .and_then(|prev| prev.get("originalRunAfter"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| current_run_after.clone());
+        let effective_until = if timestamp_gt(&original_run_after, until) {
+            chrono::DateTime::parse_from_rfc3339(&original_run_after)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|_| original_run_after.clone())
+        } else {
+            until.to_owned()
+        };
+        let mut next_hold = hold.clone();
+        if let Some(hold_obj) = next_hold.as_object_mut() {
+            hold_obj.insert("until".into(), Value::String(effective_until.clone()));
+            hold_obj.insert("originalRunAfter".into(), Value::String(original_run_after));
+        }
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(context_key.to_owned(), next_hold);
+        let changed = transaction.execute(
+            "UPDATE tasks SET run_after = ?1, context_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND status IN ('queued', 'retry_wait') AND attempts = 0
+             AND (lease_until IS NULL OR lease_until <= ?3)",
+            params![effective_until, context.to_string(), at, id],
+        )?;
+        transaction.commit()?;
+        Ok(changed == 1)
+    }
+
+    async fn release_queued_task_hold(
+        &self,
+        id: &str,
+        at: &str,
+        context_key: &str,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        let transaction = connection.begin(true)?;
+        let current: Option<(String, i64, Option<String>, String, Option<String>)> = transaction
+            .query_row(
+                "SELECT status, attempts, lease_until, run_after, context_json FROM tasks WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, attempts, lease_until, current_run_after, current_context)) = current
+        else {
+            return Ok(false);
+        };
+        if !matches!(status.as_str(), "queued" | "retry_wait")
+            || attempts != 0
+            || lease_until
+                .as_deref()
+                .is_some_and(|lease| timestamp_gt(lease, at))
+        {
+            return Ok(false);
+        }
+        let mut context: Value = current_context
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let Some(hold_obj) = context.get(context_key).and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        let next_run_after = if let Some(orig) = hold_obj
+            .get("originalRunAfter")
+            .and_then(Value::as_str)
+            .filter(|orig| timestamp_gt(orig, at))
+        {
+            chrono::DateTime::parse_from_rfc3339(orig)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|_| orig.to_owned())
+        } else if hold_obj
+            .get("until")
+            .and_then(Value::as_str)
+            .is_some_and(|until| timestamp_gt(&current_run_after, until))
+            && timestamp_gt(&current_run_after, at)
+        {
+            chrono::DateTime::parse_from_rfc3339(&current_run_after)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or(current_run_after)
+        } else {
+            at.to_owned()
+        };
+        context
+            .as_object_mut()
+            .expect("context is an object")
+            .insert(context_key.to_owned(), Value::Null);
+        let changed = transaction.execute(
+            "UPDATE tasks SET run_after = ?1, context_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND status IN ('queued', 'retry_wait') AND attempts = 0
+             AND (lease_until IS NULL OR lease_until <= ?3)",
+            params![next_run_after, context.to_string(), at, id],
+        )?;
+        transaction.commit()?;
+        Ok(changed == 1)
+    }
+
     async fn list_tasks(&self) -> Result<Vec<TaskRecord>, PersistError> {
         let connection = self.read_connection()?;
         let mut statement = connection.prepare(&format!(
@@ -2236,6 +2409,16 @@ fn sync_capacity_waiting_in(
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
+}
+
+fn timestamp_gt(left: &str, right: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(left),
+        chrono::DateTime::parse_from_rfc3339(right),
+    ) {
+        (Ok(l), Ok(r)) => l > r,
+        _ => left > right,
+    }
 }
 
 fn write_usage(connection: &Connection, usage: &UsageRecord) -> Result<(), PersistError> {

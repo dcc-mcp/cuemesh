@@ -666,6 +666,48 @@ impl Store for PostgresStore {
         dispatch!(self, Store::patch_task_context, &id, &key, &value)
     }
 
+    async fn defer_queued_task(
+        &self,
+        id: &str,
+        at: &str,
+        until: &str,
+        context_key: &str,
+        hold: &Value,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let at = at.to_owned();
+        let until = until.to_owned();
+        let context_key = context_key.to_owned();
+        let hold = hold.clone();
+        dispatch!(
+            self,
+            Store::defer_queued_task,
+            &id,
+            &at,
+            &until,
+            &context_key,
+            &hold
+        )
+    }
+
+    async fn release_queued_task_hold(
+        &self,
+        id: &str,
+        at: &str,
+        context_key: &str,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let at = at.to_owned();
+        let context_key = context_key.to_owned();
+        dispatch!(
+            self,
+            Store::release_queued_task_hold,
+            &id,
+            &at,
+            &context_key
+        )
+    }
+
     async fn check_handoff(&self, request: &HandoffRequest) -> Result<(), PersistError> {
         let request = request.clone();
         dispatch!(self, Store::check_handoff, &request)

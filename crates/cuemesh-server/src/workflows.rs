@@ -369,7 +369,9 @@ pub(super) fn make_task(
         worker_id: None,
         execution_dir: None,
         prompt: workflow.name.clone(),
-        options_json: None,
+        options_json: bot
+            .and_then(|bot| bot.config.ignore_rate_limit_hold)
+            .map(|ignore| json!({"ignore_rate_limit_hold": ignore}).to_string()),
         context: Some(context),
         status: "queued".into(),
         attempts: 0,
@@ -416,7 +418,11 @@ async fn prompt_child(
             "attrs":{"gateway_session":submission.instance_id,"dcc_lock":submission.instance_id}})),
             source: "team-workflow",
             key: Some(&step.id),
-            options: Default::default(),
+            options: run_options::RunOptions {
+                ignore_rate_limit_hold: rate_limit_hold::ignores_hold(&task.options_json)
+                    .then_some(true),
+                ..Default::default()
+            },
             thread_id: Some(task.id.clone()),
             max_attempts: 1,
             run_after: None,

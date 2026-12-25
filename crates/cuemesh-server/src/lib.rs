@@ -43,6 +43,7 @@ mod openmausbot;
 mod personal;
 mod plugin_capability;
 mod plugins;
+mod rate_limit_hold;
 pub mod relay;
 mod run_approvals;
 mod run_options;
@@ -73,16 +74,6 @@ mod turn_admission;
 mod web_chat;
 mod work;
 mod work_trackers;
-mod rate_limit_hold;
-/// Test-only bridge for the scheduler rate-limit hold integration suite.
-#[cfg(any(test, feature = "rate-limit-hold-test"))]
-#[doc(hidden)]
-pub mod rate_limit_hold_test {
-    pub use super::rate_limit_hold::{apply, release_expired};
-}
-#[cfg(not(any(test, feature = "rate-limit-hold-test")))]
-#[doc(hidden)]
-pub mod rate_limit_hold_test {}
 mod workflows;
 mod worktree_reclaim;
 
@@ -2681,6 +2672,10 @@ struct CreateTaskRequest {
     thread_id: Option<String>,
     prompt: String,
     context: Option<Value>,
+    #[serde(default)]
+    options: run_options::RunOptions,
+    #[serde(default, alias = "ignoreRateLimitHold")]
+    ignore_rate_limit_hold: Option<bool>,
     #[serde(default = "default_task_attempts")]
     max_attempts: i64,
     #[serde(default)]
@@ -2720,13 +2715,17 @@ async fn create_task(
             "session agent does not match task agent".into(),
         ));
     }
+    let mut options = request.options;
+    if options.ignore_rate_limit_hold.is_none() {
+        options.ignore_rate_limit_hold = request.ignore_rate_limit_hold;
+    }
     let task = enqueue_turn(
         &state,
         &session,
         TurnRequest {
             content: &request.prompt,
             context: request.context,
-            options: Default::default(),
+            options,
             source: request
                 .source
                 .as_deref()

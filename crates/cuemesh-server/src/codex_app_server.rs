@@ -627,11 +627,15 @@ pub(super) async fn prompt(
     // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
     let warm = warm.map(|(pool, account_id)| {
         let lane_key = session_runtime::key(&session_id_owned, sink.task);
-        (pool, WarmLane::new(account_id, &session_id_owned, &lane_key))
+        (
+            pool,
+            WarmLane::new(account_id, &session_id_owned, &lane_key),
+        )
     });
     let mut warm_candidate = match &warm {
         Some((pool, lane)) => {
-            pool.take(lane, &contract_hash, target_resume_id.as_deref()).await
+            pool.take(lane, &contract_hash, target_resume_id.as_deref())
+                .await
         }
         None => None,
     };

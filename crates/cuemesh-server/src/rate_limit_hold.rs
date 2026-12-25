@@ -3,13 +3,14 @@
 //! The scheduler asks this module before claiming a task. A hold is persisted on
 //! the task as a delayed start (`run_after`) plus a visible deferral reason, so
 //! it survives restarts and is reported in run status. Holding only ever delays
-//! queued/retry-wait work; a task that was already claimed is never revisited.
+//! unclaimed queued/retry-wait work; a task that was already claimed is never revisited.
 
 use crate::{context_budget, now, AppState, ServerError};
 use chrono::{DateTime, Utc};
 use cuemesh_core::TaskRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub(super) const SETTINGS_KEY: &str = "scheduler_rate_limit_hold";
 pub(super) const CONTEXT_KEY: &str = "rate_limit_hold";
@@ -88,13 +89,28 @@ fn timestamp_from_millis(ms: i64) -> Option<String> {
     DateTime::<Utc>::from_timestamp_millis(ms).map(|ts| ts.to_rfc3339())
 }
 
-fn max_reset_ms(limits: &[context_budget::RateLimitWindow]) -> Option<i64> {
-    limits
-        .iter()
-        .filter(|window| window.used_percent >= EXHAUSTED_PERCENT)
-        .filter_map(|window| window.resets_at)
-        .filter(|&ms| ms > 0)
-        .max()
+fn is_due(run_after: &str, claim_at: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(run_after),
+        DateTime::parse_from_rfc3339(claim_at),
+    ) {
+        (Ok(due), Ok(at)) => due <= at,
+        _ => run_after <= claim_at,
+    }
+}
+
+fn is_fresh_snapshot(
+    resolved: &context_budget::ResolvedAgentRateLimits,
+    config: HoldConfig,
+    now_ms: i64,
+) -> bool {
+    let Some(updated_at) = resolved.updated_at else {
+        return false;
+    };
+    let max_age_ms = config.snapshot_max_age_seconds.saturating_mul(1000);
+    updated_at > 0
+        && updated_at <= now_ms.saturating_add(context_budget::FUTURE_SLACK_MS)
+        && now_ms.saturating_sub(updated_at) <= max_age_ms
 }
 
 fn has_exhausted(limits: &[context_budget::RateLimitWindow]) -> bool {
@@ -106,8 +122,8 @@ fn has_exhausted(limits: &[context_budget::RateLimitWindow]) -> bool {
 /// Decide whether a due task must wait for its runtime's quota window.
 ///
 /// A snapshot is only trusted when it is recent; a stale or missing snapshot
-/// never holds work. When an exhausted window has no reset timestamp, a short
-/// backoff lets the runtime publish a newer snapshot before another claim.
+/// never holds work. When an exhausted window has no future reset timestamp, a
+/// short backoff lets the runtime publish a newer snapshot before another claim.
 pub(super) fn decide(
     task: &TaskRecord,
     resolved: Option<&context_budget::ResolvedAgentRateLimits>,
@@ -122,39 +138,51 @@ pub(super) fn decide(
     {
         return HoldDecision::Dispatch;
     }
-    let Some(resolved) = resolved else {
+    let Some(resolved) = resolved.filter(|snapshot| is_fresh_snapshot(snapshot, config, now_ms))
+    else {
         return HoldDecision::Dispatch;
     };
-    let Some(updated_at) = resolved.updated_at else {
-        return HoldDecision::Dispatch;
-    };
-    let max_age_ms = config.snapshot_max_age_seconds.saturating_mul(1000);
-    if updated_at <= 0
-        || updated_at > now_ms.saturating_add(context_budget::FUTURE_SLACK_MS)
-        || now_ms.saturating_sub(updated_at) > max_age_ms
-    {
-        return HoldDecision::Dispatch;
-    }
     if !has_exhausted(&resolved.limits) {
         return HoldDecision::Dispatch;
     }
-    let backoff_ms = config.unknown_reset_backoff_seconds.saturating_mul(1000);
-    let reset_ms = max_reset_ms(&resolved.limits);
-    let until_ms = match reset_ms {
-        Some(reset_ms) => {
-            let cap_ms = now_ms.saturating_add(config.max_hold_seconds.saturating_mul(1000));
+    let future_reset_ms = resolved
+        .limits
+        .iter()
+        .filter(|window| window.used_percent >= EXHAUSTED_PERCENT)
+        .filter_map(|window| window.resets_at)
+        .filter(|&ms| ms > now_ms)
+        .max();
+    let has_unknown_reset = resolved
+        .limits
+        .iter()
+        .filter(|window| window.used_percent >= EXHAUSTED_PERCENT)
+        .any(|window| window.resets_at.is_none_or(|ms| ms <= 0));
+    let cap_ms = now_ms.saturating_add(config.max_hold_seconds.saturating_mul(1000));
+    let backoff_until_ms =
+        now_ms.saturating_add(config.unknown_reset_backoff_seconds.saturating_mul(1000));
+    let (until_ms, known_reset) = match (future_reset_ms, has_unknown_reset) {
+        (None, false) => return HoldDecision::Dispatch,
+        (None, true) => (backoff_until_ms, false),
+        (Some(reset_ms), false) => {
             let bounded = reset_ms.min(cap_ms);
             if bounded <= now_ms {
                 return HoldDecision::Dispatch;
             }
-            bounded
+            (bounded, true)
         }
-        None => now_ms.saturating_add(backoff_ms),
+        (Some(reset_ms), true) => {
+            let bounded = reset_ms.min(cap_ms);
+            if bounded >= backoff_until_ms && bounded > now_ms {
+                (bounded, true)
+            } else {
+                (backoff_until_ms, false)
+            }
+        }
     };
     let Some(until) = timestamp_from_millis(until_ms) else {
         return HoldDecision::Dispatch;
     };
-    let reason = if reset_ms.is_some() {
+    let reason = if known_reset {
         format!("{REASON_PREFIX}{until}")
     } else {
         format!("{REASON_PREFIX}unknown:{until}")
@@ -177,74 +205,89 @@ pub(super) fn ignores_hold(options_json: &Option<String>) -> bool {
         == Some(true)
 }
 
-/// Resolve the active agent's rate-limit windows and apply any scheduler hold.
-/// Returns `true` when the task was deferred.
-pub async fn apply(state: &AppState, task: &TaskRecord) -> Result<bool, ServerError> {
-    let (_, settings) = state.store.settings(SETTINGS_KEY).await?;
-    let config = HoldConfig::from_settings(&settings);
-    if !config.enabled || ignores_hold(&task.options_json) {
-        return Ok(false);
-    }
-    let resolved = context_budget::resolve_limits_for_agent(state, &task.agent_id);
-    let HoldDecision::Hold { until, reason } =
-        decide(task, Some(&resolved), config, Utc::now().timestamp_millis())
-    else {
-        return Ok(false);
-    };
-    defer(state, task, &until, &reason).await?;
-    Ok(true)
-}
-
-/// Persist a hold as a delayed start and a visible deferral reason.
+/// Persist a hold on an unclaimed queued task without overwriting concurrent
+/// cancellations, claims, or unrelated context fields.
 pub(super) async fn defer(
     state: &AppState,
     task: &TaskRecord,
+    at: &str,
     until: &str,
     reason: &str,
-) -> Result<(), ServerError> {
+) -> Result<bool, ServerError> {
     if timestamp_millis(until).is_none() {
         return Err(ServerError::InvalidRequest("invalid hold timestamp".into()));
     }
-    let mut updated = task.clone();
-    updated.run_after = until.to_owned();
-    let mut merged = task.context.clone().unwrap_or_else(|| json!({}));
-    let mut hold = merged
-        .get(CONTEXT_KEY)
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    hold.insert("reason".into(), json!(reason));
-    hold.insert("until".into(), json!(until));
-    hold.insert("agentId".into(), json!(task.agent_id));
-    if let Some(map) = merged.as_object_mut() {
-        map.insert(CONTEXT_KEY.into(), Value::Object(hold));
-    }
-    updated.context = Some(merged);
-    updated.updated_at = now();
-    state.store.upsert_task(&updated).await?;
-    Ok(())
+    let hold = json!({
+        "reason": reason,
+        "until": until,
+        "agentId": task.agent_id,
+    });
+    Ok(state
+        .store
+        .defer_queued_task(&task.id, at, until, CONTEXT_KEY, &hold)
+        .await?)
 }
 
-/// Clear the deferral once the task is claimed for dispatch.
-pub(super) async fn clear(state: &AppState, task: &TaskRecord) {
-    let Some(mut merged) = task.context.clone() else {
-        return;
+/// Evaluate due unclaimed tasks before `claim_next_task` consumes an attempt,
+/// deferring any task whose target runtime quota window is currently exhausted.
+pub(super) async fn hold_due(state: &AppState, claim_at: &str) {
+    let (_, settings) = match state.store.settings(SETTINGS_KEY).await {
+        Ok(value) => value,
+        Err(_) => return,
     };
-    let Some(map) = merged.as_object_mut() else {
-        return;
-    };
-    if !map.contains_key(CONTEXT_KEY) {
+    let config = HoldConfig::from_settings(&settings);
+    if !config.enabled {
         return;
     }
-    map.insert(CONTEXT_KEY.into(), Value::Null);
-    let mut updated = task.clone();
-    updated.context = Some(merged);
-    let _ = state.store.upsert_task(&updated).await;
+    let tasks = match state.store.list_tasks().await {
+        Ok(tasks) => tasks,
+        Err(_) => return,
+    };
+    let now_ms = timestamp_millis(claim_at).unwrap_or_else(|| Utc::now().timestamp_millis());
+    let mut resolved_cache: HashMap<String, context_budget::ResolvedAgentRateLimits> =
+        HashMap::new();
+    for task in tasks {
+        if !matches!(task.status.as_str(), "queued" | "retry_wait")
+            || task.attempts > 0
+            || !is_due(&task.run_after, claim_at)
+            || task.agent_id.trim().is_empty()
+            || ignores_hold(&task.options_json)
+        {
+            continue;
+        }
+        let resolved = resolved_cache
+            .entry(task.agent_id.clone())
+            .or_insert_with(|| context_budget::resolve_limits_for_agent(state, &task.agent_id));
+        if let HoldDecision::Hold { until, reason } = decide(&task, Some(resolved), config, now_ms)
+        {
+            let _ = defer(state, &task, claim_at, &until, &reason).await;
+        }
+    }
 }
 
-/// Check whether a due deferred task's hold has expired or its quota recovered,
-/// and clear the recorded deferral so it can be claimed on this tick.
-pub async fn release_expired(state: &AppState) {
+/// Clear any remaining hold metadata once a task is claimed for dispatch,
+/// patching only `context_json` so concurrent cancellations stay intact.
+pub(super) async fn clear(state: &AppState, task: &mut TaskRecord) {
+    let has_live_hold = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get(CONTEXT_KEY))
+        .is_some_and(|value| !value.is_null());
+    if !has_live_hold {
+        return;
+    }
+    let _ = state
+        .store
+        .patch_task_context(&task.id, CONTEXT_KEY, &Value::Null)
+        .await;
+    if let Some(map) = task.context.as_mut().and_then(Value::as_object_mut) {
+        map.insert(CONTEXT_KEY.into(), Value::Null);
+    }
+}
+
+/// Release unclaimed held tasks whose hold expired, whose runtime quota
+/// recovered, or when rate-limit holding has been disabled.
+pub(super) async fn release_expired(state: &AppState) {
     let (_, settings) = match state.store.settings(SETTINGS_KEY).await {
         Ok(value) => value,
         Err(_) => return,
@@ -256,17 +299,18 @@ pub async fn release_expired(state: &AppState) {
     };
     let now_ms = Utc::now().timestamp_millis();
     let now_text = now();
+    let mut resolved_cache: HashMap<String, context_budget::ResolvedAgentRateLimits> =
+        HashMap::new();
     for task in tasks {
-        if !matches!(task.status.as_str(), "queued" | "retry_wait")
-            || task.attempts > 0
-            || ignores_hold(&task.options_json)
-        {
+        if !matches!(task.status.as_str(), "queued" | "retry_wait") || task.attempts > 0 {
             continue;
         }
-        let Some(context) = task.context.as_ref() else {
-            continue;
-        };
-        let Some(hold) = context.get(CONTEXT_KEY).and_then(Value::as_object) else {
+        let Some(hold) = task
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.get(CONTEXT_KEY))
+            .and_then(Value::as_object)
+        else {
             continue;
         };
         let Some(reason) = hold.get("reason").and_then(Value::as_str) else {
@@ -275,36 +319,27 @@ pub async fn release_expired(state: &AppState) {
         if !reason.starts_with(REASON_PREFIX) {
             continue;
         }
+        let disabled = !config.enabled;
+        let opted_out = ignores_hold(&task.options_json);
         let expired = hold
             .get("until")
             .and_then(Value::as_str)
             .and_then(timestamp_millis)
-            .map(|until| now_ms >= until)
-            .unwrap_or(false);
-        let resolved = config
-            .enabled
-            .then(|| context_budget::resolve_limits_for_agent(state, &task.agent_id));
-        let recovered = resolved.as_ref().is_some_and(|snapshot| {
-            let max_age_ms = config.snapshot_max_age_seconds.saturating_mul(1000);
-            snapshot.updated_at.is_some_and(|updated_at| {
-                updated_at > 0
-                    && updated_at <= now_ms.saturating_add(context_budget::FUTURE_SLACK_MS)
-                    && now_ms.saturating_sub(updated_at) <= max_age_ms
-            }) && !has_exhausted(&snapshot.limits)
-        });
-        if !expired && !recovered {
+            .is_some_and(|until| now_ms >= until);
+        let recovered = !disabled && !opted_out && !expired && {
+            let snapshot = resolved_cache
+                .entry(task.agent_id.clone())
+                .or_insert_with(|| context_budget::resolve_limits_for_agent(state, &task.agent_id));
+            is_fresh_snapshot(snapshot, config, now_ms)
+                && decide(&task, Some(snapshot), config, now_ms) == HoldDecision::Dispatch
+        };
+        if !disabled && !opted_out && !expired && !recovered {
             continue;
         }
-        let mut updated = task.clone();
-        updated.run_after = now_text.clone();
-        updated.updated_at = now_text.clone();
-        if let Some(mut merged) = updated.context.clone() {
-            if let Some(map) = merged.as_object_mut() {
-                map.insert(CONTEXT_KEY.into(), Value::Null);
-            }
-            updated.context = Some(merged);
-        }
-        let _ = state.store.upsert_task(&updated).await;
+        let _ = state
+            .store
+            .release_queued_task_hold(&task.id, &now_text, CONTEXT_KEY)
+            .await;
     }
 }
 
@@ -348,6 +383,7 @@ mod tests {
             lease_until: None,
             lease_owner: None,
             lease_generation: 0,
+            waiting_reason: None,
             last_error: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -404,6 +440,65 @@ mod tests {
         };
         assert_eq!(timestamp_millis(&until), Some(now_ms + 20_000));
         assert!(reason.starts_with(&format!("{REASON_PREFIX}unknown:")));
+    }
+
+    #[test]
+    fn past_reset_does_not_mask_unknown_reset_exhausted_window() {
+        let now_ms = 1_700_000_000_000;
+        let config = HoldConfig {
+            unknown_reset_backoff_seconds: 20,
+            ..HoldConfig::default()
+        };
+        let mixed = context_budget::ResolvedAgentRateLimits {
+            agent_id: "agent-1".into(),
+            limits: vec![
+                RateLimitWindow {
+                    label: "hourly".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(now_ms - 5_000),
+                    detail: None,
+                },
+                RateLimitWindow {
+                    label: "daily".into(),
+                    used_percent: 100.0,
+                    resets_at: None,
+                    detail: None,
+                },
+            ],
+            updated_at: Some(now_ms),
+            source: None,
+            external: false,
+        };
+        let HoldDecision::Hold { until, reason } =
+            decide(&task(None), Some(&mixed), config, now_ms)
+        else {
+            panic!("expected unknown-reset backoff hold");
+        };
+        assert_eq!(timestamp_millis(&until), Some(now_ms + 20_000));
+        assert!(reason.starts_with(&format!("{REASON_PREFIX}unknown:")));
+
+        // When every exhausted window has only past resets, dispatch proceeds.
+        let all_past = context_budget::ResolvedAgentRateLimits {
+            limits: vec![
+                RateLimitWindow {
+                    label: "hourly".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(now_ms - 5_000),
+                    detail: None,
+                },
+                RateLimitWindow {
+                    label: "daily".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(now_ms - 1_000),
+                    detail: None,
+                },
+            ],
+            ..mixed
+        };
+        assert_eq!(
+            decide(&task(None), Some(&all_past), config, now_ms),
+            HoldDecision::Dispatch
+        );
     }
 
     #[test]

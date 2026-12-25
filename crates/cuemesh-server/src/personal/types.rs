@@ -82,6 +82,13 @@ pub struct PersonalScheduleItem {
     /// the host's local time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Optional opt-out from the scheduler's quota rate-limit hold.
+    #[serde(
+        default,
+        alias = "ignoreRateLimitHold",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_rate_limit_hold: Option<bool>,
     pub enabled: bool,
     pub created_at: String,
     pub last_run_at: Option<String>,
