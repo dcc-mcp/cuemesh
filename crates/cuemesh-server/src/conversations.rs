@@ -533,7 +533,7 @@ async fn prepare_turn_without_skill_check(
     }
     sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, context.as_ref()).await?;
-    encode_turn(state, session, request, admission).await
+    encode_turn(state, session, request, admission, context).await
 }
 
 /// Encode a validated turn into its deterministic fingerprint and task payload.
@@ -544,8 +544,8 @@ async fn encode_turn(
     session: &SessionRecord,
     request: &TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
+    context: Option<Value>,
 ) -> Result<PreparedTurn, ServerError> {
-    let context = with_dcc_lock(request.context.clone());
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
