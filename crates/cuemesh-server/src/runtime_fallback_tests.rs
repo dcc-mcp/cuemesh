@@ -1207,25 +1207,31 @@ async fn undispatched_worktree_or_corrupt_registry_or_side_effect_parks() {
         ))
     );
 
-    // Case 2: corrupted task_worktrees registry must fail closed (park).
-    let (rev, _) = state.store.settings("task_worktrees").await.unwrap();
-    state
-        .store
-        .replace_settings("task_worktrees", rev, json!("not-an-object"))
-        .await
-        .unwrap();
-    assert_eq!(
-        conversations::fallback_decision(
-            &state,
-            &t1,
-            &ServerError::InvalidRequest("ACP command failed to start: missing".into()),
-        )
-        .await
-        .unwrap(),
-        Some(runtime_fallback::Decision::Park(
-            runtime_fallback::UnavailabilityReason::Offline
-        ))
-    );
+    // Case 2: corrupted task_worktrees registry (non-object or missing/null/empty task_id) must fail closed (park).
+    for bad_registry in [
+        json!("not-an-object"),
+        json!({ "wt-null": { "task_id": null } }),
+        json!({ "wt-empty": { "task_id": "   " } }),
+    ] {
+        let (rev, _) = state.store.settings("task_worktrees").await.unwrap();
+        state
+            .store
+            .replace_settings("task_worktrees", rev, bad_registry)
+            .await
+            .unwrap();
+        assert_eq!(
+            conversations::fallback_decision(
+                &state,
+                &t1,
+                &ServerError::InvalidRequest("ACP command failed to start: missing".into()),
+            )
+            .await
+            .unwrap(),
+            Some(runtime_fallback::Decision::Park(
+                runtime_fallback::UnavailabilityReason::Offline
+            ))
+        );
+    }
 
     // Case 3: side-effect event without prompt.started must still park.
     let (rev, _) = state.store.settings("task_worktrees").await.unwrap();
@@ -1522,6 +1528,60 @@ async fn adapt_options_preserves_ignore_rate_limit_hold_after_stripping_unsuppor
     let parsed: Value = serde_json::from_str(&adapted).unwrap();
     assert_eq!(parsed["ignore_rate_limit_hold"], true);
     assert!(parsed.get("permission_mode").is_none());
+    assert!(parsed.get("skill_ids").is_none());
+}
+
+#[tokio::test]
+async fn adapt_options_preserves_valid_permission_mode_when_only_skill_ids_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("team.cuemesh.yaml"),
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: perm-preserve-test}
+catalogs:
+  skills:
+    - id: shared-skill
+      prompt_guidance: "Use shared guidance."
+agents:
+  - id: claude_primary
+    type: claude
+    entrypoints:
+      acp:
+        command: ["claude"]
+        protocol: cli
+    skills:
+      items:
+        - ref: shared-skill
+          enabled: true
+  - id: generic_backup
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-missing-generic"]
+        protocol: cli
+    skills:
+      items:
+        - ref: shared-skill
+          enabled: true
+"#,
+    )
+    .unwrap();
+    let state = state(dir.path()).await;
+    let directory = custom_agents::directory(&state).await.unwrap();
+    let raw = json!({
+        "permission_mode": "plan",
+        "skill_ids": ["shared-skill"],
+        "ignore_rate_limit_hold": true
+    })
+    .to_string();
+    let adapted =
+        runtime_fallback::adapt_options_for_runtime(&directory, "generic_backup", Some(&raw))
+            .expect("valid permission_mode must survive when only skill_ids triggers rejection");
+    let parsed: Value = serde_json::from_str(&adapted).unwrap();
+    assert_eq!(parsed["permission_mode"], "plan");
+    assert_eq!(parsed["ignore_rate_limit_hold"], true);
     assert!(parsed.get("skill_ids").is_none());
 }
 

@@ -712,11 +712,13 @@ pub(super) fn can_fallback_attempt(connection: &Connection, task: &TaskRecord) -
         let Some(entries) = value.as_object() else {
             return Ok(false);
         };
-        if entries
-            .values()
-            .any(|entry| entry.get("task_id").and_then(serde_json::Value::as_str) == Some(&task.id))
-        {
-            return Ok(false);
+        for entry in entries.values() {
+            let Some(owner) = entry.get("task_id").and_then(serde_json::Value::as_str) else {
+                return Ok(false);
+            };
+            if owner.trim().is_empty() || owner == task.id {
+                return Ok(false);
+            }
         }
     }
     if !started(connection, task)? {

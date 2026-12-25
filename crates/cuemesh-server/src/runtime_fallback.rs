@@ -538,8 +538,11 @@ pub(crate) fn adapt_options_for_runtime(
     if let Some(encoded) = valid(&opts) {
         return encoded;
     }
-    opts.permission_mode = None;
     opts.skill_ids = None;
+    if let Some(encoded) = valid(&opts) {
+        return encoded;
+    }
+    opts.permission_mode = None;
     valid(&opts).flatten()
 }
 

@@ -128,7 +128,7 @@ pub(super) fn has_active_exhausted_window(
     is_fresh_snapshot(resolved, config, now_ms)
         && resolved.limits.iter().any(|window| {
             window.used_percent >= EXHAUSTED_PERCENT
-                && window.resets_at.is_none_or(|ts| ts > now_ms)
+                && window.resets_at.is_none_or(|ts| ts <= 0 || ts > now_ms)
         })
 }
 
@@ -722,5 +722,22 @@ mod tests {
             decide(&task(None), Some(&resolved), HoldConfig::default(), now_ms),
             HoldDecision::Dispatch
         );
+    }
+
+    #[test]
+    fn has_active_exhausted_window_treats_non_positive_reset_as_unknown() {
+        let now_ms = 1_700_000_000_000;
+        let config = HoldConfig::default();
+        for reset in [Some(0), Some(-1), None] {
+            let mut snapshot = limits(100.0, reset);
+            snapshot.updated_at = Some(now_ms);
+            assert!(
+                has_active_exhausted_window(&snapshot, config, now_ms),
+                "resets_at={reset:?} must be treated as unknown exhausted window"
+            );
+        }
+        let mut past_reset = limits(100.0, Some(now_ms - 1_000));
+        past_reset.updated_at = Some(now_ms);
+        assert!(!has_active_exhausted_window(&past_reset, config, now_ms));
     }
 }

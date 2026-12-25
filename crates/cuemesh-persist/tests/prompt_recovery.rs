@@ -929,7 +929,7 @@ async fn undispatched_worktree_and_concurrent_existing_key_updates_are_preserved
         "undispatched task owning a worktree must not requeue onto a fallback runtime"
     );
 
-    // 2. Corrupted (non-object) task_worktrees registry must fail closed.
+    // 2. Corrupted (non-object) or malformed-entry task_worktrees registry must fail closed.
     let (rev, _) = store.settings("task_worktrees").await.unwrap();
     store
         .replace_settings("task_worktrees", rev, json!(["corrupted"]))
@@ -942,6 +942,23 @@ async fn undispatched_worktree_and_concurrent_existing_key_updates_are_preserved
             .unwrap(),
         "corrupted task_worktrees registry must fail closed"
     );
+    for malformed in [
+        json!({ "wt-null": { "task_id": null } }),
+        json!({ "wt-empty": { "task_id": "   " } }),
+    ] {
+        let (rev, _) = store.settings("task_worktrees").await.unwrap();
+        store
+            .replace_settings("task_worktrees", rev, malformed)
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .requeue_claimed_task(&wt_claimed, "backup-a", &fallback_ctx, None, LIVE)
+                .await
+                .unwrap(),
+            "malformed task_worktrees entry must fail closed"
+        );
+    }
 
     // Restore valid empty ownership registry for the merge test.
     let (rev, _) = store.settings("task_worktrees").await.unwrap();

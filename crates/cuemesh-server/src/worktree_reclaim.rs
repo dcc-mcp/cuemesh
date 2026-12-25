@@ -155,9 +155,19 @@ pub(super) async fn has_owned_worktree(
     let entries = ownership.as_object().ok_or_else(|| {
         ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
     })?;
-    Ok(entries
-        .values()
-        .any(|entry| entry.get("task_id").and_then(Value::as_str) == Some(task_id)))
+    for entry in entries.values() {
+        let owner = entry
+            .get("task_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
+            })?;
+        if owner == task_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Result of evaluating one owned worktree.
