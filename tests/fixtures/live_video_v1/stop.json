@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "pause_active_share",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "pause",
+          "shareId": "share_win_01",
+          "generation": 1,
+          "reason": "user_paused"
+        }
+      },
+      "expectStatus": 200,
+      "expectState": "paused",
+      "expectDuplicate": false,
+      "expectEvent": "live.video.paused"
+    },
+    {
+      "id": "stop_active_share",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "stop",
+          "shareId": "share_win_01",
+          "generation": 1,
+          "reason": "user_stop"
+        }
+      },
+      "expectStatus": 200,
+      "expectState": "stopped",
+      "expectDuplicate": false,
+      "expectGenerationInvalidated": true,
+      "expectEvent": "live.video.stopped"
+    },
+    {
+      "id": "duplicate_stop_idempotent",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "stop",
+          "shareId": "share_win_01",
+          "generation": 1,
+          "reason": "user_stop"
+        }
+      },
+      "expectStatus": 200,
+      "expectState": "stopped",
+      "expectDuplicate": true,
+      "expectIgnored": true,
+      "expectGenerationInvalidated": true
+    },
+    {
+      "id": "revoke_active_share",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "revoke",
+          "shareId": "share_win_01",
+          "generation": 1,
+          "reason": "consent_revoked"
+        }
+      },
+      "expectStatus": 200,
+      "expectState": "stopped",
+      "expectDuplicate": false,
+      "expectGenerationInvalidated": true,
+      "expectEvent": "live.video.stopped"
+    },
+    {
+      "id": "expire_active_share",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "expire",
+          "shareId": "share_win_01",
+          "generation": 1,
+          "reason": "lease_expired"
+        }
+      },
+      "expectStatus": 200,
+      "expectState": "stopped",
+      "expectDuplicate": false,
+      "expectGenerationInvalidated": true,
+      "expectEvent": "live.video.stopped"
+    },
+    {
+      "id": "disconnect_active_share",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "disconnect",
+          "shareId": "share_win_01",
+          "generation": 1,
+          "reason": "peer_disconnected"
+        }
+      },
+      "expectStatus": 200,
+      "expectState": "stopped",
+      "expectDuplicate": false,
+      "expectGenerationInvalidated": true,
+      "expectEvent": "live.video.stopped"
+    },
+    {
+      "id": "wrong_binding_stop_rejected",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "stop",
+          "shareId": "share_other_window",
+          "generation": 1,
+          "reason": "user_stop"
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_binding_mismatch"
+    },
+    {
+      "id": "wrong_generation_stop_rejected",
+      "patch": {
+        "liveVideo": {
+          "version": 1,
+          "action": "stop",
+          "shareId": "share_win_01",
+          "generation": 2,
+          "reason": "user_stop"
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_binding_mismatch"
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "capabilities": {
+    "stock_unverified": {
+      "version": 1,
+      "capabilities": [
+        {
+          "provider": "codex",
+          "voiceModel": "*",
+          "transport": "webrtc",
+          "mode": "none",
+          "verified": false,
+          "verifiedCodecs": [],
+          "unavailableReasons": ["codex_realtime_audio_only"]
+        },
+        {
+          "provider": "openai",
+          "voiceModel": "gpt-4o-realtime-preview",
+          "transport": "webrtc",
+          "mode": "none",
+          "verified": false,
+          "verifiedCodecs": [],
+          "unavailableReasons": ["video_input_unverified"]
+        },
+        {
+          "provider": "gemini",
+          "voiceModel": "*",
+          "transport": "websocket",
+          "mode": "none",
+          "verified": false,
+          "verifiedCodecs": [],
+          "unavailableReasons": ["provider_transport_unavailable"]
+        }
+      ]
+    },
+    "legacy_omitted": {
+      "description": "Legacy server omits liveVideoV1 from GET /api/v1/live/config; omission means live video is unsupported."
+    },
+    "webrtc_h264_verified": {
+      "version": 1,
+      "capabilities": [
+        {
+          "provider": "openai",
+          "voiceModel": "gpt-live-1.2",
+          "transport": "webrtc",
+          "mode": "webrtc_video",
+          "verified": true,
+          "verifiedCodecs": ["H264"],
+          "limits": {
+            "maxWidth": 1280,
+            "maxHeight": 720,
+            "maxFps": 10,
+            "maxBitrateKbps": 1500,
+            "maxFrameBytes": 262144,
+            "maxShareDurationSec": 3600
+          }
+        },
+        {
+          "provider": "codex",
+          "voiceModel": "*",
+          "transport": "webrtc",
+          "mode": "none",
+          "verified": false,
+          "verifiedCodecs": [],
+          "unavailableReasons": ["codex_realtime_audio_only"]
+        }
+      ]
+    },
+    "image_frames_only_verified": {
+      "version": 1,
+      "capabilities": [
+        {
+          "provider": "openai",
+          "voiceModel": "gpt-live-frames-preview",
+          "transport": "webrtc_datachannel",
+          "mode": "image_frames",
+          "verified": true,
+          "verifiedCodecs": ["image/jpeg"],
+          "limits": {
+            "maxWidth": 1024,
+            "maxHeight": 576,
+            "maxFps": 2,
+            "maxBitrateKbps": 512,
+            "maxFrameBytes": 131072,
+            "maxShareDurationSec": 1800
+          }
+        }
+      ]
+    }
+  }
+}

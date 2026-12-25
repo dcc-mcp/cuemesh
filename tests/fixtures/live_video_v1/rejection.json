@@ -1,0 +1,354 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "legacy_server_omits_live_video_v1",
+      "capabilityProfile": "legacy_omitted",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_legacy_srv",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_unsupported"
+    },
+    {
+      "id": "unsupported_version",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 2,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_ver_02",
+          "generation": 1
+        }
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_unsupported_version"
+    },
+    {
+      "id": "forbidden_window_handle_field",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_hwnd_leak",
+          "generation": 1,
+          "windowHandle": "0x00DEADBEEF"
+        }
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_forbidden_field",
+      "mustNotEcho": ["0x00DEADBEEF"]
+    },
+    {
+      "id": "forbidden_grant_secret_field",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_secret_leak",
+          "generation": 1,
+          "grantSecret": "gs_synthetic_do_not_echo"
+        }
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_forbidden_field",
+      "mustNotEcho": ["gs_synthetic_do_not_echo"]
+    },
+    {
+      "id": "forbidden_raw_sdp_field",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_sdp_leak",
+          "generation": 1,
+          "rawSdp": "a=ice-pwd:supersecretpwd"
+        }
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_forbidden_field",
+      "mustNotEcho": ["supersecretpwd", "ice-pwd"]
+    },
+    {
+      "id": "invalid_handle_like_share_id",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "hwnd:0x1234",
+          "generation": 1
+        }
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_invalid_binding",
+      "mustNotEcho": ["0x1234"]
+    },
+    {
+      "id": "zero_generation_rejected",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_gen0",
+          "generation": 0
+        }
+      },
+      "expectStatus": 400,
+      "expectCode": "live_video_invalid_binding"
+    },
+    {
+      "id": "expired_binding_rejected",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_expired",
+          "generation": 1,
+          "expiresAtMs": 1000
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_binding_expired"
+    },
+    {
+      "id": "auto_provider_refuses_implicit_switch",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "auto",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_auto_refused",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_provider_required"
+    },
+    {
+      "id": "audio_only_provider_refuses_video",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "codex",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_codex_audio",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_unsupported"
+    },
+    {
+      "id": "image_only_provider_refuses_webrtc_video",
+      "capabilityProfile": "image_frames_only_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-frames-preview",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_img_only",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_unsupported"
+    },
+    {
+      "id": "codec_mismatch_against_capabilities",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_h264_recvonly",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 98\r\na=rtpmap:98 VP8/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "VP8",
+          "shareId": "share_vp8_cap",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_codec_mismatch"
+    },
+    {
+      "id": "inactive_video_answer",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_inactive",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-pwd:offer_secret_pwd\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_inactive",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_inactive",
+      "mustNotEcho": ["offer_secret_pwd", "m=video"]
+    },
+    {
+      "id": "rejected_port_zero_video_answer",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_port_zero_rejected",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_port0",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_rejected"
+    },
+    {
+      "id": "answer_sendonly_cannot_receive",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_sendonly_not_receiving",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_sendonly",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_inactive"
+    },
+    {
+      "id": "answer_codec_mismatch_vp8",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_codec_mismatch_vp8",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_codec_ans",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_codec_mismatch"
+    },
+    {
+      "id": "provider_switch_refused",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_provider_switched",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_switch_refused",
+          "generation": 1
+        }
+      },
+      "expectStatus": 409,
+      "expectCode": "live_video_provider_mismatch"
+    },
+    {
+      "id": "answer_omitted_video_m_section",
+      "capabilityProfile": "webrtc_h264_verified",
+      "answerProfile": "webrtc_video_omitted_m_section",
+      "request": {
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n",
+        "provider": "openai",
+        "voiceModel": "gpt-live-1.2",
+        "liveVideo": {
+          "version": 1,
+          "mode": "webrtc_video",
+          "codec": "H264",
+          "shareId": "share_no_video_ans",
+          "generation": 1
+        }
+      },
+      "expectStatus": 422,
+      "expectCode": "live_video_inactive"
+    }
+  ]
+}

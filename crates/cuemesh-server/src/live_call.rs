@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 
 mod target;
 use target::DccTarget;
+pub mod video;
 
 const LIVE_CONFIG_SCOPE: &str = "live:config";
 const DEFAULT_VOICE: &str = "juniper";
@@ -58,6 +59,19 @@ pub enum LiveCallError {
     InvalidRequest(String),
     ServiceUnavailable(String),
     Upstream(String),
+    LiveVideoUnsupportedVersion(String),
+    LiveVideoInvalidRequest(String),
+    LiveVideoForbiddenField(String),
+    LiveVideoInvalidBinding(String),
+    LiveVideoCodecRequired(String),
+    LiveVideoProviderRequired(String),
+    LiveVideoProviderMismatch(String),
+    LiveVideoUnsupported(String),
+    LiveVideoCodecMismatch(String),
+    LiveVideoInactive(String),
+    LiveVideoBindingExpired(String),
+    LiveVideoBindingMismatch(String),
+    LiveVideoRejected(String),
 }
 
 impl LiveCallError {
@@ -75,6 +89,19 @@ impl LiveCallError {
             Self::InvalidRequest(_) => "invalid_request",
             Self::ServiceUnavailable(_) => "service_unavailable",
             Self::Upstream(_) => "upstream_error",
+            Self::LiveVideoUnsupportedVersion(_) => "live_video_unsupported_version",
+            Self::LiveVideoInvalidRequest(_) => "live_video_invalid_request",
+            Self::LiveVideoForbiddenField(_) => "live_video_forbidden_field",
+            Self::LiveVideoInvalidBinding(_) => "live_video_invalid_binding",
+            Self::LiveVideoCodecRequired(_) => "live_video_codec_required",
+            Self::LiveVideoProviderRequired(_) => "live_video_provider_required",
+            Self::LiveVideoProviderMismatch(_) => "live_video_provider_mismatch",
+            Self::LiveVideoUnsupported(_) => "live_video_unsupported",
+            Self::LiveVideoCodecMismatch(_) => "live_video_codec_mismatch",
+            Self::LiveVideoInactive(_) => "live_video_inactive",
+            Self::LiveVideoBindingExpired(_) => "live_video_binding_expired",
+            Self::LiveVideoBindingMismatch(_) => "live_video_binding_mismatch",
+            Self::LiveVideoRejected(_) => "live_video_rejected",
         }
     }
 
@@ -83,13 +110,26 @@ impl LiveCallError {
             Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::CodexTooOld(_) => StatusCode::PRECONDITION_FAILED,
-            Self::ProviderMisconfigured(_) | Self::CallInProgress(_) | Self::DccTargetChanged => {
-                StatusCode::CONFLICT
+            Self::ProviderMisconfigured(_)
+            | Self::CallInProgress(_)
+            | Self::DccTargetChanged
+            | Self::LiveVideoProviderRequired(_)
+            | Self::LiveVideoProviderMismatch(_)
+            | Self::LiveVideoUnsupported(_)
+            | Self::LiveVideoCodecMismatch(_)
+            | Self::LiveVideoBindingExpired(_)
+            | Self::LiveVideoBindingMismatch(_) => StatusCode::CONFLICT,
+            Self::BadOffer(_) | Self::LiveVideoInactive(_) | Self::LiveVideoRejected(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::BadOffer(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidRequest(_)
+            | Self::LiveVideoUnsupportedVersion(_)
+            | Self::LiveVideoInvalidRequest(_)
+            | Self::LiveVideoForbiddenField(_)
+            | Self::LiveVideoInvalidBinding(_)
+            | Self::LiveVideoCodecRequired(_) => StatusCode::BAD_REQUEST,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
         }
@@ -108,7 +148,20 @@ impl LiveCallError {
             | Self::NotFound(m)
             | Self::InvalidRequest(m)
             | Self::ServiceUnavailable(m)
-            | Self::Upstream(m) => m,
+            | Self::Upstream(m)
+            | Self::LiveVideoUnsupportedVersion(m)
+            | Self::LiveVideoInvalidRequest(m)
+            | Self::LiveVideoForbiddenField(m)
+            | Self::LiveVideoInvalidBinding(m)
+            | Self::LiveVideoCodecRequired(m)
+            | Self::LiveVideoProviderRequired(m)
+            | Self::LiveVideoProviderMismatch(m)
+            | Self::LiveVideoUnsupported(m)
+            | Self::LiveVideoCodecMismatch(m)
+            | Self::LiveVideoInactive(m)
+            | Self::LiveVideoBindingExpired(m)
+            | Self::LiveVideoBindingMismatch(m)
+            | Self::LiveVideoRejected(m) => m,
         }
     }
 }
@@ -196,6 +249,16 @@ pub struct LiveConfig {
     /// Optional dedicated reasoning effort for voice-delegated turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_effort: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/live/config`, adding optional read-only
+/// `liveVideoV1` capability declarations without persisting them into settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveConfigResponse {
+    #[serde(flatten)]
+    pub config: LiveConfig,
+    #[serde(rename = "liveVideoV1", skip_serializing_if = "Option::is_none")]
+    pub live_video_v1: Option<video::LiveVideoConfigV1>,
 }
 
 fn validate_optional_config_token(value: Option<&str>, field: &str) -> Result<(), LiveCallError> {
@@ -458,11 +521,15 @@ pub(super) struct CreateLiveSessionRequest {
     /// Optional permission mode override (`auto` | `approval` | `workspace-write` | `danger-full-access` | `read-only`).
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Optional `liveVideo` v1 negotiation descriptor sent alongside SDP.
+    #[serde(default)]
+    pub live_video: Option<Value>,
 }
 
 /// Request payload for `PATCH /api/v1/live/sessions/{call_id}` to hot-swap
-/// the executing brain model, effort, or permission mode mid-call without
-/// interrupting the WebRTC audio transport.
+/// the executing brain model, effort, or permission mode mid-call, or send
+/// `liveVideo` share controls (`pause`/`stop`/`revoke`/`expire`/`disconnect`),
+/// without interrupting the WebRTC audio transport.
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UpdateLiveSessionRequest {
@@ -472,6 +539,8 @@ pub(super) struct UpdateLiveSessionRequest {
     pub effort: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub live_video: Option<Value>,
 }
 
 /// Request payload for `POST /api/v1/live/sessions/{call_id}/utterances`.
@@ -516,6 +585,8 @@ pub struct NegotiateRequest {
     pub voice_model: Option<String>,
     pub session_id: String,
     pub system_prompt: String,
+    /// Sanitized optional video negotiation request (zero handles/secrets).
+    pub live_video: Option<video::LiveVideoNegotiation>,
 }
 
 /// Result returned by a successfully negotiated upstream voice provider.
@@ -528,6 +599,10 @@ pub struct NegotiatedUpstream {
     /// `thread/realtime/transcript/done` notifications) so delegation works even
     /// when the client data channel doesn't emit a final-transcript frame.
     pub server_utterances: Option<mpsc::UnboundedReceiver<String>>,
+    /// Optional accepted video negotiation echo from the upstream adapter.
+    pub live_video: Option<video::LiveVideoAccepted>,
+    /// Optional upstream video event stream filtered by active `(shareId, generation)`.
+    pub server_video_events: Option<mpsc::UnboundedReceiver<video::LiveVideoPeerEvent>>,
 }
 
 /// Uniform control surface over any upstream voice runtime (Codex realtime,
@@ -537,11 +612,36 @@ pub trait LiveUpstreamHandle: Send + Sync {
     fn append_text(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
+    /// Pause the negotiated video share without tearing down audio or runs.
+    /// Returns `true` when the peer explicitly acknowledged the pause.
+    fn pause_video(
+        &self,
+        _share_id: String,
+        _generation: u64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
+    /// Stop the negotiated video share and invalidate its generation on the peer.
+    /// Returns `true` when the peer explicitly acknowledged closure.
+    fn stop_video(
+        &self,
+        _share_id: String,
+        _generation: u64,
+        _reason: String,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 /// Factory that runs preflight + provider negotiation for a new live call.
 pub trait LiveCallBackend: Send + Sync {
+    /// Optional `liveVideoV1` capability matrix. Returning `None` omits
+    /// `liveVideoV1` from `GET /api/v1/live/config`, meaning live video is not
+    /// advertised by this server/backend.
+    fn live_video_capabilities(&self) -> Option<video::LiveVideoConfigV1> {
+        None
+    }
     fn negotiate<'a>(
         &'a self,
         req: NegotiateRequest,
@@ -867,6 +967,8 @@ impl DefaultLiveCallBackend {
             voice: req.voice.clone(),
             handle,
             server_utterances: Some(utt_rx),
+            live_video: None,
+            server_video_events: None,
         })
     }
 
@@ -931,11 +1033,21 @@ impl DefaultLiveCallBackend {
             voice: "default".into(),
             handle: Arc::new(NoopUpstreamHandle),
             server_utterances: None,
+            live_video: None,
+            server_video_events: None,
         })
     }
 }
 
 impl LiveCallBackend for DefaultLiveCallBackend {
+    fn live_video_capabilities(&self) -> Option<video::LiveVideoConfigV1> {
+        #[cfg(test)]
+        if let Some(backend) = crate::accounts::test_live_call_backend() {
+            return backend.live_video_capabilities();
+        }
+        Some(video::default_live_video_config())
+    }
+
     fn negotiate<'a>(
         &'a self,
         req: NegotiateRequest,
@@ -944,6 +1056,12 @@ impl LiveCallBackend for DefaultLiveCallBackend {
             #[cfg(test)]
             if let Some(backend) = crate::accounts::test_live_call_backend() {
                 return backend.negotiate(req).await;
+            }
+            if req.live_video.is_some() && req.provider == "auto" {
+                return Err(LiveCallError::LiveVideoProviderRequired(
+                    "explicit provider is required when liveVideo mode is active; refusing implicit provider switching"
+                        .into(),
+                ));
             }
             match req.provider.as_str() {
                 "codex" => self.negotiate_codex(&req).await,
@@ -1296,6 +1414,8 @@ struct ActiveCall {
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
     /// follower cancellation events do not speak a duplicate announcement.
     announced_cancelled: Mutex<std::collections::HashSet<String>>,
+    /// Tracks the optional `liveVideoV1` share binding and fenced closed generations.
+    video: Mutex<video::LiveVideoShareTracker>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -1332,6 +1452,7 @@ pub struct LiveCallRegistry {
     backend: Arc<dyn LiveCallBackend>,
     calls: Arc<Mutex<HashMap<String, Arc<ActiveCall>>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
+    closed_video_bindings: Arc<Mutex<video::ClosedVideoBindings>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1347,6 +1468,7 @@ impl LiveCallRegistry {
             backend,
             calls: Arc::new(Mutex::new(HashMap::new())),
             by_session: Arc::new(Mutex::new(HashMap::new())),
+            closed_video_bindings: Arc::new(Mutex::new(video::ClosedVideoBindings::default())),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -1373,10 +1495,98 @@ impl LiveCallRegistry {
             calls.drain().map(|(_, call)| call).collect()
         };
         for call in active_calls {
+            stop_active_video_binding(self, &call, "shutdown").await;
             call.retire().await;
             call.upstream.stop().await;
         }
     }
+}
+
+fn close_video_binding_locked(
+    tracker: &mut video::LiveVideoShareTracker,
+    expected: Option<(&str, u64)>,
+    reason: &str,
+) -> Option<video::LiveVideoAccepted> {
+    let current = tracker.current_active_or_paused()?.clone();
+    if let Some((share_id, generation)) = expected {
+        if current.share_id != share_id || current.generation != generation {
+            return None;
+        }
+    }
+    tracker.mark_closed(&current.share_id, current.generation);
+    let mut closed = current.clone();
+    closed.state = video::LiveVideoShareState::Stopped;
+    closed.direction = "none".into();
+    closed.stopped_reason = Some(reason.to_owned());
+    tracker.set_current(closed);
+    Some(current)
+}
+
+async fn finalize_stopped_video_binding(
+    call: &Arc<ActiveCall>,
+    binding: &video::LiveVideoAccepted,
+    reason: &str,
+) -> Value {
+    let peer_acked = timeout(
+        video::VIDEO_CONTROL_ACK_TIMEOUT,
+        call.upstream.stop_video(
+            binding.share_id.clone(),
+            binding.generation,
+            reason.to_owned(),
+        ),
+    )
+    .await
+    .unwrap_or(false);
+    let ack_mode = if peer_acked {
+        "peer_ack"
+    } else {
+        "local_fenced"
+    };
+    let payload = json!({
+        "callId": call.call_id,
+        "sessionId": call.session_id,
+        "version": binding.version,
+        "mode": binding.mode,
+        "codec": binding.codec,
+        "shareId": binding.share_id,
+        "generation": binding.generation,
+        "provider": binding.provider,
+        "transport": binding.transport,
+        "state": "stopped",
+        "direction": "none",
+        "reason": reason,
+        "generationInvalidated": true,
+        "ackMode": ack_mode,
+    });
+    call.emit("live.video.stopped", payload.clone()).await;
+    payload
+}
+
+async fn stop_active_video_binding_matching(
+    registry: &LiveCallRegistry,
+    call: &Arc<ActiveCall>,
+    expected: Option<(&str, u64)>,
+    reason: &str,
+) -> Option<Value> {
+    let binding = {
+        let mut tracker = call.video.lock().await;
+        let current = close_video_binding_locked(&mut tracker, expected, reason)?;
+        registry.closed_video_bindings.lock().await.mark_closed(
+            &call.session_id,
+            &current.share_id,
+            current.generation,
+        );
+        current
+    };
+    Some(finalize_stopped_video_binding(call, &binding, reason).await)
+}
+
+async fn stop_active_video_binding(
+    registry: &LiveCallRegistry,
+    call: &Arc<ActiveCall>,
+    reason: &str,
+) -> Option<Value> {
+    stop_active_video_binding_matching(registry, call, None, reason).await
 }
 
 async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError> {
@@ -1389,8 +1599,13 @@ async fn load_live_config(state: &AppState) -> Result<LiveConfig, LiveCallError>
 
 pub(super) async fn get_config(
     accounts::ScopedState(state): accounts::ScopedState,
-) -> Result<Json<LiveConfig>, LiveCallError> {
-    Ok(Json(load_live_config(&state).await?))
+) -> Result<Json<LiveConfigResponse>, LiveCallError> {
+    let config = load_live_config(&state).await?;
+    let live_video_v1 = state.live_calls.backend.live_video_capabilities();
+    Ok(Json(LiveConfigResponse {
+        config,
+        live_video_v1,
+    }))
 }
 
 pub(super) async fn patch_config(
@@ -1783,10 +1998,120 @@ pub(super) async fn create_session(
     if let Some(target) = &req.dcc_target {
         target.verify(&state).await?;
     }
+    let now_ms = Utc::now().timestamp_millis();
+    let live_video_req = match req.live_video.as_ref() {
+        Some(raw) => Some(video::parse_video_request(raw, now_ms)?),
+        None => None,
+    };
+
+    let live_cfg = load_live_config(&state).await.unwrap_or_default();
+    let provider = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_lowercase();
+    let voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_cfg
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_VOICE)
+        .to_owned();
+    let voice_model = normalize_optional_model(req.voice_model.as_deref())
+        .or_else(|| normalize_optional_model(live_cfg.voice_model.as_deref()));
+
+    // Validate video capability and offer SDP BEFORE tearing down any existing
+    // active call on `replaceExisting: true` so a bad replacement never drops
+    // a healthy call.
+    let video_caps = state.live_calls.backend.live_video_capabilities();
+    let video_negotiation = if let Some(ref vreq) = live_video_req {
+        match vreq.mode {
+            video::LiveVideoMode::None => None,
+            video::LiveVideoMode::WebrtcVideo | video::LiveVideoMode::ImageFrames => {
+                let codec = vreq.codec.as_deref().ok_or_else(|| {
+                    LiveCallError::LiveVideoCodecRequired("liveVideo.codec is required".into())
+                })?;
+                let cap = video::resolve_capability(
+                    video_caps.as_ref(),
+                    &provider,
+                    voice_model.as_deref(),
+                    vreq.mode,
+                    codec,
+                )?;
+                if vreq.mode == video::LiveVideoMode::WebrtcVideo {
+                    video::validate_offer_sdp_for_video(&offer, codec)?;
+                }
+                let limits = cap.limits.clone().ok_or_else(|| {
+                    LiveCallError::LiveVideoUnsupported("liveVideo limits unavailable".into())
+                })?;
+                Some(video::LiveVideoNegotiation {
+                    version: vreq.version,
+                    mode: vreq.mode,
+                    codec: codec.to_owned(),
+                    share_id: vreq.share_id.clone(),
+                    generation: vreq.generation,
+                    transport: cap.transport.clone(),
+                    limits,
+                    expires_at_ms: vreq.expires_at_ms,
+                })
+            }
+        }
+    } else {
+        None
+    };
+
     let is_dedicated_voice_thread = req.session_id.is_none();
     let session =
         resolve_or_create_session(&state, req.session_id.as_deref(), req.agent_id.as_deref())
             .await?;
+
+    // Enforce fresh share binding across reconnect / replaceExisting calls before
+    // closing the previous call or calling the upstream provider.
+    if let Some(ref vreq) = live_video_req {
+        if vreq.mode != video::LiveVideoMode::None {
+            if state
+                .live_calls
+                .closed_video_bindings
+                .lock()
+                .await
+                .is_closed(&session.id, &vreq.share_id, vreq.generation)
+            {
+                return Err(LiveCallError::LiveVideoBindingExpired(
+                    "liveVideo share binding was already closed; start sharing with a fresh shareId or higher generation"
+                        .into(),
+                ));
+            }
+            let existing_call = {
+                let by_session = state.live_calls.by_session.lock().await;
+                let calls = state.live_calls.calls.lock().await;
+                by_session
+                    .get(&session.id)
+                    .and_then(|id| calls.get(id).cloned())
+            };
+            if let Some(existing) = existing_call {
+                let tracker = existing.video.lock().await;
+                let reused_active = tracker.current.as_ref().is_some_and(|cur| {
+                    cur.share_id == vreq.share_id && vreq.generation <= cur.generation
+                });
+                if reused_active || tracker.is_closed(&vreq.share_id, vreq.generation) {
+                    return Err(LiveCallError::LiveVideoBindingExpired(
+                        "liveVideo share binding is already in use or expired; use a fresh shareId or higher generation"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
     clear_stale_live_reconciliation(&state, &session.id).await;
     // Tag session metadata so clients can visually distinguish voice threads from normal chat threads.
     let _ = super::apply_session_meta_patch(
@@ -1828,6 +2153,7 @@ pub(super) async fn create_session(
                         .remove(&existing_call_id)
                 };
                 if let Some(old_call) = removed {
+                    stop_active_video_binding(&state.live_calls, &old_call, "replaced").await;
                     old_call.retire().await;
                     state
                         .pending_run_approvals
@@ -1852,31 +2178,6 @@ pub(super) async fn create_session(
             }
         }
     }
-
-    let live_cfg = load_live_config(&state).await.unwrap_or_default();
-    let provider = req
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto")
-        .to_lowercase();
-    let voice = req
-        .voice
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            live_cfg
-                .voice
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(DEFAULT_VOICE)
-        .to_owned();
-    let voice_model = normalize_optional_model(req.voice_model.as_deref())
-        .or_else(|| normalize_optional_model(live_cfg.voice_model.as_deref()));
 
     let initial_model = match normalize_optional_model(req.model.as_deref())
         .or_else(|| normalize_optional_model(live_cfg.execution_model.as_deref()))
@@ -1903,11 +2204,12 @@ pub(super) async fn create_session(
         .backend
         .negotiate(NegotiateRequest {
             offer_sdp: offer.to_owned(),
-            provider,
+            provider: provider.clone(),
             voice,
             voice_model: voice_model.clone(),
             session_id: session.id.clone(),
             system_prompt,
+            live_video: video_negotiation.clone(),
         })
         .await?;
 
@@ -1919,6 +2221,88 @@ pub(super) async fn create_session(
         }
     }
     let call_id = format!("call_{}", Uuid::new_v4().simple());
+
+    // Validate provider video answer BEFORE marking the call or share video-ready.
+    let accepted_video: Option<video::LiveVideoAccepted> = if let Some(ref vreq) = live_video_req {
+        match vreq.mode {
+            video::LiveVideoMode::None => Some(video::LiveVideoAccepted {
+                version: vreq.version,
+                mode: video::LiveVideoMode::None,
+                codec: None,
+                share_id: vreq.share_id.clone(),
+                generation: vreq.generation,
+                call_id: call_id.clone(),
+                provider: negotiated.provider.clone(),
+                transport: "webrtc".into(),
+                state: video::LiveVideoShareState::Inactive,
+                direction: "none".into(),
+                limits: None,
+                negotiated_at_ms: None,
+                expires_at_ms: vreq.expires_at_ms,
+                stopped_reason: None,
+            }),
+            video::LiveVideoMode::WebrtcVideo | video::LiveVideoMode::ImageFrames => {
+                let vneg = video_negotiation.as_ref().expect("video negotiation built");
+                if !negotiated.provider.eq_ignore_ascii_case(&provider) {
+                    negotiated.handle.stop().await;
+                    return Err(LiveCallError::LiveVideoProviderMismatch(format!(
+                        "provider switched from '{provider}' to '{}'; refusing liveVideo negotiation",
+                        negotiated.provider
+                    )));
+                }
+                let direction = if vneg.mode == video::LiveVideoMode::WebrtcVideo {
+                    match video::validate_answer_sdp_for_video(&negotiated.answer_sdp, &vneg.codec)
+                    {
+                        Ok(dir) => dir,
+                        Err(err) => {
+                            negotiated.handle.stop().await;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    "frames"
+                };
+                if let Some(ref echo) = negotiated.live_video {
+                    let mismatch = echo.version != vneg.version
+                        || echo.mode != vneg.mode
+                        || echo.share_id != vneg.share_id
+                        || echo.generation != vneg.generation
+                        || !echo.provider.eq_ignore_ascii_case(&provider)
+                        || echo
+                            .codec
+                            .as_deref()
+                            .is_none_or(|c| !c.eq_ignore_ascii_case(&vneg.codec))
+                        || echo.state != video::LiveVideoShareState::Active;
+                    if mismatch {
+                        negotiated.handle.stop().await;
+                        return Err(LiveCallError::LiveVideoRejected(
+                            "provider video echo did not match the requested binding and mode"
+                                .into(),
+                        ));
+                    }
+                }
+                Some(video::LiveVideoAccepted {
+                    version: vneg.version,
+                    mode: vneg.mode,
+                    codec: Some(vneg.codec.clone()),
+                    share_id: vneg.share_id.clone(),
+                    generation: vneg.generation,
+                    call_id: call_id.clone(),
+                    provider: negotiated.provider.clone(),
+                    transport: vneg.transport.clone(),
+                    state: video::LiveVideoShareState::Active,
+                    direction: direction.to_owned(),
+                    limits: Some(vneg.limits.clone()),
+                    negotiated_at_ms: Some(Utc::now().timestamp_millis()),
+                    expires_at_ms: vneg.expires_at_ms,
+                    stopped_reason: None,
+                })
+            }
+        }
+    } else {
+        None
+    };
+
     let (events_tx, _) = broadcast::channel(128);
     let active = Arc::new(ActiveCall {
         call_id: call_id.clone(),
@@ -1946,8 +2330,12 @@ pub(super) async fn create_session(
         #[cfg(test)]
         before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
+        video: Mutex::new(video::LiveVideoShareTracker::default()),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
+    if let Some(ref accepted) = accepted_video {
+        active.video.lock().await.set_current(accepted.clone());
+    }
 
     {
         let mut by_session = state.live_calls.by_session.lock().await;
@@ -2014,25 +2402,91 @@ pub(super) async fn create_session(
         });
     }
 
-    active
-        .emit(
-            "live.connected",
-            json!({
-                "callId": call_id,
-                "sessionId": session.id,
-                "agentId": session.agent_id,
-                "provider": active.provider,
-                "model": initial_model,
-                "effort": initial_effort,
-                "voice": active.voice,
-                "voiceModel": active.voice_model,
-                "source": req.source.as_deref().unwrap_or("unknown"),
-                "contextReceipt": context_receipt,
-            }),
-        )
-        .await;
+    if let Some(mut video_events) = negotiated.server_video_events {
+        let sink = Arc::downgrade(&active);
+        let registry = state.live_calls.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = video_events.recv().await {
+                let Some(call) = sink.upgrade() else { break };
+                if call.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                match ev.event.as_str() {
+                    "stopped" | "revoked" | "expired" | "disconnected" => {
+                        let reason = ev.reason.as_deref().unwrap_or(ev.event.as_str());
+                        stop_active_video_binding_matching(
+                            &registry,
+                            &call,
+                            Some((&ev.share_id, ev.generation)),
+                            reason,
+                        )
+                        .await;
+                    }
+                    "paused" => {
+                        let mut tracker = call.video.lock().await;
+                        if let Some(cur) = tracker.current.as_mut().filter(|cur| {
+                            cur.share_id == ev.share_id
+                                && cur.generation == ev.generation
+                                && cur.state == video::LiveVideoShareState::Active
+                        }) {
+                            cur.state = video::LiveVideoShareState::Paused;
+                            let payload = json!({
+                                "callId": call.call_id,
+                                "sessionId": call.session_id,
+                                "shareId": ev.share_id,
+                                "generation": ev.generation,
+                                "state": "paused",
+                                "reason": ev.reason.as_deref().unwrap_or("peer_paused"),
+                            });
+                            call.emit("live.video.paused", payload).await;
+                        }
+                    }
+                    _ => {
+                        let tracker = call.video.lock().await;
+                        if tracker.accept_peer_event(&ev) {
+                            call.emit(
+                                "live.video.state",
+                                json!({
+                                    "callId": call.call_id,
+                                    "sessionId": call.session_id,
+                                    "shareId": ev.share_id,
+                                    "generation": ev.generation,
+                                    "event": ev.event,
+                                    "state": ev.state,
+                                    "reason": ev.reason,
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
-    Ok(Json(active.receipt(json!({
+    let mut connected_payload = json!({
+        "callId": call_id,
+        "sessionId": session.id,
+        "agentId": session.agent_id,
+        "provider": active.provider,
+        "model": initial_model,
+        "effort": initial_effort,
+        "voice": active.voice,
+        "voiceModel": active.voice_model,
+        "source": req.source.as_deref().unwrap_or("unknown"),
+        "contextReceipt": context_receipt,
+    });
+    if let Some(ref accepted) = accepted_video {
+        connected_payload["liveVideo"] = json!(accepted);
+    }
+    active.emit("live.connected", connected_payload).await;
+    if let Some(ref accepted) = accepted_video {
+        if accepted.mode != video::LiveVideoMode::None {
+            active.emit("live.video.negotiated", json!(accepted)).await;
+        }
+    }
+
+    let mut response_payload = json!({
         "callId": call_id,
         "sessionId": session.id,
         "agentId": session.agent_id,
@@ -2044,7 +2498,11 @@ pub(super) async fn create_session(
         "voice": active.voice,
         "voiceModel": active.voice_model,
         "contextReceipt": context_receipt,
-    }))))
+    });
+    if let Some(ref accepted) = accepted_video {
+        response_payload["liveVideo"] = json!(accepted);
+    }
+    Ok(Json(active.receipt(response_payload)))
 }
 
 pub(super) async fn list_sessions(
@@ -2067,7 +2525,8 @@ pub(super) async fn list_sessions(
         let utterance_count = call.utterances.lock().await.len();
         let model = call.run_model.lock().await.clone();
         let effort = call.run_effort.lock().await.clone();
-        items.push(call.receipt(json!({
+        let live_video = call.video.lock().await.snapshot();
+        let mut item = json!({
             "callId": call.call_id,
             "sessionId": call.session_id,
             "agentId": call.agent_id,
@@ -2079,7 +2538,11 @@ pub(super) async fn list_sessions(
             "contextReceipt": call.context_receipt,
             "utteranceCount": utterance_count,
             "lastSeq": last_seq,
-        })));
+        });
+        if let Some(ref lv) = live_video {
+            item["liveVideo"] = json!(lv);
+        }
+        items.push(call.receipt(item));
     }
     Ok(Json(json!({ "sessions": items })))
 }
@@ -2113,7 +2576,8 @@ pub(super) async fn get_session(
     let model = call.run_model.lock().await.clone();
     let effort = call.run_effort.lock().await.clone();
     let permission_mode = call.run_permission_mode.lock().await.clone();
-    Ok(Json(call.receipt(json!({
+    let live_video = call.video.lock().await.snapshot();
+    let mut payload = json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
@@ -2128,7 +2592,11 @@ pub(super) async fn get_session(
         "utterances": utterances,
         "lastSeq": last_seq,
         "recentEvents": recent_events,
-    }))))
+    });
+    if let Some(ref lv) = live_video {
+        payload["liveVideo"] = json!(lv);
+    }
+    Ok(Json(call.receipt(payload)))
 }
 
 pub(super) async fn patch_session(
@@ -2151,6 +2619,206 @@ pub(super) async fn patch_session(
         )));
     }
 
+    // Validate `liveVideo` control command before mutating call options so
+    // an invalid control payload never applies a partial update.
+    let video_ctrl = match req.live_video.as_ref() {
+        Some(raw) => Some(video::parse_video_control_request(raw)?),
+        None => None,
+    };
+
+    let video_ctrl_result = if let Some(ctrl) = video_ctrl {
+        let reason = ctrl
+            .reason
+            .clone()
+            .unwrap_or_else(|| ctrl.action.default_reason().to_owned());
+
+        if ctrl.action == video::LiveVideoControlAction::Pause {
+            enum PauseDecision {
+                Transitioned(Box<video::LiveVideoAccepted>),
+                AlreadyPaused,
+                Closed,
+                Mismatch,
+            }
+            let decision = {
+                let mut tracker = call.video.lock().await;
+                let matched = tracker
+                    .current_active_or_paused()
+                    .filter(|b| b.share_id == ctrl.share_id && b.generation == ctrl.generation)
+                    .cloned();
+                match matched {
+                    Some(binding) if binding.state == video::LiveVideoShareState::Paused => {
+                        PauseDecision::AlreadyPaused
+                    }
+                    Some(binding) => {
+                        if let Some(cur) = tracker.current.as_mut() {
+                            if cur.share_id == ctrl.share_id
+                                && cur.generation == ctrl.generation
+                                && cur.state == video::LiveVideoShareState::Active
+                            {
+                                cur.state = video::LiveVideoShareState::Paused;
+                            }
+                        }
+                        PauseDecision::Transitioned(Box::new(binding))
+                    }
+                    None => {
+                        let closed = tracker.is_closed(&ctrl.share_id, ctrl.generation)
+                            || state
+                                .live_calls
+                                .closed_video_bindings
+                                .lock()
+                                .await
+                                .is_closed(&call.session_id, &ctrl.share_id, ctrl.generation);
+                        if closed {
+                            PauseDecision::Closed
+                        } else {
+                            PauseDecision::Mismatch
+                        }
+                    }
+                }
+            };
+
+            match decision {
+                PauseDecision::Closed => {
+                    return Err(LiveCallError::LiveVideoBindingExpired(
+                        "liveVideo share binding is already closed".into(),
+                    ));
+                }
+                PauseDecision::Mismatch => {
+                    return Err(LiveCallError::LiveVideoBindingMismatch(
+                        "liveVideo shareId or generation does not match the active binding".into(),
+                    ));
+                }
+                PauseDecision::AlreadyPaused => Some(json!({
+                    "accepted": true,
+                    "acknowledged": true,
+                    "duplicate": true,
+                    "state": "paused",
+                    "shareId": ctrl.share_id,
+                    "generation": ctrl.generation,
+                    "callId": call.call_id,
+                    "reason": reason,
+                })),
+                PauseDecision::Transitioned(binding) => {
+                    let peer_acked = timeout(
+                        video::VIDEO_CONTROL_ACK_TIMEOUT,
+                        call.upstream
+                            .pause_video(ctrl.share_id.clone(), ctrl.generation),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    let ack_mode = if peer_acked {
+                        "peer_ack"
+                    } else {
+                        "local_fenced"
+                    };
+                    let ev = json!({
+                        "accepted": true,
+                        "acknowledged": true,
+                        "duplicate": false,
+                        "callId": call.call_id,
+                        "sessionId": call.session_id,
+                        "version": binding.version,
+                        "mode": binding.mode,
+                        "codec": binding.codec,
+                        "shareId": ctrl.share_id,
+                        "generation": ctrl.generation,
+                        "provider": binding.provider,
+                        "transport": binding.transport,
+                        "state": "paused",
+                        "direction": binding.direction,
+                        "reason": reason,
+                        "ackMode": ack_mode,
+                    });
+                    // Only emit `live.video.paused` if a concurrent stop has not already closed
+                    // this binding while waiting for the peer acknowledgement.
+                    let tracker = call.video.lock().await;
+                    if tracker.current.as_ref().is_some_and(|cur| {
+                        cur.share_id == ctrl.share_id
+                            && cur.generation == ctrl.generation
+                            && cur.state == video::LiveVideoShareState::Paused
+                    }) {
+                        call.emit("live.video.paused", ev.clone()).await;
+                    }
+                    drop(tracker);
+                    Some(ev)
+                }
+            }
+        } else {
+            enum StopDecision {
+                Stopped(Box<video::LiveVideoAccepted>),
+                AlreadyClosed,
+                Mismatch,
+            }
+            let decision = {
+                let mut tracker = call.video.lock().await;
+                if let Some(binding) = close_video_binding_locked(
+                    &mut tracker,
+                    Some((&ctrl.share_id, ctrl.generation)),
+                    &reason,
+                ) {
+                    state
+                        .live_calls
+                        .closed_video_bindings
+                        .lock()
+                        .await
+                        .mark_closed(&call.session_id, &binding.share_id, binding.generation);
+                    StopDecision::Stopped(Box::new(binding))
+                } else {
+                    let closed = tracker.is_closed(&ctrl.share_id, ctrl.generation)
+                        || state
+                            .live_calls
+                            .closed_video_bindings
+                            .lock()
+                            .await
+                            .is_closed(&call.session_id, &ctrl.share_id, ctrl.generation);
+                    if closed {
+                        StopDecision::AlreadyClosed
+                    } else {
+                        StopDecision::Mismatch
+                    }
+                }
+            };
+
+            match decision {
+                StopDecision::Stopped(binding) => {
+                    let mut v = finalize_stopped_video_binding(&call, &binding, &reason).await;
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("accepted".into(), json!(true));
+                        obj.insert("acknowledged".into(), json!(true));
+                        obj.insert("duplicate".into(), json!(false));
+                    }
+                    Some(v)
+                }
+                StopDecision::AlreadyClosed => {
+                    // Idempotent duplicate stop / late stop on an already invalidated binding.
+                    Some(json!({
+                        "accepted": true,
+                        "acknowledged": true,
+                        "duplicate": true,
+                        "ignored": true,
+                        "generationInvalidated": true,
+                        "callId": call.call_id,
+                        "sessionId": call.session_id,
+                        "shareId": ctrl.share_id,
+                        "generation": ctrl.generation,
+                        "state": "stopped",
+                        "direction": "none",
+                        "reason": reason,
+                    }))
+                }
+                StopDecision::Mismatch => {
+                    return Err(LiveCallError::LiveVideoBindingMismatch(
+                        "liveVideo shareId or generation does not match the active binding".into(),
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let options_updated =
+        req.model.is_some() || req.effort.is_some() || req.permission_mode.is_some();
     if let Some(raw_model) = req.model.as_deref() {
         let next_model = match normalize_optional_model(Some(raw_model)) {
             Some(m) => Some(m),
@@ -2168,7 +2836,7 @@ pub(super) async fn patch_session(
     let model = call.run_model.lock().await.clone();
     let effort = call.run_effort.lock().await.clone();
     let permission_mode = call.run_permission_mode.lock().await.clone();
-    let payload = json!({
+    let mut payload = json!({
         "callId": call.call_id,
         "sessionId": call.session_id,
         "agentId": call.agent_id,
@@ -2177,7 +2845,12 @@ pub(super) async fn patch_session(
         "effort": effort,
         "permissionMode": permission_mode,
     });
-    call.emit("live.options.updated", payload.clone()).await;
+    if options_updated {
+        call.emit("live.options.updated", payload.clone()).await;
+    }
+    if let Some(vctrl) = video_ctrl_result {
+        payload["liveVideo"] = vctrl;
+    }
     Ok(Json(payload))
 }
 
@@ -3804,6 +4477,7 @@ pub(super) async fn delete_session(
         }
     }
 
+    stop_active_video_binding(&state.live_calls, &call, "hangup").await;
     call.emit(
         "live.closed",
         json!({ "callId": call_id, "reason": "client_hangup" }),
@@ -3819,6 +4493,7 @@ mod tests {
     mod dcc_target;
     mod hangup;
     mod interruption;
+    mod live_video;
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -3906,6 +4581,8 @@ mod tests {
                             stopped: self.stopped.clone(),
                         }),
                         server_utterances: None,
+                        live_video: None,
+                        server_video_events: None,
                     }),
                     Err(e) => Err(e),
                 }

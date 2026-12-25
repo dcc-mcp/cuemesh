@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "answers": {
+    "webrtc_video_h264_recvonly": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 10 10 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\n",
+      "expectedDirection": "recvonly",
+      "expectedState": "active"
+    },
+    "webrtc_video_h264_sendrecv": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 11 11 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n",
+      "expectedDirection": "sendrecv",
+      "expectedState": "active"
+    },
+    "image_frames_audio_only_sdp": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 12 12 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n",
+      "expectedDirection": "frames",
+      "expectedState": "active"
+    },
+    "webrtc_video_inactive": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 13 13 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=inactive\r\n"
+    },
+    "webrtc_video_port_zero_rejected": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 14 14 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\n"
+    },
+    "webrtc_video_sendonly_not_receiving": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 15 15 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n"
+    },
+    "webrtc_video_codec_mismatch_vp8": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 16 16 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 98\r\na=rtpmap:98 VP8/90000\r\na=recvonly\r\n"
+    },
+    "webrtc_video_provider_switched": {
+      "provider": "codex",
+      "sdp": "v=0\r\no=- 17 17 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\n"
+    },
+    "webrtc_video_omitted_m_section": {
+      "provider": "openai",
+      "sdp": "v=0\r\no=- 18 18 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n"
+    }
+  }
+}
