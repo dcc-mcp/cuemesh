@@ -107,7 +107,10 @@ pub(crate) async fn record_ownership(
         .ok_or_else(|| ServerError::InvalidRequest("checkout must be an absolute path".into()))?;
     let worktree_key = path_key(worktree)
         .ok_or_else(|| ServerError::InvalidRequest("worktree must be an absolute path".into()))?;
-    if !worktree.starts_with(checkout)
+    // Ownership is verified against Git's own worktree list and admin metadata
+    // before removal; task worktrees may live outside the checkout tree, but
+    // the main checkout itself and its `.git` directory are never owned.
+    if worktree_key == checkout_key
         || path_key(&checkout.join(".git")) == Some(worktree_key.clone())
     {
         return Err(ServerError::InvalidRequest(
@@ -542,12 +545,12 @@ fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     entries
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a).is_some() && path_key(a) == path_key(b)
 }
 
 /// Case- and separator-insensitive prefix check on normalized filesystem paths.
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+pub(super) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     let (Some(path), Some(prefix)) = (path_key(path), path_key(prefix)) else {
         return false;
     };

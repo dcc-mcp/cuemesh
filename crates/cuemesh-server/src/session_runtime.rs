@@ -20,11 +20,33 @@ pub(super) struct Sessions(Arc<Mutex<HashMap<String, Arc<Handle>>>>);
 pub(super) struct Handle {
     pub(super) session: Mutex<RuntimeSession>,
     last_options: Mutex<Option<Value>>,
+    /// Claimed task currently using this lane, so ACP `session/new` picks up its cwd.
+    task: Mutex<Option<TaskRecord>>,
 }
 
 impl Sessions {
     pub(super) async fn get(&self, id: &str) -> Arc<Handle> {
         self.0.lock().await.entry(id.into()).or_default().clone()
+    }
+
+    pub(super) async fn bind_task(&self, id: &str, task: &TaskRecord) {
+        let handle = self.get(id).await;
+        *handle.task.lock().await = Some(task.clone());
+    }
+
+    pub(super) async fn unbind_task(&self, id: &str) {
+        let handle = { self.0.lock().await.get(id).cloned() };
+        if let Some(handle) = handle {
+            *handle.task.lock().await = None;
+        }
+    }
+
+    pub(super) async fn bound_task(&self, id: &str) -> Option<TaskRecord> {
+        let handle = { self.0.lock().await.get(id).cloned() };
+        match handle {
+            Some(handle) => handle.task.lock().await.clone(),
+            None => None,
+        }
     }
 }
 
@@ -53,7 +75,8 @@ impl RuntimeSession {
             let previous_agent = self.agent_id.clone().unwrap_or_else(|| agent.id.clone());
             self.disconnect(state, &previous_agent, session).await;
         }
-        let cwd = entrypoint_cwd(entry).or_else(|| {
+        let bound = state.runtime_sessions.bound_task(session).await;
+        let cwd = state.task_cwd(bound.as_ref(), entry).await.or_else(|| {
             managed_stdio(entry)
                 .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
                 .flatten()
@@ -122,6 +145,22 @@ impl RuntimeSession {
             if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
+        }
+        // A failed or cancelled prompt may have stopped before `session/new`
+        // registered the upstream id; terminate any spawned process for this lane.
+        let stale: Vec<_> = {
+            let mut sessions = state.acp_sessions.lock().await;
+            let keys: Vec<_> = sessions
+                .keys()
+                .filter(|(_, scope, _)| scope.as_deref() == Some(session))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| sessions.remove(&key))
+                .collect()
+        };
+        for process in stale {
+            process.lock().await.terminate().await;
         }
     }
 }
