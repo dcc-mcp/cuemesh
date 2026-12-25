@@ -8,10 +8,10 @@
 use axum::http::StatusCode;
 use cuemesh_core::{Directory, TaskRecord};
 use cuemesh_manifest::ManifestSet;
-use cuemesh_persist::{SqliteStore, Store, now};
+use cuemesh_persist::{now, SqliteStore, Store};
 use cuemesh_server::artifacts::store::ArtifactStore;
 use cuemesh_server::artifacts::types::{ArtifactFileInput, PublishArtifactRequest};
-use cuemesh_server::{AppState, router};
+use cuemesh_server::{router, AppState};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -105,7 +105,8 @@ impl Fixture {
         )
         .unwrap()
         .with_manifest_directory(manifest_dir)
-        .with_accounts_directory(temp.path().join("accounts"));
+        .with_accounts_directory(temp.path().join("accounts"))
+        .with_artifact_directory(temp.path().join("artifacts"));
         let artifacts = state.artifact_store().unwrap();
         Self {
             _temp: temp,
@@ -869,11 +870,9 @@ async fn symlink_in_designated_reports_defers_without_recursing() {
     let (status, body) = fixture.post_reclaim("run-symlink").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "deferred", "{body}");
-    assert!(
-        body["reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("symbolic link"))
-    );
+    assert!(body["reason"]
+        .as_str()
+        .is_some_and(|r| r.contains("symbolic link")));
     assert!(owned.is_dir());
 }
 
@@ -917,10 +916,21 @@ async fn artifact_store_inside_worktree_is_rejected() {
         )
         .await;
 
-    // Point the configured artifact root into the ignored worktree path.
+    // Point the configured artifact root into the ignored worktree path via
+    // state-scoped override so concurrent tests never observe process-wide env mutations.
     let inside_store = owned.join("target").join("artifacts");
-    std::env::set_var("CUEMESH_ARTIFACTS_DIR", &inside_store);
-    let response = router(fixture.state.clone())
+    let inside_state = AppState::new(
+        Directory::new(ManifestSet::load(&fixture._temp.path().join("manifests")).unwrap()),
+        fixture.state.store.clone(),
+        "local",
+        "127.0.0.1:0",
+        None,
+    )
+    .unwrap()
+    .with_manifest_directory(fixture._temp.path().join("manifests"))
+    .with_accounts_directory(fixture._temp.path().join("accounts"))
+    .with_artifact_directory(inside_store);
+    let response = router(inside_state)
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")
@@ -930,7 +940,6 @@ async fn artifact_store_inside_worktree_is_rejected() {
         )
         .await
         .unwrap();
-    std::env::remove_var("CUEMESH_ARTIFACTS_DIR");
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
@@ -938,8 +947,7 @@ async fn artifact_store_inside_worktree_is_rejected() {
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["status"], "deferred", "{body}");
     assert_eq!(
-        body["reason"],
-        "durable artifact store is unavailable or inside the worktree",
+        body["reason"], "durable artifact store is unavailable or inside the worktree",
         "expected containment rejection: {body}"
     );
     assert!(owned.join("target/artifacts/artifacts.sqlite3").is_file());

@@ -110,6 +110,8 @@ port = $port
     }
     # The feed contract expects an empty global feed. Then test recovery while
     # the scheduler queue is still empty; run the resume fixtures afterwards.
+    Invoke-RustTest @('--test', 'migrations', 'postgres_checks_history_and_retries_the_entire_pending_range', '--', '--ignored', '--exact')
+    Invoke-RustTest @('--test', 'migrations', 'postgres_runtime_capacity_claim_waiting_reason_and_cancel_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--lib', 'feed::tests::postgres_feed_memory_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_uncertain_prompt_restart', '--', '--ignored', '--exact')
     Invoke-RustTest @('--lib', 'resume::tests::postgres_resume_contract', '--', '--ignored', '--exact')

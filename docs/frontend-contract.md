@@ -342,14 +342,16 @@ The fields make the source channel, conversation thread, worker instance, and
 declared ACP working directory visible to a frontend. `lease_owner` remains the
 current lease and is cleared when the task leaves the running state.
 
-Optional concurrency limits can be declared per agent as `max_concurrent_runs`
-in a Cuefile, overridden per agent via `PATCH /api/v1/agents/{id}`, or supplied
-as `scheduler_concurrency` in `PATCH /api/v1/settings/preferences` (positive
-integers only). With no limit configured, scheduling is unchanged. When an
-agent's permit pool is full, the scheduler skips that task and continues
-claiming other eligible tasks. The skipped task exposes
+Optional concurrency limits can be declared per agent or custom runtime as
+`max_concurrent_runs`, overridden per agent via `PATCH /api/v1/agents/{id}`, or
+supplied as `scheduler_concurrency` in `PATCH /api/v1/settings/preferences`
+(positive integers, or `null` to clear an override; read back via
+`GET /api/v1/settings/preferences` and `GET /api/v1/runtimes`). With no limit
+configured, scheduling is unchanged. When a runtime or agent permit pool is
+full, the scheduler skips saturated tasks without claiming them and continues
+claiming other eligible tasks. Skipped tasks remain queued and expose
 `waiting_reason: "waiting_for_runtime_capacity"`; `GET /api/v1/scheduler`
-reports `runtime_capacity` (`runtime`, `limit`, `active`) and
+reports account-scoped `runtime_capacity` (`runtime`, `limit`, `active`) and
 `waiting_for_runtime_capacity` task ids.
 
 Tasks are claimed through an atomic lease. Multiple CueMesh instances can use

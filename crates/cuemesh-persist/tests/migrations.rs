@@ -216,3 +216,176 @@ fn postgres_checks_history_and_retries_the_entire_pending_range() {
     assert!(matches!(migrate(), Err(PersistError::Conflict(_))));
     assert_eq!(count(&mut raw), latest + 1);
 }
+
+#[tokio::test]
+async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.db");
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        store.migrate().await.unwrap();
+    }
+    // Simulate a pre-0.15.1 database at user_version = 2 prior to waiting_reason.
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN waiting_reason;
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    assert_eq!(
+        number(
+            &raw,
+            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'waiting_reason'"
+        ),
+        0
+    );
+    drop(raw);
+
+    let upgraded = SqliteStore::open(&path).unwrap();
+    upgraded.migrate().await.unwrap();
+    let raw = Connection::open(&path).unwrap();
+    assert_eq!(number(&raw, "PRAGMA user_version"), 3);
+    assert_eq!(
+        number(
+            &raw,
+            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'waiting_reason'"
+        ),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database"]
+fn postgres_runtime_capacity_claim_waiting_reason_and_cancel_contract() {
+    use cuemesh_core::{TaskRecord, WAITING_FOR_RUNTIME_CAPACITY};
+    use serde_json::json;
+
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let mut raw = postgres::Client::connect(&dsn, postgres::NoTls).unwrap();
+    let schema = format!("capacity_{}", std::process::id());
+    raw.batch_execute(&format!(
+        "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+    ))
+    .unwrap();
+    // Start from schema version 1 (before waiting_reason existed) to verify
+    // incremental migration adds tasks.waiting_reason cleanly.
+    raw.batch_execute(include_str!("../src/postgres/001_initial.sql"))
+        .unwrap();
+    raw.batch_execute(
+        "CREATE TABLE cuemesh_schema_migrations(version BIGINT PRIMARY KEY);
+         INSERT INTO cuemesh_schema_migrations VALUES (1);",
+    )
+    .unwrap();
+    drop(raw);
+
+    let mut url = url::Url::parse(&dsn).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    futures_executor::block_on(async move {
+        let store = cuemesh_persist::PostgresStore::open_with_pool_size(url.as_str(), 2)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+
+        let start = "2026-01-01T00:00:00Z";
+        let expires = "2099-01-01T00:02:00Z";
+        for (id, agent, ctx) in [
+            ("t-slow-1", "slow", None),
+            ("t-ctx-slow", "fast", Some(json!({"runtime": "slow"}))),
+            ("t-fast", "fast", None),
+            ("t-slow-2", "slow", None),
+        ] {
+            let mut task: TaskRecord = serde_json::from_value(json!({
+                "id": id,
+                "agent_id": agent,
+                "kind": "prompt",
+                "source": "api",
+                "prompt": "work",
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": start,
+                "created_at": start,
+                "updated_at": start
+            }))
+            .unwrap();
+            task.context = ctx;
+            store.enqueue_task(&task, None).await.unwrap();
+        }
+
+        let claimed = store
+            .claim_next_task_excluding(start, expires, "pg-worker", &["slow".to_owned()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, "t-fast");
+        assert_eq!(claimed.status, "running");
+
+        // Skipped tasks remain queued (attempts == 0) with waiting_for_runtime_capacity.
+        for id in ["t-ctx-slow", "t-slow-1", "t-slow-2"] {
+            let skipped = store.get_task(id).await.unwrap().unwrap();
+            assert_eq!(skipped.status, "queued");
+            assert_eq!(skipped.attempts, 0);
+            assert_eq!(
+                skipped.waiting_reason.as_deref(),
+                Some(WAITING_FOR_RUNTIME_CAPACITY)
+            );
+        }
+        assert_eq!(
+            store.waiting_for_runtime_capacity_ids().await.unwrap(),
+            vec![
+                "t-ctx-slow".to_owned(),
+                "t-slow-1".to_owned(),
+                "t-slow-2".to_owned()
+            ]
+        );
+
+        // Direct set_task_waiting_reason handles both NULL and non-NULL transitions on PostgreSQL.
+        assert!(store
+            .set_task_waiting_reason("t-slow-1", None)
+            .await
+            .unwrap());
+        assert!(!store
+            .set_task_waiting_reason("t-slow-1", None)
+            .await
+            .unwrap());
+        assert!(store
+            .set_task_waiting_reason("t-slow-1", Some(WAITING_FOR_RUNTIME_CAPACITY))
+            .await
+            .unwrap());
+        assert!(!store
+            .set_task_waiting_reason("t-slow-1", Some(WAITING_FOR_RUNTIME_CAPACITY))
+            .await
+            .unwrap());
+
+        // Cancelling a waiting task clears waiting_reason.
+        let cancelled = store
+            .cancel_task("t-slow-2", "2026-01-01T00:00:05Z")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.waiting_reason, None);
+        assert_eq!(
+            store
+                .get_task("t-slow-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .waiting_reason,
+            None
+        );
+
+        // Clearing saturation clears waiting_for_runtime_capacity on remaining queued runs.
+        assert!(store
+            .sync_waiting_for_runtime_capacity(start, &[])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .waiting_for_runtime_capacity_ids()
+            .await
+            .unwrap()
+            .is_empty());
+    });
+}

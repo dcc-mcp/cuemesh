@@ -320,9 +320,7 @@ fn reject_inline_secrets(value: &Value, path: &str) -> Result<(), String> {
                     if let Some(hmap) = v.as_object() {
                         for (hk, hv) in hmap {
                             if is_sensitive_header_name(hk) {
-                                let allowed = hv
-                                    .as_str()
-                                    .is_some_and(is_indirect_header_value);
+                                let allowed = hv.as_str().is_some_and(is_indirect_header_value);
                                 if !allowed {
                                     return Err(format!(
                                         "plaintext credential in header '{next_path}.{hk}' is forbidden; use 'secret_ref' or an indirect reference such as 'Bearer env:MY_TOKEN'"
@@ -724,11 +722,7 @@ fn redact_url_userinfo(raw: &str) -> String {
             let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let authority = &rest[..authority_end];
             if let Some(at_idx) = authority.rfind('@') {
-                return format!(
-                    "{}<REDACTED>@{}",
-                    &raw[..scheme.len()],
-                    &rest[at_idx + 1..]
-                );
+                return format!("{}<REDACTED>@{}", &raw[..scheme.len()], &rest[at_idx + 1..]);
             }
         }
     }
@@ -748,9 +742,8 @@ fn redact_home_paths(value: &Value) -> Value {
                                 .iter()
                                 .map(|(hk, hv)| {
                                     if is_sensitive_header_name(hk) {
-                                        let keep = hv
-                                            .as_str()
-                                            .is_some_and(is_indirect_header_value);
+                                        let keep =
+                                            hv.as_str().is_some_and(is_indirect_header_value);
                                         if keep {
                                             (hk.clone(), redact_home_paths(hv))
                                         } else {

@@ -428,7 +428,11 @@ pub(super) fn finish(
     if current == "cancel_requested" {
         task.status = "cancelled".into();
         task.last_error = None;
+        task.waiting_reason = None;
         task.completed_at = Some(task.updated_at.clone());
+    }
+    if task.completed_at.is_some() {
+        task.waiting_reason = None;
     }
     if matches!(task.status.as_str(), "retry_wait" | "failed" | "cancelled")
         && started(&transaction, &task)?
@@ -486,6 +490,7 @@ pub(super) fn stop_for_goal(
     let mut refused = task.clone();
     refused.status = "cancelled".into();
     refused.last_error = Some(format!("{}:{reason}", crate::goals::GOAL_LIMIT_ERROR));
+    refused.waiting_reason = None;
     refused.updated_at = at.into();
     refused.completed_at = Some(at.into());
     refused.lease_until = None;
@@ -529,6 +534,7 @@ pub(super) fn cancel_one(
         "queued" | "retry_wait" => {
             task.status = "cancelled".into();
             task.last_error = None;
+            task.waiting_reason = None;
             task.updated_at = at.into();
             task.completed_at = Some(at.into());
             task.lease_until = None;
@@ -572,6 +578,7 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
         count += 1;
         task.updated_at = at.into();
         task.run_after = at.into();
+        task.waiting_reason = None;
         if started(connection, &task)? {
             mark_uncertain(&mut task);
         } else if task.status == "cancel_requested" {
@@ -666,6 +673,7 @@ fn settle(
             for mut dependent in pending {
                 dependent.status = "cancelled".into();
                 dependent.last_error = Some(BLOCKED_BY_PREDECESSOR.into());
+                dependent.waiting_reason = None;
                 dependent.updated_at = task.updated_at.clone();
                 dependent.completed_at = Some(task.updated_at.clone());
                 update_finished(connection, &dependent, None)?;
@@ -681,6 +689,11 @@ fn update_finished(
     task: &TaskRecord,
     message_id: Option<&str>,
 ) -> Result<(), PersistError> {
+    let waiting_reason = if task.completed_at.is_some() {
+        None
+    } else {
+        task.waiting_reason.as_deref()
+    };
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,
@@ -693,7 +706,7 @@ fn update_finished(
             task.completed_at,
             task.id,
             task.attempts,
-            task.waiting_reason
+            waiting_reason
         ],
     )?;
     if task.status == "retry_wait" {

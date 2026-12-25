@@ -123,8 +123,18 @@ pub(super) struct AgentPatch {
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_concurrent_runs: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present_max_concurrent_runs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_concurrent_runs: Option<Option<usize>>,
+}
+
+fn present_max_concurrent_runs<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<usize>>, D::Error> {
+    Option::<usize>::deserialize(input).map(Some)
 }
 
 pub(super) async fn patch_agent(
@@ -147,7 +157,7 @@ pub(super) async fn patch_agent(
             ));
         }
     }
-    if patch.max_concurrent_runs == Some(0) {
+    if patch.max_concurrent_runs == Some(Some(0)) {
         return Err(ServerError::InvalidRequest(
             "max_concurrent_runs must be a positive integer".into(),
         ));
@@ -542,9 +552,19 @@ pub(super) struct WorkspacePreferences {
         skip_serializing_if = "Option::is_none"
     )]
     default_agent_id: Option<Option<String>>,
-    /// Optional per-runtime concurrency overrides (`{ "runtime_id": max_runs }`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scheduler_concurrency: Option<serde_json::Map<String, Value>>,
+    /// Optional per-runtime concurrency overrides (`{ "runtime_id": max_runs }` or `null` to clear).
+    #[serde(
+        default,
+        deserialize_with = "present_scheduler_concurrency",
+        skip_serializing_if = "Option::is_none"
+    )]
+    scheduler_concurrency: Option<Option<serde_json::Map<String, Value>>>,
+}
+
+fn present_scheduler_concurrency<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<serde_json::Map<String, Value>>>, D::Error> {
+    Option::<serde_json::Map<String, Value>>::deserialize(input).map(Some)
 }
 
 fn present_default_agent<'de, D: serde::Deserializer<'de>>(
@@ -559,12 +579,24 @@ pub(super) async fn preferred_agent_id(state: &AppState) -> Result<Option<String
 }
 
 fn preferences_response(revision: i64, stored: Value) -> Response {
+    let scheduler_concurrency = stored
+        .get("scheduler_concurrency")
+        .and_then(Value::as_object)
+        .map(|overrides| {
+            overrides
+                .iter()
+                .filter(|(_, value)| value.as_u64().is_some_and(|limit| limit > 0))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<serde_json::Map<String, Value>>()
+        })
+        .unwrap_or_default();
     inbox::revision_response(
         revision,
         json!({
             "theme": stored["theme"].as_str().unwrap_or("system"),
             "locale": stored["locale"].as_str().filter(|value| !value.is_empty()),
             "default_agent_id": stored["default_agent_id"].as_str(),
+            "scheduler_concurrency": scheduler_concurrency,
         }),
     )
 }
@@ -590,7 +622,7 @@ pub(super) async fn patch_preferences(
             "provide a theme, locale, default agent or scheduler concurrency".into(),
         ));
     }
-    if let Some(concurrency) = &input.scheduler_concurrency {
+    if let Some(Some(concurrency)) = &input.scheduler_concurrency {
         scheduler::validate_concurrency_settings(&Value::Object(concurrency.clone()))
             .map_err(|message| ServerError::InvalidRequest(message.into()))?;
     }

@@ -48,7 +48,7 @@ pub(super) async fn apply(
         .await
         .map_err(|_| ServerError::InvalidRequest("Cuefile change worker failed".into()))?;
     if result.is_ok() {
-        scheduler::Health::configure(&state).await;
+        scheduler::Health::configure_all(&state).await;
     }
     result.map(|(status, result)| (status, Json(result)))
 }
@@ -189,8 +189,12 @@ fn write_change(root: &FilePath, change: Change) -> Result<(StatusCode, Value), 
         }
     };
 
-    let path = root.join(&record.path).canonicalize().map_err(io_error)?;
-    if !path.starts_with(root) {
+    let canonical_root = root.canonicalize().map_err(io_error)?;
+    let path = canonical_root
+        .join(&record.path)
+        .canonicalize()
+        .map_err(io_error)?;
+    if !path.starts_with(&canonical_root) {
         return Err(invalid("Cuefile is outside the configured directory"));
     }
     let original = fs::read(&path).map_err(io_error)?;
@@ -231,8 +235,8 @@ fn write_change(root: &FilePath, change: Change) -> Result<(StatusCode, Value), 
             agents.remove(position);
         }
     }
-    let validated =
-        ManifestSet::load_with_replacement(root, &path, &document).map_err(compose_error)?;
+    let validated = ManifestSet::load_with_replacement(&canonical_root, &path, &document)
+        .map_err(compose_error)?;
     let expected_active = validated.agent(&id).is_some();
     let remaining = validated
         .manifests_for(&id)

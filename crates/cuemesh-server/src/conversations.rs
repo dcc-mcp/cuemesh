@@ -237,12 +237,16 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
                     .as_f64()
                     .is_some_and(|n| (0.0..=1.0).contains(&n) && n.is_finite());
                 if !valid {
-                    return Err(invalid("attrs.speech.confidence must be a number in 0.0..=1.0"));
+                    return Err(invalid(
+                        "attrs.speech.confidence must be a number in 0.0..=1.0",
+                    ));
                 }
             }
             if let Some(homo) = speech_obj.get("possible_homophones") {
                 if !homo.is_boolean() {
-                    return Err(invalid("attrs.speech.possible_homophones must be a boolean"));
+                    return Err(invalid(
+                        "attrs.speech.possible_homophones must be a boolean",
+                    ));
                 }
             }
         }
@@ -853,7 +857,12 @@ pub(super) async fn discard_upstream(
 ) {
     let account_id = &state.scope.account_id;
     match lane {
-        Some(key) => state.codex_warm.close_lane(account_id, session_id, key).await,
+        Some(key) => {
+            state
+                .codex_warm
+                .close_lane(account_id, session_id, key)
+                .await
+        }
         None => state.codex_warm.close_session(account_id, session_id).await,
     }
     let key = lane.unwrap_or(session_id);

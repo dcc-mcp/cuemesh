@@ -390,14 +390,25 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         lease_until: &str,
         lease_owner: &str,
     ) -> Result<Option<TaskRecord>, PersistError>;
-    /// Claim the oldest eligible task whose `agent_id` is not in `exclude_agents`.
+    /// Claim the oldest eligible task whose runtime/agent is not in `exclude_runtimes`,
+    /// recording `waiting_for_runtime_capacity` on eligible tasks skipped due to saturation.
     async fn claim_next_task_excluding(
         &self,
         now: &str,
         lease_until: &str,
         lease_owner: &str,
-        exclude_agents: &[String],
+        exclude_runtimes: &[String],
     ) -> Result<Option<TaskRecord>, PersistError>;
+    /// Synchronize `waiting_for_runtime_capacity` across eligible queued/retry_wait tasks
+    /// for the currently saturated runtime/agent keys and return their ordered task ids.
+    async fn sync_waiting_for_runtime_capacity(
+        &self,
+        now: &str,
+        saturated_runtimes: &[String],
+    ) -> Result<Vec<String>, PersistError>;
+    /// Read the ordered ids of queued/retry_wait tasks currently marked as waiting for
+    /// runtime capacity without acquiring the database writer lock.
+    async fn waiting_for_runtime_capacity_ids(&self) -> Result<Vec<String>, PersistError>;
     /// Record why an eligible queued task was skipped by the scheduler.
     async fn set_task_waiting_reason(
         &self,
@@ -1519,54 +1530,25 @@ impl Store for RelationalStore {
         now: &str,
         lease_until: &str,
         lease_owner: &str,
-        exclude_agents: &[String],
+        exclude_runtimes: &[String],
     ) -> Result<Option<TaskRecord>, PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         turns::recover_expired(&transaction, now)?;
         steer::schedule_followups(&transaction, now)?;
-        let mut sql = format!(
-            "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
-                AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
-                    AND t.status IN ('failed','cancelled') AND t.last_error=?2
-                    AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
-                AND (ready.source<>'handoff_wake' OR (
-                    NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
-                    AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
-                        AND b.status IN ('running','cancel_requested'))))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
-                    AND (blocker.status IN ('running', 'cancel_requested') OR
-                        (blocker.status = 'retry_wait' AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS dcc_owner
-                    WHERE COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
-                                  json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session')) IS NOT NULL
-                    AND COALESCE(json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.dcc_lock'),
-                                 json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.gateway_session'))
-                        = COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
-                                   json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session'))
-                    AND (dcc_owner.status IN ('running', 'cancel_requested') OR
-                        (dcc_owner.status IN ('queued', 'retry_wait') AND (dcc_owner.created_at, dcc_owner.id) < (ready.created_at, ready.id))))
-                AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
-                    AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
-                    AND (owner.status IN ('running', 'cancel_requested') OR
-                        (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))
-                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
-        );
-        if !exclude_agents.is_empty() {
-            let placeholders = vec!["?"; exclude_agents.len()].join(", ");
-            sql = sql.replace(
-                "ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1",
-                &format!(
-                    "AND ready.agent_id NOT IN ({placeholders}) ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
-                ),
-            );
-        }
+        let _ = sync_capacity_waiting_in(&transaction, now, exclude_runtimes)?;
+        let exclude: Vec<&str> = exclude_runtimes
+            .iter()
+            .map(String::as_str)
+            .filter(|item| !item.is_empty())
+            .collect();
+        let sql = claim_ready_task_sql(exclude.len());
         let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
             Box::new(now.to_owned()),
             Box::new(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.to_owned()),
         ];
-        for agent in exclude_agents {
-            bound.push(Box::new(agent.clone()));
+        for runtime in &exclude {
+            bound.push(Box::new((*runtime).to_owned()));
         }
         let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
         let task = transaction
@@ -1607,6 +1589,47 @@ impl Store for RelationalStore {
         Ok(Some(task))
     }
 
+    async fn sync_waiting_for_runtime_capacity(
+        &self,
+        now: &str,
+        saturated_runtimes: &[String],
+    ) -> Result<Vec<String>, PersistError> {
+        let exclude: Vec<&str> = saturated_runtimes
+            .iter()
+            .map(String::as_str)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if exclude.is_empty() {
+            let any_marked: bool = self.read_connection()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1)",
+                params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY],
+                |row| row.get(0),
+            )?;
+            if !any_marked {
+                return Ok(Vec::new());
+            }
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let waiting = sync_capacity_waiting_in(&transaction, now, saturated_runtimes)?;
+        transaction.commit()?;
+        Ok(waiting)
+    }
+
+    async fn waiting_for_runtime_capacity_ids(&self) -> Result<Vec<String>, PersistError> {
+        let connection = self.read_connection()?;
+        let mut statement = connection.prepare(
+            "SELECT id FROM tasks WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1
+             ORDER BY run_after ASC, created_at ASC, id ASC",
+        )?;
+        let ids = statement
+            .query_map(params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY], |row| {
+                row.get::<String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     async fn set_task_waiting_reason(
         &self,
         id: &str,
@@ -1615,7 +1638,10 @@ impl Store for RelationalStore {
         let connection = self.connection()?;
         Ok(connection.execute(
             "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2
-             AND status IN ('queued', 'retry_wait') AND waiting_reason IS NOT ?1",
+             AND status IN ('queued', 'retry_wait')
+             AND ((waiting_reason IS NULL AND CAST(?1 AS TEXT) IS NOT NULL)
+                  OR (waiting_reason IS NOT NULL
+                      AND (CAST(?1 AS TEXT) IS NULL OR waiting_reason <> CAST(?1 AS TEXT))))",
             params![reason, id],
         )? > 0)
     }
@@ -2071,6 +2097,141 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         lease_generation: row.get(21)?,
         waiting_reason: row.get(22)?,
     })
+}
+
+const READY_TASK_WHERE: &str = "status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
+    AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
+        AND t.status IN ('failed','cancelled') AND t.last_error=?2
+        AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
+    AND (ready.source<>'handoff_wake' OR (
+        NOT EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=ready.session_id AND a.status='pending')
+        AND NOT EXISTS(SELECT 1 FROM tasks b WHERE b.session_id=ready.session_id
+            AND b.status IN ('running','cancel_requested'))))
+    AND NOT EXISTS (SELECT 1 FROM tasks AS blocker WHERE COALESCE(blocker.thread_id, blocker.session_id) = COALESCE(ready.thread_id, ready.session_id)
+        AND (blocker.status IN ('running', 'cancel_requested') OR
+            ((blocker.status = 'retry_wait' OR (blocker.status = 'queued' AND blocker.run_after <= ?1))
+             AND (blocker.created_at, blocker.id) < (ready.created_at, ready.id))))
+    AND NOT EXISTS (SELECT 1 FROM tasks AS dcc_owner
+        WHERE COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
+                      json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session')) IS NOT NULL
+        AND COALESCE(json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.dcc_lock'),
+                     json_extract(json_extract(dcc_owner.context_json, '$.attrs'), '$.gateway_session'))
+            = COALESCE(json_extract(json_extract(ready.context_json, '$.attrs'), '$.dcc_lock'),
+                       json_extract(json_extract(ready.context_json, '$.attrs'), '$.gateway_session'))
+        AND (dcc_owner.status IN ('running', 'cancel_requested') OR
+            (dcc_owner.status IN ('queued', 'retry_wait') AND (dcc_owner.created_at, dcc_owner.id) < (ready.created_at, ready.id))))
+    AND NOT EXISTS (SELECT 1 FROM tasks AS owner WHERE ready.kind = 'team' AND owner.kind = 'team'
+        AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
+        AND (owner.status IN ('running', 'cancel_requested') OR
+            (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))";
+
+const TASK_CONTEXT_RUNTIME_SQL: &str = "COALESCE(
+    json_extract(ready.context_json, '$.runtime'),
+    json_extract(json_extract(ready.context_json, '$.attrs'), '$.runtime'),
+    ''
+)";
+
+fn numbered_placeholders(start_index: usize, count: usize) -> String {
+    (0..count)
+        .map(|offset| format!("?{}", start_index + offset))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn claim_ready_task_sql(exclude_count: usize) -> String {
+    if exclude_count == 0 {
+        return format!(
+            "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE {READY_TASK_WHERE}
+             ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+        );
+    }
+    let placeholders = numbered_placeholders(3, exclude_count);
+    format!(
+        "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE {READY_TASK_WHERE}
+         AND ready.agent_id NOT IN ({placeholders})
+         AND {TASK_CONTEXT_RUNTIME_SQL} NOT IN ({placeholders})
+         ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+    )
+}
+
+fn waiting_ready_task_sql(exclude_count: usize) -> String {
+    let placeholders = numbered_placeholders(3, exclude_count);
+    format!(
+        "SELECT ready.id, ready.waiting_reason FROM tasks AS ready WHERE {READY_TASK_WHERE}
+         AND (ready.agent_id IN ({placeholders}) OR {TASK_CONTEXT_RUNTIME_SQL} IN ({placeholders}))
+         ORDER BY run_after ASC, created_at ASC, id ASC"
+    )
+}
+
+fn sync_capacity_waiting_in(
+    connection: &Connection,
+    now: &str,
+    saturated_runtimes: &[String],
+) -> Result<Vec<String>, PersistError> {
+    let exclude: Vec<&str> = saturated_runtimes
+        .iter()
+        .map(String::as_str)
+        .filter(|item| !item.is_empty())
+        .collect();
+    if exclude.is_empty() {
+        connection.execute(
+            "UPDATE tasks SET waiting_reason = NULL
+             WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1",
+            params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY],
+        )?;
+        return Ok(Vec::new());
+    }
+    let sql = waiting_ready_task_sql(exclude.len());
+    let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(now.to_owned()),
+        Box::new(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.to_owned()),
+    ];
+    for runtime in &exclude {
+        bound.push(Box::new((*runtime).to_owned()));
+    }
+    let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement
+        .query_map(refs.as_slice(), |row| {
+            Ok((row.get::<String>(0)?, row.get::<Option<String>>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut waiting_ids = Vec::with_capacity(rows.len());
+    for (id, current) in rows {
+        if current.as_deref() != Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY) {
+            connection.execute(
+                "UPDATE tasks SET waiting_reason = ?1
+                 WHERE id = ?2 AND status IN ('queued', 'retry_wait')",
+                params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY, id],
+            )?;
+        }
+        waiting_ids.push(id);
+    }
+    if waiting_ids.is_empty() {
+        connection.execute(
+            "UPDATE tasks SET waiting_reason = NULL
+             WHERE status IN ('queued', 'retry_wait') AND waiting_reason = ?1",
+            params![cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY],
+        )?;
+    } else {
+        let id_placeholders = numbered_placeholders(2, waiting_ids.len());
+        let clear_sql = format!(
+            "UPDATE tasks SET waiting_reason = NULL
+             WHERE status IN ('queued', 'retry_wait')
+               AND waiting_reason = ?1
+               AND id NOT IN ({id_placeholders})"
+        );
+        let mut clear_bound: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(
+            cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY.to_owned(),
+        )];
+        for id in &waiting_ids {
+            clear_bound.push(Box::new(id.clone()));
+        }
+        let clear_refs: Vec<&dyn rusqlite::ToSql> =
+            clear_bound.iter().map(|b| b.as_ref()).collect();
+        connection.execute(&clear_sql, clear_refs.as_slice())?;
+    }
+    Ok(waiting_ids)
 }
 
 pub fn now() -> String {
@@ -2812,5 +2973,111 @@ mod tests {
             .unwrap();
         assert_eq!(third.id, "third");
         assert_eq!(third.waiting_reason, None);
+    }
+
+    #[tokio::test]
+    async fn claim_excluding_preserves_session_fifo_filters_context_runtime_and_clears_on_cancel() {
+        // Verify generated SQL translates cleanly for PostgreSQL with zero unnumbered `?`.
+        assert!(!db::pg_sql(&claim_ready_task_sql(2)).contains('?'));
+        assert!(!db::pg_sql(&waiting_ready_task_sql(2)).contains('?'));
+
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        for sid in ["s1", "s2"] {
+            store
+                .upsert_session(&SessionRecord {
+                    id: sid.into(),
+                    agent_id: "fast".into(),
+                    status: "open".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    closed_at: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let expires = "2099-01-01T00:02:00Z";
+        // Turn 1 in s1 targets saturated `slow` via context.runtime even though agent_id is `fast`.
+        // Turn 2 in s1 targets `fast`, so per-session FIFO must keep it behind Turn 1.
+        // Turn 3 in s2 targets `fast`, so it is independent and must dispatch immediately.
+        for (id, sid, at, ctx) in [
+            (
+                "s1-turn1-ctx-slow",
+                "s1",
+                "2026-01-01T00:00:01Z",
+                Some(json!({"runtime": "slow"})),
+            ),
+            ("s1-turn2-fast", "s1", "2026-01-01T00:00:02Z", None),
+            ("s2-turn1-fast", "s2", "2026-01-01T00:00:03Z", None),
+        ] {
+            let mut task: TaskRecord = serde_json::from_value(json!({
+                "id": id,
+                "session_id": sid,
+                "agent_id": "fast",
+                "kind": "prompt",
+                "source": "api",
+                "prompt": "work",
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": at,
+                "created_at": at,
+                "updated_at": at
+            }))
+            .unwrap();
+            task.context = ctx;
+            store.enqueue_task(&task, None).await.unwrap();
+        }
+
+        let now_ts = "2026-01-01T00:00:10Z";
+        let claimed = store
+            .claim_next_task_excluding(now_ts, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, "s2-turn1-fast");
+        assert!(store
+            .claim_next_task_excluding(now_ts, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .is_none());
+
+        let turn1 = store.get_task("s1-turn1-ctx-slow").await.unwrap().unwrap();
+        assert_eq!(turn1.status, "queued");
+        assert_eq!(turn1.attempts, 0);
+        assert_eq!(
+            turn1.waiting_reason.as_deref(),
+            Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY)
+        );
+        // Turn 2 in s1 is waiting on Turn 1 in its session, not claimed out of order.
+        let turn2 = store.get_task("s1-turn2-fast").await.unwrap().unwrap();
+        assert_eq!(turn2.status, "queued");
+        assert_eq!(turn2.attempts, 0);
+
+        // Cancelling the waiting head clears waiting_reason and unblocks Turn 2 in s1.
+        let cancelled = store
+            .cancel_task("s1-turn1-ctx-slow", "2026-01-01T00:00:11Z")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.waiting_reason, None);
+        assert_eq!(
+            store
+                .get_task("s1-turn1-ctx-slow")
+                .await
+                .unwrap()
+                .unwrap()
+                .waiting_reason,
+            None
+        );
+
+        let next = store
+            .claim_next_task_excluding("2026-01-01T00:00:12Z", expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, "s1-turn2-fast");
     }
 }

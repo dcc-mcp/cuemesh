@@ -1339,7 +1339,10 @@ fn merge_agent(
         merge_optional(&mut existing.description, incoming.description);
         merge_optional(&mut existing.instructions, incoming.instructions);
         merge_optional(&mut existing.role, incoming.role);
-        merge_optional(&mut existing.max_concurrent_runs, incoming.max_concurrent_runs);
+        merge_optional(
+            &mut existing.max_concurrent_runs,
+            incoming.max_concurrent_runs,
+        );
         if let Some(tags) = incoming.tags {
             for tag in tags {
                 if !existing.tags.iter().any(|item| item == &tag) {
