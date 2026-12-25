@@ -1276,8 +1276,8 @@ pub(super) fn local_acp_models(runtime_id: &str) -> Vec<ClaudeModel> {
     match runtime_id {
         "workbuddy" | "codebuddy" | "workbuddy-code" | "codebuddy-code" => {
             let dir = home.join(".codebuddy");
-            let settings = read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES)
-                .unwrap_or_default();
+            let settings =
+                read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES).unwrap_or_default();
             let models =
                 read_bounded_bytes(&dir.join("models.json"), MAX_BYTES).unwrap_or_default();
             parse_codebuddy_models(&settings, &models)
@@ -1292,10 +1292,10 @@ pub(super) fn local_acp_models(runtime_id: &str) -> Vec<ClaudeModel> {
         }
         "qwen-code" => {
             let dir = home.join(".qwen");
-            let settings = read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES)
-                .unwrap_or_default();
-            let registry = read_bounded_bytes(&dir.join("model-registry.json"), MAX_BYTES)
-                .unwrap_or_default();
+            let settings =
+                read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES).unwrap_or_default();
+            let registry =
+                read_bounded_bytes(&dir.join("model-registry.json"), MAX_BYTES).unwrap_or_default();
             parse_qwen_models(&settings, &registry)
         }
         "gemini-cli" => {
@@ -1305,8 +1305,8 @@ pub(super) fn local_acp_models(runtime_id: &str) -> Vec<ClaudeModel> {
                 MAX_BYTES,
             )
             .unwrap_or_default();
-            let settings = read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES)
-                .unwrap_or_default();
+            let settings =
+                read_bounded_bytes(&dir.join("settings.json"), MAX_BYTES).unwrap_or_default();
             parse_gemini_models(&magpie, &settings)
         }
         _ => Vec::new(),

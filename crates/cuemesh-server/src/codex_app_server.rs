@@ -1678,7 +1678,11 @@ fn codex_home_dir() -> Option<std::path::PathBuf> {
         .map(|p| std::path::PathBuf::from(p).join(".codex"))
 }
 
-fn parse_codex_models_file(path: &std::path::Path, out: &mut Vec<Model>, seen: &mut std::collections::HashSet<String>) {
+fn parse_codex_models_file(
+    path: &std::path::Path,
+    out: &mut Vec<Model>,
+    seen: &mut std::collections::HashSet<String>,
+) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };

@@ -181,10 +181,7 @@ impl LocalServiceDiscovery {
     }
 
     pub(crate) fn cached(&self) -> LocalServiceSnapshot {
-        self.snapshot
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshot.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub(crate) fn is_stale(&self) -> bool {
@@ -251,9 +248,16 @@ pub(crate) fn looks_like_vision_model(id: &str) -> bool {
 
 fn looks_like_embedding_model(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    ["embed", "bge-", "nomic-embed", "mxbai-embed", "rerank", "jina-embeddings"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    [
+        "embed",
+        "bge-",
+        "nomic-embed",
+        "mxbai-embed",
+        "rerank",
+        "jina-embeddings",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn looks_like_asr_model(id: &str) -> bool {
@@ -265,9 +269,17 @@ fn looks_like_asr_model(id: &str) -> bool {
 
 fn looks_like_tts_model(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    ["kokoro", "piper", "tts", "cosyvoice", "f5-tts", "sovits", "orpheus"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    [
+        "kokoro",
+        "piper",
+        "tts",
+        "cosyvoice",
+        "f5-tts",
+        "sovits",
+        "orpheus",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn probe_client(timeout: Duration) -> Option<reqwest::Client> {
@@ -988,16 +1000,15 @@ mod tests {
         assert_eq!(ollama.embedding_models, vec!["nomic-embed-text:latest"]);
         assert!(ollama.model_labels["qwen2.5-vl:7b"].contains("Vision"));
 
-        let manifest = ollama.to_agent_manifest().expect("valid model-api manifest");
+        let manifest = ollama
+            .to_agent_manifest()
+            .expect("valid model-api manifest");
         assert_eq!(manifest.agent_type, AgentType::ModelApi);
         assert_eq!(manifest.model.as_deref(), Some("qwen2.5-vl:7b"));
 
         assert_eq!(snap.image_gen.len(), 1);
         assert_eq!(snap.image_gen[0].id, "comfyui");
-        assert_eq!(
-            snap.image_gen[0].models,
-            vec!["flux1-dev-fp8.safetensors"]
-        );
+        assert_eq!(snap.image_gen[0].models, vec!["flux1-dev-fp8.safetensors"]);
 
         assert_eq!(snap.speech_tts.len(), 1);
         assert_eq!(snap.speech_tts[0].id, "kokoro-tts");
