@@ -1,5 +1,6 @@
 mod dcc_skills;
 pub mod openmausbot;
+pub use dcc_skills::MAX_DCC_SKILL_NAME_LEN;
 
 use async_trait::async_trait;
 use cuemesh_core::{McpServerView, ResourceList, SkillView, ToolView};

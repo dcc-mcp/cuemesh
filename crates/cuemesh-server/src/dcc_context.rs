@@ -100,7 +100,7 @@ pub(super) async fn confirm_turn_skill(
     let skill = value
         .as_str()
         .filter(|name| {
-            (1..=96).contains(&name.len())
+            (1..=cuemesh_adapters::MAX_DCC_SKILL_NAME_LEN).contains(&name.len())
                 && name.starts_with(|c: char| c.is_ascii_alphanumeric())
                 && name
                     .bytes()
@@ -121,8 +121,9 @@ pub(super) async fn confirm_turn_skill(
         .await
     {
         Ok(()) => Ok(()),
-        // Unloaded and foreign skills are admission errors; gateway failures are upstream.
+        // Unloaded and foreign skills are admission errors; stale targets return 409; gateway failures are upstream.
         Err(AdapterError::Unsupported(_)) => Err(invalid()),
+        Err(AdapterError::TargetChanged(_)) => Err(ServerError::DccTargetChanged),
         Err(error) => Err(ServerError::Adapter(error)),
     }
 }

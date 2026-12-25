@@ -811,7 +811,8 @@ impl Store for PostgresStore {
         fingerprint: &str,
         admission: &Admission,
         harness_id: Option<String>,
-    ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
+        default_model: Option<String>,
+    ) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
         let task = task.to_owned();
         let key = key.to_owned();
         let fingerprint = fingerprint.to_owned();
@@ -823,7 +824,8 @@ impl Store for PostgresStore {
             key.as_str(),
             fingerprint.as_str(),
             &admission,
-            harness_id
+            harness_id,
+            default_model
         )
     }
 

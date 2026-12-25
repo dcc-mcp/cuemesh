@@ -4,7 +4,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cuemesh_adapters::DccMcpAdapter;
+use cuemesh_adapters::{AdapterError, DccMcpAdapter};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -178,26 +178,62 @@ async fn fails_closed_before_loading_on_ambiguous_catalogs_or_an_invalid_target(
 }
 
 #[tokio::test]
-async fn turn_confirmation_rejects_unloaded_or_foreign_skills_without_activation() {
+async fn turn_confirmation_distinguishes_unloaded_skills_from_changed_targets() {
     let fixture = Fixture::open("").await;
     let adapter = &fixture.adapter;
     assert!(adapter
         .confirm_instance_skill("blender", A, 111, "blender-scene")
         .await
         .is_ok());
-    for (host, id, pid, name) in [
-        ("blender", A, 111, "blender-camera"),
-        ("maya", A, 111, "blender-scene"),
-        ("blender", B, 111, "blender-scene"),
-        ("blender", A, 222, "blender-scene"),
-        ("blender", A, 111, "unknown"),
-    ] {
-        assert!(adapter
-            .confirm_instance_skill(host, id, pid, name)
-            .await
-            .is_err());
+    for name in ["blender-camera", "unknown"] {
+        assert!(
+            matches!(
+                adapter
+                    .confirm_instance_skill("blender", A, 111, name)
+                    .await,
+                Err(AdapterError::Unsupported(_))
+            ),
+            "{name}"
+        );
     }
+    assert!(matches!(
+        adapter
+            .confirm_instance_skill("blender", &A[..8], 111, "blender-scene")
+            .await,
+        Err(AdapterError::Unsupported(_))
+    ));
+    let missing = "00000000-0000-4000-8000-000000000001";
+    for (host, id, pid) in [
+        ("maya", A, 111),
+        ("blender", A, 222),
+        ("blender", missing, 111),
+    ] {
+        assert!(
+            matches!(
+                adapter
+                    .confirm_instance_skill(host, id, pid, "blender-scene")
+                    .await,
+                Err(AdapterError::TargetChanged(_))
+            ),
+            "{host}:{id}:{pid}"
+        );
+    }
+    assert!(matches!(
+        adapter
+            .confirm_instance_skill("blender", B, 222, "blender-camera")
+            .await,
+        Err(AdapterError::Unsupported(_))
+    ));
     assert_eq!(fixture.gateway.loads.load(Ordering::SeqCst), 0);
+
+    let drifted = Fixture::open("restarted").await;
+    assert!(matches!(
+        drifted
+            .adapter
+            .confirm_instance_skill("blender", A, 111, "blender-scene")
+            .await,
+        Err(AdapterError::TargetChanged(_))
+    ));
 }
 
 #[tokio::test]

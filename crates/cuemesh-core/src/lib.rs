@@ -429,6 +429,8 @@ pub enum AdapterError {
     Unsupported(String),
     #[error("adapter authorization required: {0}")]
     AuthorizationRequired(String),
+    #[error("adapter target changed: {0}")]
+    TargetChanged(String),
     #[error("adapter is not implemented: {0}")]
     NotImplemented(String),
     #[error("adapter request failed: {0}")]
