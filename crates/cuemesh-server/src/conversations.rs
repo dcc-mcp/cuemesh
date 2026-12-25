@@ -1219,7 +1219,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_wakes_immediately_on_event_notify_without_polling_delay() {
         use futures_util::StreamExt;
-        use std::time::Instant;
+        use tokio::time::Instant;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1260,19 +1260,24 @@ agents:
         state.store.upsert_session(&session).await.unwrap();
         let mut stream = subscribe(state.clone(), session.id.clone(), None, -1);
 
-        // Give the subscriber task time to run its initial empty query and park on `notified`.
+        // Freeze the clock: the fallback poll and the timeout below can only
+        // fire if the runtime goes idle, so a slow or loaded host cannot turn
+        // this into a wall-clock race. A working notify keeps the subscriber
+        // runnable and delivers the event with zero virtual time elapsed.
+        tokio::time::pause();
+        // Let the subscriber run its initial empty query and park on `notified`.
         tokio::time::sleep(Duration::from_millis(25)).await;
 
-        let started = Instant::now();
         let ev = crate::event(
             &session.id,
             "prompt.delta",
             json!({"run_id": "run_fast", "delta": "c 50 50\n"}),
         );
         state.store.append_event(&ev).await.unwrap();
+        let started = Instant::now();
         state.event_notify.notify_waiters();
 
-        let received = tokio::time::timeout(Duration::from_millis(120), stream.next())
+        let received = tokio::time::timeout(Duration::from_millis(200), stream.next())
             .await
             .expect("event_notify should wake SSE subscriber before the 250ms fallback poll")
             .expect("stream yielded an item")
@@ -1281,8 +1286,8 @@ agents:
         assert_eq!(received.event_type, "prompt.delta");
         assert_eq!(received.data["delta"], "c 50 50\n");
         assert!(
-            elapsed < Duration::from_millis(120),
-            "expected immediate wakeup (< 120ms), got {elapsed:?}"
+            elapsed < Duration::from_millis(200),
+            "expected wakeup before the fallback poll, got {elapsed:?}"
         );
     }
 }

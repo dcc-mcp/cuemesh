@@ -3623,7 +3623,14 @@ async fn acp_request_inner(
                                     }
                                 })
                             };
-                            let _ = acp_send_request(&mut process, set_req, 10_000, None).await;
+                            let _ = acp_send_request(
+                                &mut process,
+                                set_req,
+                                turn_timeouts::TurnLimits::fixed(Duration::from_secs(10)),
+                                None,
+                                None,
+                            )
+                            .await;
                             process.output.clear();
                         }
                     }
