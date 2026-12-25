@@ -100,6 +100,19 @@ pub(crate) async fn record_ownership(
     worktree: &Path,
     delivery: Option<(DeliveryKind, &str)>,
 ) -> Result<(), ServerError> {
+    record_ownership_with_base(state, task_id, checkout, worktree, delivery, None).await
+}
+
+/// Record a task-owned worktree, its delivery proof, and optional pinned base
+/// commit so artifact reclamation can re-verify `HEAD == base_commit`.
+pub(crate) async fn record_ownership_with_base(
+    state: &AppState,
+    task_id: &str,
+    checkout: &Path,
+    worktree: &Path,
+    delivery: Option<(DeliveryKind, &str)>,
+    base_commit: Option<&str>,
+) -> Result<(), ServerError> {
     if task_id.trim().is_empty() {
         return Err(ServerError::InvalidRequest("empty task id".into()));
     }
@@ -107,7 +120,10 @@ pub(crate) async fn record_ownership(
         .ok_or_else(|| ServerError::InvalidRequest("checkout must be an absolute path".into()))?;
     let worktree_key = path_key(worktree)
         .ok_or_else(|| ServerError::InvalidRequest("worktree must be an absolute path".into()))?;
-    if !worktree.starts_with(checkout)
+    // Ownership is verified against Git's own worktree list and admin metadata
+    // before removal; task worktrees may live outside the checkout tree, but
+    // the main checkout itself and its `.git` directory are never owned.
+    if worktree_key == checkout_key
         || path_key(&checkout.join(".git")) == Some(worktree_key.clone())
     {
         return Err(ServerError::InvalidRequest(
@@ -122,7 +138,16 @@ pub(crate) async fn record_ownership(
                     "delivery proof must not be empty".into(),
                 ));
             }
-            json!({"kind": kind.serialize(), "proof": proof})
+            let mut value = json!({"kind": kind.serialize(), "proof": proof});
+            if let Some(base) = base_commit.map(str::trim).filter(|base| !base.is_empty()) {
+                if !valid_hex(base) {
+                    return Err(ServerError::InvalidRequest(
+                        "base commit hash is invalid".into(),
+                    ));
+                }
+                value["base_commit"] = json!(base);
+            }
+            value
         }
         None => Value::Null,
     };
@@ -132,16 +157,26 @@ pub(crate) async fn record_ownership(
         "worktree": worktree.as_os_str().to_str().unwrap_or_default(),
         "delivery": delivery,
     });
-    let (revision, mut map) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
-    let object = map.as_object_mut().ok_or_else(|| {
-        ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
-    })?;
-    object.insert(worktree_key, entry);
-    state
-        .store
-        .replace_settings(OWNERSHIP_SETTINGS_KEY, revision, map)
-        .await?;
-    Ok(())
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        let (revision, mut map) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
+        let object = map.as_object_mut().ok_or_else(|| {
+            ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
+        })?;
+        object.insert(worktree_key.clone(), entry.clone());
+        match state
+            .store
+            .replace_settings(OWNERSHIP_SETTINGS_KEY, revision, map)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(cuemesh_persist::PersistError::StaleRevision) if attempt + 1 < MAX_ATTEMPTS => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(cuemesh_persist::PersistError::StaleRevision.into())
 }
 
 /// Return whether `task_id` currently owns a registered linked Git worktree.
@@ -341,6 +376,7 @@ struct Ownership {
     checkout: PathBuf,
     worktree: PathBuf,
     delivery: Option<(DeliveryKind, String)>,
+    base_commit: Option<String>,
 }
 
 impl Ownership {
@@ -348,17 +384,22 @@ impl Ownership {
         let task_id = clean(value.get("task_id")?)?;
         let checkout = PathBuf::from(clean(value.get("checkout")?)?);
         let worktree = PathBuf::from(clean(value.get("worktree")?)?);
-        let delivery = value.get("delivery").and_then(|entry| {
+        let delivery_entry = value.get("delivery");
+        let delivery = delivery_entry.and_then(|entry| {
             Some((
                 DeliveryKind::deserialize(entry.get("kind")?.as_str()?)?,
                 clean(entry.get("proof")?)?,
             ))
         });
+        let base_commit = delivery_entry
+            .and_then(|entry| entry.get("base_commit"))
+            .and_then(clean);
         Some(Self {
             task_id,
             checkout,
             worktree,
             delivery,
+            base_commit,
         })
     }
 }
@@ -408,6 +449,7 @@ async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
     let checkout = ownership.checkout.clone();
     let worktree = ownership.worktree.clone();
     let delivery = ownership.delivery.clone();
+    let base_commit = ownership.base_commit.clone();
     tokio::task::spawn_blocking(move || {
         evaluate_blocking(
             &state,
@@ -416,6 +458,7 @@ async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
                 checkout,
                 worktree,
                 delivery,
+                base_commit,
             },
         )
     })
@@ -448,7 +491,8 @@ fn verify_published_commit(checkout: &Path, worktree: &Path, proof: &str) -> Opt
         }
         // A task's own local branch is not proof of delivery; only refs published
         // outside the task branch namespace count (e.g. main, published/*, tags).
-        if reference.starts_with("refs/heads/task/") {
+        if reference.starts_with("refs/heads/task/") || reference.starts_with("refs/heads/cuemesh/")
+        {
             continue;
         }
         if git_ok(checkout, &["merge-base", "--is-ancestor", &head, reference])
@@ -479,6 +523,20 @@ fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
         DeliveryKind::Artifact => {
             if !valid_sha256(proof) {
                 return Some("designated report hash is invalid".into());
+            }
+            if let Some(expected_base) = ownership.base_commit.as_deref() {
+                if !valid_hex(expected_base) {
+                    return Some("pinned base commit hash is invalid".into());
+                }
+                let head = match git_output(&ownership.worktree, &["rev-parse", "HEAD"]) {
+                    Ok(head) => head.trim().to_owned(),
+                    Err(_) => return Some("owned worktree HEAD could not be read".into()),
+                };
+                if !valid_hex(&head) || head != expected_base {
+                    return Some(
+                        "owned worktree HEAD no longer matches the pinned base commit".into(),
+                    );
+                }
             }
             let artifact = match state.artifact_store() {
                 Ok(store) if artifact_store_is_outside(state, &store, ownership) => store,
@@ -542,12 +600,12 @@ fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     entries
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a).is_some() && path_key(a) == path_key(b)
 }
 
 /// Case- and separator-insensitive prefix check on normalized filesystem paths.
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+pub(super) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     let (Some(path), Some(prefix)) = (path_key(path), path_key(prefix)) else {
         return false;
     };
@@ -939,5 +997,43 @@ mod tests {
             target
         ));
         assert!(!is_ignored_target("src/a.html", target));
+    }
+
+    #[test]
+    fn verify_published_commit_rejects_task_and_cuemesh_local_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = git_command(cwd, args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        run_git(&repo, &["config", "user.name", "Fixture"]);
+        fs::write(repo.join("README.md"), "initial\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "initial"]);
+
+        for prefix in ["cuemesh", "task"] {
+            let branch = format!("{prefix}/run-unpushed");
+            let worktree = dir.path().join(format!("wt-{prefix}"));
+            let worktree_str = worktree.to_string_lossy().into_owned();
+            run_git(&repo, &["worktree", "add", "-b", &branch, &worktree_str]);
+            fs::write(worktree.join(format!("{prefix}.txt")), "local\n").unwrap();
+            run_git(&worktree, &["add", "."]);
+            run_git(&worktree, &["commit", "-q", "-m", "local commit"]);
+            let head = run_git(&worktree, &["rev-parse", "HEAD"]);
+            let reason = verify_published_commit(&repo, &worktree, &head);
+            assert!(
+                reason.is_some(),
+                "local branch {branch} must not count as published"
+            );
+        }
     }
 }

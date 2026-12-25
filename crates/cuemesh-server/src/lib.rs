@@ -72,6 +72,7 @@ mod super_agent_mcp;
 mod superagent;
 mod surface_bridge;
 mod sync;
+mod task_workspace;
 mod thread_recall;
 mod tool_activity;
 mod tool_output_preview;
@@ -348,6 +349,26 @@ impl AppState {
         self.directory = Arc::new(Directory::new(set));
         self.local_discovery = Some(runtime_discovery::LocalDiscovery::new(workspace));
         self
+    }
+
+    /// Resolve the effective working directory for an ACP runtime launch:
+    /// prefer the in-memory bound worktree cwd or persisted task worktree when
+    /// present, otherwise fall back to the entrypoint's configured cwd.
+    async fn task_cwd(
+        &self,
+        task: Option<&TaskRecord>,
+        bound_worktree_cwd: Option<&str>,
+        entrypoint: &cuemesh_manifest::Entrypoint,
+    ) -> Option<String> {
+        if let Some(cwd) = bound_worktree_cwd.filter(|cwd| !cwd.is_empty()) {
+            return Some(cwd.to_owned());
+        }
+        if let Some(task) = task {
+            if let Some(cwd) = task_workspace::load_cwd(self, task).await {
+                return Some(cwd);
+            }
+        }
+        entrypoint_cwd(entrypoint)
     }
 
     pub fn with_backup_directory(mut self, directory: std::path::PathBuf) -> Self {
@@ -3518,6 +3539,7 @@ async fn acp_request_inner(
             }
         };
         return claude_cli_request(
+            state,
             entrypoint,
             instructions.as_deref(),
             mcp_config.as_deref(),
@@ -3536,8 +3558,23 @@ async fn acp_request_inner(
     });
     let mut rpc = rpc;
     inject_agent_instructions(&mut rpc, instructions.as_deref());
+    let bound_task = match scope {
+        Some(session) => state.runtime_sessions.bound_task(session).await,
+        None => None,
+    };
+    let bound_cwd = match scope {
+        Some(session) => state.runtime_sessions.bound_worktree_cwd(session).await,
+        None => None,
+    };
     if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
-        if let Some(cwd) = entrypoint_cwd(entrypoint) {
+        let cwd = state
+            .task_cwd(
+                delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+                bound_cwd.as_deref(),
+                entrypoint,
+            )
+            .await;
+        if let Some(cwd) = cwd {
             rpc["params"]["cwd"] = json!(cwd);
         }
     }
@@ -3690,12 +3727,22 @@ async fn acp_request_inner(
     }
 
     let call_lineage = extract_call_lineage(delta_sink);
+    // `session/new` arrives before a `DeltaSink` exists, so resolve the bound
+    // lane's task workspace for the spawned process at connect time as well.
+    let cwd = state
+        .task_cwd(
+            delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+            bound_cwd.as_deref(),
+            entrypoint,
+        )
+        .await;
     let process = spawn_agent_process(
         entrypoint,
         instructions.as_deref(),
         None,
         None,
         call_lineage.as_ref(),
+        cwd.as_deref(),
     )
     .await?;
     let process = Arc::new(Mutex::new(process));
@@ -3775,6 +3822,7 @@ async fn acp_request_inner(
 }
 
 async fn claude_cli_request(
+    state: &AppState,
     entrypoint: &cuemesh_manifest::Entrypoint,
     instructions: Option<&str>,
     mcp_config: Option<&str>,
@@ -3802,12 +3850,16 @@ async fn claude_cli_request(
         "session/prompt" => {
             let prompt = claude_cli_blocks(&request.params)?;
             let call_lineage = extract_call_lineage(delta_sink);
+            let cwd = state
+                .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
+                .await;
             let mut process = spawn_agent_process(
                 entrypoint,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
                 run_options,
                 call_lineage.as_ref(),
+                cwd.as_deref(),
             )
             .await?;
             // The CLI is running now: stage the dispatch immediately before the
@@ -4018,6 +4070,7 @@ async fn spawn_agent_process(
     mcp_config: Option<(&str, bool)>,
     run_options: Option<&run_options::RunOptions>,
     call_lineage: Option<&(u32, Vec<String>)>,
+    cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
     let command = entrypoint
         .command
@@ -4115,7 +4168,10 @@ async fn spawn_agent_process(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some(cwd) = entrypoint_cwd(entrypoint) {
+    if let Some(cwd) = cwd
+        .map(str::to_owned)
+        .or_else(|| entrypoint_cwd(entrypoint))
+    {
         process.current_dir(cwd);
     }
     let mut child = cuemesh_lifecycle::ContainedChild::spawn(&mut process).map_err(|error| {

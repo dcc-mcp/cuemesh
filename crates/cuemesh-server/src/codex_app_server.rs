@@ -1597,7 +1597,7 @@ async fn handle_approval(
 }
 
 async fn initialize(entry: &cuemesh_manifest::Entrypoint) -> Result<AcpProcess, ServerError> {
-    let mut process = spawn_agent_process(entry, None, None, None, None).await?;
+    let mut process = spawn_agent_process(entry, None, None, None, None, None).await?;
     exchange(
         &mut process,
         1,
@@ -1965,7 +1965,7 @@ mod warm_steer_tests {
             ("b", "s", "lane:1:s:worker"),
             ("a", "s2", "s2"),
         ] {
-            let process = spawn_agent_process(&peer, None, None, None, None)
+            let process = spawn_agent_process(&peer, None, None, None, None, None)
                 .await
                 .unwrap();
             pool.0.lock().await.insert(

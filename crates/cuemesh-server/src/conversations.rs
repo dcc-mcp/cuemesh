@@ -138,6 +138,9 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
     });
     if let Some(context) = &task.context {
         run["context"] = context.clone();
+        if let Some(workspace) = context.get("workspace") {
+            run["workspace"] = workspace.clone();
+        }
         for key in [
             "runtime_fallback",
             "original_runtime",
@@ -897,16 +900,51 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     if task.kind == "team" {
         return workflows::execute(state, task).await;
     }
-    let outcome = work_attempt(state, &task).await;
+    // Prepare the task-scoped workspace before starting the runtime lane so the
+    // effective cwd reaches ACP `session/new` and the spawned child process.
+    // A blocked write task ends as `failed` with the effective mode recorded.
+    let lane_key =
+        session_runtime::key(task.session_id.as_deref().unwrap_or_default(), &task).into_owned();
+    let prepared = async {
+        let directory = custom_agents::for_agent(state, &task.agent_id).await?;
+        let agent = directory.agent(&task.agent_id)?;
+        match agent
+            .entrypoints
+            .get("acp")
+            .filter(|_| !model_api::is_model_api_agent(agent))
+        {
+            Some(entrypoint) => task_workspace::prepare(state, &task, entrypoint).await,
+            None => Ok(None),
+        }
+    }
+    .await;
+    let prepare_failed = prepared.is_err();
+    let (prepared_worktree, outcome) = match prepared {
+        Ok(workspace) => {
+            let prepared_worktree = workspace.is_some();
+            let bound_cwd = workspace.map(|cwd| cwd.to_string_lossy().into_owned());
+            if let Some(cwd) = &bound_cwd {
+                task.execution_dir = Some(cwd.clone());
+            }
+            state
+                .runtime_sessions
+                .bind_task(&lane_key, &task, bound_cwd)
+                .await;
+            (prepared_worktree, work_attempt(state, &task).await)
+        }
+        Err(error) => (false, Err(error)),
+    };
     let timestamp = now();
     task.updated_at = timestamp.clone();
     if let Err(error) = &outcome {
         if runtime_fallback::from_context(task.context.as_ref()).is_some() {
             match fallback_decision(state, &task, error).await {
                 Ok(Some(runtime_fallback::Decision::Park(reason))) => {
+                    state.runtime_sessions.unbind_task(&lane_key).await;
                     return park_for_reconciliation(state, &mut task, reason).await;
                 }
                 Ok(Some(runtime_fallback::Decision::Fallback { runtime, reason })) => {
+                    state.runtime_sessions.unbind_task(&lane_key).await;
                     return dispatch_fallback(state, &mut task, &runtime, reason).await;
                 }
                 Ok(Some(runtime_fallback::Decision::Settle)) | Ok(None) => {}
@@ -922,6 +960,7 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             (output, Some(usage))
         }
         Err(error) => {
+            state.runtime_sessions.unbind_task(&lane_key).await;
             if let Some(session_id) = task.session_id.as_deref() {
                 let key = session_runtime::key(session_id, &task);
                 discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
@@ -935,6 +974,11 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.completed_at = Some(timestamp);
                 }
                 ServerError::ProviderTurnFailed(_) => {
+                    task.last_error = Some(error_text);
+                    task.status = "failed".into();
+                    task.completed_at = Some(timestamp);
+                }
+                _ if prepare_failed => {
                     task.last_error = Some(error_text);
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
@@ -963,6 +1007,18 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             (None, None)
         }
     };
+    state.runtime_sessions.unbind_task(&lane_key).await;
+    if prepared_worktree && terminal(&task.status) {
+        // Release the child process holding the task worktree cwd before reclaim
+        // runs (required on Windows for `git worktree remove` to succeed).
+        let runtime = state.runtime_sessions.get(&lane_key).await;
+        runtime
+            .session
+            .lock()
+            .await
+            .disconnect(state, &task.agent_id, &lane_key)
+            .await;
+    }
     let committed = state
         .store
         .finish_claimed_task(&task, output.as_ref(), usage.as_ref())
@@ -980,6 +1036,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .ok()
             .flatten()
             .is_some_and(|current| current.status == "completed");
+    if prepared_worktree && completed {
+        task_workspace::publish_delivery(state, &task, output.as_ref()).await;
+    }
     if matches!(committed, Ok(true)) && terminal(&task.status) {
         super::superagent::on_task_finished(state, &task).await;
     }

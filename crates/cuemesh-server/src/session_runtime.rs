@@ -20,11 +20,51 @@ pub(super) struct Sessions(Arc<Mutex<HashMap<String, Arc<Handle>>>>);
 pub(super) struct Handle {
     pub(super) session: Mutex<RuntimeSession>,
     last_options: Mutex<Option<Value>>,
+    /// Claimed task currently using this lane, so ACP `session/new` picks up its cwd.
+    task: Mutex<Option<TaskRecord>>,
+    /// In-memory prepared worktree cwd for the active task so settings read
+    /// failures never fall back to the entrypoint checkout.
+    worktree_cwd: Mutex<Option<String>>,
 }
 
 impl Sessions {
     pub(super) async fn get(&self, id: &str) -> Arc<Handle> {
         self.0.lock().await.entry(id.into()).or_default().clone()
+    }
+
+    pub(super) async fn bind_task(
+        &self,
+        id: &str,
+        task: &TaskRecord,
+        worktree_cwd: Option<String>,
+    ) {
+        let handle = self.get(id).await;
+        *handle.task.lock().await = Some(task.clone());
+        *handle.worktree_cwd.lock().await = worktree_cwd.filter(|cwd| !cwd.is_empty());
+    }
+
+    pub(super) async fn unbind_task(&self, id: &str) {
+        let handle = { self.0.lock().await.get(id).cloned() };
+        if let Some(handle) = handle {
+            *handle.task.lock().await = None;
+            *handle.worktree_cwd.lock().await = None;
+        }
+    }
+
+    pub(super) async fn bound_task(&self, id: &str) -> Option<TaskRecord> {
+        let handle = { self.0.lock().await.get(id).cloned() };
+        match handle {
+            Some(handle) => handle.task.lock().await.clone(),
+            None => None,
+        }
+    }
+
+    pub(super) async fn bound_worktree_cwd(&self, id: &str) -> Option<String> {
+        let handle = { self.0.lock().await.get(id).cloned() };
+        match handle {
+            Some(handle) => handle.worktree_cwd.lock().await.clone(),
+            None => None,
+        }
     }
 }
 
@@ -32,6 +72,7 @@ impl Sessions {
 pub(super) struct RuntimeSession {
     agent_id: Option<String>,
     upstream: Option<String>,
+    cwd: Option<String>,
     prompted: bool,
 }
 
@@ -43,21 +84,28 @@ impl RuntimeSession {
         session: &str,
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<String, ServerError> {
+        let bound = state.runtime_sessions.bound_task(session).await;
+        let bound_cwd = state.runtime_sessions.bound_worktree_cwd(session).await;
+        let cwd = state
+            .task_cwd(bound.as_ref(), bound_cwd.as_deref(), entry)
+            .await
+            .or_else(|| {
+                managed_stdio(entry)
+                    .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
+                    .flatten()
+            });
         if let Some(upstream) = &self.upstream {
-            if self.agent_id.as_deref() == Some(agent.id.as_str()) {
+            if self.agent_id.as_deref() == Some(agent.id.as_str()) && self.cwd == cwd {
                 return Ok(upstream.clone());
             }
             // A prior turn on this session ran on a different agent (e.g. after
-            // runtime fallback). Close the previous agent's process under its
-            // owning ID and reset `prompted` so the new runtime replays history.
+            // runtime fallback) or working directory (e.g. options probe or a
+            // non-worktree turn before a task worktree). Close the previous
+            // process under its owning ID and reset `prompted` so the new
+            // runtime replays history in the target cwd.
             let previous_agent = self.agent_id.clone().unwrap_or_else(|| agent.id.clone());
             self.disconnect(state, &previous_agent, session).await;
         }
-        let cwd = entrypoint_cwd(entry).or_else(|| {
-            managed_stdio(entry)
-                .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
-                .flatten()
-        });
         let response = acp_request_inner(
             state,
             &agent.id,
@@ -82,6 +130,7 @@ impl RuntimeSession {
             .to_owned();
         self.agent_id = Some(agent.id.clone());
         self.upstream = Some(upstream.clone());
+        self.cwd = cwd;
         if managed_stdio(entry) {
             let replay = async {
                 let process = process(state, &agent.id, session, &upstream).await?;
@@ -113,6 +162,7 @@ impl RuntimeSession {
 
     pub(super) async fn disconnect(&mut self, state: &AppState, agent: &str, session: &str) {
         self.prompted = false;
+        self.cwd = None;
         let owner = self.agent_id.take();
         let owner_agent = owner.as_deref().unwrap_or(agent);
         if let Some(upstream) = self.upstream.take() {
@@ -125,6 +175,22 @@ impl RuntimeSession {
             if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
+        }
+        // A failed or cancelled prompt may have stopped before `session/new`
+        // registered the upstream id; terminate any spawned process for this lane.
+        let stale: Vec<_> = {
+            let mut sessions = state.acp_sessions.lock().await;
+            let keys: Vec<_> = sessions
+                .keys()
+                .filter(|(_, scope, _)| scope.as_deref() == Some(session))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| sessions.remove(&key))
+                .collect()
+        };
+        for process in stale {
+            process.lock().await.terminate().await;
         }
     }
 }
