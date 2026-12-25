@@ -20,6 +20,28 @@ async fn denial_uses_the_decline_option_even_when_the_allow_label_mentions_rejec
 }
 
 #[tokio::test]
+async fn barge_in_cancellation_records_owner_in_audit() {
+    let (state, call, _, _guard) = fixture().await;
+    enable_voice(&state).await;
+    let (_, _, waiting) = pending(&state, &call).await;
+    let _ = say(&state, &call, "barge_in_1", "show me the scene")
+        .await
+        .unwrap();
+    assert!(waiting.await.is_err());
+    let events = state.store.list_events(&call.session_id, -1).await.unwrap();
+    let audit = events
+        .iter()
+        .find(|e| {
+            e.event_type == "live.approval.audit" && e.data["decision"] == "cancelled_by_barge_in"
+        })
+        .expect("barge-in audit event");
+    assert_eq!(
+        audit.data["decided_by"],
+        cuemesh_core::platform::Principal::local_owner().subject_id
+    );
+}
+
+#[tokio::test]
 async fn a_conflicting_fallback_cancels_instead_of_choosing_an_option() {
     let (state, call, _, _guard) = fixture().await;
     let (_, _, waiting) = pending_options(

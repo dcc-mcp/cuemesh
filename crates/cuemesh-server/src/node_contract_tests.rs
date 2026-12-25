@@ -52,6 +52,7 @@ async fn insert_running_task(state: &AppState, run_id: &str) {
             lease_owner: Some("test-worker".into()),
             lease_generation: 0,
             last_error: None,
+            waiting_reason: None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
             completed_at: None,
@@ -340,7 +341,7 @@ async fn owner_can_resolve_isolated_account_run_approval_via_http_and_mcp() {
     .unwrap();
     assert_eq!(status, StatusCode::OK, "status={status} body={body}");
     assert_eq!(body["status"], "resolved", "{body}");
-    assert_eq!(http_rx.await.unwrap(), "allow_once");
+    assert_eq!(http_rx.await.unwrap().option_id, "allow_once");
 
     let res = mcp_call(
         &app,
@@ -360,7 +361,7 @@ async fn owner_can_resolve_isolated_account_run_approval_via_http_and_mcp() {
         res["result"]["isError"], false,
         "unexpected response: {res}"
     );
-    assert_eq!(mcp_rx.await.unwrap(), "allow_once");
+    assert_eq!(mcp_rx.await.unwrap().option_id, "allow_once");
 }
 
 #[tokio::test]

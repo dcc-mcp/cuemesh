@@ -2383,6 +2383,7 @@ process.stdin.on('end', () => process.exit(0));
                                 Some(choice),
                                 None,
                                 "http",
+                                "owner",
                             )
                             .await
                             .unwrap()
@@ -2819,6 +2820,7 @@ agents:
                                     Some(target_id),
                                     None,
                                     "http",
+                                    "owner",
                                 )
                                 .await
                                 .unwrap()

@@ -9,8 +9,8 @@ type PendingMap = HashMap<(String, String), PendingApprovalEntry>;
 pub(crate) struct PendingRunApprovals(Arc<Mutex<PendingMap>>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ApprovalReply {
-    option_id: String,
+pub(crate) struct ApprovalReply {
+    pub(crate) option_id: String,
     value: Option<String>,
 }
 
@@ -1120,7 +1120,7 @@ impl PendingRunApprovals {
         &self,
         run_id: &str,
         approval_id: &str,
-    ) -> tokio::sync::oneshot::Receiver<String> {
+    ) -> tokio::sync::oneshot::Receiver<ApprovalReply> {
         self.register_test_approval_for_call(run_id, approval_id, None, None)
             .await
     }
@@ -1132,7 +1132,7 @@ impl PendingRunApprovals {
         approval_id: &str,
         session_id: Option<&str>,
         bound_call: Option<&str>,
-    ) -> tokio::sync::oneshot::Receiver<String> {
+    ) -> tokio::sync::oneshot::Receiver<ApprovalReply> {
         let key = (run_id.to_owned(), approval_id.to_owned());
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let expires_at_unix = Utc::now().timestamp() + APPROVAL_TTL_SECS;
@@ -1150,13 +1150,17 @@ impl PendingRunApprovals {
                     id: "allow_once".into(),
                     label: "Allow once".into(),
                     kind: Some("allow_once".into()),
+                    accepts_text: false,
                 },
                 ApprovalOptionView {
                     id: "reject_once".into(),
                     label: "Reject".into(),
                     kind: Some("reject_once".into()),
+                    accepts_text: false,
                 },
             ],
+            value_option_ids: std::collections::HashSet::new(),
+            text_option_ids: std::collections::HashSet::new(),
             sender,
         };
         self.0.lock().await.insert(key, entry);

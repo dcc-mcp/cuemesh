@@ -2528,7 +2528,7 @@ async fn submit_live_input(
             }
             VoiceApprovalIntent::Other => {
                 // Barge-in cancels any pending approval before executing the new request.
-                let _ =
+                let actor =
                     crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
                 let cancelled = call.cancel_pending(&state, &pending.run_id).await?;
                 if cancelled > 0 {
@@ -2536,6 +2536,7 @@ async fn submit_live_input(
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
                         "decision": "cancelled_by_barge_in",
+                        "decided_by": actor,
                         "risk": risk.as_str(),
                         "rawTranscript": text,
                         "source": "voice",
