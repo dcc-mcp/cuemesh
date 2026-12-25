@@ -298,13 +298,6 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         fingerprint: &str,
     ) -> Result<bool, PersistError>;
 
-    /// Read a stored idempotency receipt without admitting a run.
-    async fn prompt_request(
-        &self,
-        session: &str,
-        key: &str,
-    ) -> Result<Option<(TaskRecord, String)>, PersistError>;
-
     async fn enqueue_task(
         &self,
         task: &TaskRecord,
@@ -340,6 +333,7 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         key: &str,
         fingerprint: &str,
         admission: &Admission,
+        harness_id: Option<String>,
     ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError>;
     /// Commit all queued tasks, lineage, goals and orchestration state together.
     async fn commit_run_batch(
@@ -1231,14 +1225,6 @@ impl Store for RelationalStore {
         handoff::wake(&*self.connection()?, task, items, key, fingerprint)
     }
 
-    async fn prompt_request(
-        &self,
-        session: &str,
-        key: &str,
-    ) -> Result<Option<(TaskRecord, String)>, PersistError> {
-        turns::prompt_request(&*self.read_connection()?, session, key)
-    }
-
     async fn enqueue_task(
         &self,
         task: &TaskRecord,
@@ -1302,8 +1288,16 @@ impl Store for RelationalStore {
         key: &str,
         fingerprint: &str,
         admission: &Admission,
+        harness_id: Option<String>,
     ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
-        turns::replay(&mut *self.connection()?, task, key, fingerprint, admission)
+        turns::replay(
+            &mut *self.connection()?,
+            task,
+            key,
+            fingerprint,
+            admission,
+            harness_id,
+        )
     }
 
     async fn commit_run_batch(
@@ -2782,11 +2776,13 @@ mod tests {
                     goal: None,
                     parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
                 },
+                Some("acp".into()),
             )
             .await
             .unwrap()
             .unwrap();
         assert_eq!(replayed.id, "run_child");
+        assert_eq!(binding.harness_id.as_deref(), Some("acp"));
         assert_eq!(binding.model.as_deref(), Some("sonnet"));
         assert_eq!(binding.bound_at, at);
         let (_, stored) = store
@@ -2795,27 +2791,23 @@ mod tests {
             .unwrap();
         assert_eq!(provenance::extract_binding(&stored), Some(binding));
 
-        // Adding or changing an explicitly submitted goal is a conflict; a
-        // repeated replay of the inherited child stays idempotent.
-        for goal in [
-            Some(("other".into(), GoalLimits::default())),
-            Some(("ship".into(), GoalLimits::default())),
-        ] {
-            assert!(matches!(
-                store
-                    .replay_task(
-                        &task("run_ignored"),
-                        "key",
-                        "fingerprint",
-                        &Admission {
-                            goal,
-                            parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
-                        },
-                    )
-                    .await,
-                Err(PersistError::Conflict(_))
-            ));
-        }
+        // A changed fingerprint (e.g. adding or changing a goal) is a conflict;
+        // a repeated replay of the inherited child stays idempotent.
+        assert!(matches!(
+            store
+                .replay_task(
+                    &task("run_ignored"),
+                    "key",
+                    "other-fingerprint",
+                    &Admission {
+                        goal: None,
+                        parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                    },
+                    Some("acp".into()),
+                )
+                .await,
+            Err(PersistError::Conflict(_))
+        ));
         assert!(store
             .replay_task(
                 &task("run_ignored"),
@@ -2825,6 +2817,7 @@ mod tests {
                     goal: None,
                     parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
                 },
+                Some("acp".into()),
             )
             .await
             .unwrap()

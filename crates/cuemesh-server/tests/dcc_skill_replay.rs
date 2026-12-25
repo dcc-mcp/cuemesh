@@ -307,6 +307,57 @@ agents:
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     gateway_state.a_installed.store(false, Ordering::SeqCst);
 
+    // A root run with an explicit goal must replay on an identical retry even
+    // while the skill is unloaded, and reject changed or dropped goals with 409.
+    gateway_state.a_installed.store(true, Ordering::SeqCst);
+    let goal_body = json!({
+        "content": "inspect the scene",
+        "context": context(A, 111),
+        "goal": {"objective": "ship the turntable", "max_runs": 2}
+    });
+    let (status, root) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("goal-reconnect"),
+        goal_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{root}");
+    gateway_state.a_installed.store(false, Ordering::SeqCst);
+    let (status, replayed) = post(
+        &app,
+        "/api/v1/sessions/ses_dcc_replay/runs",
+        Some("goal-reconnect"),
+        goal_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed["id"], root["id"]);
+    assert_eq!(replayed["goal"]["max_runs"], 2);
+    for (label, goal) in [
+        (
+            "changed",
+            json!({"objective": "ship the turntable", "max_runs": 3}),
+        ),
+        ("dropped", Value::Null),
+    ] {
+        let mut altered = json!({
+            "content": "inspect the scene",
+            "context": context(A, 111)
+        });
+        if !goal.is_null() {
+            altered["goal"] = goal;
+        }
+        let (status, conflict) = post(
+            &app,
+            "/api/v1/sessions/ses_dcc_replay/runs",
+            Some("goal-reconnect"),
+            altered,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {conflict}");
+    }
+
     // A brand-new turn still checks the live loaded state of its selected instance.
     let (status, _) = post(
         &app,

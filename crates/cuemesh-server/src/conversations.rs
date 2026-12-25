@@ -237,12 +237,16 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
                     .as_f64()
                     .is_some_and(|n| (0.0..=1.0).contains(&n) && n.is_finite());
                 if !valid {
-                    return Err(invalid("attrs.speech.confidence must be a number in 0.0..=1.0"));
+                    return Err(invalid(
+                        "attrs.speech.confidence must be a number in 0.0..=1.0",
+                    ));
                 }
             }
             if let Some(homo) = speech_obj.get("possible_homophones") {
                 if !homo.is_boolean() {
-                    return Err(invalid("attrs.speech.possible_homophones must be a boolean"));
+                    return Err(invalid(
+                        "attrs.speech.possible_homophones must be a boolean",
+                    ));
                 }
             }
         }
@@ -364,15 +368,22 @@ pub(super) async fn enqueue_admitted_turn(
             // the admission transaction so the fingerprint, goal, options, schedule
             // and parent lineage contracts still hold; genuine conflicts stay 409.
             if let Some(key) = key {
-                let encoded = encode_turn(state, session, &request, admission).await?;
-                if let Some((task, provenance)) = state
-                    .store
-                    .replay_task(&encoded.task, key, &encoded.fingerprint, admission)
-                    .await?
-                {
-                    super::session_provenance::record_provenance_if_absent(state, provenance)
-                        .await?;
-                    return Ok(task);
+                // Keep the original error when encoding also fails; a replay is
+                // only possible for a valid, fully encoded turn.
+                if let Ok(encoded) = encode_turn(state, session, &request, admission).await {
+                    if let Some((task, _)) = state
+                        .store
+                        .replay_task(
+                            &encoded.task,
+                            key,
+                            &encoded.fingerprint,
+                            admission,
+                            encoded.provenance.harness_id,
+                        )
+                        .await?
+                    {
+                        return Ok(task);
+                    }
                 }
             }
             return Err(error);
@@ -892,7 +903,12 @@ pub(super) async fn discard_upstream(
 ) {
     let account_id = &state.scope.account_id;
     match lane {
-        Some(key) => state.codex_warm.close_lane(account_id, session_id, key).await,
+        Some(key) => {
+            state
+                .codex_warm
+                .close_lane(account_id, session_id, key)
+                .await
+        }
         None => state.codex_warm.close_session(account_id, session_id).await,
     }
     let key = lane.unwrap_or(session_id);
