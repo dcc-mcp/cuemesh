@@ -825,15 +825,8 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
             .get("acp")
             .filter(|_| !model_api::is_model_api_agent(agent))
         {
-            Some(entrypoint) => {
-                let workspace = task_workspace::prepare(state, &task, entrypoint).await?;
-                state.runtime_sessions.bind_task(&lane_key, &task).await;
-                Ok(workspace)
-            }
-            None => {
-                state.runtime_sessions.bind_task(&lane_key, &task).await;
-                Ok(None)
-            }
+            Some(entrypoint) => task_workspace::prepare(state, &task, entrypoint).await,
+            None => Ok(None),
         }
     }
     .await;
@@ -841,9 +834,14 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let (prepared_worktree, outcome) = match prepared {
         Ok(workspace) => {
             let prepared_worktree = workspace.is_some();
-            if let Some(cwd) = workspace {
-                task.execution_dir = Some(cwd.to_string_lossy().into_owned());
+            let bound_cwd = workspace.map(|cwd| cwd.to_string_lossy().into_owned());
+            if let Some(cwd) = &bound_cwd {
+                task.execution_dir = Some(cwd.clone());
             }
+            state
+                .runtime_sessions
+                .bind_task(&lane_key, &task, bound_cwd)
+                .await;
             (prepared_worktree, work_attempt(state, &task).await)
         }
         Err(error) => (false, Err(error)),

@@ -351,13 +351,17 @@ impl AppState {
     }
 
     /// Resolve the effective working directory for an ACP runtime launch:
-    /// prefer the task's prepared worktree when present, otherwise fall back
-    /// to the entrypoint's configured cwd.
+    /// prefer the in-memory bound worktree cwd or persisted task worktree when
+    /// present, otherwise fall back to the entrypoint's configured cwd.
     async fn task_cwd(
         &self,
         task: Option<&TaskRecord>,
+        bound_worktree_cwd: Option<&str>,
         entrypoint: &cuemesh_manifest::Entrypoint,
     ) -> Option<String> {
+        if let Some(cwd) = bound_worktree_cwd.filter(|cwd| !cwd.is_empty()) {
+            return Some(cwd.to_owned());
+        }
         if let Some(task) = task {
             if let Some(cwd) = task_workspace::load_cwd(self, task).await {
                 return Some(cwd);
@@ -3537,10 +3541,15 @@ async fn acp_request_inner(
         Some(session) => state.runtime_sessions.bound_task(session).await,
         None => None,
     };
+    let bound_cwd = match scope {
+        Some(session) => state.runtime_sessions.bound_worktree_cwd(session).await,
+        None => None,
+    };
     if request.method == "session/new" && !rpc["params"]["cwd"].is_string() {
         let cwd = state
             .task_cwd(
                 delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+                bound_cwd.as_deref(),
                 entrypoint,
             )
             .await;
@@ -3696,6 +3705,7 @@ async fn acp_request_inner(
     let cwd = state
         .task_cwd(
             delta_sink.map(|sink| sink.task).or(bound_task.as_ref()),
+            bound_cwd.as_deref(),
             entrypoint,
         )
         .await;
@@ -3810,7 +3820,7 @@ async fn claude_cli_request(
             let prompt = claude_cli_blocks(&request.params)?;
             let call_lineage = extract_call_lineage(delta_sink);
             let cwd = state
-                .task_cwd(delta_sink.map(|sink| sink.task), entrypoint)
+                .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
                 .await;
             let mut process = spawn_agent_process(
                 entrypoint,

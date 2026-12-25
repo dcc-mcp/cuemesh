@@ -100,6 +100,19 @@ pub(crate) async fn record_ownership(
     worktree: &Path,
     delivery: Option<(DeliveryKind, &str)>,
 ) -> Result<(), ServerError> {
+    record_ownership_with_base(state, task_id, checkout, worktree, delivery, None).await
+}
+
+/// Record a task-owned worktree, its delivery proof, and optional pinned base
+/// commit so artifact reclamation can re-verify `HEAD == base_commit`.
+pub(crate) async fn record_ownership_with_base(
+    state: &AppState,
+    task_id: &str,
+    checkout: &Path,
+    worktree: &Path,
+    delivery: Option<(DeliveryKind, &str)>,
+    base_commit: Option<&str>,
+) -> Result<(), ServerError> {
     if task_id.trim().is_empty() {
         return Err(ServerError::InvalidRequest("empty task id".into()));
     }
@@ -125,7 +138,16 @@ pub(crate) async fn record_ownership(
                     "delivery proof must not be empty".into(),
                 ));
             }
-            json!({"kind": kind.serialize(), "proof": proof})
+            let mut value = json!({"kind": kind.serialize(), "proof": proof});
+            if let Some(base) = base_commit.map(str::trim).filter(|base| !base.is_empty()) {
+                if !valid_hex(base) {
+                    return Err(ServerError::InvalidRequest(
+                        "base commit hash is invalid".into(),
+                    ));
+                }
+                value["base_commit"] = json!(base);
+            }
+            value
         }
         None => Value::Null,
     };
@@ -354,6 +376,7 @@ struct Ownership {
     checkout: PathBuf,
     worktree: PathBuf,
     delivery: Option<(DeliveryKind, String)>,
+    base_commit: Option<String>,
 }
 
 impl Ownership {
@@ -361,17 +384,22 @@ impl Ownership {
         let task_id = clean(value.get("task_id")?)?;
         let checkout = PathBuf::from(clean(value.get("checkout")?)?);
         let worktree = PathBuf::from(clean(value.get("worktree")?)?);
-        let delivery = value.get("delivery").and_then(|entry| {
+        let delivery_entry = value.get("delivery");
+        let delivery = delivery_entry.and_then(|entry| {
             Some((
                 DeliveryKind::deserialize(entry.get("kind")?.as_str()?)?,
                 clean(entry.get("proof")?)?,
             ))
         });
+        let base_commit = delivery_entry
+            .and_then(|entry| entry.get("base_commit"))
+            .and_then(clean);
         Some(Self {
             task_id,
             checkout,
             worktree,
             delivery,
+            base_commit,
         })
     }
 }
@@ -421,6 +449,7 @@ async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
     let checkout = ownership.checkout.clone();
     let worktree = ownership.worktree.clone();
     let delivery = ownership.delivery.clone();
+    let base_commit = ownership.base_commit.clone();
     tokio::task::spawn_blocking(move || {
         evaluate_blocking(
             &state,
@@ -429,6 +458,7 @@ async fn evaluate(state: &AppState, ownership: &Ownership) -> ReclaimDecision {
                 checkout,
                 worktree,
                 delivery,
+                base_commit,
             },
         )
     })
@@ -493,6 +523,20 @@ fn verify_delivery(state: &AppState, ownership: &Ownership) -> Option<String> {
         DeliveryKind::Artifact => {
             if !valid_sha256(proof) {
                 return Some("designated report hash is invalid".into());
+            }
+            if let Some(expected_base) = ownership.base_commit.as_deref() {
+                if !valid_hex(expected_base) {
+                    return Some("pinned base commit hash is invalid".into());
+                }
+                let head = match git_output(&ownership.worktree, &["rev-parse", "HEAD"]) {
+                    Ok(head) => head.trim().to_owned(),
+                    Err(_) => return Some("owned worktree HEAD could not be read".into()),
+                };
+                if !valid_hex(&head) || head != expected_base {
+                    return Some(
+                        "owned worktree HEAD no longer matches the pinned base commit".into(),
+                    );
+                }
             }
             let artifact = match state.artifact_store() {
                 Ok(store) if artifact_store_is_outside(state, &store, ownership) => store,

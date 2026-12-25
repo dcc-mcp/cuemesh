@@ -205,7 +205,7 @@ async fn record_mode(
     mode: &str,
     reason: Option<&str>,
     mut details: Map<String, Value>,
-) {
+) -> Result<(), crate::PersistError> {
     details.insert("mode".into(), json!(mode));
     details.insert("run_id".into(), json!(task.id));
     details.insert("recorded_at".into(), json!(now()));
@@ -218,6 +218,9 @@ async fn record_mode(
         details.insert("fallback_reason".into(), json!(reason));
     }
     if let Err(error) = save_record(state, task, &details).await {
+        if mode == MODE_WORKTREE {
+            return Err(error);
+        }
         eprintln!("CueMesh could not persist task workspace mode: {error}");
     }
     let context = json!({
@@ -237,6 +240,7 @@ async fn record_mode(
         let ev = crate::event(session, "task.workspace.resolved", Value::Object(details));
         let _ = state.store.append_event(&ev).await;
     }
+    Ok(())
 }
 
 /// Publish a short delivery receipt naming the task worktree as durable task
@@ -330,7 +334,7 @@ pub(super) async fn prepare(
     if explicit == Some(TaskClass::Other) {
         let mut details = Map::new();
         details.insert("class".into(), json!(TaskClass::Other.label()));
-        record_mode(state, task, MODE_DEFAULT, None, details).await;
+        let _ = record_mode(state, task, MODE_DEFAULT, None, details).await;
         return Ok(None);
     }
     let entry_cwd = crate::entrypoint_cwd(entrypoint);
@@ -349,7 +353,7 @@ pub(super) async fn prepare(
         let Some(class) = explicit else {
             let mut details = Map::new();
             details.insert("class".into(), json!(TaskClass::Other.label()));
-            record_mode(state, task, MODE_DEFAULT, None, details).await;
+            let _ = record_mode(state, task, MODE_DEFAULT, None, details).await;
             return Ok(None);
         };
         let mut details = Map::new();
@@ -416,7 +420,7 @@ pub(super) async fn prepare(
     {
         details.insert("base_commit".into(), json!(effective_base));
         details.insert("path".into(), json!(target_str.as_ref()));
-        record_mode(state, task, MODE_WORKTREE, None, details).await;
+        record_mode(state, task, MODE_WORKTREE, None, details).await?;
         return Ok(Some(target));
     }
     if target.exists() {
@@ -449,6 +453,13 @@ pub(super) async fn prepare(
     );
     match result {
         Ok(_) => {
+            details.insert("base_commit".into(), json!(base));
+            details.insert("path".into(), json!(target_str.as_ref()));
+            if let Err(error) = record_mode(state, task, MODE_WORKTREE, None, details).await {
+                let _ = git_in(checkout, &["worktree", "remove", target_str.as_ref()]);
+                let _ = git_in(checkout, &["branch", "-D", &branch]);
+                return Err(error.into());
+            }
             if let Err(error) =
                 crate::worktree_reclaim::record_ownership(state, &task.id, checkout, &target, None)
                     .await
@@ -457,9 +468,6 @@ pub(super) async fn prepare(
                 let _ = git_in(checkout, &["branch", "-D", &branch]);
                 return Err(error);
             }
-            details.insert("base_commit".into(), json!(base));
-            details.insert("path".into(), json!(target_str.as_ref()));
-            record_mode(state, task, MODE_WORKTREE, None, details).await;
             Ok(Some(target))
         }
         Err(error) => {
@@ -516,12 +524,13 @@ pub(super) async fn publish_delivery(
     else {
         return;
     };
-    let _ = crate::worktree_reclaim::record_ownership(
+    let _ = crate::worktree_reclaim::record_ownership_with_base(
         state,
         &task.id,
         checkout,
         &worktree,
         Some((crate::worktree_reclaim::DeliveryKind::Artifact, &proof)),
+        Some(pinned_base),
     )
     .await;
 }
@@ -545,11 +554,11 @@ async fn handle_unavailable(
     }
     match class {
         TaskClass::RepositoryRead => {
-            record_mode(state, task, MODE_FALLBACK, Some(reason), details).await;
+            let _ = record_mode(state, task, MODE_FALLBACK, Some(reason), details).await;
             Ok(None)
         }
         TaskClass::RepositoryWrite => {
-            record_mode(state, task, MODE_BLOCKED, Some(reason), details).await;
+            let _ = record_mode(state, task, MODE_BLOCKED, Some(reason), details).await;
             Err(ServerError::Unavailable(format!(
                 "repository write task blocked: {reason}"
             )))

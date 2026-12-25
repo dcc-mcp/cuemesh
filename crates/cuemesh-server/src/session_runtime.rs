@@ -22,6 +22,9 @@ pub(super) struct Handle {
     last_options: Mutex<Option<Value>>,
     /// Claimed task currently using this lane, so ACP `session/new` picks up its cwd.
     task: Mutex<Option<TaskRecord>>,
+    /// In-memory prepared worktree cwd for the active task so settings read
+    /// failures never fall back to the entrypoint checkout.
+    worktree_cwd: Mutex<Option<String>>,
 }
 
 impl Sessions {
@@ -29,15 +32,22 @@ impl Sessions {
         self.0.lock().await.entry(id.into()).or_default().clone()
     }
 
-    pub(super) async fn bind_task(&self, id: &str, task: &TaskRecord) {
+    pub(super) async fn bind_task(
+        &self,
+        id: &str,
+        task: &TaskRecord,
+        worktree_cwd: Option<String>,
+    ) {
         let handle = self.get(id).await;
         *handle.task.lock().await = Some(task.clone());
+        *handle.worktree_cwd.lock().await = worktree_cwd.filter(|cwd| !cwd.is_empty());
     }
 
     pub(super) async fn unbind_task(&self, id: &str) {
         let handle = { self.0.lock().await.get(id).cloned() };
         if let Some(handle) = handle {
             *handle.task.lock().await = None;
+            *handle.worktree_cwd.lock().await = None;
         }
     }
 
@@ -45,6 +55,14 @@ impl Sessions {
         let handle = { self.0.lock().await.get(id).cloned() };
         match handle {
             Some(handle) => handle.task.lock().await.clone(),
+            None => None,
+        }
+    }
+
+    pub(super) async fn bound_worktree_cwd(&self, id: &str) -> Option<String> {
+        let handle = { self.0.lock().await.get(id).cloned() };
+        match handle {
+            Some(handle) => handle.worktree_cwd.lock().await.clone(),
             None => None,
         }
     }
@@ -67,11 +85,15 @@ impl RuntimeSession {
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<String, ServerError> {
         let bound = state.runtime_sessions.bound_task(session).await;
-        let cwd = state.task_cwd(bound.as_ref(), entry).await.or_else(|| {
-            managed_stdio(entry)
-                .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
-                .flatten()
-        });
+        let bound_cwd = state.runtime_sessions.bound_worktree_cwd(session).await;
+        let cwd = state
+            .task_cwd(bound.as_ref(), bound_cwd.as_deref(), entry)
+            .await
+            .or_else(|| {
+                managed_stdio(entry)
+                    .then(|| std::env::current_dir().ok()?.to_str().map(str::to_owned))
+                    .flatten()
+            });
         if let Some(upstream) = &self.upstream {
             if self.agent_id.as_deref() == Some(agent.id.as_str()) && self.cwd == cwd {
                 return Ok(upstream.clone());

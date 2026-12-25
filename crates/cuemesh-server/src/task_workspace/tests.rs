@@ -1224,3 +1224,98 @@ async fn manifest_stdio_runtime_prepares_worktree_without_local_discovery() {
         json!(MODE_WORKTREE)
     );
 }
+
+#[tokio::test]
+async fn bound_worktree_cwd_prevents_checkout_fallback_when_settings_missing() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint();
+    let task = f.task("run_bound_cwd", "repository_write");
+    let fake_worktree = f._dir.path().join("prepared-wt");
+    fs::create_dir_all(&fake_worktree).unwrap();
+    let fake_str = fake_worktree.to_string_lossy().into_owned();
+
+    // No `task_workspace:<id>` setting exists, simulating a read miss/failure
+    // after preparation succeeded.
+    f.state
+        .runtime_sessions
+        .bind_task("lane-bound", &task, Some(fake_str.clone()))
+        .await;
+    let bound_cwd = f
+        .state
+        .runtime_sessions
+        .bound_worktree_cwd("lane-bound")
+        .await;
+    let resolved = f
+        .state
+        .task_cwd(Some(&task), bound_cwd.as_deref(), &entry)
+        .await;
+    assert_eq!(resolved.as_deref(), Some(fake_str.as_str()));
+    assert_ne!(resolved.as_deref(), Some(f.repo.to_string_lossy().as_ref()));
+
+    f.state.runtime_sessions.unbind_task("lane-bound").await;
+    assert_eq!(
+        f.state
+            .runtime_sessions
+            .bound_worktree_cwd("lane-bound")
+            .await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn artifact_reclaim_defers_when_post_completion_commit_advances_head() {
+    let f = Fixture::open().await;
+    let pinned_base = git(&f.repo, &["rev-parse", "HEAD"]);
+    let created = f
+        .api(
+            "tasks",
+            json!({
+                "agent_id": "acp",
+                "prompt": "deliver then commit",
+                "context": {"kind": "other", "app": "cuemesh", "task_class": "repository_write"},
+                "max_attempts": 1
+            }),
+        )
+        .await;
+    let claimed = f
+        .state
+        .store
+        .claim_next_task(&now(), &timestamp_after_seconds(120), "test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, created["id"]);
+    conversations::execute_task(&f.state, claimed.clone()).await;
+
+    let mode = f.mode(&claimed.id).await;
+    let cwd = PathBuf::from(mode["cwd"].as_str().unwrap());
+    let (_, registry) = f.state.store.settings("task_worktrees").await.unwrap();
+    let entry = registry
+        .as_object()
+        .and_then(|map| map.values().find(|v| v["task_id"] == json!(claimed.id)))
+        .expect("owned worktree registered");
+    assert_eq!(entry["delivery"]["kind"], json!("artifact"));
+    assert_eq!(entry["delivery"]["base_commit"], json!(pinned_base));
+
+    // A clean commit added after receipt publication must defer reclamation.
+    fs::write(cwd.join("post_completion.txt"), "keep\n").unwrap();
+    git(&cwd, &["add", "."]);
+    git(
+        &cwd,
+        &["commit", "-q", "-m", "post-completion local commit"],
+    );
+
+    let decision = crate::worktree_reclaim::retry_task(&f.state, &claimed.id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            decision,
+            crate::worktree_reclaim::ReclaimDecision::Deferred(_)
+        ),
+        "expected deferral after HEAD moved beyond pinned base, got {decision:?}"
+    );
+    assert!(cwd.exists());
+    assert!(cwd.join("post_completion.txt").exists());
+    assert_clean(&f.repo);
+}
