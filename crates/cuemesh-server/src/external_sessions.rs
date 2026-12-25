@@ -119,6 +119,13 @@ pub struct FederatedSessionSummary {
     pub resume_command: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederatedAttachment {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederatedMessage {
     pub id: String,
@@ -128,6 +135,8 @@ pub struct FederatedMessage {
     pub timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<FederatedAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +255,37 @@ impl ExternalProviderRegistry {
             }
         }
         None
+    }
+
+    pub fn resolve_continue_plan_checked(
+        &self,
+        source: &str,
+        target_backend: &str,
+        requested_mode: Option<&str>,
+        summary: &FederatedSessionSummary,
+    ) -> Result<ResolvedContinuePlan, String> {
+        let plan = self.resolve_continue_plan(source, target_backend, requested_mode, summary);
+        if matches!(requested_mode, Some("resume")) && plan.mode != ContinueMode::Resume {
+            let provider = self.resolve(source);
+            let canonical_source = provider
+                .as_ref()
+                .map(|p| p.descriptor().id)
+                .unwrap_or(source);
+            let target_norm = target_backend.trim().to_ascii_lowercase();
+            let target_id = self
+                .resolve(&target_norm)
+                .map(|p| p.descriptor().id.to_string())
+                .unwrap_or(target_norm);
+            if target_id != canonical_source {
+                return Err(format!(
+                    "provider mismatch: cannot natively resume '{canonical_source}' session on target backend '{target_id}'; refusing silent fork (source remains read-only)"
+                ));
+            }
+            return Err(format!(
+                "native resume unsupported for '{canonical_source}'; refusing silent fork (source remains read-only)"
+            ));
+        }
+        Ok(plan)
     }
 
     pub fn resolve_continue_plan(
@@ -646,12 +686,13 @@ fn is_boilerplate(text: &str) -> bool {
         || t.starts_with("<CONTEXT_SUMMARY>")
 }
 
-fn extract_text_from_content_val(val: &Value) -> String {
+fn extract_content_with_attachments(val: &Value) -> (String, Vec<FederatedAttachment>) {
     if let Some(s) = val.as_str() {
-        return strip_system_reminders(s);
+        return (strip_system_reminders(s), Vec::new());
     }
     if let Some(arr) = val.as_array() {
         let mut parts: Vec<String> = Vec::new();
+        let mut attachments: Vec<FederatedAttachment> = Vec::new();
         for item in arr {
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
             if matches!(kind, "text" | "input_text" | "output_text") {
@@ -661,11 +702,33 @@ fn extract_text_from_content_val(val: &Value) -> String {
                         parts.push(cleaned);
                     }
                 }
+            } else if matches!(kind, "image" | "input_image") {
+                let media_type = item
+                    .pointer("/source/media_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        item.get("image_url")
+                            .or_else(|| item.get("url"))
+                            .and_then(Value::as_str)
+                            .and_then(|u| u.strip_prefix("data:"))
+                            .and_then(|rest| rest.split(';').next())
+                            .filter(|m| !m.is_empty())
+                            .map(str::to_owned)
+                    });
+                attachments.push(FederatedAttachment {
+                    kind: "image".to_string(),
+                    media_type,
+                });
             }
         }
-        return parts.join("\n\n");
+        return (parts.join("\n\n"), attachments);
     }
-    String::new()
+    (String::new(), Vec::new())
+}
+
+fn extract_text_from_content_val(val: &Value) -> String {
+    extract_content_with_attachments(val).0
 }
 
 fn is_valid_fs_external_id(id: &str) -> bool {
@@ -945,6 +1008,7 @@ pub fn default_build_digest(
             ),
             timestamp: m.timestamp.clone(),
             model: m.model.clone(),
+            attachments: m.attachments.clone(),
         })
         .collect();
 
@@ -966,7 +1030,16 @@ pub fn default_build_digest(
     let mut body = String::new();
     for m in &recent_turns {
         let speaker = if m.role == "user" { "用户" } else { "助手" };
-        body.push_str(&format!("- {speaker}: {}\n", m.text));
+        if m.attachments.is_empty() {
+            body.push_str(&format!("- {speaker}: {}\n", m.text));
+        } else {
+            let tag = format!("[附件: image x{}]", m.attachments.len());
+            if m.text.is_empty() {
+                body.push_str(&format!("- {speaker}: {tag}\n"));
+            } else {
+                body.push_str(&format!("- {speaker}: {} {tag}\n", m.text));
+            }
+        }
     }
 
     let mut prompt_context = sanitize_external_text(&format!("{header}{body}"));
@@ -1095,8 +1168,11 @@ fn parse_codex_file(
             let Some(content_val) = v.pointer("/payload/content") else {
                 continue;
             };
-            let stripped = extract_text_from_content_val(content_val);
-            if is_boilerplate(&stripped) {
+            let (stripped, attachments) = extract_content_with_attachments(content_val);
+            if attachments.is_empty() && is_boilerplate(&stripped) {
+                continue;
+            }
+            if !stripped.is_empty() && is_boilerplate(&stripped) {
                 continue;
             }
             let text = sanitize_external_text(&stripped);
@@ -1104,7 +1180,11 @@ fn parse_codex_file(
             if role == "user" && title.is_empty() {
                 title = clean_title(&text, 56);
             }
-            preview = clean_title(&text, 96);
+            preview = if text.is_empty() && !attachments.is_empty() {
+                format!("[image x{}]", attachments.len())
+            } else {
+                clean_title(&text, 96)
+            };
             if load_messages {
                 messages.push(FederatedMessage {
                     id: format!("codex-{idx}"),
@@ -1115,6 +1195,7 @@ fn parse_codex_file(
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                     model: None,
+                    attachments,
                 });
             }
         }
@@ -1281,8 +1362,11 @@ fn parse_claude_file(
             let Some(content_val) = v.pointer("/message/content") else {
                 continue;
             };
-            let stripped = extract_text_from_content_val(content_val);
-            if is_boilerplate(&stripped) {
+            let (stripped, attachments) = extract_content_with_attachments(content_val);
+            if attachments.is_empty() && is_boilerplate(&stripped) {
+                continue;
+            }
+            if !stripped.is_empty() && is_boilerplate(&stripped) {
                 continue;
             }
             let text = sanitize_external_text(&stripped);
@@ -1290,7 +1374,11 @@ fn parse_claude_file(
             if kind == "user" && title.is_empty() {
                 title = clean_title(&text, 56);
             }
-            preview = clean_title(&text, 96);
+            preview = if text.is_empty() && !attachments.is_empty() {
+                format!("[image x{}]", attachments.len())
+            } else {
+                clean_title(&text, 96)
+            };
             if load_messages {
                 messages.push(FederatedMessage {
                     id: format!("claude-{idx}"),
@@ -1304,6 +1392,7 @@ fn parse_claude_file(
                         .pointer("/message/model")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
+                    attachments,
                 });
             }
         }
@@ -1320,7 +1409,7 @@ fn parse_claude_file(
             id: format!("ext:claude-code:{session_id}"),
             source: "claude-code".to_string(),
             icon_id: "ClaudeCode".to_string(),
-            external_id: session_id,
+            external_id: session_id.clone(),
             title,
             preview,
             project_dir: cwd,
@@ -1330,9 +1419,9 @@ fn parse_claude_file(
             updated_epoch: mtime,
             message_count: msg_count,
             file_path: canon_path.to_string_lossy().into_owned(),
-            can_native_resume: false,
-            native_resume_mode: NativeResumeMode::ForkOnly,
-            resume_command: None,
+            can_native_resume: true,
+            native_resume_mode: NativeResumeMode::CliResume,
+            resume_command: Some(format!("claude --resume {session_id}")),
         },
         messages,
     ))
@@ -1351,9 +1440,9 @@ impl ExternalSessionProvider for ClaudeCodeProvider {
                 can_read: true,
                 can_search: true,
                 can_digest: true,
-                can_native_resume: false,
+                can_native_resume: true,
                 can_fork: true,
-                native_resume_mode: NativeResumeMode::ForkOnly,
+                native_resume_mode: NativeResumeMode::CliResume,
             },
         }
     }
@@ -1391,6 +1480,15 @@ impl ExternalSessionProvider for ClaudeCodeProvider {
             true,
             |p, load_messages| parse_claude_file(&allowed_roots, p, load_messages),
         )
+    }
+
+    fn native_resume_spec(&self, summary: &FederatedSessionSummary) -> Option<NativeResumeSpec> {
+        Some(NativeResumeSpec {
+            mode: NativeResumeMode::CliResume,
+            command: format!("claude --resume {}", summary.external_id),
+            protocol: "claude-cli:--resume".to_string(),
+            bidirectional: true,
+        })
     }
 }
 
@@ -1444,6 +1542,7 @@ fn parse_antigravity_file(
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                     model: None,
+                    attachments: Vec::new(),
                 });
             }
         } else if kind == "PLANNER_RESPONSE" {
@@ -1470,6 +1569,7 @@ fn parse_antigravity_file(
                         .get("model")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
+                    attachments: Vec::new(),
                 });
             }
         }
@@ -1713,6 +1813,7 @@ fn parse_buddy_jsonl(
                     text,
                     timestamp: ts,
                     model: None,
+                    attachments: Vec::new(),
                 });
             }
         }
@@ -2053,6 +2154,7 @@ impl ExternalSessionProvider for OpenMausBotProvider {
             ),
             timestamp: Some(summary.updated_at.clone()),
             model: Some("openmausbot".to_string()),
+            attachments: Vec::new(),
         }];
         Some((summary, msgs))
     }
@@ -2123,6 +2225,7 @@ fn parse_generic_jsonl(
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
                 model: None,
+                attachments: Vec::new(),
             });
         }
     }
@@ -2829,17 +2932,17 @@ async fn continue_session_in_home(
             .read_session(&home, &ext_clone, hint_clone.as_deref())
             .ok_or_else(|| format!("external session {src_clone}/{ext_clone} not found"))?;
         let digest = provider.build_digest(&summary, &messages, DEFAULT_DIGEST_MAX_CHARS);
-        let plan =
-            reg.resolve_continue_plan(&src_clone, &backend_clone, mode_clone.as_deref(), &summary);
+        let plan = reg.resolve_continue_plan_checked(
+            &src_clone,
+            &backend_clone,
+            mode_clone.as_deref(),
+            &summary,
+        )?;
         Ok::<_, String>((summary, digest, plan))
     })
     .await
     .map_err(|e| ServerError::InvalidRequest(format!("continue join error: {e}")))?
     .map_err(ServerError::InvalidRequest)?;
-
-    if requested_mode.as_deref() == Some("resume") && plan.mode != ContinueMode::Resume {
-        return Err(ServerError::InvalidRequest(plan.reason));
-    }
 
     let mut context_payload = match plan.mode {
         ContinueMode::Resume => json!({
@@ -2997,10 +3100,11 @@ async fn continue_session_in_home(
         }
     };
 
-    if plan.mode == ContinueMode::Resume && summary.source == "codex" {
-        let binding_gen = match codex_app_server::save_external_thread_binding(
+    if plan.mode == ContinueMode::Resume && plan.bidirectional {
+        let binding_gen = match codex_app_server::save_external_session_binding(
             state.store.as_ref(),
             &created_session.id,
+            &summary.source,
             &summary.external_id,
         )
         .await
@@ -3150,12 +3254,20 @@ mod tests {
             message_count: 4,
             file_path: "/tmp/session.jsonl".into(),
             can_native_resume,
-            native_resume_mode: if can_native_resume {
+            native_resume_mode: if can_native_resume && source == "claude-code" {
+                NativeResumeMode::CliResume
+            } else if can_native_resume {
                 NativeResumeMode::AcpThreadResume
             } else {
                 NativeResumeMode::ForkOnly
             },
-            resume_command: can_native_resume.then(|| "codex resume thr-1".into()),
+            resume_command: can_native_resume.then(|| {
+                if source == "claude-code" {
+                    "claude --resume thr-1".into()
+                } else {
+                    "codex resume thr-1".into()
+                }
+            }),
         }
     }
 
@@ -3197,8 +3309,8 @@ mod tests {
                     d.id
                 );
             }
-            // Only Codex currently wires native resume execution (`thread/resume`).
-            let expected_native = d.id == "codex";
+            // Codex (`thread/resume`) and Claude Code (`--resume`) wire native resume execution.
+            let expected_native = matches!(d.id, "codex" | "claude-code");
             assert_eq!(
                 d.capabilities.can_native_resume, expected_native,
                 "provider {} can_native_resume must match wired runtime execution",
@@ -3322,6 +3434,7 @@ mod tests {
                 text: "a".repeat(2000),
                 timestamp: None,
                 model: None,
+                attachments: Vec::new(),
             },
             FederatedMessage {
                 id: "2".into(),
@@ -3329,6 +3442,7 @@ mod tests {
                 text: "b".repeat(2000),
                 timestamp: None,
                 model: None,
+                attachments: Vec::new(),
             },
         ];
         for p in reg.all() {
@@ -3495,8 +3609,8 @@ mod tests {
             .expect("exact metadata id lookup");
         assert_eq!(summary.external_id, "meta-uuid-999");
         assert_eq!(msgs.len(), 2);
-        assert!(!summary.can_native_resume);
-        assert_eq!(summary.native_resume_mode, NativeResumeMode::ForkOnly);
+        assert!(summary.can_native_resume);
+        assert_eq!(summary.native_resume_mode, NativeResumeMode::CliResume);
     }
 
     #[test]
@@ -3836,8 +3950,8 @@ mod tests {
             assert!(digest.prompt_context.contains("AuroraView"));
 
             let plan = registry.resolve_continue_plan(source, source, None, &summary);
-            if source == "codex" {
-                assert_eq!(plan.mode, ContinueMode::Resume);
+            if matches!(source, "codex" | "claude-code") {
+                assert_eq!(plan.mode, ContinueMode::Resume, "{source} should resume");
                 assert!(plan.bidirectional);
                 assert!(plan.resume_spec.is_some());
             } else {
@@ -4258,5 +4372,266 @@ mod tests {
             .unwrap();
         let owner_resp = app.oneshot(owner_req).await.unwrap();
         assert_eq!(owner_resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn read_only_image_attachments_preserve_metadata_without_leaking_base64() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let fake_b64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+
+        let codex_file = home.join(".codex/sessions/2026/12/rollout-img-1.jsonl");
+        fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        let codex_content = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"img-1\",\"cwd\":\"/repo\"}}}}\n\
+             {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Check UV seam\"}},{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{fake_b64}\"}}]}}}}\n\
+             {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,{fake_b64}\"}}]}}}}\n"
+        );
+        fs::write(&codex_file, &codex_content).unwrap();
+
+        let claude_file = home.join(".claude/projects/repo/claude-img-1.jsonl");
+        fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        let claude_content = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"claude-img-1\",\"cwd\":\"/repo\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Inspect render\"}},{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{fake_b64}\"}}}}]}}}}\n\
+             {{\"type\":\"user\",\"sessionId\":\"claude-img-1\",\"cwd\":\"/repo\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/webp\",\"data\":\"{fake_b64}\"}}}}]}}}}\n"
+        );
+        fs::write(&claude_file, &claude_content).unwrap();
+
+        let reg = ExternalProviderRegistry::default_registry();
+        for (source, id, expected_mimes) in [
+            ("codex", "img-1", ["image/png", "image/jpeg"]),
+            ("claude-code", "claude-img-1", ["image/png", "image/webp"]),
+        ] {
+            let provider = reg.resolve(source).unwrap();
+            let (summary, msgs) = provider
+                .read_session(home, id, None)
+                .expect("image session");
+            assert_eq!(msgs.len(), 2, "{source} must keep image-only turn");
+            assert_eq!(msgs[0].attachments.len(), 1);
+            assert_eq!(msgs[0].attachments[0].kind, "image");
+            assert_eq!(
+                msgs[0].attachments[0].media_type.as_deref(),
+                Some(expected_mimes[0])
+            );
+            assert_eq!(
+                msgs[1].attachments[0].media_type.as_deref(),
+                Some(expected_mimes[1])
+            );
+            assert!(!msgs[0].text.contains(fake_b64));
+            assert!(!msgs[1].text.contains(fake_b64));
+            let digest = provider.build_digest(&summary, &msgs, 1200);
+            assert!(digest.prompt_context.contains("image x1"));
+            assert!(!digest.prompt_context.contains(fake_b64));
+        }
+
+        // Source transcripts stay byte-for-byte unmodified.
+        assert_eq!(fs::read_to_string(&codex_file).unwrap(), codex_content);
+        assert_eq!(fs::read_to_string(&claude_file).unwrap(), claude_content);
+    }
+
+    #[tokio::test]
+    async fn provider_mismatch_rejects_resume_and_claude_resume_binding_is_idempotent() {
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+
+        let available_cmd = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let codex_dir = home.join(".codex/sessions/2026");
+        let claude_dir = home.join(".claude/projects/repo");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        let codex_file = codex_dir.join("rollout-codex-1.jsonl");
+        let codex_raw = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-1\",\"cwd\":\"/repo\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Hello codex\"}}\n"
+        );
+        fs::write(&codex_file, codex_raw).unwrap();
+        let claude_file = claude_dir.join("claude-uuid-42.jsonl");
+        let claude_raw = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"claude-uuid-42\",\"cwd\":\"/repo\",\"message\":{\"content\":\"Hello claude\"}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"claude-uuid-42\",\"message\":{\"content\":\"Hi there\",\"model\":\"claude-sonnet\"}}\n"
+        );
+        fs::write(&claude_file, claude_raw).unwrap();
+
+        let reg = ExternalProviderRegistry::default_registry();
+        let codex_sum = sample_summary("codex", "Codex", true);
+        let mismatch_err = reg
+            .resolve_continue_plan_checked("codex", "claude-code", Some("resume"), &codex_sum)
+            .unwrap_err();
+        assert!(mismatch_err.contains("provider mismatch"));
+        assert!(mismatch_err.contains("refusing silent fork"));
+
+        let agy_sum = sample_summary("antigravity", "Antigravity", false);
+        let unsupported_err = reg
+            .resolve_continue_plan_checked("antigravity", "antigravity", Some("resume"), &agy_sum)
+            .unwrap_err();
+        assert!(unsupported_err.contains("unsupported"));
+        assert!(unsupported_err.contains("refusing silent fork"));
+
+        let manifests = tmp.path().join("manifests");
+        fs::create_dir_all(&manifests).unwrap();
+        fs::write(
+            manifests.join("cuemesh.json"),
+            serde_json::to_string(&json!({
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": {"name": "parity"},
+                "agents": [
+                    {
+                        "id": "codex-dev",
+                        "type": "generic",
+                        "entrypoints": {"acp": {"protocol": "codex-app-server", "command": [available_cmd]}}
+                    },
+                    {
+                        "id": "claude-dev",
+                        "type": "generic",
+                        "entrypoints": {"acp": {"protocol": "claude-cli", "command": [available_cmd]}}
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(
+            Directory::new(ManifestSet::load(&manifests).unwrap()),
+            store.clone(),
+            "local",
+            "127.0.0.1:0",
+            Some("owner-token".into()),
+        )
+        .unwrap()
+        .with_manifest_directory(manifests);
+
+        // Explicit mode="resume" with mismatched target_backend rejects without creating session/task.
+        for plan_only in [true, false] {
+            let err = continue_session_in_home(
+                &state,
+                &HeaderMap::new(),
+                home.clone(),
+                "codex",
+                "codex-1",
+                ContinueRequest {
+                    prompt: "Attempt mismatch".into(),
+                    target_backend: Some("claude-code".into()),
+                    mode: Some("resume".into()),
+                    file_path: None,
+                    agent_id: Some("claude-dev".into()),
+                    plan_only,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("provider mismatch"),
+                "expected mismatch rejection (plan_only={plan_only}), got {err}"
+            );
+        }
+        assert!(store.list_sessions().await.unwrap().is_empty());
+
+        // Claude runtime guard rejects codex external_resume context.
+        let claude_guard_err = codex_app_server::requested_external_resume_id(
+            "claude-code",
+            Some(&json!({"external_resume": {"source": "codex", "external_id": "codex-1"}})),
+        )
+        .unwrap_err();
+        assert!(claude_guard_err.to_string().contains("provider mismatch"));
+
+        // Native Claude resume persists source-tagged binding and deduplicates retries by Idempotency-Key.
+        let mut idem_headers = HeaderMap::new();
+        idem_headers.insert(
+            "idempotency-key",
+            http::HeaderValue::from_static("claude-resume-idem-1"),
+        );
+        let (status, Json(resp1)) = continue_session_in_home(
+            &state,
+            &idem_headers,
+            home.clone(),
+            "claude-code",
+            "claude-uuid-42",
+            ContinueRequest {
+                prompt: "Continue Claude session".into(),
+                target_backend: None,
+                mode: Some("resume".into()),
+                file_path: None,
+                agent_id: None,
+                plan_only: false,
+            },
+        )
+        .await
+        .expect("native claude resume");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(resp1["agent_id"], "claude-dev");
+        assert_eq!(resp1["plan"]["mode"], "resume");
+        assert_eq!(resp1["plan"]["bidirectional"], true);
+        assert_eq!(
+            resp1["run_context"]["external_resume"]["source"],
+            "claude-code"
+        );
+        assert_eq!(
+            resp1["run_context"]["external_resume"]["external_id"],
+            "claude-uuid-42"
+        );
+        assert_eq!(
+            resp1["run_context"]["external_resume"]["binding_generation"],
+            1
+        );
+        let claude_sid = resp1["cuemesh_session"]["id"].as_str().unwrap();
+        let binding =
+            codex_app_server::load_external_thread_binding_state(store.as_ref(), claude_sid)
+                .await
+                .unwrap();
+        assert_eq!(binding.source.as_deref(), Some("claude-code"));
+        assert_eq!(binding.thread_id.as_deref(), Some("claude-uuid-42"));
+
+        // Lost-ACK retry with same Idempotency-Key replays the same session and run.
+        let (replay_status, Json(resp2)) = continue_session_in_home(
+            &state,
+            &idem_headers,
+            home,
+            "claude-code",
+            "claude-uuid-42",
+            ContinueRequest {
+                prompt: "Continue Claude session".into(),
+                target_backend: None,
+                mode: Some("resume".into()),
+                file_path: None,
+                agent_id: None,
+                plan_only: false,
+            },
+        )
+        .await
+        .expect("claude resume idempotent replay");
+        assert_eq!(replay_status, StatusCode::ACCEPTED);
+        assert_eq!(resp2["replayed"], true);
+        assert_eq!(resp2["cuemesh_session"]["id"], claude_sid);
+        assert_eq!(resp2["run"]["id"], resp1["run"]["id"]);
+        assert_eq!(store.list_sessions().await.unwrap().len(), 1);
+
+        // SSE cursor reconnect delivers strictly newer events with zero duplicates.
+        let mut cursor_headers = HeaderMap::new();
+        let initial_events = store.event_page(claude_sid, None, -1).await.unwrap();
+        let cursor = initial_events.last().map(|e| e.seq).unwrap_or(-1);
+        cursor_headers.insert(
+            "last-event-id",
+            http::HeaderValue::from_str(&cursor.to_string()).unwrap(),
+        );
+        let empty_query: conversations::EventQuery = serde_json::from_value(json!({})).unwrap();
+        let parsed_after = conversations::cursor(empty_query, &cursor_headers).unwrap();
+        assert_eq!(parsed_after, cursor);
+        assert!(store
+            .event_page(claude_sid, None, parsed_after)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Source transcripts remain completely untouched.
+        assert_eq!(fs::read_to_string(&codex_file).unwrap(), codex_raw);
+        assert_eq!(fs::read_to_string(&claude_file).unwrap(), claude_raw);
     }
 }

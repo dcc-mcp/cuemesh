@@ -2926,6 +2926,40 @@ async fn prompt_acp_session(
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
     let native_pi = pi_rpc::matches(entrypoint);
+    let claude_has_native_resume = if is_claude_cli(entrypoint) {
+        let is_owner = state.scope.account_id == accounts::DEFAULT_ACCOUNT_ID;
+        let has_external_resume = task
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.pointer("/external_resume"))
+            .is_some_and(|v| !v.is_null());
+        if has_external_resume && !is_owner {
+            return Err(ServerError::Forbidden);
+        }
+        let explicit_resume_id =
+            codex_app_server::requested_external_resume_id("claude-code", task.context.as_ref())?;
+        let explicit_binding_gen = task
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.pointer("/external_resume/binding_generation"))
+            .and_then(Value::as_u64);
+        let binding_state = if is_owner && !session_id.is_empty() {
+            codex_app_server::load_external_thread_binding_state(state.store.as_ref(), session_id)
+                .await?
+        } else {
+            codex_app_server::ExternalThreadBindingState::default()
+        };
+        codex_app_server::resolve_authorized_binding_for_provider(
+            "claude-code",
+            explicit_resume_id,
+            explicit_binding_gen,
+            &task.created_at,
+            &binding_state,
+        )?
+        .is_some()
+    } else {
+        false
+    };
     let upstream = if native_codex || native_pi {
         None
     } else {
@@ -2936,7 +2970,7 @@ async fn prompt_acp_session(
         )
     };
     let opening = runtime.first_prompt();
-    let include_history = is_claude_cli(entrypoint)
+    let include_history = (is_claude_cli(entrypoint) && !claude_has_native_resume)
         || if native_pi {
             !pi_rpc::has_saved_session(state, &runtime_key).await
         } else {
@@ -3850,16 +3884,59 @@ async fn claude_cli_request(
         "session/prompt" => {
             let prompt = claude_cli_blocks(&request.params)?;
             let call_lineage = extract_call_lineage(delta_sink);
+            let is_owner_account = state.scope.account_id == accounts::DEFAULT_ACCOUNT_ID;
+            let (resume_session_id, binding_gen_before) = if let Some(sink) = delta_sink {
+                let has_external_resume = sink
+                    .task
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.pointer("/external_resume"))
+                    .is_some_and(|v| !v.is_null());
+                if has_external_resume && !is_owner_account {
+                    return Err(ServerError::Forbidden);
+                }
+                let explicit_resume_id = codex_app_server::requested_external_resume_id(
+                    "claude-code",
+                    sink.task.context.as_ref(),
+                )?;
+                let explicit_binding_gen = sink
+                    .task
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.pointer("/external_resume/binding_generation"))
+                    .and_then(Value::as_u64);
+                let session_id_owned = sink.task.session_id.as_deref().unwrap_or("");
+                let binding_state = if is_owner_account && !session_id_owned.is_empty() {
+                    codex_app_server::load_external_thread_binding_state(
+                        sink.store,
+                        session_id_owned,
+                    )
+                    .await?
+                } else {
+                    codex_app_server::ExternalThreadBindingState::default()
+                };
+                let target = codex_app_server::resolve_authorized_binding_for_provider(
+                    "claude-code",
+                    explicit_resume_id,
+                    explicit_binding_gen,
+                    &sink.task.created_at,
+                    &binding_state,
+                )?;
+                (target, Some(binding_state.generation))
+            } else {
+                (None, None)
+            };
             let cwd = state
                 .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
                 .await;
-            let mut process = spawn_agent_process(
+            let mut process = spawn_agent_process_with_resume(
                 entrypoint,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
                 run_options,
                 call_lineage.as_ref(),
                 cwd.as_deref(),
+                resume_session_id.as_deref(),
             )
             .await?;
             // The CLI is running now: stage the dispatch immediately before the
@@ -3869,13 +3946,45 @@ async fn claude_cli_request(
             }
             let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
                 .with_request_timeout(request.timeout_ms);
-            let output = claude_cli_send_prompt(&mut process, &prompt, limits, delta_sink).await?;
+            let output = claude_cli_send_prompt(
+                &mut process,
+                &prompt,
+                limits,
+                delta_sink,
+                resume_session_id.as_deref(),
+            )
+            .await?;
+            if let (Some(sink), Some(before_gen), Some(sid)) =
+                (delta_sink, binding_gen_before, output.session_id.as_deref())
+            {
+                if resume_session_id.is_some() && is_owner_account {
+                    if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                        if !cuemesh_sid.is_empty() {
+                            let latest = codex_app_server::load_external_thread_binding_state(
+                                sink.store,
+                                cuemesh_sid,
+                            )
+                            .await?;
+                            if latest.generation == before_gen {
+                                codex_app_server::save_external_session_binding(
+                                    sink.store,
+                                    cuemesh_sid,
+                                    "claude-code",
+                                    sid,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
             Ok(Json(json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": { "stopReason": "end_turn" },
                 "cuemeshText": output.text,
                 "cuemeshUsage": output.usage,
+                "cuemeshSessionId": output.session_id,
             })))
         }
         method => Err(ServerError::InvalidRequest(format!(
@@ -4072,6 +4181,27 @@ async fn spawn_agent_process(
     call_lineage: Option<&(u32, Vec<String>)>,
     cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
+    spawn_agent_process_with_resume(
+        entrypoint,
+        instructions,
+        mcp_config,
+        run_options,
+        call_lineage,
+        cwd,
+        None,
+    )
+    .await
+}
+
+async fn spawn_agent_process_with_resume(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    instructions: Option<&str>,
+    mcp_config: Option<(&str, bool)>,
+    run_options: Option<&run_options::RunOptions>,
+    call_lineage: Option<&(u32, Vec<String>)>,
+    cwd: Option<&str>,
+    resume_session_id: Option<&str>,
+) -> Result<AcpProcess, ServerError> {
     let command = entrypoint
         .command
         .as_ref()
@@ -4115,7 +4245,9 @@ async fn spawn_agent_process(
             "stream-json",
             "--include-partial-messages",
         ]);
-        if entrypoint
+        if let Some(resume_id) = resume_session_id {
+            process.args(["--resume", resume_id]);
+        } else if entrypoint
             .extra
             .get("no_session_persistence")
             .and_then(Value::as_bool)
@@ -4231,6 +4363,7 @@ fn claude_cli_blocks(params: &Value) -> Result<Vec<Value>, ServerError> {
 struct ClaudePromptOutput {
     text: String,
     usage: Value,
+    session_id: Option<String>,
 }
 
 fn claude_acknowledges_input(result: &Value, id: &str) -> bool {
@@ -4272,6 +4405,7 @@ async fn claude_cli_send_prompt(
     prompt: &[Value],
     limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
+    resume_session_id: Option<&str>,
 ) -> Result<ClaudePromptOutput, ServerError> {
     let request = json!({
         "type": "user",
@@ -4302,6 +4436,7 @@ async fn claude_cli_send_prompt(
         let loop_future = async move {
             let mut subturn_text = String::new();
             let mut model = None;
+            let mut native_session_id: Option<String> = resume_session_id.map(str::to_owned);
             let mut streamed = false;
             let mut streamed_thinking = false;
             let mut active_tool_ids: Vec<String> = Vec::new();
@@ -4618,7 +4753,50 @@ async fn claude_cli_send_prompt(
                         .get("subtype")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
+                    if subtype == "init" {
+                        if let Some(sid) = response
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(expected_sid) = resume_session_id {
+                                if sid != expected_sid {
+                                    return Err(ServerError::InvalidRequest(format!(
+                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
+                                    )));
+                                }
+                            }
+                            native_session_id = Some(sid.to_owned());
+                        }
+                        if let Some(actual_model) = response
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            model = Some(actual_model.to_owned());
+                        }
+                        if let Some(sink) = delta_sink {
+                            if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                                let mut accepted = json!({
+                                    "run_id": sink.task.id,
+                                    "attempt": sink.task.attempts,
+                                    "provider": "claude-cli",
+                                    "session_id": &native_session_id,
+                                    "model": response.get("model").cloned().unwrap_or(Value::Null),
+                                    "resumed": resume_session_id.is_some(),
+                                });
+                                if let Some(init_cwd) = response.get("cwd") {
+                                    accepted["cwd"] = init_cwd.clone();
+                                }
+                                if let Some(perm) = response.get("permissionMode") {
+                                    accepted["permission_mode"] = perm.clone();
+                                }
+                                let ev = event(cuemesh_sid, "prompt.options.accepted", accepted);
+                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                            }
+                        }
+                    } else if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
                         if let Some(sink) = delta_sink {
                             if let Some(sid) = sink.task.session_id.as_deref() {
                                 let ev = event(
@@ -4670,6 +4848,14 @@ async fn claude_cli_send_prompt(
                     let message = response
                         .get("result")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            response
+                                .get("errors")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                        })
                         .unwrap_or("Claude CLI returned an error");
                     if let Some(sink) = delta_sink {
                         return Err(sink.provider_failure("claude-cli", message).await);
@@ -4709,6 +4895,21 @@ async fn claude_cli_send_prompt(
                     .and_then(Value::as_f64)
                     .filter(|cost| cost.is_finite() && *cost >= 0.0)
                     .map(|cost| (cost * 1_000_000.0).round() as i64);
+                if let Some(result_sid) = response
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(expected_sid) = resume_session_id {
+                        if result_sid != expected_sid {
+                            return Err(ServerError::InvalidRequest(format!(
+                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
+                            )));
+                        }
+                    }
+                    native_session_id = Some(result_sid.to_owned());
+                }
                 return Ok(ClaudePromptOutput {
                     text,
                     usage: json!({
@@ -4719,6 +4920,7 @@ async fn claude_cli_send_prompt(
                         "cost_micros": cost_micros,
                         "model": model
                     }),
+                    session_id: native_session_id,
                 });
             }
         };
