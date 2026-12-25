@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.16.0](https://github.com/dcc-mcp/cuemesh/compare/v0.15.0...v0.16.0) (2026-12-25)
+
+
+### Features
+
+* **runtime:** use activity-aware idle and absolute timeouts for ACP and Claude CLI turns ([3a2d617](https://github.com/dcc-mcp/cuemesh/commit/3a2d6172c9eff78f7425cd0e7de779f1bf7b9a58))
+* **runtime:** use activity-aware idle and absolute timeouts for ACP and Claude CLI turns ([33f86a1](https://github.com/dcc-mcp/cuemesh/commit/33f86a1f891f8e1e11105d9a19610fbac05b0a1f))
+* **scheduler:** add optional per-runtime concurrency limits ([1dcc6bc](https://github.com/dcc-mcp/cuemesh/commit/1dcc6bce1e01eafca29e7104b1d9feadf20e044f))
+* **scheduler:** add optional per-runtime concurrency limits ([de106aa](https://github.com/dcc-mcp/cuemesh/commit/de106aaace88268166e2f7f7806c2933831a3ebe)), closes [#185](https://github.com/dcc-mcp/cuemesh/issues/185)
+* **scheduler:** hold queued runs while runtime quota is exhausted ([2279681](https://github.com/dcc-mcp/cuemesh/commit/2279681e24eaadee8110e1e8c73bde3303f7395a))
+* **scheduler:** hold queued runs while runtime quota is exhausted ([daa6eee](https://github.com/dcc-mcp/cuemesh/commit/daa6eee5deb626f7c6d599b1c3fb78ea1f6aa209))
+
+
+### Bug Fixes
+
+* **ci:** install rustfmt and normalize PostgreSQL scratch cleanup ([722829f](https://github.com/dcc-mcp/cuemesh/commit/722829f97255467f0a559389670988d596511ba8))
+* **ci:** keep PostgreSQL build progress visible and lighter ([1a26326](https://github.com/dcc-mcp/cuemesh/commit/1a26326b148abe9bae67fad23b9adad723bde710))
+* **runtime:** avoid ACP session table lock inversion on timeout and close ([2e7f286](https://github.com/dcc-mcp/cuemesh/commit/2e7f286cbf57684fa1a99905f1cf3904b7dc62fa))
+* **runtime:** repair ACP and Claude CLI turn timeout lifecycle and formatting ([a5321bb](https://github.com/dcc-mcp/cuemesh/commit/a5321bbd2eaab6f57530e457316ba3997a64c0e8))
+* **scheduler:** evaluate rate-limit holds before claim and guard updates ([18bf48d](https://github.com/dcc-mcp/cuemesh/commit/18bf48daea16681c42b12d38b80fe147cddde27e))
+* **scheduler:** resolve runtime capacity claim, isolation, Postgres, and reload bugs ([82e4065](https://github.com/dcc-mcp/cuemesh/commit/82e40653b80344c1261c06a0ad9dcb247f461b84))
+* **server:** bound ACP cancel write and terminate process before recording timeout ([74669b6](https://github.com/dcc-mcp/cuemesh/commit/74669b63cb2e08534e7d8f7e2854063936909419))
+* **test:** select one cargo executable in PostgreSQL harness ([f299d12](https://github.com/dcc-mcp/cuemesh/commit/f299d129fef4503b435275cf9df066edf7f38c07))
+
 ## [0.15.0](https://github.com/dcc-mcp/cuemesh/compare/v0.14.1...v0.15.0) (2026-12-24)
 
 
