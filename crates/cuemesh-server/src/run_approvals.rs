@@ -435,6 +435,7 @@ fn parse_permission_options(params: &Value) -> Vec<ApprovalOptionView> {
 pub(super) async fn request_acp_permission(
     sink: DeltaSink<'_>,
     params: &Value,
+    activity: Option<&turn_timeouts::TurnActivity>,
 ) -> Result<Option<Value>, ServerError> {
     let options = parse_permission_options(params);
     let mut seen = std::collections::HashSet::new();
@@ -516,7 +517,10 @@ pub(super) async fn request_acp_permission(
         return Err(ServerError::InvalidRequest("run stopped".into()));
     }
 
-    match timeout(Duration::from_secs(APPROVAL_TTL_SECS as u64), receiver).await {
+    let waiting = activity.map(turn_timeouts::TurnActivity::begin_waiting);
+    let decision = timeout(Duration::from_secs(APPROVAL_TTL_SECS as u64), receiver).await;
+    drop(waiting);
+    match decision {
         Ok(Ok(selected)) => Ok(Some(json!({
             "outcome": "selected",
             "optionId": selected,

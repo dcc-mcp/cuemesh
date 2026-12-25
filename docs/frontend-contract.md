@@ -230,8 +230,21 @@ any event and 30 minutes absolute; `CUEMESH_CODEX_IDLE_TIMEOUT_MS` and
 `CUEMESH_CODEX_TIMEOUT_MS` override them. Codex sends nothing between a tool
 call's start and completion, so while a command, MCP, file or web-search call is
 open the silence limit is 15 minutes (`CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS`,
-never below the idle limit and never above the absolute limit). The Claude CLI path uses
-`CUEMESH_CLAUDE_TIMEOUT_MS` for its per-request limit.
+never below the idle limit and never above the absolute limit).
+
+Managed stdio ACP and Claude CLI turns use the same activity-aware model:
+120 s idle, 30 minutes absolute, and 15 minutes silence while a tool call is
+open. Every runtime event for the session resets the idle limit, and both
+limits pause while a turn waits for an approval or user input so the approval
+TTL stays authoritative for the wait itself. Explicit overrides are
+`CUEMESH_CLAUDE_IDLE_TIMEOUT_MS`, `CUEMESH_CLAUDE_TOOL_IDLE_TIMEOUT_MS`, and
+`CUEMESH_CLAUDE_TIMEOUT_MS` (the absolute limit, previously the fixed
+per-request limit; remote HTTP ACP endpoints retain the 300 s default and
+`CUEMESH_CLAUDE_TIMEOUT_MS` per-request override). On timeout the run records `prompt.timed_out` with
+`timeout` (`idle` or `absolute`) and `produced_output`, asks the ACP runtime to
+cancel via `session/cancel`, and terminates only that runtime process. A
+timeout of an interrupted dispatched prompt still requires reconciliation
+rather than an automatic retry.
 
 `GET /api/v1/agents/{id}/run-options` provides the available `models`, `tiers`,
 `efforts`, optional `model_labels`, and the `fast_models` allowlist. A Claude

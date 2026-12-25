@@ -1501,7 +1501,8 @@ async fn handle_approval(
             if let Some(p) = progress {
                 p.notify_one();
             }
-            let outcome = run_approvals::request_acp_permission(delta_sink, &approval_req).await;
+            let outcome =
+                run_approvals::request_acp_permission(delta_sink, &approval_req, None).await;
             if let Some(open) = open_tools {
                 let _ = open.fetch_update(
                     std::sync::atomic::Ordering::SeqCst,

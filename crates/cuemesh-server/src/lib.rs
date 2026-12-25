@@ -71,6 +71,7 @@ mod thread_recall;
 mod tool_activity;
 mod tool_output_preview;
 mod turn_admission;
+mod turn_timeouts;
 mod web_chat;
 mod work;
 mod work_trackers;
@@ -3043,10 +3044,6 @@ async fn prompt_acp_session(
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
     };
-    let acp_timeout_ms = std::env::var("CUEMESH_CLAUDE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300_000);
     let response = acp_request_inner(
         state,
         agent_id,
@@ -3054,7 +3051,7 @@ async fn prompt_acp_session(
             method: "session/prompt".into(),
             params: json!({ "sessionId": upstream, "prompt": prompt }),
             id: json!(format!("cuemesh-{}-{}", task.id, task.attempts)),
-            timeout_ms: Some(acp_timeout_ms),
+            timeout_ms: None,
         },
         Some(sink),
         Some(&runtime_key),
@@ -3455,8 +3452,12 @@ async fn acp_request_inner(
             rpc["params"]["cwd"] = json!(cwd);
         }
     }
+    let is_prompt = request.method == "session/prompt";
+    let remote_timeout_ms = request.timeout_ms.or_else(|| {
+        is_prompt.then(|| turn_timeouts::entrypoint_http_acp_prompt_timeout_ms(entrypoint))
+    });
     if openmausbot::matches(entrypoint) {
-        return openmausbot::request(state, id, scope, &rpc, request.timeout_ms, delta_sink).await;
+        return openmausbot::request(state, id, scope, &rpc, remote_timeout_ms, delta_sink).await;
     }
     if let Some(endpoint) = entrypoint_endpoint(entrypoint) {
         if let Some(params) = rpc.get_mut("params").and_then(Value::as_object_mut) {
@@ -3470,7 +3471,7 @@ async fn acp_request_inner(
             })?;
         let mut call = client
             .post(endpoint)
-            .timeout(Duration::from_millis(request.timeout_ms.unwrap_or(30_000)))
+            .timeout(Duration::from_millis(remote_timeout_ms.unwrap_or(30_000)))
             .json(&rpc);
         if let Some(token_env) = entrypoint.extra.get("token_env").and_then(Value::as_str) {
             let token = std::env::var(token_env)
@@ -3508,12 +3509,20 @@ async fn acp_request_inner(
         .get("sessionId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let timeout_ms = request.timeout_ms.unwrap_or(30_000);
+    let limits = if is_prompt {
+        turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
+            .with_request_timeout(request.timeout_ms)
+    } else {
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(
+            request.timeout_ms.unwrap_or(30_000),
+        ))
+    };
 
     if request.method == "session/close" {
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
-            if let Some(process) = state.acp_sessions.lock().await.remove(&key) {
+            let process = state.acp_sessions.lock().await.remove(&key);
+            if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
         }
@@ -3530,9 +3539,9 @@ async fn acp_request_inner(
     ) {
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
-            let process = state.acp_sessions.lock().await.get(&key).cloned();
-            if let Some(process) = process {
-                let mut process = process.lock().await;
+            let process_arc = state.acp_sessions.lock().await.get(&key).cloned();
+            if let Some(process_arc) = process_arc {
+                let mut process = process_arc.lock().await;
                 process.output.clear();
                 if request.method == "session/prompt" {
                     session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
@@ -3542,7 +3551,33 @@ async fn acp_request_inner(
                         sink.arm_dispatch().await?;
                     }
                 }
-                let response = acp_send_request(&mut process, rpc, timeout_ms, delta_sink).await?;
+                let response = match acp_send_request(
+                    &mut process,
+                    rpc,
+                    limits,
+                    delta_sink,
+                    is_prompt.then_some(session_id.as_str()),
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let _ = std::mem::take(&mut process.output);
+                        drop(process);
+                        if matches!(error, ServerError::Timeout(_)) {
+                            let mut sessions = state.acp_sessions.lock().await;
+                            if sessions
+                                .get(&key)
+                                .is_some_and(|current| Arc::ptr_eq(current, &process_arc))
+                            {
+                                sessions.remove(&key);
+                            }
+                            drop(sessions);
+                            state.bot_sessions.close(&key).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 return Ok(Json(add_acp_output(
                     response,
                     std::mem::take(&mut process.output),
@@ -3576,7 +3611,7 @@ async fn acp_request_inner(
                 "clientCapabilities": {}
             }
         });
-        let response = acp_send_request(&mut process_guard, initialize, timeout_ms, None).await?;
+        let response = acp_send_request(&mut process_guard, initialize, limits, None, None).await?;
         if response.get("error").is_some() {
             return Ok(Json(json!({
                 "jsonrpc": "2.0",
@@ -3603,7 +3638,7 @@ async fn acp_request_inner(
                 }
             }
         }
-        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+        acp_send_request(&mut process_guard, rpc, limits, None, None).await?
     } else {
         // The runtime is running now. Record the dispatch as the last durable
         // write before the prompt bytes, so a crash here is genuinely uncertain.
@@ -3612,7 +3647,7 @@ async fn acp_request_inner(
                 sink.arm_dispatch().await?;
             }
         }
-        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+        acp_send_request(&mut process_guard, rpc, limits, None, None).await?
     };
     drop(process_guard);
 
@@ -3676,13 +3711,9 @@ async fn claude_cli_request(
             if let Some(sink) = delta_sink {
                 sink.arm_dispatch().await?;
             }
-            let output = claude_cli_send_prompt(
-                &mut process,
-                &prompt,
-                request.timeout_ms.unwrap_or(30_000),
-                delta_sink,
-            )
-            .await?;
+            let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
+                .with_request_timeout(request.timeout_ms);
+            let output = claude_cli_send_prompt(&mut process, &prompt, limits, delta_sink).await?;
             Ok(Json(json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -4078,7 +4109,7 @@ mod claude_steer_tests {
 async fn claude_cli_send_prompt(
     process: &mut AcpProcess,
     prompt: &[Value],
-    timeout_ms: u64,
+    limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<ClaudePromptOutput, ServerError> {
     let request = json!({
@@ -4099,298 +4130,355 @@ async fn claude_cli_send_prompt(
         })?;
     }
 
-    timeout(Duration::from_millis(timeout_ms), async {
-        let mut subturn_text = String::new();
-        let mut model = None;
-        let mut streamed = false;
-        let mut streamed_thinking = false;
-        let mut active_tool_ids: Vec<String> = Vec::new();
-        let mut inbox = steer::Inbox::new();
-        let mut awaiting: Option<String> = None;
-        loop {
-            let ready = active_tool_ids.is_empty() && awaiting.is_none();
-            let response = match inbox.read(process, delta_sink, ready).await? {
-                steer::Frame::Provider(value) => value,
-                steer::Frame::Input(input) => {
-                    let mut line = serde_json::to_vec(&json!({
-                        "type":"user","priority":"next","uuid":input.id,
-                        "message":{"role":"user","content":[{"type":"text","text":input.content}]}
-                    }))?;
-                    line.push(b'\n');
-                    process.stdin.write_all(&line).await.map_err(|_| {
-                        ServerError::BadGateway("Claude input write failed".into())
-                    })?;
-                    process.stdin.flush().await.map_err(|_| {
-                        ServerError::BadGateway("Claude input flush failed".into())
-                    })?;
-                    awaiting = Some(input.id);
+    let activity = turn_timeouts::TurnActivity::new();
+    let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let outcome = {
+        let produced_output = &produced_output;
+        let activity = &activity;
+        let process = &mut *process;
+        let loop_future = async move {
+            let mut subturn_text = String::new();
+            let mut model = None;
+            let mut streamed = false;
+            let mut streamed_thinking = false;
+            let mut active_tool_ids: Vec<String> = Vec::new();
+            let mut inbox = steer::Inbox::new();
+            let mut awaiting: Option<String> = None;
+            loop {
+                let ready = active_tool_ids.is_empty() && awaiting.is_none();
+                let response = match inbox.read(process, delta_sink, ready).await? {
+                    steer::Frame::Provider(value) => value,
+                    steer::Frame::Input(input) => {
+                        let mut line = serde_json::to_vec(&json!({
+                            "type":"user","priority":"next","uuid":input.id,
+                            "message":{"role":"user","content":[{"type":"text","text":input.content}]}
+                        }))?;
+                        line.push(b'\n');
+                        process.stdin.write_all(&line).await.map_err(|_| {
+                            ServerError::BadGateway("Claude input write failed".into())
+                        })?;
+                        process.stdin.flush().await.map_err(|_| {
+                            ServerError::BadGateway("Claude input flush failed".into())
+                        })?;
+                        awaiting = Some(input.id);
+                        continue;
+                    }
+                };
+
+                // Any frame proves the runtime is alive.
+                activity.notify();
+
+                // Child messages never own the parent response or its media.
+                if !response["parent_tool_use_id"].is_null() {
                     continue;
                 }
-            };
 
-            // Child messages never own the parent response or its media.
-            if !response["parent_tool_use_id"].is_null() {
-                continue;
-            }
-
-            // 1. Real-time native extended thinking deltas (`thinking_delta`)
-            if let Some(thinking_delta) = claude_thinking_delta(&response) {
-                streamed_thinking = true;
-                emit_thought_delta(delta_sink, thinking_delta, "thinking").await?;
-            }
-
-            // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
-            //    so the main reply bubble stays clean until the final post-tool answer!
-            if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
-                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                    media.discard();
+                // 1. Real-time native extended thinking deltas (`thinking_delta`)
+                if let Some(thinking_delta) = claude_thinking_delta(&response) {
+                    if !thinking_delta.is_empty() {
+                        produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    streamed_thinking = true;
+                    emit_thought_delta(delta_sink, thinking_delta, "thinking").await?;
                 }
-                emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
-                subturn_text.clear();
-                streamed = false;
-                if !active_tool_ids.iter().any(|id| id == tool_id) {
-                    active_tool_ids.push(tool_id.to_owned());
-                }
-                emit_tool_event(
-                    delta_sink,
-                    "prompt.tool.started",
-                    tool_id,
-                    tool_name,
-                    &format_tool_label(tool_name, None),
-                    "running",
-                    ToolKind::claude(tool_name, None),
-                )
-                .await?;
-            }
 
-            // 3. Real-time assistant text deltas
-            if let Some(delta) = claude_text_delta(&response) {
-                streamed = true;
-                subturn_text.push_str(delta);
-                emit_prompt_delta(delta_sink, delta).await?;
-            }
-
-            let kind = response.get("type").and_then(Value::as_str);
-            if kind == Some("assistant") {
-                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                    media.claude(&response);
-                }
-                if !response["error"].is_null() || !response["message"]["error"].is_null()
-                    || response["is_error"] == true
-                    || response["message"].get("role").is_some_and(|role| role != "assistant")
-                {
+                // 2. Real-time tool_use block start -> promote any pre-tool text narration into thought
+                //    so the main reply bubble stays clean until the final post-tool answer!
+                if let Some((tool_id, tool_name)) = claude_tool_use_start(&response) {
+                    produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                        media.discard();
+                    }
                     emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
                     subturn_text.clear();
                     streamed = false;
-                    continue;
+                    if !active_tool_ids.iter().any(|id| id == tool_id) {
+                        active_tool_ids.push(tool_id.to_owned());
+                        activity.open_tool();
+                    }
+                    emit_tool_event(
+                        delta_sink,
+                        "prompt.tool.started",
+                        tool_id,
+                        tool_name,
+                        &format_tool_label(tool_name, None),
+                        "running",
+                        ToolKind::claude(tool_name, None),
+                    )
+                    .await?;
                 }
-                if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str) {
-                    model = Some(actual.to_owned());
+
+                // 3. Real-time assistant text deltas
+                if let Some(delta) = claude_text_delta(&response) {
+                    if !delta.is_empty() {
+                        produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    streamed = true;
+                    subturn_text.push_str(delta);
+                    emit_prompt_delta(delta_sink, delta).await?;
                 }
-                // Extract complete tool_use input summaries or unstreamed thinking blocks if present
-                if let Some(items) = response
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                {
-                    let has_tool_use = items
-                        .iter()
-                        .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
-                    if has_tool_use {
+
+                let kind = response.get("type").and_then(Value::as_str);
+                if kind == Some("assistant") {
+                    if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                        media.claude(&response);
+                    }
+                    if !response["error"].is_null()
+                        || !response["message"]["error"].is_null()
+                        || response["is_error"] == true
+                        || response["message"]
+                            .get("role")
+                            .is_some_and(|role| role != "assistant")
+                    {
                         emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
                         subturn_text.clear();
                         streamed = false;
-                    } else if !streamed {
-                        let start = subturn_text.len();
-                        for item in items.iter().filter(|item| item["type"] == "text") {
-                            if let Some(text) = item["text"].as_str() {
-                                subturn_text.push_str(text);
+                        continue;
+                    }
+                    if let Some(actual) = response.pointer("/message/model").and_then(Value::as_str)
+                    {
+                        model = Some(actual.to_owned());
+                    }
+                    // Extract complete tool_use input summaries or unstreamed thinking blocks if present
+                    if let Some(items) = response
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                    {
+                        if items.iter().any(|it| it["type"] == "image") {
+                            produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let has_tool_use = items
+                            .iter()
+                            .any(|it| it.get("type").and_then(Value::as_str) == Some("tool_use"));
+                        if has_tool_use {
+                            emit_reply_promote_to_thought(delta_sink, &subturn_text).await?;
+                            subturn_text.clear();
+                            streamed = false;
+                        } else if !streamed {
+                            let start = subturn_text.len();
+                            for item in items.iter().filter(|item| item["type"] == "text") {
+                                if let Some(text) = item["text"].as_str() {
+                                    subturn_text.push_str(text);
+                                }
+                            }
+                            if subturn_text.len() > start {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            emit_prompt_delta(delta_sink, &subturn_text[start..]).await?;
+                        }
+                        for it in items {
+                            match it.get("type").and_then(Value::as_str) {
+                                Some("tool_use") => {
+                                    produced_output
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    let tid =
+                                        it.get("id").and_then(Value::as_str).unwrap_or("tool");
+                                    let tname =
+                                        it.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let summary = summarize_tool_input(it.get("input"));
+                                    let label = format_tool_label(tname, summary.as_deref());
+                                    let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
+                                        "prompt.tool.updated"
+                                    } else {
+                                        active_tool_ids.push(tid.to_owned());
+                                        activity.open_tool();
+                                        "prompt.tool.started"
+                                    };
+                                    emit_tool_event(
+                                        delta_sink,
+                                        event_kind,
+                                        tid,
+                                        tname,
+                                        &label,
+                                        "running",
+                                        ToolKind::claude(tname, it.get("input")),
+                                    )
+                                    .await?;
+                                }
+                                Some("thinking") if !streamed_thinking => {
+                                    if let Some(th) = it.get("thinking").and_then(Value::as_str) {
+                                        if !th.is_empty() {
+                                            produced_output
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        emit_thought_delta(delta_sink, th, "thinking").await?;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        emit_prompt_delta(delta_sink, &subturn_text[start..]).await?;
                     }
-                    for it in items {
-                        match it.get("type").and_then(Value::as_str) {
-                            Some("tool_use") => {
-                                let tid = it.get("id").and_then(Value::as_str).unwrap_or("tool");
-                                let tname =
-                                    it.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                let summary = summarize_tool_input(it.get("input"));
-                                let label = format_tool_label(tname, summary.as_deref());
-                                let event_kind = if active_tool_ids.iter().any(|id| id == tid) {
-                                    "prompt.tool.updated"
-                                } else {
-                                    active_tool_ids.push(tid.to_owned());
-                                    "prompt.tool.started"
-                                };
+                }
+
+                // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
+                if kind == Some("user") {
+                    if let Some(items) = response
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                    {
+                        for it in items {
+                            if it.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let tid = it
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                let before = active_tool_ids.len();
+                                active_tool_ids.retain(|id| id != tid);
+                                if active_tool_ids.len() < before {
+                                    activity.close_tool();
+                                }
+                                let is_err =
+                                    it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                 emit_tool_event(
                                     delta_sink,
-                                    event_kind,
+                                    "prompt.tool.completed",
                                     tid,
-                                    tname,
-                                    &label,
-                                    "running",
-                                    ToolKind::claude(tname, it.get("input")),
+                                    "",
+                                    "",
+                                    if is_err { "failed" } else { "done" },
+                                    None,
                                 )
                                 .await?;
                             }
-                            Some("thinking") if !streamed_thinking => {
-                                if let Some(th) = it.get("thinking").and_then(Value::as_str) {
-                                    emit_thought_delta(delta_sink, th, "thinking").await?;
-                                }
+                        }
+                    }
+                }
+
+                // 4b. Rate limit & native compaction boundary events from Claude stream-json
+                if kind == Some("rate_limit_event") {
+                    let limits = context_budget::parse_claude_rate_limits(&response);
+                    if !limits.is_empty() {
+                        if let Some(sink) = delta_sink {
+                            context_budget::record_native_rate_limits(&sink.task.agent_id, limits);
+                        }
+                    }
+                }
+                if kind == Some("system") {
+                    let subtype = response
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
+                        if let Some(sink) = delta_sink {
+                            if let Some(sid) = sink.task.session_id.as_deref() {
+                                let ev = event(
+                                    sid,
+                                    "session.compacted",
+                                    json!({
+                                        "mode": "native-claude",
+                                        "subtype": subtype,
+                                        "compactedAt": now(),
+                                        "metadata": response.get("compact_metadata").or_else(|| response.get("compactMetadata")),
+                                    }),
+                                );
+                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
                             }
-                            _ => {}
                         }
                     }
                 }
-            }
 
-            // 4. Real-time tool_result completion (`type == "user"` in multi-turn tool loops)
-            if kind == Some("user") {
-                if let Some(items) = response
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                {
-                    for it in items {
-                        if it.get("type").and_then(Value::as_str) == Some("tool_result") {
-                            let tid = it
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
-                            active_tool_ids.retain(|id| id != tid);
-                            let is_err =
-                                it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            emit_tool_event(
-                                delta_sink,
-                                "prompt.tool.completed",
-                                tid,
-                                "",
-                                "",
-                                if is_err { "failed" } else { "done" },
-                                None,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-            }
-
-            // 4b. Rate limit & native compaction boundary events from Claude stream-json
-            if kind == Some("rate_limit_event") {
-                let limits = context_budget::parse_claude_rate_limits(&response);
-                if !limits.is_empty() {
-                    if let Some(sink) = delta_sink {
-                        context_budget::record_native_rate_limits(&sink.task.agent_id, limits);
-                    }
-                }
-            }
-            if kind == Some("system") {
-                let subtype = response.get("subtype").and_then(Value::as_str).unwrap_or("");
-                if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
-                    if let Some(sink) = delta_sink {
-                        if let Some(sid) = sink.task.session_id.as_deref() {
-                            let ev = event(
-                                sid,
-                                "session.compacted",
-                                json!({
-                                    "mode": "native-claude",
-                                    "subtype": subtype,
-                                    "compactedAt": now(),
-                                    "metadata": response.get("compact_metadata").or_else(|| response.get("compactMetadata")),
-                                }),
-                            );
-                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
-                        }
-                    }
-                }
-            }
-
-            if kind != Some("result") {
-                continue;
-            }
-            if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
-                let matched = claude_acknowledges_input(&response, id);
-                if !matched && response["is_error"] != true {
-                    // The result does not confirm the buffered step. Withdraw
-                    // the previous reply before streaming its replacement.
-                    if let Some(media) = sink.media {
-                        media.discard();
-                    }
-                    emit_reply_promote_to_thought(Some(sink), &subturn_text).await?;
-                    subturn_text.clear();
-                    streamed = false;
-                    streamed_thinking = false;
+                if kind != Some("result") {
                     continue;
                 }
-                sink.store.resolve_input(sink.task, id, matched).await?;
-            }
-            if delta_sink.is_some() {
-                let _ = process.stdin.shutdown().await;
-            }
-            if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                media.finish_claude(&response);
-            }
-            if response
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let message = response
+                if let (Some(sink), Some(id)) = (delta_sink, &awaiting) {
+                    let matched = claude_acknowledges_input(&response, id);
+                    if !matched && response["is_error"] != true {
+                        // The result does not confirm the buffered step. Withdraw
+                        // the previous reply before streaming its replacement.
+                        if let Some(media) = sink.media {
+                            media.discard();
+                        }
+                        emit_reply_promote_to_thought(Some(sink), &subturn_text).await?;
+                        subturn_text.clear();
+                        streamed = false;
+                        streamed_thinking = false;
+                        continue;
+                    }
+                    sink.store.resolve_input(sink.task, id, matched).await?;
+                }
+                if delta_sink.is_some() {
+                    let _ = process.stdin.shutdown().await;
+                }
+                if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                    media.finish_claude(&response);
+                }
+                if response
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let message = response
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Claude CLI returned an error");
+                    if let Some(sink) = delta_sink {
+                        return Err(sink.provider_failure("claude-cli", message).await);
+                    }
+                    return Err(ServerError::InvalidRequest(message.to_string()));
+                }
+                let text = response
                     .get("result")
                     .and_then(Value::as_str)
-                    .unwrap_or("Claude CLI returned an error");
-                if let Some(sink) = delta_sink {
-                    return Err(sink.provider_failure("claude-cli", message).await);
-                }
-                return Err(ServerError::InvalidRequest(message.to_string()));
-            }
-            let text = response
-                .get("result")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(subturn_text);
-            let usage = response.get("usage");
-            let tokens = |name| {
-                usage
-                    .and_then(|usage| usage.get(name))
-                    .and_then(Value::as_i64)
-                    .filter(|count| *count >= 0)
-            };
-            let cache_read = tokens("cache_read_input_tokens");
-            let cache_created = tokens("cache_creation_input_tokens");
-            let input_tokens = tokens("input_tokens").map(|count| {
-                count
-                    .saturating_add(cache_read.unwrap_or_default())
-                    .saturating_add(cache_created.unwrap_or_default())
-            });
-            let context_window = response
-                .get("modelUsage")
-                .and_then(Value::as_object)
-                .and_then(|models| {
-                    models
-                        .values()
-                        .find_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                    .map(str::to_string)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(subturn_text);
+                let usage = response.get("usage");
+                let tokens = |name| {
+                    usage
+                        .and_then(|usage| usage.get(name))
+                        .and_then(Value::as_i64)
+                        .filter(|count| *count >= 0)
+                };
+                let cache_read = tokens("cache_read_input_tokens");
+                let cache_created = tokens("cache_creation_input_tokens");
+                let input_tokens = tokens("input_tokens").map(|count| {
+                    count
+                        .saturating_add(cache_read.unwrap_or_default())
+                        .saturating_add(cache_created.unwrap_or_default())
                 });
-            let cost_micros = response
-                .get("total_cost_usd")
-                .and_then(Value::as_f64)
-                .filter(|cost| cost.is_finite() && *cost >= 0.0)
-                .map(|cost| (cost * 1_000_000.0).round() as i64);
-            return Ok(ClaudePromptOutput {
-                text,
-                usage: json!({
-                    "input_tokens": input_tokens,
-                    "cached_input_tokens": cache_read,
-                    "output_tokens": tokens("output_tokens"),
-                    "context_window": context_window,
-                    "cost_micros": cost_micros,
-                    "model": model
-                }),
-            });
+                let context_window = response
+                    .get("modelUsage")
+                    .and_then(Value::as_object)
+                    .and_then(|models| {
+                        models
+                            .values()
+                            .find_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                    });
+                let cost_micros = response
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|cost| cost.is_finite() && *cost >= 0.0)
+                    .map(|cost| (cost * 1_000_000.0).round() as i64);
+                return Ok(ClaudePromptOutput {
+                    text,
+                    usage: json!({
+                        "input_tokens": input_tokens,
+                        "cached_input_tokens": cache_read,
+                        "output_tokens": tokens("output_tokens"),
+                        "context_window": context_window,
+                        "cost_micros": cost_micros,
+                        "model": model
+                    }),
+                });
+            }
+        };
+        tokio::select! {
+            result = loop_future => Ok(result),
+            fired = turn_timeouts::turn_watchdog(activity.clone(), limits) => Err(fired),
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("Claude CLI request timed out".to_string()))?
+    };
+    match outcome {
+        Ok(result) => result,
+        Err(fired) => {
+            let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed);
+            process.terminate().await;
+            let _ =
+                turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "claude-cli")
+                    .await;
+            Err(fired.error("Claude CLI"))
+        }
+    }
 }
 
 fn claude_text_delta(response: &Value) -> Option<&str> {
@@ -4717,8 +4805,9 @@ fn merge_legacy_session_options(process: &mut AcpProcess, result: &Value) {
 async fn acp_send_request(
     process: &mut AcpProcess,
     request: Value,
-    timeout_ms: u64,
+    limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
+    cancel_session: Option<&str>,
 ) -> Result<Value, ServerError> {
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
     if matches!(
@@ -4736,115 +4825,249 @@ async fn acp_send_request(
         ServerError::InvalidRequest(format!("ACP request flush failed: {error}"))
     })?;
 
-    timeout(Duration::from_millis(timeout_ms), async {
-        loop {
-            let mut response_line = String::new();
-            let read = process
-                .stdout
-                .read_line(&mut response_line)
-                .await
-                .map_err(|error| {
-                    ServerError::InvalidRequest(format!("ACP response read failed: {error}"))
+    let activity = turn_timeouts::TurnActivity::new();
+    let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let outcome = {
+        let request_id = &request_id;
+        let produced_output = &produced_output;
+        let activity = &activity;
+        let process = &mut *process;
+        let loop_future = async move {
+            let mut active_tool_ids = std::collections::HashSet::new();
+            loop {
+                let mut response_line = String::new();
+                let read = process
+                    .stdout
+                    .read_line(&mut response_line)
+                    .await
+                    .map_err(|error| {
+                        ServerError::InvalidRequest(format!("ACP response read failed: {error}"))
+                    })?;
+                if read == 0 {
+                    return Err(ServerError::InvalidRequest(
+                        "ACP process closed stdout before responding".to_string(),
+                    ));
+                }
+                let trimmed = response_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let response = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+                    ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
                 })?;
-            if read == 0 {
-                return Err(ServerError::InvalidRequest(
-                    "ACP process closed stdout before responding".to_string(),
-                ));
-            }
-            let trimmed = response_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = serde_json::from_str::<Value>(trimmed).map_err(|error| {
-                ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
-            })?;
-            if response.get("method").is_some() {
-                let for_session = request["params"]["sessionId"].is_string()
-                    && request["params"]["sessionId"] == response["params"]["sessionId"];
-                if for_session && response["method"] == "session/update" {
-                    let update = &response["params"]["update"];
-                    if update["sessionUpdate"] == "config_option_update" {
-                        if let Some(options) = update["configOptions"].as_array() {
-                            process.config_options.clone_from(options);
-                            if request["method"] == "session/set_config_option" {
-                                process.option_notification = Some(options.clone());
+                if response.get("method").is_some() {
+                    let for_session = request["params"]["sessionId"].is_string()
+                        && request["params"]["sessionId"] == response["params"]["sessionId"];
+                    if for_session {
+                        activity.notify();
+                    }
+                    if for_session && response["method"] == "session/update" {
+                        let update = &response["params"]["update"];
+                        if update["sessionUpdate"] == "config_option_update" {
+                            if let Some(options) = update["configOptions"].as_array() {
+                                process.config_options.clone_from(options);
+                                if request["method"] == "session/set_config_option" {
+                                    process.option_notification = Some(options.clone());
+                                }
                             }
-                        }
-                    } else if update["sessionUpdate"] == "current_mode_update" {
-                        if let Some(mode_id) = update["currentModeId"]
-                            .as_str()
-                            .or_else(|| update["modeId"].as_str())
-                        {
-                            if let Some(mode_opt) = process
-                                .config_options
-                                .iter_mut()
-                                .find(|o| o["id"] == "mode" || o["category"] == "mode")
+                        } else if update["sessionUpdate"] == "current_mode_update" {
+                            if let Some(mode_id) = update["currentModeId"]
+                                .as_str()
+                                .or_else(|| update["modeId"].as_str())
                             {
-                                mode_opt["currentValue"] = Value::String(mode_id.to_string());
+                                if let Some(mode_opt) = process
+                                    .config_options
+                                    .iter_mut()
+                                    .find(|o| o["id"] == "mode" || o["category"] == "mode")
+                                {
+                                    mode_opt["currentValue"] = Value::String(mode_id.to_string());
+                                }
+                                if request["method"] == "session/set_mode" {
+                                    process.option_notification =
+                                        Some(process.config_options.clone());
+                                }
                             }
-                            if request["method"] == "session/set_mode" {
-                                process.option_notification = Some(process.config_options.clone());
+                        } else if update["sessionUpdate"] == "usage_update" {
+                            if let Some(sink) = delta_sink {
+                                if let Some(sid) = sink.task.session_id.as_deref() {
+                                    let ev = event(
+                                        sid,
+                                        "session.usage.raw",
+                                        json!({
+                                            "run_id": sink.task.id,
+                                            "contextUsed": update["used"].as_u64(),
+                                            "contextWindow": update["size"].as_u64(),
+                                            "inputTokens": update["inputTokens"].as_u64(),
+                                            "cachedInputTokens": update["cachedInputTokens"].as_u64(),
+                                            "outputTokens": update["outputTokens"].as_u64(),
+                                            "reasoningTokens": update["reasoningTokens"].as_u64(),
+                                        }),
+                                    );
+                                    let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                                }
                             }
                         }
-                    } else if update["sessionUpdate"] == "usage_update" {
-                        if let Some(sink) = delta_sink {
-                            if let Some(sid) = sink.task.session_id.as_deref() {
-                                let ev = event(
-                                    sid,
-                                    "session.usage.raw",
-                                    json!({
-                                        "run_id": sink.task.id,
-                                        "contextUsed": update["used"].as_u64(),
-                                        "contextWindow": update["size"].as_u64(),
-                                        "inputTokens": update["inputTokens"].as_u64(),
-                                        "cachedInputTokens": update["cachedInputTokens"].as_u64(),
-                                        "outputTokens": update["outputTokens"].as_u64(),
-                                        "reasoningTokens": update["reasoningTokens"].as_u64(),
-                                    }),
-                                );
-                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        if request["method"] == "session/prompt" && response.get("id").is_none() {
+                            if acp_update_open_tools(update, &mut active_tool_ids, activity) {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
+                            if matches!(
+                                update["sessionUpdate"].as_str(),
+                                Some("agent_thought_chunk" | "agent_thought" | "thought")
+                            ) {
+                                let mut thought = String::new();
+                                collect_acp_text(update, &mut thought);
+                                if !thought.is_empty() {
+                                    produced_output
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            if matches!(
+                                update["sessionUpdate"].as_str(),
+                                Some("agent_message" | "agent_message_chunk")
+                            ) && update["content"]["type"] == "image"
+                            {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Some(media) = delta_sink.and_then(|sink| sink.media) {
+                                media.acp(update);
+                            }
+                            if update["sessionUpdate"] == "agent_message" {
+                                emit_reply_promote_to_thought(delta_sink, &process.output).await?;
+                                process.output.clear();
+                            }
+                            let delta = extract_acp_text(&response);
+                            if !delta.is_empty() {
+                                produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            process.output.push_str(&delta);
+                            emit_prompt_delta(delta_sink, &delta).await?;
                         }
                     }
-                    if request["method"] == "session/prompt" && response.get("id").is_none() {
-                        if let Some(media) = delta_sink.and_then(|sink| sink.media) {
-                            media.acp(update);
-                        }
-                        if update["sessionUpdate"] == "agent_message" {
-                            emit_reply_promote_to_thought(delta_sink, &process.output).await?;
-                            process.output.clear();
-                        }
-                        let delta = extract_acp_text(&response);
-                        process.output.push_str(&delta);
-                        emit_prompt_delta(delta_sink, &delta).await?;
+                    if response.get("id").is_some() {
+                        acp_reply_to_agent(
+                            process,
+                            &response,
+                            for_session && request["method"] == "session/prompt",
+                            delta_sink,
+                            activity,
+                        )
+                        .await?;
                     }
+                    continue;
                 }
-                if response.get("id").is_some() {
-                    acp_reply_to_agent(
-                        process,
-                        &response,
-                        for_session && request["method"] == "session/prompt",
-                        delta_sink,
-                    )
-                    .await?;
+                if response.get("id") == Some(request_id) {
+                    activity.notify();
+                    if let Some(options) = response["result"]["configOptions"].as_array() {
+                        process.config_options.clone_from(options);
+                        process.legacy_model_option = false;
+                        process.legacy_mode_option = false;
+                    }
+                    if request["method"] == "session/new" && response.get("error").is_none() {
+                        merge_legacy_session_options(process, &response["result"]);
+                    }
+                    return Ok(response);
                 }
-                continue;
             }
-            if response.get("id") == Some(&request_id) {
-                if let Some(options) = response["result"]["configOptions"].as_array() {
-                    process.config_options.clone_from(options);
-                    process.legacy_model_option = false;
-                    process.legacy_mode_option = false;
-                }
-                if request["method"] == "session/new" && response.get("error").is_none() {
-                    merge_legacy_session_options(process, &response["result"]);
-                }
-                return Ok(response);
-            }
+        };
+        tokio::select! {
+            result = loop_future => Ok(result),
+            fired = turn_timeouts::turn_watchdog(activity.clone(), limits) => Err(fired),
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("ACP request timed out".to_string()))?
+    };
+    match outcome {
+        Ok(result) => result,
+        Err(fired) => {
+            let any_output = cancel_session.map(|_| {
+                produced_output.load(std::sync::atomic::Ordering::Relaxed)
+                    || !process.output.trim().is_empty()
+            });
+            if let Some(upstream) = cancel_session {
+                // First ask the runtime to cancel its turn via an ACP notification
+                // within a bounded 200ms grace window, then terminate only this
+                // run's process tree before persisting timeout telemetry.
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": upstream},
+                });
+                if let Ok(mut line) = serde_json::to_vec(&cancel) {
+                    line.push(b'\n');
+                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                        if process.stdin.write_all(&line).await.is_err() {
+                            return;
+                        }
+                        if process.stdin.flush().await.is_err() {
+                            return;
+                        }
+                        let mut reply = String::new();
+                        loop {
+                            reply.clear();
+                            match process.stdout.read_line(&mut reply).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if serde_json::from_str::<Value>(reply.trim())
+                                        .ok()
+                                        .is_some_and(|v| {
+                                            v.get("id") == Some(&request_id)
+                                                && v.get("method").is_none()
+                                        })
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
+            process.terminate().await;
+            if let Some(any_output) = any_output {
+                let _ =
+                    turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
+            }
+            Err(fired.error("ACP"))
+        }
+    }
+}
+
+fn acp_update_open_tools(
+    update: &Value,
+    active_tool_ids: &mut std::collections::HashSet<String>,
+    activity: &turn_timeouts::TurnActivity,
+) -> bool {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str);
+    if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+        return false;
+    }
+    let tool_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("acp_tool");
+    let status = update.get("status").and_then(Value::as_str);
+    let is_terminal = matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "canceled" | "error" | "done" | "rejected")
+    );
+    if is_terminal {
+        if active_tool_ids.remove(tool_id) {
+            activity.close_tool();
+        }
+    } else if kind == Some("tool_call")
+        || matches!(
+            status,
+            Some("pending" | "in_progress" | "running" | "started")
+        )
+    {
+        if active_tool_ids.insert(tool_id.to_owned()) {
+            activity.open_tool();
+        }
+    }
+    true
 }
 
 fn add_acp_output(mut response: Value, output: String) -> Value {
@@ -4917,6 +5140,7 @@ async fn acp_reply_to_agent(
     request: &Value,
     matching_prompt: bool,
     delta_sink: Option<DeltaSink<'_>>,
+    activity: &turn_timeouts::TurnActivity,
 ) -> Result<(), ServerError> {
     let method = request
         .get("method")
@@ -4925,7 +5149,8 @@ async fn acp_reply_to_agent(
     let response = if method == "session/request_permission" {
         let explicit = if matching_prompt {
             if let Some(sink) = delta_sink {
-                run_approvals::request_acp_permission(sink, &request["params"]).await?
+                run_approvals::request_acp_permission(sink, &request["params"], Some(activity))
+                    .await?
             } else {
                 None
             }
