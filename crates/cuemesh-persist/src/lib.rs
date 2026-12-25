@@ -1940,6 +1940,25 @@ impl Store for RelationalStore {
             .lease_generation
             .checked_add(1)
             .ok_or(PersistError::Conflict("task lease generation exhausted"))?;
+        let original = context
+            .get("original_runtime")
+            .and_then(Value::as_str)
+            .unwrap_or(task.agent_id.as_str());
+        let remove_external_resume = agent_id != original
+            && context
+                .as_object()
+                .is_some_and(|obj| !obj.contains_key("external_resume"));
+        let remove_keys: &[&str] = if remove_external_resume {
+            &["external_resume"]
+        } else {
+            &[]
+        };
+        let merged_json =
+            turns::merged_context_json(&transaction, &task.id, Some(context), remove_keys)?;
+        let merged_context = merged_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .or_else(|| Some(context.clone()));
         let changed = transaction.execute(
             "UPDATE tasks SET status = 'queued', agent_id = ?1, context_json = ?2,
              options_json = ?3,
@@ -1949,7 +1968,7 @@ impl Store for RelationalStore {
              completed_at = NULL WHERE id = ?6",
             params![
                 agent_id,
-                context.to_string(),
+                merged_json,
                 options_json,
                 at,
                 generation,
@@ -1960,7 +1979,7 @@ impl Store for RelationalStore {
             let transitioned = TaskRecord {
                 agent_id: agent_id.into(),
                 status: "queued".into(),
-                context: Some(context.clone()),
+                context: merged_context,
                 options_json: options_json.map(str::to_owned),
                 last_error: None,
                 waiting_reason: None,

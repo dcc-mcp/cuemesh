@@ -664,13 +664,15 @@ fn confirmed_provider_failure(connection: &Connection, task: &TaskRecord) -> db:
     )
 }
 
+pub(super) const FALLBACK_CONTEXT_KEYS: &[&str] = &[
+    "original_runtime",
+    "fallback_runtime",
+    "runtime_fallback_reason",
+    "runtime_fallback_status",
+    "runtime_fallback_tried",
+];
+
 pub(super) fn can_fallback_attempt(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
-    if !started(connection, task)? {
-        return Ok(true);
-    }
-    if !confirmed_provider_failure(connection, task)? {
-        return Ok(false);
-    }
     let has_effects: bool = connection.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM events
@@ -691,7 +693,36 @@ pub(super) fn can_fallback_attempt(connection: &Connection, task: &TaskRecord) -
         params![task.session_id, task.id],
         |row| row.get(0),
     )?;
-    Ok(!has_effects)
+    if has_effects {
+        return Ok(false);
+    }
+    // Fail closed if the task already owns a registered worktree or if the
+    // ownership registry cannot be parsed.
+    let ownership_raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM workspace_settings WHERE key = 'task_worktrees'",
+            params![],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = ownership_raw {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(false);
+        };
+        let Some(entries) = value.as_object() else {
+            return Ok(false);
+        };
+        if entries
+            .values()
+            .any(|entry| entry.get("task_id").and_then(serde_json::Value::as_str) == Some(&task.id))
+        {
+            return Ok(false);
+        }
+    }
+    if !started(connection, task)? {
+        return Ok(true);
+    }
+    confirmed_provider_failure(connection, task)
 }
 
 fn mark_uncertain(task: &mut TaskRecord) {
@@ -751,10 +782,11 @@ fn settle(
     Ok(())
 }
 
-fn merged_context_json(
+pub(super) fn merged_context_json(
     connection: &Connection,
     task_id: &str,
     incoming: Option<&serde_json::Value>,
+    remove_keys: &[&str],
 ) -> Result<Option<String>, PersistError> {
     let existing_raw: Option<Option<String>> = connection
         .query_row(
@@ -772,12 +804,28 @@ fn merged_context_json(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
     let merged = match (existing, incoming) {
         (Some(serde_json::Value::Object(mut base)), serde_json::Value::Object(patch)) => {
-            for (k, v) in patch {
-                base.insert(k.clone(), v.clone());
+            // Only apply scheduler-owned fallback/reconciliation keys so a
+            // stale claim-time worker snapshot never overwrites concurrent
+            // updates to existing context keys (such as worktree_reclamation).
+            for key in FALLBACK_CONTEXT_KEYS {
+                if let Some(value) = patch.get(*key) {
+                    base.insert((*key).to_owned(), value.clone());
+                }
+            }
+            for key in remove_keys {
+                base.remove(*key);
             }
             serde_json::Value::Object(base)
         }
-        (_, other) => other.clone(),
+        (_, other) => {
+            let mut value = other.clone();
+            if let Some(map) = value.as_object_mut() {
+                for key in remove_keys {
+                    map.remove(*key);
+                }
+            }
+            value
+        }
     };
     Ok(Some(merged.to_string()))
 }
@@ -792,7 +840,7 @@ fn update_finished(
     } else {
         task.waiting_reason.as_deref()
     };
-    let context_json = merged_context_json(connection, &task.id, task.context.as_ref())?;
+    let context_json = merged_context_json(connection, &task.id, task.context.as_ref(), &[])?;
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,

@@ -540,7 +540,7 @@ pub(crate) fn adapt_options_for_runtime(
     }
     opts.permission_mode = None;
     opts.skill_ids = None;
-    None
+    valid(&opts).flatten()
 }
 
 #[cfg(test)]

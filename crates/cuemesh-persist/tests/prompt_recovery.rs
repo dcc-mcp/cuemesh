@@ -893,6 +893,128 @@ async fn sqlite_runtime_fallback_requeue_and_side_effect_guard() {
     verify_runtime_fallback_contract(&store).await;
 }
 
+#[tokio::test]
+async fn undispatched_worktree_and_concurrent_existing_key_updates_are_preserved() {
+    let store = SqliteStore::open_memory().unwrap();
+    store.migrate().await.unwrap();
+
+    // 1. Undispatched task owning a registered worktree must be rejected by requeue_claimed_task.
+    session(&store, "fb-wt").await;
+    let mut wt_run = task("run-fb-wt", "fb-wt");
+    wt_run.context = Some(json!({"runtime_fallback": {"runtimes": ["backup-a"]}}));
+    store.enqueue_task(&wt_run, None).await.unwrap();
+    let wt_claimed = claim(&store, START, EXPIRE).await;
+    let fallback_ctx = json!({
+        "runtime_fallback": {"runtimes": ["backup-a"]},
+        "original_runtime": "studio",
+        "fallback_runtime": "backup-a",
+        "runtime_fallback_reason": "offline",
+        "runtime_fallback_status": "fallback_dispatched"
+    });
+    store
+        .replace_settings(
+            "task_worktrees",
+            0,
+            json!({
+                "wt-1": { "task_id": wt_claimed.id, "checkout": "c", "worktree": "w", "delivery": "commit" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .requeue_claimed_task(&wt_claimed, "backup-a", &fallback_ctx, None, LIVE)
+            .await
+            .unwrap(),
+        "undispatched task owning a worktree must not requeue onto a fallback runtime"
+    );
+
+    // 2. Corrupted (non-object) task_worktrees registry must fail closed.
+    let (rev, _) = store.settings("task_worktrees").await.unwrap();
+    store
+        .replace_settings("task_worktrees", rev, json!(["corrupted"]))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .requeue_claimed_task(&wt_claimed, "backup-a", &fallback_ctx, None, LIVE)
+            .await
+            .unwrap(),
+        "corrupted task_worktrees registry must fail closed"
+    );
+
+    // Restore valid empty ownership registry for the merge test.
+    let (rev, _) = store.settings("task_worktrees").await.unwrap();
+    store
+        .replace_settings("task_worktrees", rev, json!({}))
+        .await
+        .unwrap();
+
+    // 3. Concurrent patch updating an EXISTING key must survive both requeue and finish.
+    session(&store, "fb-merge").await;
+    let mut merge_run = task("run-fb-merge", "fb-merge");
+    merge_run.context = Some(json!({
+        "runtime_fallback": {"runtimes": ["backup-a"]},
+        "worktree_reclamation": {"status": "deferred", "reason": "v1"},
+        "external_resume": {"thread_id": "orig-1"}
+    }));
+    store.enqueue_task(&merge_run, None).await.unwrap();
+    let mut claimed_merge = claim(&store, START, EXPIRE).await;
+    let v2 = json!({"status": "deferred", "reason": "v2"});
+    store
+        .patch_task_context(&claimed_merge.id, "worktree_reclamation", &v2)
+        .await
+        .unwrap();
+    let mut req_ctx = claimed_merge.context.clone().unwrap();
+    let obj = req_ctx.as_object_mut().unwrap();
+    obj.remove("external_resume");
+    obj.insert("original_runtime".into(), json!("studio"));
+    obj.insert("fallback_runtime".into(), json!("backup-a"));
+    obj.insert("runtime_fallback_reason".into(), json!("offline"));
+    obj.insert(
+        "runtime_fallback_status".into(),
+        json!("fallback_dispatched"),
+    );
+    assert!(store
+        .requeue_claimed_task(&claimed_merge, "backup-a", &req_ctx, None, LIVE)
+        .await
+        .unwrap());
+    let after_requeue = store.get_task("run-fb-merge").await.unwrap().unwrap();
+    let after_requeue_ctx = after_requeue.context.as_ref().unwrap();
+    assert_eq!(after_requeue_ctx["worktree_reclamation"], v2);
+    assert!(
+        after_requeue_ctx.get("external_resume").is_none(),
+        "external_resume must be removed when switching away from original runtime"
+    );
+
+    // Worker finishes with a stale v1 snapshot after a concurrent v3 update.
+    claimed_merge = claim(&store, LIVE, END).await;
+    let v3 = json!({"status": "removed", "reason": "v3"});
+    store
+        .patch_task_context(&claimed_merge.id, "worktree_reclamation", &v3)
+        .await
+        .unwrap();
+    claimed_merge.context.as_mut().unwrap()["worktree_reclamation"] =
+        json!({"status": "deferred", "reason": "v1"});
+    claimed_merge.context.as_mut().unwrap()["runtime_fallback_status"] =
+        json!("parked_for_reconciliation");
+    claimed_merge.status = "failed".into();
+    claimed_merge.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    claimed_merge.updated_at = LATER.into();
+    claimed_merge.completed_at = Some(LATER.into());
+    assert!(store
+        .finish_claimed_task(&claimed_merge, None, None)
+        .await
+        .unwrap());
+    let after_finish = store.get_task("run-fb-merge").await.unwrap().unwrap();
+    let after_finish_ctx = after_finish.context.as_ref().unwrap();
+    assert_eq!(after_finish_ctx["worktree_reclamation"], v3);
+    assert_eq!(
+        after_finish_ctx["runtime_fallback_status"],
+        "parked_for_reconciliation"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated disposable PostgreSQL database"]
 async fn postgres_runtime_fallback_requeue_and_side_effect_guard() {

@@ -87,7 +87,7 @@ impl RuntimeSession {
                 let process = process(state, &agent.id, session, &upstream).await?;
                 let mut process = process.lock().await;
                 let confirmation = state.runtime_options.confirmation(agent, entry);
-                let (_, saved) = saved_options(state, session).await?;
+                let (_, saved) = saved_options(state, session, &agent.id).await?;
                 for option in saved {
                     validate_option(&process.config_options, &option)?;
                     apply_option(&mut process, &upstream, &option, confirmation.as_ref()).await?;
@@ -226,7 +226,7 @@ pub(super) async fn stdio_options(
     if let Some(option) = update {
         validate_option(&process.config_options, &option)?;
         let updated = async {
-            let (revision, mut saved) = saved_options(state, id).await?;
+            let (revision, mut saved) = saved_options(state, id, &agent.id).await?;
             apply_option(&mut process, &upstream, &option, confirmation.as_ref()).await?;
             saved.retain(|previous| previous.config_id != option.config_id);
             // Replay mode and model before their dependent options.
@@ -239,7 +239,11 @@ pub(super) async fn stdio_options(
             saved.retain(|item| confirmation.selected(&process.config_options, item));
             state
                 .store
-                .merge_settings(&settings_key(id), revision, json!({"options":saved}))
+                .merge_settings(
+                    &agent_settings_key(id, &agent.id),
+                    revision,
+                    json!({"options":saved}),
+                )
                 .await?;
             Ok::<(), ServerError>(())
         }
@@ -386,13 +390,32 @@ fn settings_key(id: &str) -> String {
     format!("session:{id}:acp")
 }
 
+fn agent_settings_key(id: &str, agent_id: &str) -> String {
+    format!("session:{id}:acp:{agent_id}")
+}
+
 async fn saved_options(
     state: &AppState,
     id: &str,
+    agent_id: &str,
 ) -> Result<(i64, Vec<SetAcpOption>), ServerError> {
-    let (revision, value) = state.store.settings(&settings_key(id)).await?;
-    let saved: Option<Vec<_>> = serde_json::from_value(value["options"].clone())?;
-    Ok((revision, saved.unwrap_or_default()))
+    let (revision, value) = state
+        .store
+        .settings(&agent_settings_key(id, agent_id))
+        .await?;
+    if let Some(raw) = value.get("options") {
+        let saved: Option<Vec<_>> = serde_json::from_value(raw.clone())?;
+        return Ok((revision, saved.unwrap_or_default()));
+    }
+    // Fall back to the legacy shared key only for the session's original primary runtime.
+    if let Some(session) = state.store.get_session(id).await? {
+        if session.agent_id == agent_id {
+            let (_, legacy) = state.store.settings(&settings_key(id)).await?;
+            let saved: Option<Vec<_>> = serde_json::from_value(legacy["options"].clone())?;
+            return Ok((revision, saved.unwrap_or_default()));
+        }
+    }
+    Ok((revision, Vec::new()))
 }
 
 pub(super) async fn emit_accepted(
@@ -423,4 +446,87 @@ pub(super) async fn emit_accepted(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::SqliteStore;
+
+    #[tokio::test]
+    async fn saved_options_are_isolated_per_runtime_with_legacy_primary_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: acp-opts-test}
+agents:
+  - id: primary
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-primary"]
+        protocol: cli
+  - id: backup
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-backup"]
+        protocol: cli
+"#,
+        )
+        .unwrap();
+        let db = Arc::new(SqliteStore::open_memory().unwrap());
+        db.migrate().await.unwrap();
+        let state = AppState::new(
+            Directory::new(ManifestSet::load(dir.path()).unwrap()),
+            db,
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap();
+        let session = open_session_for_agent(&state, "primary").await.unwrap();
+
+        // Seed a legacy shared key owned by the session's original primary runtime.
+        let primary_opt = json!([{"configId": "model", "value": "primary-only-model"}]);
+        state
+            .store
+            .merge_settings(
+                &settings_key(&session.id),
+                0,
+                json!({"options": primary_opt}),
+            )
+            .await
+            .unwrap();
+
+        let (_, primary_loaded) = saved_options(&state, &session.id, "primary").await.unwrap();
+        assert_eq!(primary_loaded.len(), 1);
+        assert_eq!(primary_loaded[0].value, "primary-only-model");
+
+        // Fallback runtime must NOT inherit the primary runtime's options.
+        let (backup_rev, backup_loaded) =
+            saved_options(&state, &session.id, "backup").await.unwrap();
+        assert!(backup_loaded.is_empty());
+
+        // Saving an option for backup must not overwrite primary's saved option.
+        state
+            .store
+            .merge_settings(
+                &agent_settings_key(&session.id, "backup"),
+                backup_rev,
+                json!({"options": [{"configId": "model", "value": "backup-model"}]}),
+            )
+            .await
+            .unwrap();
+        let (_, backup_after) = saved_options(&state, &session.id, "backup").await.unwrap();
+        assert_eq!(backup_after.len(), 1);
+        assert_eq!(backup_after[0].value, "backup-model");
+        let (_, primary_after) = saved_options(&state, &session.id, "primary").await.unwrap();
+        assert_eq!(primary_after.len(), 1);
+        assert_eq!(primary_after[0].value, "primary-only-model");
+    }
 }

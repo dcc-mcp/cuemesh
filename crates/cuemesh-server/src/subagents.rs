@@ -500,6 +500,13 @@ async fn spawn_managed_child(
             source
                 .as_ref()
                 .and_then(|run| runtime_fallback::from_context(run.context.as_ref()))
+                .and_then(|policy| {
+                    runtime_fallback::filter_promptable(
+                        directory.team(),
+                        &recipient.agent_id,
+                        &policy.runtimes,
+                    )
+                })
         });
     let meta = StoredChildMetadata {
         parent_session_id: parent_session_id.to_owned(),
@@ -782,7 +789,18 @@ async fn replay_assignment(
     let conflict =
         || ServerError::Conflict("Cannot verify the original subagent assignment".into());
     let matches_child = |task: &TaskRecord| {
-        task.session_id.as_deref() == Some(&child.session_id) && task.agent_id == child.agent_id
+        if task.session_id.as_deref() != Some(&child.session_id) {
+            return false;
+        }
+        if task.agent_id == child.agent_id {
+            return true;
+        }
+        // After a runtime fallback, tasks.agent_id points at the backup runtime
+        // while the child index and handoff ledger retain the original runtime.
+        task.context.as_ref().is_some_and(|ctx| {
+            ctx.get("original_runtime").and_then(Value::as_str) == Some(&child.agent_id)
+                && ctx.get("fallback_runtime").and_then(Value::as_str) == Some(&task.agent_id)
+        })
     };
     let id = child.assigned_run_id.as_ref().unwrap_or(&child.run_id);
     let mut task = state
@@ -1412,6 +1430,18 @@ pub(crate) async fn send_subagent_followup(
         ignore_rate_limit_hold: None,
     };
 
+    let effective_fallback = match meta.runtime_fallback.as_ref() {
+        Some(policy) => {
+            let directory = custom_agents::directory(state).await?;
+            runtime_fallback::filter_promptable(
+                directory.team(),
+                &child_session.agent_id,
+                &policy.runtimes,
+            )
+        }
+        None => None,
+    };
+
     let prepared = conversations::prepare_turn(
         state,
         &child_session,
@@ -1424,7 +1454,7 @@ pub(crate) async fn send_subagent_followup(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
-            runtime_fallback: meta.runtime_fallback.clone(),
+            runtime_fallback: effective_fallback,
         },
         &cuemesh_persist::Admission {
             goal: None,

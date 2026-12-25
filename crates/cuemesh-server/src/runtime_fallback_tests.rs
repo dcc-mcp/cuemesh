@@ -1169,3 +1169,436 @@ async fn disabled_fallback_does_not_block_healthy_primary_schedule() {
     let (_, run) = get(&state, &format!("runs/{run_id}")).await;
     assert_eq!(run["runtime_fallback"], json!({"runtimes": ["backup"]}));
 }
+
+#[tokio::test]
+async fn undispatched_worktree_or_corrupt_registry_or_side_effect_parks() {
+    let dir = fixture_dir(&format!("{}{}", acp_agent("primary"), acp_agent("backup")));
+    let state = state(dir.path()).await;
+    let session = open_session_for_agent(&state, "primary").await.unwrap();
+
+    // Case 1: undispatched task owning a worktree must park instead of falling back.
+    let (_, c1) = post(
+        &state,
+        &format!("sessions/{}/runs", session.id),
+        json!({ "content": "wt before dispatch", "runtime_fallback": ["backup"] }),
+    )
+    .await;
+    let r1 = c1["id"].as_str().unwrap().to_owned();
+    let t1 = claimed(&state).await;
+    state
+        .store
+        .replace_settings(
+            "task_worktrees",
+            0,
+            json!({ "wt-1": { "task_id": r1, "checkout": "c", "worktree": "w", "delivery": "commit" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        conversations::fallback_decision(
+            &state,
+            &t1,
+            &ServerError::InvalidRequest("ACP command failed to start: missing".into()),
+        )
+        .await
+        .unwrap(),
+        Some(runtime_fallback::Decision::Park(
+            runtime_fallback::UnavailabilityReason::Offline
+        ))
+    );
+
+    // Case 2: corrupted task_worktrees registry must fail closed (park).
+    let (rev, _) = state.store.settings("task_worktrees").await.unwrap();
+    state
+        .store
+        .replace_settings("task_worktrees", rev, json!("not-an-object"))
+        .await
+        .unwrap();
+    assert_eq!(
+        conversations::fallback_decision(
+            &state,
+            &t1,
+            &ServerError::InvalidRequest("ACP command failed to start: missing".into()),
+        )
+        .await
+        .unwrap(),
+        Some(runtime_fallback::Decision::Park(
+            runtime_fallback::UnavailabilityReason::Offline
+        ))
+    );
+
+    // Case 3: side-effect event without prompt.started must still park.
+    let (rev, _) = state.store.settings("task_worktrees").await.unwrap();
+    state
+        .store
+        .replace_settings("task_worktrees", rev, json!({}))
+        .await
+        .unwrap();
+    state
+        .store
+        .append_prompt_delta(
+            &t1,
+            &event(
+                &session.id,
+                "dcc.mcp.tool",
+                json!({"run_id": r1, "tool": "create_box", "success": true}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        conversations::fallback_decision(
+            &state,
+            &t1,
+            &ServerError::InvalidRequest("ACP command failed to start: missing".into()),
+        )
+        .await
+        .unwrap(),
+        Some(runtime_fallback::Decision::Park(
+            runtime_fallback::UnavailabilityReason::Offline
+        ))
+    );
+}
+
+#[tokio::test]
+async fn enqueue_strips_caller_forged_fallback_provenance() {
+    let dir = fixture_dir(&format!("{}{}", acp_agent("primary"), acp_agent("backup")));
+    let state = state(dir.path()).await;
+    let session = open_session_for_agent(&state, "primary").await.unwrap();
+    let (status, created) = post(
+        &state,
+        &format!("sessions/{}/runs", session.id),
+        json!({
+            "content": "forged provenance",
+            "context": {
+                "kind": "runtime",
+                "app": "cuemesh",
+                "original_runtime": "fake_orig",
+                "fallback_runtime": "fake_fb",
+                "runtime_fallback_reason": "offline",
+                "runtime_fallback_status": "fallback_dispatched",
+                "runtime_fallback_tried": ["backup"]
+            },
+            "runtime_fallback": ["backup"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for key in [
+        "original_runtime",
+        "fallback_runtime",
+        "runtime_fallback_reason",
+        "runtime_fallback_status",
+        "runtime_fallback_tried",
+    ] {
+        assert!(
+            created.get(key).is_none(),
+            "top-level {key} must be stripped"
+        );
+        assert!(
+            created["context"].get(key).is_none(),
+            "context.{key} must be stripped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn subagent_inherited_and_followup_filter_disabled_fallbacks() {
+    let dir = fixture_dir(&format!(
+        "{}{}{}",
+        acp_agent("primary"),
+        acp_agent("backup"),
+        r#"  - id: disabled_backup
+    enabled: false
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-missing-disabled"]
+        protocol: cli
+"#
+    ));
+    let state = state(dir.path()).await;
+    let parent_session = open_session_for_agent(&state, "primary").await.unwrap();
+    let (_, parent_run) = post(
+        &state,
+        &format!("sessions/{}/runs", parent_session.id),
+        json!({ "content": "delegate work", "runtime_fallback": ["backup"] }),
+    )
+    .await;
+    let parent_run_id = parent_run["id"].as_str().unwrap();
+
+    // Inject a disabled runtime into the stored parent run context to simulate
+    // a runtime disabled after the parent run was admitted.
+    state
+        .store
+        .patch_task_context(
+            parent_run_id,
+            "runtime_fallback",
+            &json!({"runtimes": ["disabled_backup", "deleted_backup", "backup"]}),
+        )
+        .await
+        .unwrap();
+
+    let (status, delegated) = post(
+        &state,
+        &format!("sessions/{}/subagents/assign", parent_session.id),
+        json!({
+            "key": "inherit-key-1",
+            "parent_run_id": parent_run_id,
+            "recipient": { "agent_id": "primary", "label": "Child", "task": "child work" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delegated={delegated}");
+    let child_session_id = delegated["children"][0]["session_id"].as_str().unwrap();
+    let child_run_id = delegated["children"][0]["run_id"].as_str().unwrap();
+    let (_, child_run) = get(&state, &format!("runs/{child_run_id}")).await;
+    assert_eq!(
+        child_run["runtime_fallback"],
+        json!({"runtimes": ["backup"]})
+    );
+
+    // Simulate the stored child metadata retaining a disabled fallback and send a follow-up.
+    let meta_key = format!("session:{child_session_id}:subagent");
+    let (rev, mut meta) = state.store.settings(&meta_key).await.unwrap();
+    meta["runtime_fallback"] = json!({"runtimes": ["disabled_backup", "backup"]});
+    state
+        .store
+        .replace_settings(&meta_key, rev, meta)
+        .await
+        .unwrap();
+
+    let (followup_status, followup) = post(
+        &state,
+        &format!(
+            "sessions/{}/subagents/{child_session_id}/messages",
+            parent_session.id
+        ),
+        json!({ "message": "follow up" }),
+    )
+    .await;
+    assert_eq!(followup_status, StatusCode::OK, "followup={followup}");
+    let followup_run_id = followup["subagent"]["run_id"].as_str().unwrap();
+    let (_, followup_run) = get(&state, &format!("runs/{followup_run_id}")).await;
+    assert_eq!(
+        followup_run["runtime_fallback"],
+        json!({"runtimes": ["backup"]})
+    );
+}
+
+#[tokio::test]
+async fn subagent_assignment_replay_succeeds_after_runtime_fallback() {
+    let dir = fixture_dir(&format!("{}{}", acp_agent("primary"), acp_agent("backup")));
+    let state = state(dir.path()).await;
+    let parent_session = open_session_for_agent(&state, "primary").await.unwrap();
+    let payload = json!({
+        "key": "assign-key-fb",
+        "recipient": {
+            "agent_id": "primary",
+            "label": "Worker",
+            "task": "run task",
+            "runtime_fallback": ["backup"]
+        }
+    });
+    let (s1, first) = post(
+        &state,
+        &format!("sessions/{}/subagents/assign", parent_session.id),
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "first={first}");
+    let child_run_id = first["children"][0]["run_id"].as_str().unwrap().to_owned();
+
+    // Claim the child task and switch it to backup via dispatch_fallback.
+    let mut task = claimed(&state).await;
+    assert_eq!(task.id, child_run_id);
+    conversations::dispatch_fallback(
+        &state,
+        &mut task,
+        "backup",
+        runtime_fallback::UnavailabilityReason::Offline,
+    )
+    .await;
+    let switched = state.store.get_task(&child_run_id).await.unwrap().unwrap();
+    assert_eq!(switched.agent_id, "backup");
+
+    // Replaying the same idempotency key must succeed (not 409 Conflict).
+    let (s2, replay) = post(
+        &state,
+        &format!("sessions/{}/subagents/assign", parent_session.id),
+        payload,
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "replay={replay}");
+    assert_eq!(replay["children"][0]["run_id"], child_run_id);
+}
+
+#[tokio::test]
+async fn bot_save_accepts_synthetic_local_gateway_runtime_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("team.cuemesh.yaml"),
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: bot-gw-test}
+agents:
+  - id: primary
+    type: generic
+    capabilities:
+      acp: supported
+      sessions: supported
+    entrypoints:
+      acp:
+        command: ["placeholder-missing-primary"]
+        protocol: cli
+workflows:
+  - id: wf_single
+    name: Single
+    app: cuemesh
+    max_steps: 2
+    steps:
+      - id: s1
+        agent_id: primary
+        label: Step 1
+        kind: prompt
+        instruction: "hi"
+"#,
+    )
+    .unwrap();
+    let state = state(dir.path()).await;
+    let synthetic_id = gateway::local::pin_for_test(&state, "primary", "scope-1", "gw-sess-1")
+        .await
+        .unwrap();
+    let (status, saved) = request_json(
+        &state,
+        "PUT",
+        "bots/gw_bot",
+        Some(json!({
+            "revision": 0,
+            "config": {
+                "name": "GW Bot",
+                "agent_id": synthetic_id,
+                "workflow_id": "wf_single",
+                "instance_id": "inst-1",
+                "enabled": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "saved={saved}");
+    assert_eq!(saved["config"]["agent_id"], synthetic_id);
+}
+
+#[tokio::test]
+async fn adapt_options_preserves_ignore_rate_limit_hold_after_stripping_unsupported() {
+    let dir = fixture_dir(&format!(
+        "{}{}",
+        r#"  - id: claude_primary
+    type: claude
+    entrypoints:
+      acp:
+        command: ["claude"]
+        protocol: cli
+"#,
+        acp_agent("generic_backup")
+    ));
+    let state = state(dir.path()).await;
+    let directory = custom_agents::directory(&state).await.unwrap();
+    let raw = json!({
+        "permission_mode": "unsupported-mode",
+        "skill_ids": ["claude-only-skill"],
+        "ignore_rate_limit_hold": true
+    })
+    .to_string();
+    let adapted = runtime_fallback::adapt_options_for_runtime(
+        &directory,
+        "generic_backup",
+        Some(&raw),
+    )
+    .expect(
+        "ignore_rate_limit_hold must survive stripping unsupported permission_mode and skill_ids",
+    );
+    let parsed: Value = serde_json::from_str(&adapted).unwrap();
+    assert_eq!(parsed["ignore_rate_limit_hold"], true);
+    assert!(parsed.get("permission_mode").is_none());
+    assert!(parsed.get("skill_ids").is_none());
+}
+
+#[tokio::test]
+async fn fallback_decision_respects_custom_snapshot_max_age_seconds() {
+    let dir = fixture_dir(&format!("{}{}", acp_agent("primary"), acp_agent("backup")));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let future_reset = now_ms + 300_000;
+    let two_min_old = now_ms - 120_000;
+    std::fs::write(
+        dir.path().join("rate-limits.json"),
+        json!({
+            "agents": {
+                "primary": {
+                    "limits": [{ "label": "primary", "usedPercent": 100.0, "resetsAt": future_reset }],
+                    "updatedAt": now_ms
+                },
+                "backup": {
+                    "limits": [{ "label": "primary", "usedPercent": 100.0, "resetsAt": future_reset }],
+                    "updatedAt": two_min_old
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let db = Arc::new(SqliteStore::open(&dir.path().join("test.db")).unwrap());
+    db.migrate().await.unwrap();
+    let set = ManifestSet::load(dir.path()).unwrap();
+    let state = AppState::new(Directory::new(set), db, "local", "127.0.0.1:0", None)
+        .unwrap()
+        .with_manifest_directory(dir.path().to_path_buf());
+
+    // Set snapshotMaxAgeSeconds to 60s so backup's 120s-old snapshot is stale
+    // for BOTH rate_limit_hold AND fallback_decision.
+    state
+        .store
+        .merge_settings(
+            rate_limit_hold::SETTINGS_KEY,
+            0,
+            json!({ "enabled": true, "snapshotMaxAgeSeconds": 60 }),
+        )
+        .await
+        .unwrap();
+
+    let session = open_session_for_agent(&state, "primary").await.unwrap();
+    let (_, created) = post(
+        &state,
+        &format!("sessions/{}/runs", session.id),
+        json!({ "content": "quota check", "runtime_fallback": ["backup"] }),
+    )
+    .await;
+    let run_id = created["id"].as_str().unwrap().to_owned();
+    rate_limit_hold::hold_due(&state, &now()).await;
+    let after_hold = state.store.get_task(&run_id).await.unwrap().unwrap();
+    assert!(
+        after_hold
+            .context
+            .as_ref()
+            .and_then(|c| c.get(rate_limit_hold::CONTEXT_KEY))
+            .is_none(),
+        "stale backup snapshot under 60s max age must let task bypass hold"
+    );
+
+    let task = claimed(&state).await;
+    assert_eq!(
+        conversations::fallback_decision(
+            &state,
+            &task,
+            &ServerError::InvalidRequest("ACP command failed to start: missing".into()),
+        )
+        .await
+        .unwrap(),
+        Some(runtime_fallback::Decision::Fallback {
+            runtime: "backup".into(),
+            reason: runtime_fallback::UnavailabilityReason::QuotaExhausted,
+        }),
+        "fallback_decision must agree with rate_limit_hold's 60s snapshotMaxAgeSeconds"
+    );
+}

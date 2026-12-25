@@ -418,13 +418,15 @@ pub(super) struct PreparedTurn {
     pub(super) fingerprint: String,
 }
 
-/// Strip scheduler-owned deferral state from caller-supplied context so client
-/// requests cannot impersonate an active rate-limit hold.
+/// Strip scheduler-owned deferral and fallback provenance state from
+/// caller-supplied context so client requests cannot impersonate an active
+/// rate-limit hold or forge prior fallback attempts.
 fn strip_reserved_task_context(context: Option<Value>) -> Option<Value> {
     let mut context = context?;
     if let Some(object) = context.as_object_mut() {
         object.remove(rate_limit_hold::CONTEXT_KEY);
     }
+    runtime_fallback::strip_transient_fields(&mut context);
     Some(context)
 }
 
@@ -960,23 +962,26 @@ pub(super) async fn fallback_decision(
             )
     });
     let owns_worktree = worktree_reclaim::has_owned_worktree(state, &task.id).await;
-    let safety = if !dispatched && !matches!(error, ServerError::ReconciliationRequired(_)) {
-        runtime_fallback::AttemptSafety::NotDispatched
-    } else if confirmed_provider_failure
-        && !has_side_effect_events
-        && !owns_worktree
-        && !matches!(error, ServerError::ReconciliationRequired(_))
+    let safety = if matches!(error, ServerError::ReconciliationRequired(_))
+        || has_side_effect_events
+        || !matches!(owns_worktree, Ok(false))
     {
+        runtime_fallback::AttemptSafety::UncertainOrSideEffects
+    } else if !dispatched {
+        runtime_fallback::AttemptSafety::NotDispatched
+    } else if confirmed_provider_failure {
         runtime_fallback::AttemptSafety::CleanProviderRejection
     } else {
         runtime_fallback::AttemptSafety::UncertainOrSideEffects
     };
 
+    let hold_config = rate_limit_hold::load_config(state).await;
     let discovery = local_runtime_discovery(state, false).await;
     let discovery_hint = discovery
         .as_ref()
         .and_then(|d| d.unavailability_hint(&task.agent_id));
-    let quota_exhausted = context_budget::is_agent_quota_exhausted(state, &task.agent_id);
+    let quota_exhausted =
+        context_budget::is_agent_quota_exhausted_with_config(state, &task.agent_id, hold_config);
     let reason = runtime_fallback::classify_failure(
         error,
         dispatched,
@@ -1000,7 +1005,13 @@ pub(super) async fn fallback_decision(
                 .as_ref()
                 .and_then(|value| value.available(candidate))
                 .unwrap_or(true);
-            promptable && available && !context_budget::is_agent_quota_exhausted(state, candidate)
+            promptable
+                && available
+                && !context_budget::is_agent_quota_exhausted_with_config(
+                    state,
+                    candidate,
+                    hold_config,
+                )
         },
     )))
 }

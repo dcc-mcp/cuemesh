@@ -99,11 +99,11 @@ fn is_due(run_after: &str, claim_at: &str) -> bool {
     }
 }
 
-pub(super) fn is_fresh_with_default_max_age(
-    resolved: &context_budget::ResolvedAgentRateLimits,
-    now_ms: i64,
-) -> bool {
-    is_fresh_snapshot(resolved, HoldConfig::default(), now_ms)
+pub(super) async fn load_config(state: &AppState) -> HoldConfig {
+    let Ok((_, settings)) = state.store.settings(SETTINGS_KEY).await else {
+        return HoldConfig::default();
+    };
+    HoldConfig::from_settings(&settings)
 }
 
 fn is_fresh_snapshot(
@@ -120,7 +120,7 @@ fn is_fresh_snapshot(
         && now_ms.saturating_sub(updated_at) <= max_age_ms
 }
 
-fn has_active_exhausted_window(
+pub(super) fn has_active_exhausted_window(
     resolved: &context_budget::ResolvedAgentRateLimits,
     config: HoldConfig,
     now_ms: i64,

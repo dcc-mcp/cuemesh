@@ -59,6 +59,25 @@ async fn invoke(
     invoke_metered(state, target, capability, scope, input, None).await
 }
 
+#[cfg(test)]
+pub(crate) async fn pin_for_test(
+    state: &AppState,
+    target: &str,
+    scope: &str,
+    session: &str,
+) -> Result<String, StatusCode> {
+    let directory = custom_agents::for_agent(state, target)
+        .await
+        .map_err(status)?;
+    let fingerprint = runtime_fingerprint(directory.set(), target)?;
+    let id = format!(
+        "{PREFIX}{}",
+        conversations::digest(&json!([scope, session]))
+    );
+    pin(state, &format!("gateway.local.{id}"), target, &fingerprint).await?;
+    Ok(id)
+}
+
 pub(super) async fn invoke_metered(
     state: &AppState,
     target: &str,

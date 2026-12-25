@@ -145,15 +145,19 @@ pub(crate) async fn record_ownership(
 }
 
 /// Return whether `task_id` currently owns a registered linked Git worktree.
-pub(super) async fn has_owned_worktree(state: &AppState, task_id: &str) -> bool {
-    let Ok((_, ownership)) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await else {
-        return false;
-    };
-    ownership.as_object().is_some_and(|entries| {
-        entries
-            .values()
-            .any(|entry| entry.get("task_id").and_then(Value::as_str) == Some(task_id))
-    })
+/// Fails closed on read errors or corrupted registry data so callers never
+/// migrate a task whose worktree ownership cannot be verified.
+pub(super) async fn has_owned_worktree(
+    state: &AppState,
+    task_id: &str,
+) -> Result<bool, ServerError> {
+    let (_, ownership) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
+    let entries = ownership.as_object().ok_or_else(|| {
+        ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
+    })?;
+    Ok(entries
+        .values()
+        .any(|entry| entry.get("task_id").and_then(Value::as_str) == Some(task_id)))
 }
 
 /// Result of evaluating one owned worktree.

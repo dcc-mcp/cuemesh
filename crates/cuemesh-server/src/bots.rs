@@ -52,9 +52,10 @@ pub(super) async fn save(
     validate_id(&id)?;
     identifier(&body.config.name, "bot name")?;
     let mut config = body.config;
-    let directory = custom_agents::directory(&state).await?;
-    directory.agent(&config.agent_id)?;
+    let primary_directory = custom_agents::for_agent(&state, &config.agent_id).await?;
+    primary_directory.agent(&config.agent_id)?;
     if let Some(runtimes) = &config.runtime_fallback {
+        let directory = custom_agents::directory(&state).await?;
         let normalized = runtime_fallback::FallbackPolicy {
             runtimes: runtimes.clone(),
         }
