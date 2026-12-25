@@ -313,7 +313,14 @@ async fn apply_option(
             }),
         )
     };
-    let response = acp_send_request(process, request, turn_timeouts::TurnLimits::fixed(Duration::from_millis(15_000)), None, None).await?;
+    let response = acp_send_request(
+        process,
+        request,
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(15_000)),
+        None,
+        None,
+    )
+    .await?;
     if used_legacy && response.get("error").is_none() && process.option_notification.is_none() {
         if let Some(target) = process
             .config_options

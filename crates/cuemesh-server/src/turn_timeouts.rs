@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(super) const DEFAULT_IDLE_LIMIT_MS: u64 = 120_000;
 pub(super) const DEFAULT_TURN_LIMIT_MS: u64 = 1_800_000;
 pub(super) const DEFAULT_TOOL_IDLE_LIMIT_MS: u64 = 900_000;
+pub(super) const DEFAULT_HTTP_ACP_PROMPT_LIMIT_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TimeoutReason {
@@ -84,7 +85,6 @@ impl TurnActivity {
         self.progress.notify_one();
     }
 
-
     pub(super) fn open_tool(&self) {
         self.open_tools.fetch_add(1, Ordering::SeqCst);
         self.notify();
@@ -107,16 +107,48 @@ impl TurnActivity {
         self.progress.notify_one();
     }
 
+    /// Pause timeout accounting until the returned guard is dropped.
+    pub(super) fn begin_waiting(&self) -> WaitingGuard<'_> {
+        self.set_waiting(true);
+        WaitingGuard(self)
+    }
+
     pub(super) fn is_waiting(&self) -> bool {
         self.waiting.load(Ordering::SeqCst)
     }
+}
+
+pub(super) struct WaitingGuard<'a>(&'a TurnActivity);
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_waiting(false);
+    }
+}
+
+fn entrypoint_env_or_process(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    name: &str,
+) -> Option<String> {
+    entrypoint
+        .extra
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(name))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| std::env::var(name).ok())
 }
 
 /// Limits for ACP turns: `CUEMESH_CLAUDE_TIMEOUT_MS` is the compatibility
 /// absolute override, with explicit idle and tool-idle settings alongside it.
 pub(super) fn acp_turn_timeouts(lookup: impl Fn(&str) -> Option<String>) -> TurnLimits {
     let absolute = duration_from("CUEMESH_CLAUDE_TIMEOUT_MS", DEFAULT_TURN_LIMIT_MS, &lookup);
-    let idle = duration_from("CUEMESH_CLAUDE_IDLE_TIMEOUT_MS", DEFAULT_IDLE_LIMIT_MS, &lookup);
+    let idle = duration_from(
+        "CUEMESH_CLAUDE_IDLE_TIMEOUT_MS",
+        DEFAULT_IDLE_LIMIT_MS,
+        &lookup,
+    );
     let tool_idle = tool_silence_limit(
         idle.min(absolute),
         absolute,
@@ -130,7 +162,31 @@ pub(super) fn acp_turn_timeouts(lookup: impl Fn(&str) -> Option<String>) -> Turn
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+pub(super) fn entrypoint_acp_turn_timeouts(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+) -> TurnLimits {
+    acp_turn_timeouts(|name| entrypoint_env_or_process(entrypoint, name))
+}
+
+/// Compatibility wall-clock timeout for non-managed HTTP ACP `session/prompt`.
+pub(super) fn http_acp_prompt_timeout(lookup: impl Fn(&str) -> Option<String>) -> Duration {
+    duration_from(
+        "CUEMESH_CLAUDE_TIMEOUT_MS",
+        DEFAULT_HTTP_ACP_PROMPT_LIMIT_MS,
+        lookup,
+    )
+}
+
+pub(super) fn entrypoint_http_acp_prompt_timeout_ms(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+) -> u64 {
+    http_acp_prompt_timeout(|name| entrypoint_env_or_process(entrypoint, name))
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TurnLimits {
     pub(super) idle: Duration,
     pub(super) absolute: Duration,
@@ -144,6 +200,17 @@ impl TurnLimits {
             idle: limit,
             absolute: limit,
             tool_idle: limit,
+        }
+    }
+
+    pub(super) fn with_request_timeout(self, timeout_ms: Option<u64>) -> Self {
+        match timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis) {
+            Some(absolute) => Self {
+                idle: self.idle.min(absolute),
+                absolute,
+                tool_idle: self.tool_idle.min(absolute),
+            },
+            None => self,
         }
     }
 
@@ -178,66 +245,37 @@ pub(super) fn tool_silence_limit(
         .min(absolute)
 }
 
-/// Resolves when the runtime has been silent past the limit that applies now,
-/// or `None` if a pause or a new event invalidated this slice.
-async fn silence_slice(
-    activity: &TurnActivity,
-    limits: TurnLimits,
-) -> Option<TurnTimeout> {
-    loop {
-        if activity.is_waiting() {
-            return None;
-        }
-        let notified = activity.progress.notified();
-        if activity.is_waiting() {
-            return None;
-        }
-        let open_tools = activity.open_tools();
-        let limit = limits.silence(open_tools);
-        tokio::select! {
-            biased;
-            _ = notified => return None,
-            _ = tokio::time::sleep(limit) => {
-                if activity.is_waiting() {
-                    return None;
-                }
-                return Some(TurnTimeout {
-                    reason: TimeoutReason::Idle,
-                    limit,
-                    open_tools,
-                });
-            }
-        }
-    }
-}
-
 /// Outer absolute limit + inner silence watchdog. Both pause while waiting.
-pub(super) async fn turn_watchdog(
-    activity: TurnActivity,
-    limits: TurnLimits,
-) -> TurnTimeout {
+pub(super) async fn turn_watchdog(activity: TurnActivity, limits: TurnLimits) -> TurnTimeout {
     let mut active = Duration::ZERO;
     loop {
-        if activity.is_waiting() {
-            let notified = activity.progress.notified();
-            if activity.is_waiting() {
-                notified.await;
-            }
-            continue;
-        }
         let notified = activity.progress.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         if activity.is_waiting() {
+            notified.await;
             continue;
         }
+
         let remaining = limits.absolute.saturating_sub(active);
-        let absolute_at = tokio::time::Instant::now() + remaining;
+        if remaining.is_zero() {
+            return TurnTimeout {
+                reason: TimeoutReason::Absolute,
+                limit: limits.absolute,
+                open_tools: activity.open_tools(),
+            };
+        }
+
+        let open_tools = activity.open_tools();
+        let silence_limit = limits.silence(open_tools);
         let started = tokio::time::Instant::now();
-        let absolute_sleep = tokio::time::sleep_until(absolute_at);
+
         tokio::select! {
             biased;
-            _ = notified => {
+            _ = &mut notified => {
                 active += started.elapsed();
-                if absolute_at <= tokio::time::Instant::now() {
+                if !activity.is_waiting() && active >= limits.absolute {
                     return TurnTimeout {
                         reason: TimeoutReason::Absolute,
                         limit: limits.absolute,
@@ -245,15 +283,20 @@ pub(super) async fn turn_watchdog(
                     };
                 }
             }
-            result = silence_slice(&activity, limits) => {
+            _ = tokio::time::sleep(silence_limit) => {
                 active += started.elapsed();
-                if let Some(timeout) = result {
-                    return timeout;
-                }
-            }
-            _ = absolute_sleep => {
                 if activity.is_waiting() {
-                    active += started.elapsed();
+                    continue;
+                }
+                return TurnTimeout {
+                    reason: TimeoutReason::Idle,
+                    limit: silence_limit,
+                    open_tools,
+                };
+            }
+            _ = tokio::time::sleep(remaining) => {
+                active += started.elapsed();
+                if activity.is_waiting() {
                     continue;
                 }
                 return TurnTimeout {

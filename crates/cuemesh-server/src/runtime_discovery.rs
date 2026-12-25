@@ -674,8 +674,7 @@ async fn probe_codex(program: &str) -> Availability {
 
 fn is_acp_auth_error(response: &Value) -> bool {
     response.get("error").is_some_and(|error| {
-        error["code"].as_i64() == Some(-32000)
-            || error["data"]["category"].as_str() == Some("auth")
+        error["code"].as_i64() == Some(-32000) || error["data"]["category"].as_str() == Some("auth")
     })
 }
 
@@ -1170,25 +1169,9 @@ mod tests {
             ),
             (
                 fill(&[
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Missing,
-                    Available,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Available,
                 ]),
                 Ready("pi-acp"),
             ),
@@ -1196,10 +1179,7 @@ mod tests {
                 fill(&[Missing, NeedsLogin, Unavailable, Missing, NeedsVerification]),
                 Recommendation::None,
             ),
-            (
-                fill(&[Checking, Available, Available, Available]),
-                Pending,
-            ),
+            (fill(&[Checking, Available, Available, Available]), Pending),
             (
                 fill(&[Available, Checking, Checking, Checking]),
                 Ready("claude-code"),
@@ -1276,11 +1256,7 @@ mod tests {
             assert!(is_automatic(entry));
         }
         assert_eq!(
-            agents
-                .iter()
-                .find(|a| a.id == "cursor")
-                .unwrap()
-                .agent_type,
+            agents.iter().find(|a| a.id == "cursor").unwrap().agent_type,
             AgentType::Cursor
         );
         assert_eq!(

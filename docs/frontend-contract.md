@@ -239,7 +239,8 @@ limits pause while a turn waits for an approval or user input so the approval
 TTL stays authoritative for the wait itself. Explicit overrides are
 `CUEMESH_CLAUDE_IDLE_TIMEOUT_MS`, `CUEMESH_CLAUDE_TOOL_IDLE_TIMEOUT_MS`, and
 `CUEMESH_CLAUDE_TIMEOUT_MS` (the absolute limit, previously the fixed
-per-request limit). On timeout the run records `prompt.timed_out` with
+per-request limit; remote HTTP ACP endpoints retain the 300 s default and
+`CUEMESH_CLAUDE_TIMEOUT_MS` per-request override). On timeout the run records `prompt.timed_out` with
 `timeout` (`idle` or `absolute`) and `produced_output`, asks the ACP runtime to
 cancel via `session/cancel`, and terminates only that runtime process. A
 timeout of an interrupted dispatched prompt still requires reconciliation
