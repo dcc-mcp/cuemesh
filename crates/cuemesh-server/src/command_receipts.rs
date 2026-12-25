@@ -1,0 +1,1529 @@
+//! Normalized, provider-independent command execution receipts.
+//!
+//! Runtime adapters emit structured `CommandReceipt` payloads on the existing
+//! `prompt.tool.*` run/attempt event stream so initiating agents, UI subscribers,
+//! and reconnecting clients share one durable view across local, remote, and
+//! sandbox execution nodes without injecting extra prompts or replaying commands.
+//!
+//! A command's lifecycle status is strictly scoped to that command and never
+//! replaces the enclosing task status.
+
+use crate::artifacts::store::{ArtifactStore, ArtifactStoreError};
+use crate::tool_output_preview::{self, ToolOutputRef};
+use crate::{accounts, tool_activity::ToolKind, DeltaSink, ServerError};
+use axum::extract::{Path, Query};
+use axum::Json;
+use cuemesh_core::EventRecord;
+use cuemesh_manifest::{AgentManifest, AgentType, Entrypoint};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use tokio::time::Instant;
+
+pub(crate) const RECEIPT_SCHEMA: &str = "cuemesh.command_receipt.v1";
+pub(crate) const COMMAND_SUMMARY_CHARS: usize = 1024;
+const LAUNCH_ERROR_MARKERS: [&str; 8] = [
+    "enoent",
+    "not found",
+    "is not recognized",
+    "cannot find the file",
+    "no such file or directory",
+    "failed to spawn",
+    "os error 2",
+    "os error 126",
+];
+const TIMEOUT_MARKERS: [&str; 4] = ["timed out", "timedout", "timeout", "deadline exceeded"];
+const CANCEL_MARKERS: [&str; 4] = ["cancelled", "canceled", "aborted", "interrupted"];
+
+/// Independent lifecycle state for a single command invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CommandState {
+    Queued,
+    Running,
+    Exited,
+    LaunchFailed,
+    TimedOut,
+    Cancelled,
+    Unknown,
+    Unsupported,
+}
+
+impl CommandState {
+    pub(crate) fn tool_event_status(self, exit_code: Option<i32>) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Exited => match exit_code {
+                Some(code) if code != 0 => "failed",
+                _ => "done",
+            },
+            Self::LaunchFailed | Self::TimedOut => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecutionNodeKind {
+    Local,
+    Remote,
+    Sandbox,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExecutionNode {
+    pub(crate) kind: ExecutionNodeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
+}
+
+impl ExecutionNode {
+    pub(crate) fn local() -> Self {
+        Self {
+            kind: ExecutionNodeKind::Local,
+            id: None,
+        }
+    }
+
+    pub(crate) fn remote(id: Option<String>) -> Self {
+        Self {
+            kind: ExecutionNodeKind::Remote,
+            id,
+        }
+    }
+
+    pub(crate) fn sandbox(id: Option<String>) -> Self {
+        Self {
+            kind: ExecutionNodeKind::Sandbox,
+            id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminationReason {
+    Exit,
+    LaunchError,
+    Timeout,
+    Cancelled,
+    Signal,
+    TransportDisconnect,
+    Unknown,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReceiptCapabilityStatus {
+    Supported,
+    Partial,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReceiptCapability {
+    pub(crate) status: ReceiptCapabilityStatus,
+    pub(crate) runtime: String,
+    pub(crate) source: String,
+    pub(crate) supports_exit_code: bool,
+    pub(crate) supports_output_artifact: bool,
+    pub(crate) supports_elapsed_ms: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+/// Durable, secret-free command execution receipt attached to `prompt.tool.*`
+/// events. Raw output, credentials, and environment variables are never stored
+/// verbatim in this payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CommandReceipt {
+    pub(crate) schema: String,
+    pub(crate) command_id: String,
+    pub(crate) run_id: String,
+    pub(crate) attempt: i64,
+    pub(crate) execution_node: ExecutionNode,
+    pub(crate) runtime: String,
+    pub(crate) state: CommandState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) termination_reason: Option<TerminationReason>,
+    /// True when the process exited 0 while emitting stderr warnings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) has_stderr_warning: bool,
+    /// Bounded, ANSI-stripped, secret-redacted summary of command output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) output_summary: Option<String>,
+    #[serde(default)]
+    pub(crate) output_bounded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) log_artifact_unavailable: bool,
+    /// Capability-bearing reference to the full sanitized log artifact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) log_artifact: Option<ToolOutputRef>,
+    /// Distinguishes command lifecycle from enclosing task status.
+    pub(crate) scope: String,
+}
+
+impl CommandReceipt {
+    pub(crate) fn new(
+        command_id: impl Into<String>,
+        run_id: impl Into<String>,
+        attempt: i64,
+        execution_node: ExecutionNode,
+        runtime: impl Into<String>,
+        state: CommandState,
+    ) -> Self {
+        Self {
+            schema: RECEIPT_SCHEMA.to_string(),
+            command_id: command_id.into(),
+            run_id: run_id.into(),
+            attempt,
+            execution_node,
+            runtime: runtime.into(),
+            state,
+            elapsed_ms: None,
+            exit_code: None,
+            termination_reason: None,
+            has_stderr_warning: false,
+            output_summary: None,
+            output_bounded: false,
+            log_artifact_unavailable: false,
+            log_artifact: None,
+            scope: "command".to_string(),
+        }
+    }
+
+    pub(crate) fn event_status(&self) -> &'static str {
+        self.state.tool_event_status(self.exit_code)
+    }
+
+    pub(crate) fn is_failed_event(&self) -> bool {
+        matches!(self.event_status(), "failed")
+    }
+}
+
+/// Optional sink carrying the run's dedicated tool-output artifact store and
+/// resolved execution node so runtime adapters can persist full sanitized logs
+/// without changing every caller signature.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptSink<'a> {
+    pub(crate) store: Option<&'a ArtifactStore>,
+    pub(crate) base_url: &'a str,
+    pub(crate) execution_node: &'a ExecutionNode,
+}
+
+impl ReceiptSink<'_> {
+    fn store_result(self) -> Result<ArtifactStore, ArtifactStoreError> {
+        self.store
+            .cloned()
+            .ok_or_else(|| ArtifactStoreError::Storage("tool output store unavailable".into()))
+    }
+}
+
+/// Derive the execution node honestly from an entrypoint manifest.
+pub(crate) fn execution_node_for_entrypoint(entry: &Entrypoint) -> ExecutionNode {
+    if let Some(raw) = entry.extra.get("execution_node") {
+        if let Some(kind_str) = raw.as_str() {
+            return parse_execution_node(kind_str, None);
+        }
+        if let Some(obj) = raw.as_object() {
+            let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return parse_execution_node(kind, id);
+        }
+    }
+    if entry.endpoint.is_some() {
+        return ExecutionNode::remote(None);
+    }
+    if let Some(sandbox) = entry
+        .extra
+        .get("sandbox")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("danger-full-access"))
+    {
+        return ExecutionNode::sandbox(Some(sandbox.to_owned()));
+    }
+    ExecutionNode::local()
+}
+
+fn parse_execution_node(kind: &str, id: Option<String>) -> ExecutionNode {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "local" => ExecutionNode {
+            kind: ExecutionNodeKind::Local,
+            id,
+        },
+        "remote" | "ssh" => ExecutionNode::remote(id),
+        "sandbox" | "container" => ExecutionNode::sandbox(id),
+        _ => ExecutionNode {
+            kind: ExecutionNodeKind::Unknown,
+            id,
+        },
+    }
+}
+
+/// Resolve the runtime's command-receipt capability without overclaiming.
+pub(crate) fn receipt_capability(
+    agent: Option<&AgentManifest>,
+    entrypoint: Option<&Entrypoint>,
+    acp_agent_capabilities: Option<&Value>,
+) -> ReceiptCapability {
+    if agent.is_some_and(|a| a.agent_type == AgentType::ModelApi) {
+        return ReceiptCapability {
+            status: ReceiptCapabilityStatus::Unsupported,
+            runtime: "model-api".to_string(),
+            source: "model-api".to_string(),
+            supports_exit_code: false,
+            supports_output_artifact: false,
+            supports_elapsed_ms: false,
+            reason: Some(
+                "HTTP model-api runtimes do not expose local command execution events".to_string(),
+            ),
+        };
+    }
+    if let Some(entry) = entrypoint {
+        if crate::codex_app_server::matches(entry) {
+            return ReceiptCapability {
+                status: ReceiptCapabilityStatus::Supported,
+                runtime: "codex-app-server".to_string(),
+                source: "native-command-events".to_string(),
+                supports_exit_code: true,
+                supports_output_artifact: true,
+                supports_elapsed_ms: true,
+                reason: None,
+            };
+        }
+        if crate::pi_rpc::matches(entry) {
+            return ReceiptCapability {
+                status: ReceiptCapabilityStatus::Supported,
+                runtime: "pi-rpc".to_string(),
+                source: "native-tool-execution".to_string(),
+                supports_exit_code: true,
+                supports_output_artifact: true,
+                supports_elapsed_ms: true,
+                reason: None,
+            };
+        }
+        if crate::is_claude_cli(entry) {
+            return ReceiptCapability {
+                status: ReceiptCapabilityStatus::Partial,
+                runtime: "claude-cli".to_string(),
+                source: "native-tool-result".to_string(),
+                supports_exit_code: false,
+                supports_output_artifact: true,
+                supports_elapsed_ms: true,
+                reason: Some(
+                    "Exit codes are recorded when provided in tool_use_result; otherwise status is normalized from tool_result".to_string(),
+                ),
+            };
+        }
+        if entry.command.as_ref().is_some_and(|c| !c.is_empty()) || entry.endpoint.is_some() {
+            let has_terminal = acp_agent_capabilities
+                .and_then(|c| c.get("terminal"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let explicit_no_terminal = acp_agent_capabilities
+                .and_then(|c| c.get("terminal"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            if has_terminal {
+                return ReceiptCapability {
+                    status: ReceiptCapabilityStatus::Supported,
+                    runtime: "acp".to_string(),
+                    source: "acp-terminal".to_string(),
+                    supports_exit_code: true,
+                    supports_output_artifact: true,
+                    supports_elapsed_ms: true,
+                    reason: None,
+                };
+            }
+            if explicit_no_terminal {
+                return ReceiptCapability {
+                    status: ReceiptCapabilityStatus::Partial,
+                    runtime: "acp".to_string(),
+                    source: "acp-tool-updates".to_string(),
+                    supports_exit_code: false,
+                    supports_output_artifact: true,
+                    supports_elapsed_ms: true,
+                    reason: Some(
+                        "ACP agent reports terminal=false; only tool_call execution updates are normalized".to_string(),
+                    ),
+                };
+            }
+            return ReceiptCapability {
+                status: ReceiptCapabilityStatus::Partial,
+                runtime: "acp".to_string(),
+                source: "acp-tool-updates".to_string(),
+                supports_exit_code: false,
+                supports_output_artifact: true,
+                supports_elapsed_ms: true,
+                reason: Some(
+                    "ACP runtime has not advertised terminal exit-code capability".to_string(),
+                ),
+            };
+        }
+    }
+    ReceiptCapability {
+        status: ReceiptCapabilityStatus::Unsupported,
+        runtime: "unknown".to_string(),
+        source: "none".to_string(),
+        supports_exit_code: false,
+        supports_output_artifact: false,
+        supports_elapsed_ms: false,
+        reason: Some("Runtime does not expose command execution events".to_string()),
+    }
+}
+
+/// True when a tool name unambiguously represents a shell/command execution tool.
+pub(crate) fn is_command_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bash"
+            | "powershell"
+            | "pwsh"
+            | "sh"
+            | "cmd"
+            | "shell"
+            | "exec"
+            | "command"
+            | "execute"
+            | "terminal"
+    )
+}
+
+/// Classify a terminal command outcome from structured fields and optional
+/// diagnostic text. Never treats stderr presence alone as failure.
+pub(crate) fn classify_outcome(
+    exit_code: Option<i32>,
+    status_hint: Option<&str>,
+    error_text: Option<&str>,
+    had_stderr: bool,
+    is_error_flag: bool,
+) -> (CommandState, TerminationReason, bool) {
+    let status_lower = status_hint.map(|s| s.trim().to_ascii_lowercase());
+    let err_lower = error_text.map(|s| s.trim().to_ascii_lowercase());
+
+    if let Some(status) = status_lower.as_deref() {
+        if matches!(
+            status,
+            "cancelled" | "canceled" | "declined" | "rejected" | "aborted"
+        ) {
+            return (CommandState::Cancelled, TerminationReason::Cancelled, false);
+        }
+        if matches!(status, "timed_out" | "timedout" | "timeout") {
+            return (CommandState::TimedOut, TerminationReason::Timeout, false);
+        }
+        if matches!(status, "launch_failed" | "spawn_failed" | "not_found") {
+            return (
+                CommandState::LaunchFailed,
+                TerminationReason::LaunchError,
+                false,
+            );
+        }
+        if matches!(status, "unsupported") {
+            return (
+                CommandState::Unsupported,
+                TerminationReason::Unsupported,
+                false,
+            );
+        }
+        if matches!(status, "unknown" | "disconnected") {
+            return (
+                CommandState::Unknown,
+                TerminationReason::TransportDisconnect,
+                false,
+            );
+        }
+    }
+
+    if let Some(code) = exit_code {
+        let stderr_warning = code == 0 && had_stderr;
+        return (
+            CommandState::Exited,
+            TerminationReason::Exit,
+            stderr_warning,
+        );
+    }
+
+    if let Some(err) = err_lower.as_deref() {
+        if TIMEOUT_MARKERS.iter().any(|m| err.contains(m)) {
+            return (CommandState::TimedOut, TerminationReason::Timeout, false);
+        }
+        if CANCEL_MARKERS.iter().any(|m| err.contains(m)) {
+            return (CommandState::Cancelled, TerminationReason::Cancelled, false);
+        }
+        if LAUNCH_ERROR_MARKERS.iter().any(|m| err.contains(m)) {
+            return (
+                CommandState::LaunchFailed,
+                TerminationReason::LaunchError,
+                false,
+            );
+        }
+    }
+
+    if let Some(status) = status_lower.as_deref() {
+        if matches!(
+            status,
+            "completed" | "done" | "succeeded" | "success" | "ok"
+        ) && !is_error_flag
+        {
+            return (CommandState::Exited, TerminationReason::Exit, had_stderr);
+        }
+        if matches!(status, "failed" | "error") {
+            return (CommandState::Unknown, TerminationReason::Unknown, false);
+        }
+    }
+
+    if is_error_flag {
+        return (CommandState::Unknown, TerminationReason::Unknown, false);
+    }
+
+    (CommandState::Exited, TerminationReason::Exit, had_stderr)
+}
+
+/// Apply sanitized output bounding (and artifact persistence when larger than
+/// `COMMAND_SUMMARY_CHARS`) to a `CommandReceipt`.
+pub(crate) fn attach_output(receipt: &mut CommandReceipt, sink: DeltaSink<'_>, raw_output: &str) {
+    if raw_output.is_empty() {
+        return;
+    }
+    let store = sink
+        .receipts
+        .map(ReceiptSink::store_result)
+        .unwrap_or_else(|| {
+            Err(ArtifactStoreError::Storage(
+                "artifact store unavailable".into(),
+            ))
+        });
+    let base_url = sink.receipts.map(|r| r.base_url).unwrap_or("");
+    let bounded = tool_output_preview::bound_command_output(
+        store,
+        sink.task.session_id.as_deref(),
+        &sink.task.id,
+        base_url,
+        raw_output,
+        sink.privacy,
+        COMMAND_SUMMARY_CHARS,
+    );
+    receipt.output_summary = Some(bounded.text);
+    receipt.output_bounded = bounded.bounded;
+    receipt.log_artifact_unavailable = bounded.artifact_unavailable;
+    receipt.log_artifact = bounded.artifact_ref;
+}
+
+/// Extract normalized stdout/stderr/combined output text, exit code, and
+/// whether stderr was non-empty from a heterogeneous runtime tool payload.
+#[derive(Default)]
+pub(crate) struct ExtractedOutput {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) signal: Option<String>,
+    pub(crate) combined: String,
+    pub(crate) had_stderr: bool,
+    pub(crate) error_text: Option<String>,
+    pub(crate) status_hint: Option<String>,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+pub(crate) fn extract_exit_code(value: &Value) -> Option<i32> {
+    for key in ["exitCode", "exit_code", "returnCode", "return_code"] {
+        if let Some(code) = value.get(key).and_then(Value::as_i64) {
+            return i32::try_from(code).ok();
+        }
+    }
+    None
+}
+
+fn push_section(out: &mut String, label: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    if !label.is_empty() {
+        out.push('[');
+        out.push_str(label);
+        out.push_str("]\n");
+    }
+    out.push_str(text);
+}
+
+fn collect_content_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => push_section(out, "", text),
+        Value::Array(items) => {
+            for item in items {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    push_section(out, "", text);
+                } else if let Some(inner) = item.get("content") {
+                    collect_content_text(inner, out);
+                } else if let Some(output) = item.get("output").and_then(Value::as_str) {
+                    push_section(out, "", output);
+                }
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                push_section(out, "", text);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn extract_payload(primary: &Value, secondary: Option<&Value>) -> ExtractedOutput {
+    let mut out = ExtractedOutput::default();
+    let sources = [Some(primary), secondary];
+    for src in sources.into_iter().flatten() {
+        if out.exit_code.is_none() {
+            out.exit_code = extract_exit_code(src);
+        }
+        if out.signal.is_none() {
+            out.signal = src
+                .get("signal")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if out.duration_ms.is_none() {
+            out.duration_ms = src
+                .get("durationMs")
+                .or_else(|| src.get("duration_ms"))
+                .or_else(|| src.get("elapsedMs"))
+                .or_else(|| src.get("elapsed_ms"))
+                .and_then(Value::as_u64);
+        }
+        if out.status_hint.is_none() {
+            if src.get("timedOut").and_then(Value::as_bool) == Some(true)
+                || src.get("timed_out").and_then(Value::as_bool) == Some(true)
+            {
+                out.status_hint = Some("timed_out".to_string());
+            } else if src.get("cancelled").and_then(Value::as_bool) == Some(true)
+                || src.get("canceled").and_then(Value::as_bool) == Some(true)
+                || src.get("aborted").and_then(Value::as_bool) == Some(true)
+                || src.get("interrupted").and_then(Value::as_bool) == Some(true)
+            {
+                out.status_hint = Some("cancelled".to_string());
+            } else if let Some(s) = src.get("status").and_then(Value::as_str) {
+                out.status_hint = Some(s.to_string());
+            }
+        }
+        if out.error_text.is_none() {
+            out.error_text = match src.get("error") {
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                Some(Value::Object(obj)) => obj
+                    .get("message")
+                    .or_else(|| obj.get("code"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            };
+        }
+    }
+
+    let stdout = primary
+        .get("stdout")
+        .and_then(Value::as_str)
+        .or_else(|| secondary.and_then(|s| s.get("stdout").and_then(Value::as_str)))
+        .unwrap_or("");
+    let stderr = primary
+        .get("stderr")
+        .and_then(Value::as_str)
+        .or_else(|| secondary.and_then(|s| s.get("stderr").and_then(Value::as_str)))
+        .unwrap_or("");
+    if !stderr.trim().is_empty() {
+        out.had_stderr = true;
+    }
+    if !stdout.is_empty() || !stderr.is_empty() {
+        push_section(&mut out.combined, "stdout", stdout);
+        push_section(&mut out.combined, "stderr", stderr);
+    } else if let Some(agg) = primary
+        .get("aggregatedOutput")
+        .or_else(|| primary.get("aggregated_output"))
+        .or_else(|| primary.get("output"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            secondary.and_then(|s| {
+                s.get("aggregatedOutput")
+                    .or_else(|| s.get("output"))
+                    .and_then(Value::as_str)
+            })
+        })
+    {
+        push_section(&mut out.combined, "", agg);
+    } else if let Some(content) = primary.get("content") {
+        collect_content_text(content, &mut out.combined);
+    }
+    if out.combined.is_empty() {
+        if let Some(err) = &out.error_text {
+            out.combined.push_str(err);
+        }
+    }
+    if !out.had_stderr && out.combined.to_ascii_lowercase().contains("[stderr]") {
+        out.had_stderr = true;
+    }
+    out
+}
+
+/// Emit a `prompt.tool.*` event carrying a typed `command_receipt`.
+pub(crate) async fn emit_command_event(
+    sink: Option<DeltaSink<'_>>,
+    event_type: &str,
+    tool_id: &str,
+    tool_name: &str,
+    title: &str,
+    receipt: &CommandReceipt,
+) -> Result<(), ServerError> {
+    let Some(sink) = sink else {
+        return Ok(());
+    };
+    let session = sink
+        .task
+        .session_id
+        .as_deref()
+        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    let kind = ToolKind::CommandExecution;
+    let data = json!({
+        "run_id": sink.task.id,
+        "attempt": sink.task.attempts,
+        "tool_id": tool_id,
+        "tool_name": sink.privacy.complete(tool_name),
+        "title": sink.privacy.complete(title),
+        "status": receipt.event_status(),
+        "tool_transport": kind.transport(),
+        "kind": kind,
+        "command_receipt": receipt,
+    });
+    let ev = crate::event(session, event_type, data);
+    if !sink.store.append_prompt_delta(sink.task, &ev).await? {
+        return Err(ServerError::InvalidRequest("run stopped".into()));
+    }
+    Ok(())
+}
+
+/// Per-turn tracker for open command invocations so elapsed time is recorded
+/// and transport disconnects emit `CommandState::Unknown` (never pretending a
+/// disconnect proves command failure).
+#[derive(Default)]
+pub(crate) struct CommandTracker {
+    open: HashMap<String, (Instant, String)>,
+}
+
+impl CommandTracker {
+    pub(crate) fn start(&mut self, command_id: &str, tool_name: &str) {
+        self.open
+            .entry(command_id.to_owned())
+            .or_insert_with(|| (Instant::now(), tool_name.to_owned()));
+    }
+
+    pub(crate) fn elapsed_ms(&self, command_id: &str) -> Option<u64> {
+        self.open
+            .get(command_id)
+            .map(|(started, _)| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    pub(crate) fn finish(&mut self, command_id: &str) -> Option<(u64, String)> {
+        self.open.remove(command_id).map(|(started, name)| {
+            (
+                started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                name,
+            )
+        })
+    }
+
+    pub(crate) fn is_tracked(&self, command_id: &str) -> bool {
+        self.open.contains_key(command_id)
+    }
+
+    pub(crate) async fn flush_disconnected(&mut self, sink: Option<DeltaSink<'_>>, runtime: &str) {
+        self.flush_with(
+            sink,
+            runtime,
+            CommandState::Unknown,
+            TerminationReason::TransportDisconnect,
+            "prompt.tool.completed",
+        )
+        .await;
+    }
+
+    pub(crate) async fn flush_timed_out(&mut self, sink: Option<DeltaSink<'_>>, runtime: &str) {
+        self.flush_with(
+            sink,
+            runtime,
+            CommandState::TimedOut,
+            TerminationReason::Timeout,
+            "prompt.tool.failed",
+        )
+        .await;
+    }
+
+    async fn flush_with(
+        &mut self,
+        sink: Option<DeltaSink<'_>>,
+        runtime: &str,
+        state: CommandState,
+        reason: TerminationReason,
+        event_type: &str,
+    ) {
+        let Some(sink) = sink else {
+            self.open.clear();
+            return;
+        };
+        let node = sink
+            .receipts
+            .map(|r| r.execution_node.clone())
+            .unwrap_or_else(ExecutionNode::local);
+        let pending: Vec<_> = self.open.drain().collect();
+        for (command_id, (started, tool_name)) in pending {
+            let mut receipt = CommandReceipt::new(
+                command_id.clone(),
+                sink.task.id.clone(),
+                sink.task.attempts,
+                node.clone(),
+                runtime,
+                state,
+            );
+            receipt.elapsed_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            receipt.termination_reason = Some(reason);
+            let _ = emit_command_event(
+                Some(sink),
+                event_type,
+                &command_id,
+                &tool_name,
+                "",
+                &receipt,
+            )
+            .await;
+        }
+    }
+}
+
+/// Build a `CommandReceipt` for a running command from a `DeltaSink`.
+pub(crate) fn running_receipt(
+    sink: DeltaSink<'_>,
+    command_id: &str,
+    runtime: &str,
+    state: CommandState,
+    elapsed_ms: Option<u64>,
+) -> CommandReceipt {
+    let node = sink
+        .receipts
+        .map(|r| r.execution_node.clone())
+        .unwrap_or_else(ExecutionNode::local);
+    let mut receipt = CommandReceipt::new(
+        command_id,
+        sink.task.id.clone(),
+        sink.task.attempts,
+        node,
+        runtime,
+        state,
+    );
+    receipt.elapsed_ms = elapsed_ms;
+    receipt
+}
+
+/// Fold a run's persisted event stream into deduplicated latest receipts per
+/// `(attempt, command_id)`. Replay/reconnect reads never duplicate commands.
+pub(crate) fn fold_receipts(
+    events: &[EventRecord],
+    command_id_filter: Option<&str>,
+    attempt_filter: Option<i64>,
+) -> Vec<CommandReceipt> {
+    let mut latest: BTreeMap<(i64, String), CommandReceipt> = BTreeMap::new();
+    for ev in events {
+        let Some(raw) = ev.data.get("command_receipt") else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_value::<CommandReceipt>(raw.clone()) else {
+            continue;
+        };
+        if let Some(id) = command_id_filter {
+            if receipt.command_id != id {
+                continue;
+            }
+        }
+        if let Some(attempt) = attempt_filter {
+            if receipt.attempt != attempt {
+                continue;
+            }
+        }
+        latest.insert((receipt.attempt, receipt.command_id.clone()), receipt);
+    }
+    latest.into_values().collect()
+}
+
+/// Query parameters for `GET /api/v1/runs/{id}/commands`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RunCommandsQuery {
+    #[serde(default)]
+    pub(crate) command_id: Option<String>,
+    #[serde(default)]
+    pub(crate) attempt: Option<i64>,
+}
+
+/// Read-only HTTP handler: `GET /api/v1/runs/{id}/commands`.
+/// Returns deduplicated normalized command receipts and runtime capability
+/// without triggering execution or duplicating side effects.
+pub(crate) async fn run_commands(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+    Query(query): Query<RunCommandsQuery>,
+) -> Result<Json<Value>, ServerError> {
+    let task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id.clone()))?;
+    let session_id = task
+        .session_id
+        .as_deref()
+        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    crate::ensure_session(&state, session_id).await?;
+    let events = state.store.event_page(session_id, Some(&id), -1).await?;
+    let commands = fold_receipts(&events, query.command_id.as_deref(), query.attempt);
+    let agent = state.directory.agent(&task.agent_id).ok();
+    let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
+    let capability = receipt_capability(agent, entrypoint, None);
+    let cursor = events.last().map(|ev| ev.seq).unwrap_or(-1);
+    Ok(Json(json!({
+        "run_id": task.id,
+        "session_id": session_id,
+        "task_status": task.status,
+        "attempts": task.attempts,
+        "event_cursor": cursor,
+        "capability": capability,
+        "commands": commands,
+    })))
+}
+
+/// Execute a local command directly and emit a normalized `CommandReceipt`.
+/// Uses `CREATE_NO_WINDOW` on Windows and never auto-retries.
+#[cfg(test)]
+pub(crate) async fn run_local_command_receipt(
+    sink: DeltaSink<'_>,
+    command_id: &str,
+    program: &str,
+    args: &[&str],
+    timeout_duration: Option<std::time::Duration>,
+) -> Result<CommandReceipt, ServerError> {
+    let started = Instant::now();
+    let node = sink
+        .receipts
+        .map(|r| r.execution_node.clone())
+        .unwrap_or_else(ExecutionNode::local);
+
+    let mut running = CommandReceipt::new(
+        command_id,
+        sink.task.id.clone(),
+        sink.task.attempts,
+        node.clone(),
+        "local-exec",
+        CommandState::Running,
+    );
+    running.elapsed_ms = Some(0);
+    emit_command_event(
+        Some(sink),
+        "prompt.tool.started",
+        command_id,
+        program,
+        program,
+        &running,
+    )
+    .await?;
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut receipt = CommandReceipt::new(
+        command_id,
+        sink.task.id.clone(),
+        sink.task.attempts,
+        node,
+        "local-exec",
+        CommandState::Unknown,
+    );
+
+    let spawn_result = cmd.spawn();
+    match spawn_result {
+        Err(error) => {
+            receipt.elapsed_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            receipt.state = CommandState::LaunchFailed;
+            receipt.termination_reason = Some(TerminationReason::LaunchError);
+            attach_output(&mut receipt, sink, &error.to_string());
+        }
+        Ok(child) => {
+            let output_result = match timeout_duration {
+                Some(limit) => tokio::time::timeout(limit, child.wait_with_output()).await,
+                None => Ok(child.wait_with_output().await),
+            };
+            receipt.elapsed_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            match output_result {
+                Err(_) => {
+                    receipt.state = CommandState::TimedOut;
+                    receipt.termination_reason = Some(TerminationReason::Timeout);
+                    receipt.output_summary = Some("command timed out".to_string());
+                }
+                Ok(Err(error)) => {
+                    receipt.state = CommandState::Unknown;
+                    receipt.termination_reason = Some(TerminationReason::Unknown);
+                    attach_output(&mut receipt, sink, &error.to_string());
+                }
+                Ok(Ok(output)) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let had_stderr = !stderr.trim().is_empty();
+                    let exit_code = output.status.code();
+                    let (state, reason, stderr_warning) =
+                        classify_outcome(exit_code, None, None, had_stderr, false);
+                    receipt.state = state;
+                    receipt.exit_code = exit_code;
+                    receipt.termination_reason = Some(reason);
+                    receipt.has_stderr_warning = stderr_warning;
+                    let mut combined = String::new();
+                    push_section(&mut combined, "stdout", &stdout);
+                    push_section(&mut combined, "stderr", &stderr);
+                    attach_output(&mut receipt, sink, &combined);
+                }
+            }
+        }
+    }
+
+    let event_type = if receipt.is_failed_event() {
+        "prompt.tool.failed"
+    } else {
+        "prompt.tool.completed"
+    };
+    emit_command_event(
+        Some(sink),
+        event_type,
+        command_id,
+        program,
+        program,
+        &receipt,
+    )
+    .await?;
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        conversations, new_session, now, run_approvals, timestamp_after_seconds, TaskRecord,
+    };
+    use cuemesh_persist::{SqliteStore, Store};
+    use tempfile::tempdir;
+
+    async fn test_context() -> (
+        tempfile::TempDir,
+        SqliteStore,
+        ArtifactStore,
+        TaskRecord,
+        String,
+    ) {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let artifacts = ArtifactStore::open(dir.path().join("tool-outputs")).unwrap();
+        let session = new_session("tester");
+        store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "run_cmd_1",
+            "agent_id": "tester",
+            "session_id": session.id,
+            "source": "fixture",
+            "kind": "prompt",
+            "prompt": "test commands",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 2,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at
+        }))
+        .unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        let claim = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = conversations::message_record(&session.id, "user", "run commands");
+        assert!(store.prepare_prompt_attempt(&claim, &user).await.unwrap());
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = crate::stream_privacy::Stream::default();
+        let sink = DeltaSink {
+            store: &store,
+            task: &claim,
+            approvals: &approvals,
+            media: None,
+            privacy: &privacy,
+            receipts: None,
+        };
+        sink.mark_dispatch(&user).await.unwrap();
+        (dir, store, artifacts, claim, session.id)
+    }
+
+    #[test]
+    fn classify_distinguishes_exit_stderr_warning_launch_timeout_cancel_and_disconnect() {
+        let (state, reason, warn) = classify_outcome(Some(0), Some("completed"), None, true, false);
+        assert_eq!(state, CommandState::Exited);
+        assert_eq!(reason, TerminationReason::Exit);
+        assert!(warn);
+
+        let (state, reason, warn) = classify_outcome(Some(7), Some("failed"), None, true, true);
+        assert_eq!(state, CommandState::Exited);
+        assert_eq!(reason, TerminationReason::Exit);
+        assert!(!warn);
+
+        let (state, reason, _) =
+            classify_outcome(None, None, Some("program not found: ENOENT"), false, true);
+        assert_eq!(state, CommandState::LaunchFailed);
+        assert_eq!(reason, TerminationReason::LaunchError);
+
+        let (state, reason, _) = classify_outcome(None, Some("timedOut"), None, false, true);
+        assert_eq!(state, CommandState::TimedOut);
+        assert_eq!(reason, TerminationReason::Timeout);
+
+        let (state, reason, _) = classify_outcome(None, Some("cancelled"), None, false, false);
+        assert_eq!(state, CommandState::Cancelled);
+        assert_eq!(reason, TerminationReason::Cancelled);
+
+        let (state, reason, _) = classify_outcome(None, Some("disconnected"), None, false, false);
+        assert_eq!(state, CommandState::Unknown);
+        assert_eq!(reason, TerminationReason::TransportDisconnect);
+        assert_eq!(state.tool_event_status(None), "unknown");
+    }
+
+    #[test]
+    fn execution_node_and_unsupported_capability_are_honest() {
+        let model_agent = AgentManifest {
+            agent_type: AgentType::ModelApi,
+            ..Default::default()
+        };
+        let cap = receipt_capability(Some(&model_agent), None, None);
+        assert_eq!(cap.status, ReceiptCapabilityStatus::Unsupported);
+        assert!(!cap.supports_exit_code);
+
+        let local_entry: Entrypoint =
+            serde_json::from_value(json!({"command": ["codex", "app-server"]})).unwrap();
+        assert_eq!(
+            execution_node_for_entrypoint(&local_entry).kind,
+            ExecutionNodeKind::Local
+        );
+
+        let sandbox_entry: Entrypoint = serde_json::from_value(json!({
+            "command": ["codex", "app-server"],
+            "sandbox": "workspace-write"
+        }))
+        .unwrap();
+        assert_eq!(
+            execution_node_for_entrypoint(&sandbox_entry),
+            ExecutionNode::sandbox(Some("workspace-write".into()))
+        );
+
+        let remote_entry: Entrypoint = serde_json::from_value(json!({
+            "endpoint": "https://example.invalid/acp"
+        }))
+        .unwrap();
+        assert_eq!(
+            execution_node_for_entrypoint(&remote_entry).kind,
+            ExecutionNodeKind::Remote
+        );
+    }
+
+    #[tokio::test]
+    async fn real_windows_commands_distinguish_stderr_warning_nonzero_exit_and_missing_binary() {
+        let (_dir, store, artifacts, claim, session_id) = test_context().await;
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = crate::stream_privacy::Stream::default();
+        let node = ExecutionNode::local();
+        let receipt_sink = ReceiptSink {
+            store: Some(&artifacts),
+            base_url: "http://127.0.0.1:0",
+            execution_node: &node,
+        };
+        let sink = DeltaSink {
+            store: &store,
+            task: &claim,
+            approvals: &approvals,
+            media: None,
+            privacy: &privacy,
+            receipts: Some(receipt_sink),
+        };
+
+        #[cfg(windows)]
+        let (warn_prog, warn_args, fail_prog, fail_args) = (
+            "cmd.exe",
+            vec!["/c", "echo warn-msg 1>&2 && echo ok-msg && exit /b 0"],
+            "cmd.exe",
+            vec!["/c", "echo fail-msg 1>&2 && exit /b 7"],
+        );
+        #[cfg(not(windows))]
+        let (warn_prog, warn_args, fail_prog, fail_args) = (
+            "sh",
+            vec!["-c", "echo warn-msg >&2; echo ok-msg; exit 0"],
+            "sh",
+            vec!["-c", "echo fail-msg >&2; exit 7"],
+        );
+
+        let warn_receipt = run_local_command_receipt(sink, "cmd-warn", warn_prog, &warn_args, None)
+            .await
+            .unwrap();
+        assert_eq!(warn_receipt.state, CommandState::Exited);
+        assert_eq!(warn_receipt.exit_code, Some(0));
+        assert!(warn_receipt.has_stderr_warning);
+        assert_eq!(warn_receipt.event_status(), "done");
+        assert_eq!(
+            warn_receipt.termination_reason,
+            Some(TerminationReason::Exit)
+        );
+        assert!(warn_receipt.elapsed_ms.is_some());
+        assert!(warn_receipt
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("warn-msg"));
+
+        let fail_receipt = run_local_command_receipt(sink, "cmd-fail", fail_prog, &fail_args, None)
+            .await
+            .unwrap();
+        assert_eq!(fail_receipt.state, CommandState::Exited);
+        assert_eq!(fail_receipt.exit_code, Some(7));
+        assert_eq!(fail_receipt.event_status(), "failed");
+        assert!(!fail_receipt.has_stderr_warning);
+
+        let missing_receipt = run_local_command_receipt(
+            sink,
+            "cmd-missing",
+            "cuemesh-definitely-missing-command-159",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_receipt.state, CommandState::LaunchFailed);
+        assert_eq!(missing_receipt.exit_code, None);
+        assert_eq!(
+            missing_receipt.termination_reason,
+            Some(TerminationReason::LaunchError)
+        );
+        assert_eq!(missing_receipt.event_status(), "failed");
+
+        // Enclosing task status stays independent of command failures.
+        assert_eq!(
+            store.get_task(&claim.id).await.unwrap().unwrap().status,
+            "running"
+        );
+
+        // Reconnect folds events cleanly with no duplicate commands.
+        let events = store
+            .event_page(&session_id, Some(&claim.id), -1)
+            .await
+            .unwrap();
+        let folded = fold_receipts(&events, None, None);
+        assert_eq!(folded.len(), 3);
+        let ids: Vec<_> = folded.iter().map(|r| r.command_id.as_str()).collect();
+        assert_eq!(ids, vec!["cmd-fail", "cmd-missing", "cmd-warn"]);
+    }
+
+    #[tokio::test]
+    async fn large_output_is_bounded_redacted_and_linked_as_authorized_artifact() {
+        let (_dir, store, artifacts, claim, session_id) = test_context().await;
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = crate::stream_privacy::Stream::default();
+        let node = ExecutionNode::sandbox(Some("test-sandbox".into()));
+        let sink = DeltaSink {
+            store: &store,
+            task: &claim,
+            approvals: &approvals,
+            media: None,
+            privacy: &privacy,
+            receipts: Some(ReceiptSink {
+                store: Some(&artifacts),
+                base_url: "http://127.0.0.1:0",
+                execution_node: &node,
+            }),
+        };
+
+        let huge = format!(
+            "\u{1b}[31mSTART\u{1b}[0m api_key=super-secret-value-999\n{}\nEND_SENTINEL",
+            "line-payload\n".repeat(400)
+        );
+        let mut receipt = running_receipt(
+            sink,
+            "cmd-huge",
+            "codex-app-server",
+            CommandState::Exited,
+            Some(42),
+        );
+        receipt.exit_code = Some(1);
+        receipt.termination_reason = Some(TerminationReason::Exit);
+        attach_output(&mut receipt, sink, &huge);
+
+        assert!(receipt.output_bounded);
+        let summary = receipt.output_summary.as_deref().unwrap();
+        assert!(summary.chars().count() < huge.chars().count());
+        assert!(!summary.contains("super-secret-value-999"));
+        assert!(!summary.contains("\u{1b}[31m"));
+        assert!(summary.contains("START"));
+        assert!(summary.contains("END_SENTINEL"));
+        let artifact = receipt.log_artifact.as_ref().expect("artifact linked");
+        let page = tool_output_preview::read_tool_output_range(
+            &artifacts,
+            &tool_output_preview::ToolOutputRange {
+                id: &artifact.id,
+                session_id: &session_id,
+                read_token: &artifact.read_token,
+                file: None,
+                start_line: 0,
+                end_line: 10,
+                char_offset: 0,
+            },
+        )
+        .unwrap();
+        let first_line = page["lines"][0].as_str().unwrap();
+        assert!(!first_line.contains("super-secret-value-999"));
+        assert!(first_line.contains("[REDACTED]"));
+
+        // Foreign session cannot read the linked log artifact.
+        let denied = tool_output_preview::read_tool_output_range(
+            &artifacts,
+            &tool_output_preview::ToolOutputRange {
+                id: &artifact.id,
+                session_id: "other-session",
+                read_token: &artifact.read_token,
+                file: None,
+                start_line: 0,
+                end_line: 10,
+                char_offset: 0,
+            },
+        );
+        assert!(matches!(
+            denied,
+            Err(tool_output_preview::ToolOutputError::Forbidden)
+        ));
+
+        emit_command_event(
+            Some(sink),
+            "prompt.tool.failed",
+            "cmd-huge",
+            "bash",
+            "bash",
+            &receipt,
+        )
+        .await
+        .unwrap();
+        let events = store
+            .event_page(&session_id, Some(&claim.id), -1)
+            .await
+            .unwrap();
+        let folded = fold_receipts(&events, Some("cmd-huge"), Some(claim.attempts));
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].exit_code, Some(1));
+        assert_eq!(folded[0].execution_node.kind, ExecutionNodeKind::Sandbox);
+    }
+
+    #[tokio::test]
+    async fn transport_disconnect_records_unknown_not_failure() {
+        let (_dir, store, _artifacts, claim, session_id) = test_context().await;
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = crate::stream_privacy::Stream::default();
+        let sink = DeltaSink {
+            store: &store,
+            task: &claim,
+            approvals: &approvals,
+            media: None,
+            privacy: &privacy,
+            receipts: None,
+        };
+        let mut tracker = CommandTracker::default();
+        tracker.start("cmd-inflight", "bash");
+        tracker.flush_disconnected(Some(sink), "acp").await;
+
+        let events = store
+            .event_page(&session_id, Some(&claim.id), -1)
+            .await
+            .unwrap();
+        let folded = fold_receipts(&events, None, None);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].state, CommandState::Unknown);
+        assert_eq!(
+            folded[0].termination_reason,
+            Some(TerminationReason::TransportDisconnect)
+        );
+        assert_eq!(folded[0].event_status(), "unknown");
+        assert_eq!(folded[0].exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn acp_terminal_updates_and_reconnect_fold_without_replaying_commands() {
+        let (_dir, store, artifacts, claim, session_id) = test_context().await;
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = crate::stream_privacy::Stream::default();
+        let node = ExecutionNode::remote(Some("node-1".into()));
+        let sink = DeltaSink {
+            store: &store,
+            task: &claim,
+            approvals: &approvals,
+            media: None,
+            privacy: &privacy,
+            receipts: Some(ReceiptSink {
+                store: Some(&artifacts),
+                base_url: "http://127.0.0.1:0",
+                execution_node: &node,
+            }),
+        };
+        let mut tracker = CommandTracker::default();
+        let start = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "acp-cmd-1",
+            "kind": "execute",
+            "title": "cargo test",
+            "status": "in_progress"
+        });
+        crate::acp_emit_command_receipt(&start, Some(sink), &mut tracker)
+            .await
+            .unwrap();
+        let end = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "acp-cmd-1",
+            "status": "completed",
+            "rawOutput": {
+                "exitCode": 0,
+                "stdout": "all passed",
+                "stderr": "warning: unused variable"
+            }
+        });
+        crate::acp_emit_command_receipt(&end, Some(sink), &mut tracker)
+            .await
+            .unwrap();
+
+        let events = store
+            .event_page(&session_id, Some(&claim.id), -1)
+            .await
+            .unwrap();
+        let folded = fold_receipts(&events, None, None);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].command_id, "acp-cmd-1");
+        assert_eq!(folded[0].execution_node.kind, ExecutionNodeKind::Remote);
+        assert_eq!(folded[0].state, CommandState::Exited);
+        assert_eq!(folded[0].exit_code, Some(0));
+        assert!(folded[0].has_stderr_warning);
+        assert_eq!(folded[0].event_status(), "done");
+
+        // Reconnect from mid-stream cursor sees only subsequent events and
+        // never produces duplicate receipts.
+        let mid_cursor = events.first().unwrap().seq;
+        let tail = store
+            .event_page(&session_id, Some(&claim.id), mid_cursor)
+            .await
+            .unwrap();
+        let tail_folded = fold_receipts(&tail, None, None);
+        assert_eq!(tail_folded.len(), 1);
+        assert_eq!(tail_folded[0].state, CommandState::Exited);
+
+        // Timed-out command emits distinct TimedOut state.
+        let mut timeout_tracker = CommandTracker::default();
+        timeout_tracker.start("acp-cmd-timeout", "sleep");
+        timeout_tracker.flush_timed_out(Some(sink), "acp").await;
+        let after_timeout = store
+            .event_page(&session_id, Some(&claim.id), -1)
+            .await
+            .unwrap();
+        let timeout_receipt = fold_receipts(&after_timeout, Some("acp-cmd-timeout"), None);
+        assert_eq!(timeout_receipt.len(), 1);
+        assert_eq!(timeout_receipt[0].state, CommandState::TimedOut);
+        assert_eq!(
+            timeout_receipt[0].termination_reason,
+            Some(TerminationReason::Timeout)
+        );
+        assert_eq!(timeout_receipt[0].event_status(), "failed");
+    }
+
+    #[tokio::test]
+    async fn run_commands_http_route_reports_receipts_and_unsupported_capability() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let tmp = tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: t }\nagents:\n  - id: cloud-model\n    name: Cloud\n    type: model-api\n    entrypoints:\n      model:\n        protocol: responses\n        base_url: http://127.0.0.1:9999\n        model: gpt-5\n",
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let state = crate::AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let app = crate::router(state.clone());
+
+        let session = new_session("cloud-model");
+        state.store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "run_http_cmd",
+            "agent_id": "cloud-model",
+            "session_id": session.id,
+            "source": "test",
+            "kind": "prompt",
+            "prompt": "hi",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at
+        }))
+        .unwrap();
+        state.store.enqueue_task(&task, None).await.unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs/run_http_cmd/commands")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["run_id"], "run_http_cmd");
+        assert_eq!(json["capability"]["status"], "unsupported");
+        assert_eq!(json["capability"]["runtime"], "model-api");
+        assert_eq!(json["commands"], json!([]));
+    }
+}

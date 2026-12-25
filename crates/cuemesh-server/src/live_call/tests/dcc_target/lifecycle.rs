@@ -93,6 +93,7 @@ async fn pending_options(
                 approvals: &owner.pending_run_approvals,
                 media: None,
                 privacy: &privacy,
+                receipts: None,
             },
             &params,
             None,

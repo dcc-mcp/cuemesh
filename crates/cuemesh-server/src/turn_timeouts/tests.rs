@@ -180,6 +180,7 @@ async fn timeout_record_contains_reason_and_produced_output() {
         approvals: &approvals,
         media: None,
         privacy: &privacy,
+        receipts: None,
     };
     let timeout = TurnTimeout {
         reason: TimeoutReason::Idle,

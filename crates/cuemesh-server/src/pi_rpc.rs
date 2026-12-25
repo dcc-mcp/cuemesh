@@ -744,6 +744,7 @@ struct TurnState {
     output: String,
     current_message_streamed: bool,
     tools: HashMap<String, String>,
+    commands: command_receipts::CommandTracker,
     usage: UsageAccumulator,
     last_raw_usage_event: Option<Value>,
     model: Option<String>,
@@ -767,6 +768,7 @@ impl TurnState {
             output: String::new(),
             current_message_streamed: false,
             tools: HashMap::new(),
+            commands: command_receipts::CommandTracker::default(),
             usage: UsageAccumulator::default(),
             last_raw_usage_event: None,
             model: options.as_ref().and_then(|opts| opts.model.clone()),
@@ -946,32 +948,81 @@ async fn handle_event(
             let name = value["toolName"].as_str().unwrap_or("tool").to_owned();
             let args = value.get("args");
             let kind = pi_tool_kind(&name, args);
+            let title = format_tool_label(&name, summarize_tool_input(args).as_deref());
             turn.tools.insert(id.clone(), name.clone());
-            emit_tool_event(
-                Some(sink),
-                "prompt.tool.started",
-                &id,
-                &name,
-                &format_tool_label(&name, summarize_tool_input(args).as_deref()),
-                "running",
-                kind,
-            )
-            .await?;
+            if kind == Some(ToolKind::CommandExecution) {
+                turn.commands.start(&id, &name);
+                let receipt = command_receipts::running_receipt(
+                    sink,
+                    &id,
+                    PROTOCOL,
+                    command_receipts::CommandState::Running,
+                    Some(0),
+                );
+                command_receipts::emit_command_event(
+                    Some(sink),
+                    "prompt.tool.started",
+                    &id,
+                    &name,
+                    &title,
+                    &receipt,
+                )
+                .await?;
+            } else {
+                emit_tool_event(
+                    Some(sink),
+                    "prompt.tool.started",
+                    &id,
+                    &name,
+                    &title,
+                    "running",
+                    kind,
+                )
+                .await?;
+            }
         }
         "tool_execution_update" => {
             let id = value["toolCallId"].as_str().unwrap_or("tool").to_owned();
             let name = value["toolName"].as_str().unwrap_or("tool").to_owned();
             let args = value.get("args");
-            emit_tool_event(
-                Some(sink),
-                "prompt.tool.updated",
-                &id,
-                &name,
-                &format_tool_label(&name, summarize_tool_input(args).as_deref()),
-                "running",
-                pi_tool_kind(&name, args),
-            )
-            .await?;
+            let kind = pi_tool_kind(&name, args);
+            let title = format_tool_label(&name, summarize_tool_input(args).as_deref());
+            if kind == Some(ToolKind::CommandExecution) || turn.commands.is_tracked(&id) {
+                turn.commands.start(&id, &name);
+                let mut receipt = command_receipts::running_receipt(
+                    sink,
+                    &id,
+                    PROTOCOL,
+                    command_receipts::CommandState::Running,
+                    turn.commands.elapsed_ms(&id),
+                );
+                let partial = value
+                    .get("partialResult")
+                    .or_else(|| value.get("result"))
+                    .unwrap_or(value);
+                let extracted = command_receipts::extract_payload(partial, Some(value));
+                command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
+                command_receipts::emit_command_event(
+                    Some(sink),
+                    "prompt.tool.updated",
+                    &id,
+                    &name,
+                    &title,
+                    &receipt,
+                )
+                .await?;
+            } else {
+                emit_tool_event(
+                    Some(sink),
+                    "prompt.tool.updated",
+                    &id,
+                    &name,
+                    &title,
+                    "running",
+                    kind,
+                )
+                .await?;
+            }
         }
         "tool_execution_end" => {
             let id = value["toolCallId"].as_str().unwrap_or("tool").to_owned();
@@ -981,20 +1032,58 @@ async fn handle_event(
                 .or_else(|| value["toolName"].as_str().map(str::to_owned))
                 .unwrap_or_default();
             let failed = value["isError"].as_bool().unwrap_or(false);
-            emit_tool_event(
-                Some(sink),
-                if failed {
+            if let Some((elapsed_ms, tracked_name)) = turn.commands.finish(&id) {
+                let effective_name = if name.is_empty() { tracked_name } else { name };
+                let result_val = value.get("result").unwrap_or(value);
+                let extracted = command_receipts::extract_payload(result_val, Some(value));
+                let (state, reason, stderr_warning) = command_receipts::classify_outcome(
+                    extracted.exit_code,
+                    extracted.status_hint.as_deref(),
+                    extracted.error_text.as_deref(),
+                    extracted.had_stderr,
+                    failed,
+                );
+                let mut receipt = command_receipts::running_receipt(
+                    sink,
+                    &id,
+                    PROTOCOL,
+                    state,
+                    Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
+                );
+                receipt.exit_code = extracted.exit_code;
+                receipt.termination_reason = Some(reason);
+                receipt.has_stderr_warning = stderr_warning;
+                command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
+                let event_type = if receipt.is_failed_event() {
                     "prompt.tool.failed"
                 } else {
                     "prompt.tool.completed"
-                },
-                &id,
-                &name,
-                "",
-                if failed { "failed" } else { "done" },
-                None,
-            )
-            .await?;
+                };
+                command_receipts::emit_command_event(
+                    Some(sink),
+                    event_type,
+                    &id,
+                    &effective_name,
+                    "",
+                    &receipt,
+                )
+                .await?;
+            } else {
+                emit_tool_event(
+                    Some(sink),
+                    if failed {
+                        "prompt.tool.failed"
+                    } else {
+                        "prompt.tool.completed"
+                    },
+                    &id,
+                    &name,
+                    "",
+                    if failed { "failed" } else { "done" },
+                    None,
+                )
+                .await?;
+            }
         }
         "thinking_level_changed" => {
             if let Some(level) = value.get("level").and_then(Value::as_str) {
@@ -1629,6 +1718,10 @@ pub(super) async fn prompt(
     // Close stdin and allow pi to flush and dispose before checking session files.
     process.shutdown(Duration::from_secs(5)).await;
 
+    if outcome.is_err() {
+        turn.commands.flush_disconnected(Some(sink), PROTOCOL).await;
+    }
+
     if outcome.is_ok() {
         let effective_session = turn.pi_session.as_deref().or(resume);
         let stored_model = match (&turn.model_provider, &turn.model) {
@@ -1997,6 +2090,7 @@ agents:
                 approvals: &self.state.pending_run_approvals,
                 media: None,
                 privacy: &privacy,
+                receipts: None,
             };
             let blocks = json!([{"type":"text","text":task.prompt}]);
             prompt(
@@ -2842,6 +2936,7 @@ agents:
                 approvals: &state.pending_run_approvals,
                 media: None,
                 privacy: &privacy,
+                receipts: None,
             };
             let blocks = json!([{"type": "text", "text": "/check-dialog"}]);
             let (out, _) = prompt(
@@ -2971,6 +3066,7 @@ process.stdin.on('data', (d) => {
             approvals: &fake.state.pending_run_approvals,
             media: None,
             privacy: &privacy,
+            receipts: None,
         };
         let bad_blocks = json!([{"type": "audio", "data": "abc"}]);
         let err = prompt(
@@ -3194,6 +3290,7 @@ process.stdin.on('data', (d) => {
             approvals: &fake.state.pending_run_approvals,
             media: None,
             privacy: &privacy,
+            receipts: None,
         };
         let blocks = json!([{"type": "text", "text": task.prompt}]);
         let (out, _) = prompt(
@@ -3334,6 +3431,7 @@ process.stdin.on('end', () => { clearInterval(timer); process.exit(0); });
             approvals: &state.pending_run_approvals,
             media: None,
             privacy: &privacy,
+            receipts: None,
         };
         let mut turn = TurnState::new(&sink);
         let started = Instant::now();

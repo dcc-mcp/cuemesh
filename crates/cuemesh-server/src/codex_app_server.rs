@@ -804,8 +804,10 @@ pub(super) async fn prompt(
     let progress = Arc::new(tokio::sync::Notify::new());
     // A tool call is silent while it runs; an open one earns the longer limit.
     let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut active_commands = command_receipts::CommandTracker::default();
     let agent_id_owned = sink.task.agent_id.clone();
     let turn_result = {
+        let active_commands = &mut active_commands;
         let turn_future = async {
             let mut output = String::new();
             let mut last_turn_error: Option<String> = None;
@@ -965,16 +967,36 @@ pub(super) async fn prompt(
                                 Some(s) => format!("{s} · {raw_name}"),
                                 None => format_tool_label(raw_name, None),
                             };
-                            emit_tool_event(
-                                Some(sink),
-                                "prompt.tool.started",
-                                tid,
-                                raw_name,
-                                &label,
-                                "running",
-                                Some(kind),
-                            )
-                            .await?;
+                            if kind == ToolKind::CommandExecution {
+                                active_commands.start(tid, raw_name);
+                                let receipt = command_receipts::running_receipt(
+                                    sink,
+                                    tid,
+                                    "codex-app-server",
+                                    command_receipts::CommandState::Running,
+                                    Some(0),
+                                );
+                                command_receipts::emit_command_event(
+                                    Some(sink),
+                                    "prompt.tool.started",
+                                    tid,
+                                    raw_name,
+                                    &label,
+                                    &receipt,
+                                )
+                                .await?;
+                            } else {
+                                emit_tool_event(
+                                    Some(sink),
+                                    "prompt.tool.started",
+                                    tid,
+                                    raw_name,
+                                    &label,
+                                    "running",
+                                    Some(kind),
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Some("item/completed") if event["turnId"] == turn_id => {
@@ -1001,16 +1023,55 @@ pub(super) async fn prompt(
                             let tid = item["id"].as_str().unwrap_or("codex_tool");
                             let failed = item["status"].as_str() == Some("failed")
                                 || item.get("error").is_some_and(|e| !e.is_null());
-                            emit_tool_event(
-                                Some(sink),
-                                "prompt.tool.completed",
-                                tid,
-                                item_type,
-                                "",
-                                if failed { "failed" } else { "done" },
-                                Some(kind),
-                            )
-                            .await?;
+                            if kind == ToolKind::CommandExecution {
+                                let (elapsed_ms, _) = active_commands
+                                    .finish(tid)
+                                    .unwrap_or_else(|| (0, item_type.to_owned()));
+                                let extracted = command_receipts::extract_payload(item, None);
+                                let (state, reason, stderr_warning) =
+                                    command_receipts::classify_outcome(
+                                        extracted.exit_code,
+                                        extracted.status_hint.as_deref(),
+                                        extracted.error_text.as_deref(),
+                                        extracted.had_stderr,
+                                        failed,
+                                    );
+                                let mut receipt = command_receipts::running_receipt(
+                                    sink,
+                                    tid,
+                                    "codex-app-server",
+                                    state,
+                                    Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
+                                );
+                                receipt.exit_code = extracted.exit_code;
+                                receipt.termination_reason = Some(reason);
+                                receipt.has_stderr_warning = stderr_warning;
+                                command_receipts::attach_output(
+                                    &mut receipt,
+                                    sink,
+                                    &extracted.combined,
+                                );
+                                command_receipts::emit_command_event(
+                                    Some(sink),
+                                    "prompt.tool.completed",
+                                    tid,
+                                    item_type,
+                                    "",
+                                    &receipt,
+                                )
+                                .await?;
+                            } else {
+                                emit_tool_event(
+                                    Some(sink),
+                                    "prompt.tool.completed",
+                                    tid,
+                                    item_type,
+                                    "",
+                                    if failed { "failed" } else { "done" },
+                                    Some(kind),
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Some("item/agentMessage/delta") if event["turnId"] == turn_id => {
@@ -1077,6 +1138,20 @@ pub(super) async fn prompt(
             error = watchdog => Err(error),
         }
     };
+
+    match &turn_result {
+        Err(ServerError::Timeout(_)) => {
+            active_commands
+                .flush_timed_out(Some(sink), "codex-app-server")
+                .await;
+        }
+        Err(_) => {
+            active_commands
+                .flush_disconnected(Some(sink), "codex-app-server")
+                .await;
+        }
+        Ok(_) => {}
+    }
 
     match turn_result {
         Ok(output) => {
@@ -2072,6 +2147,7 @@ mod image_tests {
                 approvals: &approvals,
                 media: None,
                 privacy: &crate::stream_privacy::Stream::default(),
+                receipts: None,
             },
             &user,
             None,
@@ -2418,6 +2494,7 @@ mod image_tests {
                 approvals: &approvals,
                 media: None,
                 privacy: &crate::stream_privacy::Stream::default(),
+                receipts: None,
             },
             &user,
             Some((&pool, "work")),

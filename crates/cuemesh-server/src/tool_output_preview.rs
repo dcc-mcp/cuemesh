@@ -396,6 +396,46 @@ pub(crate) fn bound_tool_output(
     }
 }
 
+/// Bound and sanitize command execution output for structured receipts.
+/// Unlike `bound_tool_output`, short outputs are still sanitized so ANSI
+/// escapes and credentials never enter event summaries, and the summary omits
+/// inline artifact prose because the receipt carries `log_artifact` separately.
+pub(crate) fn bound_command_output(
+    store: Result<ArtifactStore, ArtifactStoreError>,
+    session_id: Option<&str>,
+    run_id: &str,
+    base_url: &str,
+    raw_text: &str,
+    privacy: &crate::stream_privacy::Stream<'_>,
+    summary_chars: usize,
+) -> BoundedToolOutput {
+    let sanitized = privacy.complete(&sanitize_tool_text(raw_text));
+    if sanitized.chars().count() <= summary_chars {
+        return BoundedToolOutput {
+            text: sanitized,
+            artifact_ref: None,
+            artifact_unavailable: false,
+            bounded: false,
+        };
+    }
+    match store
+        .and_then(|store| persist_tool_output(&store, session_id, run_id, &sanitized, base_url))
+    {
+        Ok(reference) => BoundedToolOutput {
+            text: bounded_preview_with_budget(&sanitized, summary_chars),
+            artifact_ref: Some(reference),
+            artifact_unavailable: false,
+            bounded: true,
+        },
+        Err(_) => BoundedToolOutput {
+            text: bounded_preview_with_budget(&sanitized, summary_chars),
+            artifact_ref: None,
+            artifact_unavailable: true,
+            bounded: true,
+        },
+    }
+}
+
 /// Bound a structured JSON tool result without breaking its envelope. The full
 /// sanitized JSON is persisted; only oversized string fields and oversized
 /// arrays are replaced in the model-facing copy, so status, error codes,
