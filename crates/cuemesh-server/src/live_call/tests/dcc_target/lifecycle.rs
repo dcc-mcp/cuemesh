@@ -95,6 +95,7 @@ async fn pending_options(
                 privacy: &privacy,
             },
             &params,
+            None,
         )
         .await
     });

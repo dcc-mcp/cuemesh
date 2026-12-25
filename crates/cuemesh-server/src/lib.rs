@@ -71,6 +71,7 @@ mod thread_recall;
 mod tool_activity;
 mod tool_output_preview;
 mod turn_admission;
+mod turn_timeouts;
 mod web_chat;
 mod work;
 mod work_trackers;
@@ -218,6 +219,8 @@ struct AcpProcess {
     allow_implicit_permission: bool,
     legacy_model_option: bool,
     legacy_mode_option: bool,
+    /// Shared with the active turn's timeout watchdog and approval wait.
+    activity: turn_timeouts::TurnActivity,
 }
 
 impl AcpProcess {
@@ -3043,10 +3046,6 @@ async fn prompt_acp_session(
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
     };
-    let acp_timeout_ms = std::env::var("CUEMESH_CLAUDE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300_000);
     let response = acp_request_inner(
         state,
         agent_id,
@@ -3054,7 +3053,7 @@ async fn prompt_acp_session(
             method: "session/prompt".into(),
             params: json!({ "sessionId": upstream, "prompt": prompt }),
             id: json!(format!("cuemesh-{}-{}", task.id, task.attempts)),
-            timeout_ms: Some(acp_timeout_ms),
+            timeout_ms: None,
         },
         Some(sink),
         Some(&runtime_key),
@@ -3508,7 +3507,12 @@ async fn acp_request_inner(
         .get("sessionId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let timeout_ms = request.timeout_ms.unwrap_or(30_000);
+    let is_prompt = request.method == "session/prompt";
+    let limits = if is_prompt {
+        turn_timeouts::acp_turn_timeouts(|name| std::env::var(name).ok())
+    } else {
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(request.timeout_ms.unwrap_or(30_000)))
+    };
 
     if request.method == "session/close" {
         if let Some(session_id) = session_id {
@@ -3542,7 +3546,19 @@ async fn acp_request_inner(
                         sink.arm_dispatch().await?;
                     }
                 }
-                let response = acp_send_request(&mut process, rpc, timeout_ms, delta_sink).await?;
+                let is_prompt = is_prompt && delta_sink.is_some();
+                let response = acp_send_request(
+                    &mut process,
+                    rpc,
+                    limits,
+                    delta_sink,
+                    if is_prompt {
+                        Some((state, id, Some(session_id.as_str()), scope))
+                    } else {
+                        None
+                    },
+                )
+                .await?;
                 return Ok(Json(add_acp_output(
                     response,
                     std::mem::take(&mut process.output),
@@ -3576,7 +3592,7 @@ async fn acp_request_inner(
                 "clientCapabilities": {}
             }
         });
-        let response = acp_send_request(&mut process_guard, initialize, timeout_ms, None).await?;
+        let response = acp_send_request(&mut process_guard, initialize, limits, None, None).await?;
         if response.get("error").is_some() {
             return Ok(Json(json!({
                 "jsonrpc": "2.0",
@@ -3603,7 +3619,7 @@ async fn acp_request_inner(
                 }
             }
         }
-        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+        acp_send_request(&mut process_guard, rpc, limits, None, None).await?
     } else {
         // The runtime is running now. Record the dispatch as the last durable
         // write before the prompt bytes, so a crash here is genuinely uncertain.
@@ -3612,7 +3628,7 @@ async fn acp_request_inner(
                 sink.arm_dispatch().await?;
             }
         }
-        acp_send_request(&mut process_guard, rpc, timeout_ms, None).await?
+        acp_send_request(&mut process_guard, rpc, limits, None, None).await?
     };
     drop(process_guard);
 
@@ -3679,7 +3695,7 @@ async fn claude_cli_request(
             let output = claude_cli_send_prompt(
                 &mut process,
                 &prompt,
-                request.timeout_ms.unwrap_or(30_000),
+                turn_timeouts::acp_turn_timeouts(|name| std::env::var(name).ok()),
                 delta_sink,
             )
             .await?;
@@ -4001,6 +4017,7 @@ async fn spawn_agent_process(
         allow_implicit_permission: !runtime_discovery::is_automatic(entrypoint),
         legacy_model_option: false,
         legacy_mode_option: false,
+        activity: turn_timeouts::TurnActivity::new(),
     })
 }
 
@@ -4078,7 +4095,7 @@ mod claude_steer_tests {
 async fn claude_cli_send_prompt(
     process: &mut AcpProcess,
     prompt: &[Value],
-    timeout_ms: u64,
+    limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
 ) -> Result<ClaudePromptOutput, ServerError> {
     let request = json!({
@@ -4099,7 +4116,14 @@ async fn claude_cli_send_prompt(
         })?;
     }
 
-    timeout(Duration::from_millis(timeout_ms), async {
+    let activity = process.activity.clone();
+    let mut watchdog = std::pin::pin!(turn_timeouts::turn_watchdog(activity.clone(), limits));
+    let cancellation = Arc::new(std::sync::Mutex::new(None::<cuemesh_lifecycle::ContainedChild>));
+    let timeout_state = Arc::new(std::sync::Mutex::new((false, String::new(), None::<String>)));
+    let loop_future = {
+        let timeout_state_for_loop = timeout_state.clone();
+        let process = &mut *process;
+        async move {
         let mut subturn_text = String::new();
         let mut model = None;
         let mut streamed = false;
@@ -4128,6 +4152,9 @@ async fn claude_cli_send_prompt(
                 }
             };
 
+            // Any frame proves the runtime is alive.
+            activity.notify();
+
             // Child messages never own the parent response or its media.
             if !response["parent_tool_use_id"].is_null() {
                 continue;
@@ -4150,6 +4177,7 @@ async fn claude_cli_send_prompt(
                 streamed = false;
                 if !active_tool_ids.iter().any(|id| id == tool_id) {
                     active_tool_ids.push(tool_id.to_owned());
+                    activity.open_tool();
                 }
                 emit_tool_event(
                     delta_sink,
@@ -4220,6 +4248,7 @@ async fn claude_cli_send_prompt(
                                     "prompt.tool.updated"
                                 } else {
                                     active_tool_ids.push(tid.to_owned());
+                                    activity.open_tool();
                                     "prompt.tool.started"
                                 };
                                 emit_tool_event(
@@ -4256,7 +4285,11 @@ async fn claude_cli_send_prompt(
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool");
+                            let before = active_tool_ids.len();
                             active_tool_ids.retain(|id| id != tid);
+                            if active_tool_ids.len() < before {
+                                activity.close_tool();
+                            }
                             let is_err =
                                 it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             emit_tool_event(
@@ -4376,6 +4409,8 @@ async fn claude_cli_send_prompt(
                 .and_then(Value::as_f64)
                 .filter(|cost| cost.is_finite() && *cost >= 0.0)
                 .map(|cost| (cost * 1_000_000.0).round() as i64);
+            *timeout_state_for_loop.lock().unwrap_or_else(|e| e.into_inner()) =
+                (streamed, String::new(), awaiting.clone());
             return Ok(ClaudePromptOutput {
                 text,
                 usage: json!({
@@ -4388,9 +4423,35 @@ async fn claude_cli_send_prompt(
                 }),
             });
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("Claude CLI request timed out".to_string()))?
+        }
+    };
+    let mut loop_future = std::pin::pin!(loop_future);
+    let outcome = tokio::select! {
+        result = &mut loop_future => result,
+        fired = &mut watchdog => {
+            let (streamed, _, awaiting) = timeout_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let _ = turn_timeouts::record_timeout(
+                delta_sink,
+                fired,
+                awaiting.as_deref(),
+                streamed,
+                "claude-cli",
+            )
+            .await;
+            let mut child = cancellation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(child) = child.as_mut() {
+                let _ = child.kill().await;
+            }
+            return Err(fired.error("Claude CLI"));
+        }
+    };
+    outcome
 }
 
 fn claude_text_delta(response: &Value) -> Option<&str> {
@@ -4717,8 +4778,9 @@ fn merge_legacy_session_options(process: &mut AcpProcess, result: &Value) {
 async fn acp_send_request(
     process: &mut AcpProcess,
     request: Value,
-    timeout_ms: u64,
+    limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
+    cancel_target: Option<(&AppState, &str, Option<&str>, Option<&str>)>,
 ) -> Result<Value, ServerError> {
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
     if matches!(
@@ -4736,7 +4798,8 @@ async fn acp_send_request(
         ServerError::InvalidRequest(format!("ACP request flush failed: {error}"))
     })?;
 
-    timeout(Duration::from_millis(timeout_ms), async {
+    let activity = process.activity.clone();
+    let loop_future = async {
         loop {
             let mut response_line = String::new();
             let read = process
@@ -4758,6 +4821,7 @@ async fn acp_send_request(
             let response = serde_json::from_str::<Value>(trimmed).map_err(|error| {
                 ServerError::InvalidRequest(format!("ACP response is not JSON-RPC: {error}"))
             })?;
+            activity.notify();
             if response.get("method").is_some() {
                 let for_session = request["params"]["sessionId"].is_string()
                     && request["params"]["sessionId"] == response["params"]["sessionId"];
@@ -4825,6 +4889,7 @@ async fn acp_send_request(
                         &response,
                         for_session && request["method"] == "session/prompt",
                         delta_sink,
+                        &activity,
                     )
                     .await?;
                 }
@@ -4842,9 +4907,47 @@ async fn acp_send_request(
                 return Ok(response);
             }
         }
-    })
-    .await
-    .map_err(|_| ServerError::InvalidRequest("ACP request timed out".to_string()))?
+    };
+    let mut watchdog = std::pin::pin!(turn_timeouts::turn_watchdog(activity.clone(), limits));
+    let outcome = tokio::select! {
+        result = loop_future => result,
+        fired = &mut watchdog => {
+            let (state, agent_id, upstream, scope) = cancel_target.expect("managed prompt has cancel target");
+            let error = turn_timeouts::record_timeout(
+                delta_sink,
+                fired,
+                None,
+                !process.output.trim().is_empty(),
+                "acp",
+            )
+            .await;
+            // First ask the runtime to cancel its turn, then terminate only this
+            // run's process tree so no other runtime is affected.
+            if let Some(upstream) = upstream {
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("cuemesh-cancel-{}", Uuid::new_v4().simple()),
+                    "method": "session/cancel",
+                    "params": {"sessionId": upstream},
+                });
+                if let Ok(mut line) = serde_json::to_vec(&cancel) {
+                    line.push(b'\n');
+                    let _ = process.stdin.write_all(&line).await;
+                    let _ = process.stdin.flush().await;
+                    // Consume the reply briefly so the cancel reaches the runtime.
+                    let mut reply = String::new();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), process.stdout.read_line(&mut reply)).await;
+                }
+            }
+            process.terminate().await;
+            let key = acp_session_key(agent_id, upstream.unwrap_or_default(), scope);
+            state.acp_sessions.lock().await.remove(&key);
+            state.bot_sessions.close(&key).await;
+            return Err(error);
+        }
+    };
+    let _ = watchdog.await;
+    outcome
 }
 
 fn add_acp_output(mut response: Value, output: String) -> Value {
@@ -4917,6 +5020,7 @@ async fn acp_reply_to_agent(
     request: &Value,
     matching_prompt: bool,
     delta_sink: Option<DeltaSink<'_>>,
+    activity: &turn_timeouts::TurnActivity,
 ) -> Result<(), ServerError> {
     let method = request
         .get("method")
@@ -4925,7 +5029,7 @@ async fn acp_reply_to_agent(
     let response = if method == "session/request_permission" {
         let explicit = if matching_prompt {
             if let Some(sink) = delta_sink {
-                run_approvals::request_acp_permission(sink, &request["params"]).await?
+                run_approvals::request_acp_permission(sink, &request["params"], Some(activity)).await?
             } else {
                 None
             }
@@ -7860,6 +7964,7 @@ agents:
             allow_implicit_permission: true,
             legacy_model_option: false,
             legacy_mode_option: false,
+            activity: turn_timeouts::TurnActivity::new(),
         };
         let result = json!({
             "models": {

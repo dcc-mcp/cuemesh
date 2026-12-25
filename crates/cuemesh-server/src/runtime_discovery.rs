@@ -1,4 +1,4 @@
-use super::{acp_send_request, openmausbot, spawn_agent_process};
+use super::{acp_send_request, openmausbot, spawn_agent_process, turn_timeouts};
 use cuemesh_manifest::{AgentManifest, AgentType, Capabilities, Capability, Entrypoint};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -691,7 +691,8 @@ async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> A
                 "clientInfo":{"name":"cuemesh", "version":env!("CARGO_PKG_VERSION")}
             }
         }),
-        initialize_ms,
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(initialize_ms)),
+        None,
         None,
     )
     .await
@@ -712,7 +713,8 @@ async fn probe_acp(entry: Entrypoint, workspace: &Path, initialize_ms: u64) -> A
         json!({
             "jsonrpc":"2.0", "id":2, "method":"session/new", "params":{"cwd":workspace, "mcpServers":[]}
         }),
-        15_000,
+        turn_timeouts::TurnLimits::fixed(Duration::from_millis(15_000)),
+        None,
         None,
     )
     .await
