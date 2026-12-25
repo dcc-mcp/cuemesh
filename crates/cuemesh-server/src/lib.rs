@@ -3521,7 +3521,8 @@ async fn acp_request_inner(
     if request.method == "session/close" {
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
-            if let Some(process) = state.acp_sessions.lock().await.remove(&key) {
+            let process = state.acp_sessions.lock().await.remove(&key);
+            if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
         }
@@ -3538,9 +3539,9 @@ async fn acp_request_inner(
     ) {
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
-            let process = state.acp_sessions.lock().await.get(&key).cloned();
-            if let Some(process) = process {
-                let mut process = process.lock().await;
+            let process_arc = state.acp_sessions.lock().await.get(&key).cloned();
+            if let Some(process_arc) = process_arc {
+                let mut process = process_arc.lock().await;
                 process.output.clear();
                 if request.method == "session/prompt" {
                     session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
@@ -3555,22 +3556,25 @@ async fn acp_request_inner(
                     rpc,
                     limits,
                     delta_sink,
-                    if is_prompt {
-                        Some((state, id, Some(session_id.as_str()), scope))
-                    } else {
-                        None
-                    },
+                    is_prompt.then_some(session_id.as_str()),
                 )
                 .await
                 {
                     Ok(response) => response,
                     Err(error) => {
-                        let output = std::mem::take(&mut process.output);
+                        let _ = std::mem::take(&mut process.output);
                         drop(process);
-                        if matches!(error, ServerError::Timeout(_)) && !is_prompt {
-                            state.acp_sessions.lock().await.remove(&key);
+                        if matches!(error, ServerError::Timeout(_)) {
+                            let mut sessions = state.acp_sessions.lock().await;
+                            if sessions
+                                .get(&key)
+                                .is_some_and(|current| Arc::ptr_eq(current, &process_arc))
+                            {
+                                sessions.remove(&key);
+                            }
+                            drop(sessions);
+                            state.bot_sessions.close(&key).await;
                         }
-                        let _ = output;
                         return Err(error);
                     }
                 };
@@ -4807,7 +4811,7 @@ async fn acp_send_request(
     request: Value,
     limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
-    cancel_target: Option<(&AppState, &str, Option<&str>, Option<&str>)>,
+    cancel_session: Option<&str>,
 ) -> Result<Value, ServerError> {
     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
     if matches!(
@@ -4978,53 +4982,46 @@ async fn acp_send_request(
     match outcome {
         Ok(result) => result,
         Err(fired) => {
-            if let Some((state, agent_id, upstream, scope)) = cancel_target {
+            if let Some(upstream) = cancel_session {
                 let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed)
                     || !process.output.trim().is_empty();
                 let _ =
                     turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
                 // First ask the runtime to cancel its turn via an ACP notification,
                 // then terminate only this run's process tree.
-                if let Some(upstream) = upstream {
-                    let cancel = json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": {"sessionId": upstream},
-                    });
-                    if let Ok(mut line) = serde_json::to_vec(&cancel) {
-                        line.push(b'\n');
-                        let _ = process.stdin.write_all(&line).await;
-                        let _ = process.stdin.flush().await;
-                        let _ = tokio::time::timeout(Duration::from_millis(200), async {
-                            let mut reply = String::new();
-                            loop {
-                                reply.clear();
-                                match process.stdout.read_line(&mut reply).await {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {
-                                        if serde_json::from_str::<Value>(reply.trim())
-                                            .ok()
-                                            .is_some_and(|v| {
-                                                v.get("id") == Some(&request_id)
-                                                    && v.get("method").is_none()
-                                            })
-                                        {
-                                            break;
-                                        }
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": upstream},
+                });
+                if let Ok(mut line) = serde_json::to_vec(&cancel) {
+                    line.push(b'\n');
+                    let _ = process.stdin.write_all(&line).await;
+                    let _ = process.stdin.flush().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                        let mut reply = String::new();
+                        loop {
+                            reply.clear();
+                            match process.stdout.read_line(&mut reply).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if serde_json::from_str::<Value>(reply.trim())
+                                        .ok()
+                                        .is_some_and(|v| {
+                                            v.get("id") == Some(&request_id)
+                                                && v.get("method").is_none()
+                                        })
+                                    {
+                                        break;
                                     }
                                 }
                             }
-                        })
-                        .await;
-                    }
+                        }
+                    })
+                    .await;
                 }
-                process.terminate().await;
-                let key = acp_session_key(agent_id, upstream.unwrap_or_default(), scope);
-                state.acp_sessions.lock().await.remove(&key);
-                state.bot_sessions.close(&key).await;
-            } else {
-                process.terminate().await;
             }
+            process.terminate().await;
             Err(fired.error("ACP"))
         }
     }

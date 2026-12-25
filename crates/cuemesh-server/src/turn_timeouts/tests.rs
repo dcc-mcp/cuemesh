@@ -820,6 +820,113 @@ async fn acp_non_prompt_and_direct_http_prompt_timeouts_return_errors_without_pa
 }
 
 #[tokio::test]
+async fn acp_concurrent_prompt_timeout_and_session_close_do_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Arc::new(StdioFixture::open(dir.path(), 1_000, 2_000, 10_000).await);
+
+    let opened = f
+        .api(
+            "agents/acp/acp",
+            json!({ "method": "session/new", "params": { "mcpServers": [] } }),
+        )
+        .await;
+    let sid = opened["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let f_prompt = f.clone();
+    let sid_prompt = sid.clone();
+    let prompt_task = tokio::spawn(async move {
+        f_prompt
+            .request(
+                "agents/acp/acp",
+                json!({
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid_prompt,
+                        "prompt": [{ "type": "text", "text": "scenario:acp-foreign-only-silent" }]
+                    },
+                    "timeout_ms": 200
+                }),
+            )
+            .await
+    });
+
+    // Barrier: wait until the in-flight prompt owns the process lock and has written to stdin.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.logged_frames()
+                .iter()
+                .any(|frame| frame["method"] == "session/prompt")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session/prompt must reach peer");
+
+    let f_close = f.clone();
+    let sid_close = sid.clone();
+    let close_task = tokio::spawn(async move {
+        f_close
+            .request(
+                "agents/acp/acp",
+                json!({
+                    "method": "session/close",
+                    "params": { "sessionId": sid_close }
+                }),
+            )
+            .await
+    });
+
+    let (prompt_res, close_res) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(prompt_task, close_task)
+    })
+    .await
+    .expect("concurrent prompt timeout and session/close must not deadlock");
+    let (prompt_status, prompt_body) = prompt_res.unwrap();
+    let (close_status, close_body) = close_res.unwrap();
+    assert_eq!(prompt_status, StatusCode::GATEWAY_TIMEOUT, "{prompt_body}");
+    assert_eq!(close_status, StatusCode::OK, "{close_body}");
+
+    let key = acp_session_key("acp", &sid, None);
+    assert!(
+        !f.state.acp_sessions.lock().await.contains_key(&key),
+        "closed/timed-out ACP session must not remain in acp_sessions"
+    );
+
+    // `acp_sessions` must remain usable for new sessions and prompts afterward.
+    let reopened = tokio::time::timeout(
+        Duration::from_secs(20),
+        f.api(
+            "agents/acp/acp",
+            json!({ "method": "session/new", "params": { "mcpServers": [] } }),
+        ),
+    )
+    .await
+    .expect("acp_sessions must accept new session/new requests");
+    let new_sid = reopened["result"]["sessionId"].as_str().unwrap().to_owned();
+    let reply = f
+        .api(
+            "agents/acp/acp",
+            json!({
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": new_sid,
+                    "prompt": [{ "type": "text", "text": "hello" }]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+    f.api(
+        "agents/acp/acp",
+        json!({ "method": "session/close", "params": { "sessionId": new_sid } }),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn claude_cli_stdio_stream_open_tool_and_timeout_metadata_behave_accurately() {
     let dir = tempfile::tempdir().unwrap();
     let f = StdioFixture::open(dir.path(), 3_000, 7_500, 25_000).await;
