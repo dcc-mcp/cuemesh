@@ -290,3 +290,20 @@ async fn dropping_the_write_future_releases_only_its_reservation() {
     approvals.commit_decision(&state, prepared).await.unwrap();
     assert_eq!(receiver.await.unwrap(), "decline");
 }
+
+#[test]
+fn parses_pi_extension_ui_options() {
+    let options = parse_pi_ui_options(&json!({
+        "title": "Run command",
+        "message": "Allow `ls`?",
+        "options": [
+            {"value": "allow_once", "label": "Allow once"},
+            {"id": "deny", "name": "Deny"}
+        ]
+    }));
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].id, "allow_once");
+    assert_eq!(options[0].label, "Allow once");
+    assert_eq!(options[1].id, "deny");
+    assert!(parse_pi_ui_options(&json!({"options": []})).is_empty());
+}

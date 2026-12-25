@@ -41,6 +41,7 @@ mod model_api;
 mod multica_feed;
 mod openmausbot;
 mod personal;
+mod pi_rpc;
 mod plugin_capability;
 mod plugins;
 mod rate_limit_hold;
@@ -110,7 +111,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Notify};
-use tokio::time::{timeout, Duration};
+use tokio::time::{interval, timeout, Duration, Instant};
 use tokio_stream::Stream;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tool_activity::ToolKind;
@@ -1748,7 +1749,7 @@ async fn list_runtimes(
                             Value::Null
                         } else if codex_app_server::matches(entrypoint) {
                             json!({"model":"session_options","effort":"session_options","instructions":"developer"})
-                        } else if is_claude_cli(entrypoint) {
+                        } else if is_claude_cli(entrypoint) || pi_rpc::matches(entrypoint) {
                             json!({"model":"run_options","effort":"run_options","instructions":"system"})
                         } else if session_runtime::managed_stdio(entrypoint) {
                             json!({"model":"session_options","effort":"session_options"})
@@ -1779,6 +1780,8 @@ async fn list_runtimes(
                         "codex-app-server"
                     } else if is_claude_cli(entrypoint) {
                         "claude-cli"
+                    } else if pi_rpc::matches(entrypoint) {
+                        "pi-rpc"
                     } else {
                         "acp"
                     };
@@ -2884,7 +2887,8 @@ async fn prompt_acp_session(
     let runtime = state.runtime_sessions.get(&runtime_key).await;
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
-    let upstream = if native_codex {
+    let native_pi = pi_rpc::matches(entrypoint);
+    let upstream = if native_codex || native_pi {
         None
     } else {
         Some(
@@ -2895,7 +2899,7 @@ async fn prompt_acp_session(
     };
     let opening = runtime.first_prompt();
 
-    let mut prompt = if is_claude_cli(entrypoint) || opening {
+    let mut prompt = if is_claude_cli(entrypoint) || native_pi || opening {
         let messages = state.store.list_messages(session_id).await?;
         let raw_history = messages
             .iter()
@@ -2916,7 +2920,13 @@ async fn prompt_acp_session(
             }),
         );
         let _ = state.store.append_prompt_delta(task, &ctx_event).await;
-        if is_claude_cli(entrypoint) {
+        if native_pi {
+            let mut text = prompt_with_history(windowed_history, &task.prompt);
+            if let Some(mem_block) = personal_mem_block {
+                text = format!("{mem_block}\n\n{text}");
+            }
+            json!([{ "type": "text", "text": text }])
+        } else if is_claude_cli(entrypoint) {
             let mut blocks = claude_prompt_blocks(windowed_history, &task.prompt);
             if let Some(mem_block) = personal_mem_block {
                 if let Some(items) = blocks.as_array_mut() {
@@ -3011,6 +3021,9 @@ async fn prompt_acp_session(
         media: Some(media),
         privacy: &stream_privacy::Stream::new(state),
     };
+    if native_pi {
+        return pi_rpc::prompt(state, &runtime_key, entrypoint, &prompt, sink).await;
+    }
     let Some(upstream) = upstream else {
         let (_, selection) = codex_app_server::selection(state, session_id).await?;
         let agent_default_model = settings::profile_in_directory(state, &directory, agent_id)
@@ -3456,6 +3469,11 @@ async fn acp_request_inner(
     let remote_timeout_ms = request.timeout_ms.or_else(|| {
         is_prompt.then(|| turn_timeouts::entrypoint_http_acp_prompt_timeout_ms(entrypoint))
     });
+    if pi_rpc::matches(entrypoint) {
+        return Err(ServerError::InvalidRequest(
+            "pi-rpc runtimes use the native session and message APIs".into(),
+        ));
+    }
     if openmausbot::matches(entrypoint) {
         return openmausbot::request(state, id, scope, &rpc, remote_timeout_ms, delta_sink).await;
     }

@@ -65,7 +65,7 @@ CueMesh checks installed runtimes on the service host with bounded concurrency
 priority order: Claude Code, Codex, WorkBuddy Code, Grok Bot, Cursor,
 OpenCode, followed by Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Goose,
 Kiro CLI, Hermes Agent, OpenClaw, Cline, Qoder, Auggie, Mistral Vibe,
-Pi ACP, DeepSeek Harness (DSH) and OpenMausBot. Settings show missing or
+Pi (native RPC), Pi ACP, DeepSeek Harness (DSH) and OpenMausBot. Settings show missing or
 pending runtimes without starting a login. Existing manifests, explicit choices and saved sessions are preserved.
 Default sessions use a workspace under `CUEMESH_HOME`.
 Use `./cuemesh` on Linux or macOS. The packaged
@@ -110,7 +110,7 @@ handshake and provider-specific checks.
 
 ### Supported runtimes and Magpie bridge
 
-CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy Code** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**, **DeepSeek Harness**), connects to the local **OpenMausBot** Bot API, and includes direct `type: model-api` presets (**Magpie**, **OpenAI Responses**, **OpenAI Chat**, **Anthropic Messages**, **Google Gemini**) under `examples/integrations/`.
+CueMesh prioritizes **Claude Code**, **Codex**, **WorkBuddy Code** (with `codebuddy` accepted as a manifest alias), and **Grok Bot**, speaks **Pi**'s native `--mode rpc` protocol directly and supports the legacy **Pi ACP** adapter, discovers mainstream stdio ACP CLIs (**Cursor**, **OpenCode**, **Gemini CLI**, **GitHub Copilot**, **Qwen Code**, **Kimi CLI**, **Goose**, **Kiro CLI**, **Hermes Agent**, **OpenClaw**, **Cline**, **Qoder**, **Auggie**, **Mistral Vibe**, **Pi ACP**, **DeepSeek Harness**), connects to the local **OpenMausBot** Bot API, and includes direct `type: model-api` presets (**Magpie**, **OpenAI Responses**, **OpenAI Chat**, **Anthropic Messages**, **Google Gemini**) under `examples/integrations/`.
 
 If you need to connect other models, custom endpoints, or third-party gateways, we recommend bridging them through **Magpie** as a local relay rather than adding ad-hoc provider overrides directly to CueMesh. Magpie handles model catalog mapping and protocol translation while keeping CueMesh's runtime contract clean.
 

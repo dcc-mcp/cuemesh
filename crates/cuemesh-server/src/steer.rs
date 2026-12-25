@@ -21,7 +21,9 @@ pub(super) async fn capability(state: &AppState, agent_id: &str) -> Capability {
         return Capability::None;
     }
     match agent.entrypoints.get("acp") {
-        Some(entry) if codex_app_server::matches(entry) => Capability::Native,
+        Some(entry) if codex_app_server::matches(entry) || pi_rpc::matches(entry) => {
+            Capability::Native
+        }
         Some(entry) if is_claude_cli(entry) => Capability::NextStep,
         _ => Capability::None,
     }

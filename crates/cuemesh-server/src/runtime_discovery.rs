@@ -16,7 +16,7 @@ const MAX_CONCURRENT_PROBES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Availability {
+pub(super) enum Availability {
     Available,
     Checking,
     NeedsLogin,
@@ -38,7 +38,7 @@ struct RuntimeDefinition {
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 22] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
@@ -230,8 +230,18 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
         protocol: None,
     },
     RuntimeDefinition {
-        id: "pi-acp",
+        id: "pi",
         name: "Pi",
+        program: "pi",
+        aliases: &[],
+        provider: "pi",
+        agent_type: AgentType::Generic,
+        args: &["--mode", "rpc"],
+        protocol: Some("pi-rpc"),
+    },
+    RuntimeDefinition {
+        id: "pi-acp",
+        name: "Pi ACP",
         program: "pi-acp",
         aliases: &[],
         provider: "pi",
@@ -628,6 +638,7 @@ async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability 
     match definition.id {
         "claude-code" => probe_claude(definition.program).await,
         "codex" => probe_codex(definition.program).await,
+        "pi" => super::pi_rpc::probe(&definition.entrypoint(workspace)).await,
         "openmausbot" => bot_availability(openmausbot::probe().await),
         // DSH mounts a complete plugin profile before it reads initialize.
         "dsh" => probe_acp(definition.entrypoint(workspace), workspace, 30_000).await,
@@ -818,6 +829,7 @@ fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
             "@tencent-ai/codebuddy-code/bin/codebuddy"
         }
         "dsh" => "@deepseek-ai/dsh/lib/bin.js",
+        "pi" => "@earendil-works/pi-coding-agent/dist/cli.js",
         "gemini" => "@google/gemini-cli/bundle/gemini.js",
         "copilot" => "@github/copilot/npm-loader.js",
         "qwen" => [
@@ -876,8 +888,8 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("qoder", "Qoder", "qoder"),
         ("auggie", "Auggie", "auggie"),
         ("mistral-vibe", "Mistral Vibe", "vibe-acp"),
-        ("pi-acp", "Pi ACP", "pi-acp"),
         ("pi", "Pi", "pi"),
+        ("pi-acp", "Pi ACP", "pi-acp"),
         ("magpie", "Magpie Gateway", "magpie"),
     ]
     .into_iter()
@@ -1173,6 +1185,31 @@ mod tests {
                     Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
                     Missing, Missing, Available,
                 ]),
+                Ready("pi"),
+            ),
+            (
+                fill(&[
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Missing,
+                    Available,
+                ]),
                 Ready("pi-acp"),
             ),
             (
@@ -1246,6 +1283,7 @@ mod tests {
                 "qoder",
                 "auggie",
                 "mistral-vibe",
+                "pi",
                 "pi-acp",
                 "dsh",
                 "openmausbot",

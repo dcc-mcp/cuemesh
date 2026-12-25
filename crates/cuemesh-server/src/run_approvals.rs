@@ -541,6 +541,134 @@ pub(super) async fn request_acp_permission(
     }
 }
 
+fn parse_pi_ui_options(params: &Value) -> Vec<ApprovalOptionView> {
+    let Some(items) = params.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let value = item
+            .get("value")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = item
+            .get("label")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (Some(id), Some(label)) = (value, label) else {
+            continue;
+        };
+        out.push(ApprovalOptionView {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            kind: item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    }
+    out
+}
+
+/// Surface a pi `extension_ui_request` through the existing pending approval /
+/// input request path. Nothing is answered implicitly; a timeout or stopped run
+/// resolves to `None` so the runtime sees a cancellation.
+pub(super) async fn request_pi_ui_request(
+    sink: DeltaSink<'_>,
+    params: &Value,
+) -> Result<Option<Value>, ServerError> {
+    let options = parse_pi_ui_options(params);
+    if options.is_empty() {
+        return Ok(Some(Value::Null));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if options.iter().any(|option| !seen.insert(&option.id)) {
+        return Ok(Some(Value::Null));
+    }
+    let session_id = sink
+        .task
+        .session_id
+        .as_deref()
+        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    let approval_id = format!("appr_{}", Uuid::new_v4().simple());
+    let expires_dt = Utc::now() + ChronoDuration::seconds(APPROVAL_TTL_SECS);
+    let expires_at = expires_dt.to_rfc3339();
+    let expires_at_unix = expires_dt.timestamp();
+    let title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Approve pi extension request");
+    let detail = params
+        .get("message")
+        .or_else(|| params.get("detail"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+    let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
+    sink.approvals.0.lock().await.insert(
+        slot.key.clone(),
+        PendingApprovalEntry {
+            slot: slot.clone(),
+            session_id: session_id.to_owned(),
+            attempt: sink.task.attempts,
+            bound_call: None,
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+            expires_at: expires_at.clone(),
+            expires_at_unix,
+            options: options.clone(),
+            sender,
+        },
+    );
+    let _guard = CleanupGuard {
+        map: sink.approvals.clone(),
+        slot,
+    };
+    let requested = event(
+        session_id,
+        "prompt.approval.requested",
+        json!({
+            "run_id": sink.task.id,
+            "attempt": sink.task.attempts,
+            "approval_id": approval_id,
+            "provider": "pi-rpc",
+            "title": redact_secrets(title),
+            "detail": redact_secrets(detail),
+            "expires_at": expires_at,
+            "options": options,
+        }),
+    );
+    if !sink
+        .store
+        .append_prompt_delta(sink.task, &requested)
+        .await?
+    {
+        return Err(ServerError::InvalidRequest("run stopped".into()));
+    }
+    match timeout(Duration::from_secs(APPROVAL_TTL_SECS as u64), receiver).await {
+        Ok(Ok(selected)) => Ok(Some(Value::String(selected))),
+        Ok(Err(_)) => Err(ServerError::InvalidRequest("run stopped".into())),
+        Err(_) => {
+            let expired = event(
+                session_id,
+                "prompt.approval.resolved",
+                json!({"run_id":sink.task.id,"attempt":sink.task.attempts,
+                    "approval_id":approval_id,"outcome":"expired"}),
+            );
+            if !sink.store.append_prompt_delta(sink.task, &expired).await? {
+                return Err(ServerError::InvalidRequest("run stopped".into()));
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub(super) async fn decide(
     accounts::ScopedState(state): accounts::ScopedState,
     Path((run_id, approval_id)): Path<(String, String)>,
