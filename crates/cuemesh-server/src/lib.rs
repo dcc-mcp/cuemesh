@@ -39,6 +39,7 @@ mod mcp_apps;
 mod mcp_skills;
 mod memory_provider;
 mod model_api;
+mod model_catalog;
 mod multica_feed;
 mod openmausbot;
 mod personal;
@@ -666,7 +667,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/upgrade", get(get_upgrade))
         .route("/api/v1/gateway", get(get_gateway))
         .route("/api/v1/runtimes", get(list_runtimes))
-        .route("/api/v1/capabilities", get(local_services::get_capabilities))
+        .route(
+            "/api/v1/capabilities",
+            get(local_services::get_capabilities),
+        )
         .route("/api/v1/media/tts", post(local_services::synthesize_speech))
         .route("/api/v1/usage", get(get_usage).post(ingest_usage))
         .route("/api/v1/billing/usage", get(get_usage).post(ingest_usage))
@@ -720,6 +724,7 @@ pub fn router(state: AppState) -> Router {
             get(list_agents).post(custom_agents::create),
         )
         .route("/api/v1/agents/{id}/run-options", get(run_options::get))
+        .route("/api/v1/models/catalog", get(model_catalog::get))
         .route(
             "/api/v1/agents/{id}",
             get(settings::get_agent).patch(settings::patch_agent),

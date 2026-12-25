@@ -401,14 +401,13 @@ impl RunOptions {
                 }
             } else if is_claude_cli(entrypoint) {
                 let models = allowed_models(entrypoint);
-                if self
-                    .model
+                if self.model.as_deref().is_some_and(|model| {
+                    !models.iter().any(|item| item.model == model)
+                        && !model_catalog::accepts(entrypoint, model)
+                }) || self
+                    .effort
                     .as_deref()
-                    .is_some_and(|model| !models.iter().any(|item| item.model == model))
-                    || self
-                        .effort
-                        .as_deref()
-                        .is_some_and(|effort| !EFFORT.contains(&effort))
+                    .is_some_and(|effort| !EFFORT.contains(&effort))
                     || self.tier.as_deref().is_some_and(|tier| {
                         tier != "standard"
                             && !(tier == "fast"
@@ -423,11 +422,14 @@ impl RunOptions {
                 }
             } else {
                 let models = declared_or_discovered_generic_models(entrypoint, None);
-                if models.is_empty()
-                    || self
-                        .model
-                        .as_deref()
-                        .is_some_and(|model| !models.iter().any(|item| item.model == model))
+                let catalog_model = self
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model_catalog::accepts(entrypoint, model));
+                if (models.is_empty() && !catalog_model)
+                    || self.model.as_deref().is_some_and(|model| {
+                        !catalog_model && !models.iter().any(|item| item.model == model)
+                    })
                     || self.effort.is_some()
                     || self.tier.as_deref().is_some_and(|tier| tier != "standard")
                 {
