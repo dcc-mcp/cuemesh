@@ -835,3 +835,426 @@ fn sdp_video_parser_keeps_audio_direction_isolated_from_video() {
         .expect_err("session-level inactive must reject video");
     assert_eq!(err.code(), "live_video_inactive");
 }
+
+#[tokio::test]
+async fn concurrent_double_stop_returns_idempotent_duplicate_response() {
+    let stop_gate = Arc::new(tokio::sync::Notify::new());
+    let base = ControlledPeerBackend::new(
+        load_caps_profile("webrtc_h264_verified"),
+        "openai",
+        ANSWER_SDP_H264_RECV,
+    );
+    let peer = Arc::new(
+        ControlledPeerBackend {
+            caps: base.caps.clone(),
+            answer_provider: base.answer_provider.clone(),
+            answer_sdp: base.answer_sdp.clone(),
+            captured_requests: base.captured_requests.clone(),
+            stopped: base.stopped.clone(),
+            video_stop_calls: base.video_stop_calls.clone(),
+            video_pause_calls: base.video_pause_calls.clone(),
+            last_stop_reason: base.last_stop_reason.clone(),
+            congest_stop_gate: None,
+            server_utterances: Mutex::new(None),
+            server_video_events: Mutex::new(None),
+        }
+        .with_congested_stop(stop_gate.clone()),
+    );
+    let state = test_state(peer.clone()).await;
+    let app = router(state.clone());
+
+    let (status, created, _) = send_json(
+        &app,
+        "POST",
+        "/api/v1/live/sessions",
+        Some(json!({
+            "sdp": OFFER_SDP_H264,
+            "provider": "openai",
+            "voiceModel": "gpt-live-1.2",
+            "liveVideo": {
+                "version": 1,
+                "mode": "webrtc_video",
+                "codec": "H264",
+                "shareId": "share_race_stop",
+                "generation": 1
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let call_id = created["callId"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/live/sessions/{call_id}");
+    let stop_patch = json!({
+        "liveVideo": {
+            "version": 1,
+            "action": "stop",
+            "shareId": "share_race_stop",
+            "generation": 1,
+            "reason": "user_stop"
+        }
+    });
+
+    let app1 = app.clone();
+    let app2 = app.clone();
+    let path1 = path.clone();
+    let path2 = path.clone();
+    let patch1 = stop_patch.clone();
+    let patch2 = stop_patch.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+
+    let (r1, r2) = tokio::join!(
+        async move {
+            b1.wait().await;
+            send_json(&app1, "PATCH", &path1, Some(patch1)).await
+        },
+        async move {
+            b2.wait().await;
+            send_json(&app2, "PATCH", &path2, Some(patch2)).await
+        }
+    );
+    stop_gate.notify_waiters();
+
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+    let lv1 = &r1.1["liveVideo"];
+    let lv2 = &r2.1["liveVideo"];
+    assert!(
+        lv1.is_object(),
+        "first stop response missing liveVideo: {}",
+        r1.1
+    );
+    assert!(
+        lv2.is_object(),
+        "second stop response missing liveVideo: {}",
+        r2.1
+    );
+
+    let duplicates = [lv1["duplicate"].as_bool(), lv2["duplicate"].as_bool()];
+    assert!(
+        duplicates == [Some(false), Some(true)] || duplicates == [Some(true), Some(false)],
+        "expected exactly one non-duplicate and one duplicate stop: {lv1} vs {lv2}"
+    );
+    let dup = if lv1["duplicate"] == true { lv1 } else { lv2 };
+    assert_eq!(dup["ignored"], true);
+    assert_eq!(dup["generationInvalidated"], true);
+    assert_eq!(dup["state"], "stopped");
+    assert_eq!(peer.video_stop_calls.load(Ordering::SeqCst), 1);
+
+    let (_, view, _) = send_json(&app, "GET", &path, None).await;
+    assert_eq!(view["liveVideo"]["state"], "stopped");
+    let stopped_events = view["recentEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "live.video.stopped")
+        .count();
+    assert_eq!(stopped_events, 1);
+}
+
+#[tokio::test]
+async fn concurrent_pause_and_stop_or_revoke_never_resurrects_binding() {
+    for action in ["stop", "revoke"] {
+        for iter in 0..16 {
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let peer = Arc::new(
+                ControlledPeerBackend {
+                    caps: load_caps_profile("webrtc_h264_verified"),
+                    answer_provider: "openai".into(),
+                    answer_sdp: ANSWER_SDP_H264_RECV.into(),
+                    captured_requests: Arc::new(Mutex::new(Vec::new())),
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    video_stop_calls: Arc::new(AtomicUsize::new(0)),
+                    video_pause_calls: Arc::new(AtomicUsize::new(0)),
+                    last_stop_reason: Arc::new(Mutex::new(None)),
+                    congest_stop_gate: None,
+                    server_utterances: Mutex::new(None),
+                    server_video_events: Mutex::new(None),
+                }
+                .with_video_events(ev_rx),
+            );
+            let state = test_state(peer).await;
+            let app = router(state.clone());
+            let share_id = format!("share_race_{action}_{iter}");
+
+            let (status, created, _) = send_json(
+                &app,
+                "POST",
+                "/api/v1/live/sessions",
+                Some(json!({
+                    "sdp": OFFER_SDP_H264,
+                    "provider": "openai",
+                    "voiceModel": "gpt-live-1.2",
+                    "liveVideo": {
+                        "version": 1,
+                        "mode": "webrtc_video",
+                        "codec": "H264",
+                        "shareId": share_id,
+                        "generation": 1
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let call_id = created["callId"].as_str().unwrap().to_owned();
+            let path = format!("/api/v1/live/sessions/{call_id}");
+
+            let pause_patch = json!({
+                "liveVideo": {
+                    "version": 1,
+                    "action": "pause",
+                    "shareId": share_id,
+                    "generation": 1
+                }
+            });
+            let stop_patch = json!({
+                "liveVideo": {
+                    "version": 1,
+                    "action": action,
+                    "shareId": share_id,
+                    "generation": 1
+                }
+            });
+
+            let app1 = app.clone();
+            let app2 = app.clone();
+            let path1 = path.clone();
+            let path2 = path.clone();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+            let tx_peer = ev_tx.clone();
+            let peer_share = share_id.clone();
+
+            let (pause_res, stop_res) = tokio::join!(
+                async move {
+                    b1.wait().await;
+                    let _ = tx_peer.send(video::LiveVideoPeerEvent {
+                        share_id: peer_share,
+                        generation: 1,
+                        event: "paused".into(),
+                        state: Some("paused".into()),
+                        reason: Some("peer_paused".into()),
+                    });
+                    send_json(&app1, "PATCH", &path1, Some(pause_patch)).await
+                },
+                async move {
+                    b2.wait().await;
+                    send_json(&app2, "PATCH", &path2, Some(stop_patch)).await
+                }
+            );
+            // Allow the peer event task to drain any queued event.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            assert_eq!(
+                stop_res.0,
+                StatusCode::OK,
+                "{action} iter {iter}: {}",
+                stop_res.1
+            );
+            assert!(
+                pause_res.0 == StatusCode::OK
+                    || (pause_res.0 == StatusCode::CONFLICT
+                        && pause_res.1["code"] == "live_video_binding_expired"),
+                "{action} iter {iter}: unexpected pause status {} body {}",
+                pause_res.0,
+                pause_res.1
+            );
+
+            let call = state
+                .live_calls
+                .calls
+                .lock()
+                .await
+                .get(&call_id)
+                .cloned()
+                .unwrap();
+            {
+                let tracker = call.video.lock().await;
+                assert!(
+                    tracker.current_active_or_paused().is_none(),
+                    "{action} iter {iter}: closed binding was resurrected"
+                );
+                assert_eq!(
+                    tracker.snapshot().unwrap().state,
+                    video::LiveVideoShareState::Stopped,
+                    "{action} iter {iter}: final state must remain stopped"
+                );
+                assert!(tracker.is_closed(&share_id, 1));
+            }
+
+            // Send a late peer paused event after closure and verify it is ignored.
+            let _ = ev_tx.send(video::LiveVideoPeerEvent {
+                share_id: share_id.clone(),
+                generation: 1,
+                event: "paused".into(),
+                state: Some("paused".into()),
+                reason: Some("late_peer_paused".into()),
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let (_, view, _) = send_json(&app, "GET", &path, None).await;
+            assert_eq!(view["liveVideo"]["state"], "stopped");
+            let events = view["recentEvents"].as_array().unwrap();
+            let stopped_pos = events
+                .iter()
+                .position(|e| e["event"] == "live.video.stopped")
+                .expect("stopped event emitted");
+            assert!(
+                !events[stopped_pos + 1..]
+                    .iter()
+                    .any(|e| e["event"] == "live.video.paused"),
+                "{action} iter {iter}: live.video.paused emitted after live.video.stopped: {events:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn resolve_capability_matches_multiple_entries_for_same_provider_and_voice_model() {
+    let limits = video::LiveVideoLimits {
+        max_width: 1280,
+        max_height: 720,
+        max_fps: 15,
+        max_bitrate_kbps: 1500,
+        max_frame_bytes: 512_000,
+        max_share_duration_sec: 1800,
+    };
+    let cfg = video::LiveVideoConfigV1 {
+        version: video::LIVE_VIDEO_VERSION,
+        capabilities: vec![
+            video::LiveVideoCapabilityEntry {
+                provider: "openai".into(),
+                voice_model: "gpt-live-1.2".into(),
+                transport: "webrtc".into(),
+                mode: video::LiveVideoMode::None,
+                verified: false,
+                verified_codecs: Vec::new(),
+                limits: None,
+                unavailable_reasons: vec!["legacy_entry".into()],
+            },
+            video::LiveVideoCapabilityEntry {
+                provider: "openai".into(),
+                voice_model: "gpt-live-1.2".into(),
+                transport: "webrtc".into(),
+                mode: video::LiveVideoMode::WebrtcVideo,
+                verified: true,
+                verified_codecs: vec!["H264".into()],
+                limits: Some(limits.clone()),
+                unavailable_reasons: Vec::new(),
+            },
+            video::LiveVideoCapabilityEntry {
+                provider: "openai".into(),
+                voice_model: "gpt-live-1.2".into(),
+                transport: "webrtc".into(),
+                mode: video::LiveVideoMode::WebrtcVideo,
+                verified: true,
+                verified_codecs: vec!["VP8".into()],
+                limits: Some(limits.clone()),
+                unavailable_reasons: Vec::new(),
+            },
+            video::LiveVideoCapabilityEntry {
+                provider: "openai".into(),
+                voice_model: "gpt-live-1.2".into(),
+                transport: "websocket".into(),
+                mode: video::LiveVideoMode::ImageFrames,
+                verified: true,
+                verified_codecs: vec!["image/jpeg".into()],
+                limits: Some(limits.clone()),
+                unavailable_reasons: Vec::new(),
+            },
+            // Exact model disable entry must still shadow wildcard verified entry.
+            video::LiveVideoCapabilityEntry {
+                provider: "gemini".into(),
+                voice_model: "gemini-audio-only".into(),
+                transport: "websocket".into(),
+                mode: video::LiveVideoMode::None,
+                verified: false,
+                verified_codecs: Vec::new(),
+                limits: None,
+                unavailable_reasons: vec!["model_audio_only".into()],
+            },
+            video::LiveVideoCapabilityEntry {
+                provider: "gemini".into(),
+                voice_model: "*".into(),
+                transport: "websocket".into(),
+                mode: video::LiveVideoMode::ImageFrames,
+                verified: true,
+                verified_codecs: vec!["image/jpeg".into()],
+                limits: Some(limits),
+                unavailable_reasons: Vec::new(),
+            },
+        ],
+    };
+
+    let webrtc_h264 = video::resolve_capability(
+        Some(&cfg),
+        "openai",
+        Some("gpt-live-1.2"),
+        video::LiveVideoMode::WebrtcVideo,
+        "H264",
+    )
+    .expect("select H264 webrtc_video entry");
+    assert_eq!(webrtc_h264.transport, "webrtc");
+    assert_eq!(webrtc_h264.verified_codecs, vec!["H264"]);
+
+    let webrtc_vp8 = video::resolve_capability(
+        Some(&cfg),
+        "openai",
+        Some("gpt-live-1.2"),
+        video::LiveVideoMode::WebrtcVideo,
+        "VP8",
+    )
+    .expect("select VP8 webrtc_video entry");
+    assert_eq!(webrtc_vp8.verified_codecs, vec!["VP8"]);
+
+    let img = video::resolve_capability(
+        Some(&cfg),
+        "openai",
+        Some("gpt-live-1.2"),
+        video::LiveVideoMode::ImageFrames,
+        "image/jpeg",
+    )
+    .expect("select image_frames websocket entry");
+    assert_eq!(img.transport, "websocket");
+
+    let shadowed = video::resolve_capability(
+        Some(&cfg),
+        "gemini",
+        Some("gemini-audio-only"),
+        video::LiveVideoMode::ImageFrames,
+        "image/jpeg",
+    )
+    .expect_err("exact voiceModel none entry must shadow wildcard");
+    assert_eq!(shadowed.code(), "live_video_unsupported");
+    assert!(
+        matches!(&shadowed, LiveCallError::LiveVideoUnsupported(msg) if msg.contains("model_audio_only")),
+        "unexpected error: {shadowed:?}"
+    );
+}
+
+#[test]
+fn parse_video_control_request_rejects_non_string_reason() {
+    for bad_reason in [json!(123), json!(true), json!(["stop"]), json!({"k": "v"})] {
+        let err = video::parse_video_control_request(&json!({
+            "version": 1,
+            "action": "stop",
+            "shareId": "share_win_01",
+            "generation": 1,
+            "reason": bad_reason,
+        }))
+        .expect_err("non-string reason must be rejected");
+        assert_eq!(err.code(), "live_video_invalid_request");
+    }
+
+    let null_reason = video::parse_video_control_request(&json!({
+        "version": 1,
+        "action": "stop",
+        "shareId": "share_win_01",
+        "generation": 1,
+        "reason": Value::Null,
+    }))
+    .expect("null reason falls back to default");
+    assert_eq!(null_reason.reason.as_deref(), Some("user_stop"));
+}

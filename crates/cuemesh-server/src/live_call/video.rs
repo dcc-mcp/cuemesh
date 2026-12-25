@@ -500,10 +500,13 @@ pub(super) fn parse_video_control_request(
             )
         })?;
 
-    let reason = normalize_reason(
-        obj.get("reason").and_then(Value::as_str),
-        action.default_reason(),
-    )?;
+    let raw_reason = match obj.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| {
+            LiveCallError::LiveVideoInvalidRequest("liveVideo.reason must be a string".into())
+        })?),
+    };
+    let reason = normalize_reason(raw_reason, action.default_reason())?;
 
     Ok(LiveVideoControlRequest {
         version: LIVE_VIDEO_VERSION,
@@ -542,23 +545,56 @@ pub(super) fn resolve_capability<'a>(
     }
 
     let vm_lower = voice_model.map(|m| m.trim().to_ascii_lowercase());
-    // Prefer an exact voiceModel match before falling back to a provider wildcard.
-    let exact = cfg.capabilities.iter().find(|entry| {
-        entry.provider.eq_ignore_ascii_case(provider)
-            && vm_lower
-                .as_deref()
-                .is_some_and(|m| entry.voice_model.eq_ignore_ascii_case(m))
-    });
-    let entry = exact.or_else(|| {
+    // Collect candidates preferring exact voiceModel matches over provider wildcards.
+    let exact: Vec<&LiveVideoCapabilityEntry> = cfg
+        .capabilities
+        .iter()
+        .filter(|entry| {
+            entry.provider.eq_ignore_ascii_case(provider)
+                && vm_lower
+                    .as_deref()
+                    .is_some_and(|m| entry.voice_model.eq_ignore_ascii_case(m))
+        })
+        .collect();
+    let candidates: Vec<&LiveVideoCapabilityEntry> = if !exact.is_empty() {
+        exact
+    } else {
         cfg.capabilities
             .iter()
-            .find(|entry| entry.provider.eq_ignore_ascii_case(provider) && entry.voice_model == "*")
-    });
-    let Some(entry) = entry else {
+            .filter(|entry| {
+                entry.provider.eq_ignore_ascii_case(provider) && entry.voice_model == "*"
+            })
+            .collect()
+    };
+    let Some(&fallback) = candidates.first() else {
         return Err(LiveCallError::LiveVideoUnsupported(format!(
             "provider '{provider}' has no liveVideoV1 capability entry"
         )));
     };
+    let entry = candidates
+        .iter()
+        .copied()
+        .find(|e| {
+            e.verified
+                && e.mode == requested_mode
+                && e.limits.is_some()
+                && e.verified_codecs
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(requested_codec))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|e| e.verified && e.mode == requested_mode)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|e| e.mode == requested_mode)
+        })
+        .unwrap_or(fallback);
     if !entry.verified || entry.mode != requested_mode {
         let detail = if entry.unavailable_reasons.is_empty() {
             format!(
