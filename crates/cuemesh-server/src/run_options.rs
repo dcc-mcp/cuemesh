@@ -104,9 +104,16 @@ pub(super) fn catalog_in_team(
                     models.push(m);
                 }
             }
+            let model_labels = agent
+                .entrypoints
+                .get("model")
+                .and_then(|ep| ep.extra.get("model_labels"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             return json!({
                 "models": models,
-                "model_labels": {},
+                "model_labels": model_labels,
                 "efforts": EFFORT,
                 "tiers": ["standard", "primary", "auxiliary"],
                 "fast_models": [],

@@ -33,6 +33,7 @@ mod leader_recall;
 mod library;
 pub mod live_call;
 mod local_recall;
+mod local_services;
 mod manifest_changes;
 mod mcp_apps;
 mod mcp_skills;
@@ -146,6 +147,7 @@ pub struct AppState {
     gateway: gateway::Gateway,
     mcp_apps: Arc<mcp_apps::Apps>,
     local_discovery: Option<Arc<Mutex<runtime_discovery::LocalDiscovery>>>,
+    pub(crate) local_services: Option<Arc<local_services::LocalServiceDiscovery>>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
@@ -343,6 +345,7 @@ impl AppState {
             .extend(runtime_discovery::LocalDiscovery::agents(&workspace));
         self.directory = Arc::new(Directory::new(set));
         self.local_discovery = Some(runtime_discovery::LocalDiscovery::new(workspace));
+        self.local_services = Some(local_services::LocalServiceDiscovery::new());
         self
     }
 
@@ -508,6 +511,7 @@ impl AppState {
             gateway: gateway::Gateway::from_env(),
             mcp_apps: Arc::new(mcp_apps::Apps::default()),
             local_discovery: None,
+            local_services: None,
             runtime_options: runtime_options::Registry::default(),
             custom_runtimes: runtime_registry::RuntimeRegistry::new(
                 std::env::var_os("CUEMESH_RUNTIMES_DIR").map(Into::into),
@@ -662,6 +666,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/upgrade", get(get_upgrade))
         .route("/api/v1/gateway", get(get_gateway))
         .route("/api/v1/runtimes", get(list_runtimes))
+        .route("/api/v1/capabilities", get(local_services::get_capabilities))
+        .route("/api/v1/media/tts", post(local_services::synthesize_speech))
         .route("/api/v1/usage", get(get_usage).post(ingest_usage))
         .route("/api/v1/billing/usage", get(get_usage).post(ingest_usage))
         .route("/api/v1/teams", get(list_teams))
@@ -1709,6 +1715,11 @@ async fn list_runtimes(
         .refresh
         .as_deref()
         .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
+    if force_refresh {
+        if let Some(svc) = state.local_services.as_ref() {
+            let _ = svc.refresh(true).await;
+        }
+    }
     let discovery = local_runtime_discovery(&state, force_refresh).await;
     let (default, recommendation_pending) = runtime_default(&state, discovery.as_ref()).await?;
     let directory = custom_agents::directory(&state).await?;
@@ -3376,6 +3387,24 @@ async fn acp_request_inner(
             .map_err(|_| ServerError::InvalidRequest("Stored run options are invalid".into()))?;
         let is_studio = entrypoint.extra.contains_key("studio_dcc_agent");
         let context = delta_sink.and_then(|sink| sink.task.context.as_ref());
+        // Fast-path Computer Use / voice turns (`context.kind == "voice"`): skip
+        // spawning per-turn loopback automation MCP servers and heavy subagent /
+        // personal assistant instructions so visual action steps return in minimal
+        // TTFT without conflicting system prompts.
+        let is_lean_voice_turn =
+            !is_studio && context.and_then(|c| c["kind"].as_str()) == Some("voice");
+        if is_lean_voice_turn {
+            return claude_cli_request(
+                entrypoint,
+                None,
+                Some(r#"{"mcpServers":{}}"#),
+                true,
+                run_options.as_ref(),
+                request,
+                delta_sink,
+            )
+            .await;
+        }
         let dcc_connection = if is_studio {
             studio_mcp::Connection::open(state, delta_sink.map(|sink| sink.task)).await?
         } else {
