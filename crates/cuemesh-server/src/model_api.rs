@@ -1269,6 +1269,7 @@ pub(crate) async fn execute_prompt(
         approvals: &state.pending_run_approvals,
         media: None,
         privacy: &stream_privacy::Stream::new(state),
+        receipts: None,
     };
 
     // Auxiliary turns promise a hard wall-time budget. Enforce one deadline

@@ -226,6 +226,7 @@ mod tests {
             approvals: &approvals,
             media: None,
             privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
         };
         sink.mark_dispatch(&user).await.unwrap();
         let item = mcp(

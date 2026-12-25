@@ -431,6 +431,7 @@ async fn pi_select_redacts_secrets_uses_opaque_ids_blocks_deny_bypass_and_binds_
         approvals: &state.pending_run_approvals,
         media: None,
         privacy: &privacy,
+        receipts: None,
     };
     let params = json!({
         "type": "extension_ui_request",
@@ -553,6 +554,7 @@ async fn pi_input_and_editor_accept_explicit_text_without_persisting_value() {
         approvals: &state.pending_run_approvals,
         media: None,
         privacy: &privacy,
+        receipts: None,
     };
     let params = json!({
         "type": "extension_ui_request",

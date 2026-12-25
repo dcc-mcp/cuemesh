@@ -1284,6 +1284,99 @@ pub(super) async fn discard_upstream(
         .await;
 }
 
+fn classify_interrupted_receipt(
+    current: Option<&TaskRecord>,
+    err: Option<&ServerError>,
+) -> (
+    command_receipts::CommandState,
+    command_receipts::TerminationReason,
+) {
+    let cancelled =
+        current.is_some_and(|run| matches!(run.status.as_str(), "cancel_requested" | "cancelled"));
+    if cancelled {
+        (
+            command_receipts::CommandState::Cancelled,
+            command_receipts::TerminationReason::Cancelled,
+        )
+    } else if matches!(err, Some(ServerError::Timeout(_))) {
+        (
+            command_receipts::CommandState::TimedOut,
+            command_receipts::TerminationReason::Timeout,
+        )
+    } else {
+        (
+            command_receipts::CommandState::Unknown,
+            command_receipts::TerminationReason::TransportDisconnect,
+        )
+    }
+}
+
+async fn run_execution_with_receipt_finalization<T>(
+    state: &AppState,
+    task: &TaskRecord,
+    session_id: &str,
+    execution: impl std::future::Future<Output = Result<T, ServerError>>,
+) -> Result<T, ServerError> {
+    let mut execution = Box::pin(execution);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            result = &mut execution => match result {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    drop(execution);
+                    let current = state.store.get_task(&task.id).await.ok().flatten();
+                    let (final_state, final_reason) =
+                        classify_interrupted_receipt(current.as_ref(), Some(&err));
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        final_state,
+                        final_reason,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            },
+            _ = tick.tick() => {
+                let current = state.store.get_task(&task.id).await?;
+                let (final_state, final_reason) =
+                    classify_interrupted_receipt(current.as_ref(), None);
+                if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
+                    || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
+                    drop(execution);
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        final_state,
+                        final_reason,
+                    )
+                    .await;
+                    return Err(ServerError::InvalidRequest("run stopped".into()));
+                }
+            }
+            _ = heartbeat.tick() => {
+                if !state.store.renew_task_lease(task, &now(), &timestamp_after_seconds(120)).await? {
+                    drop(execution);
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        command_receipts::CommandState::Unknown,
+                        command_receipts::TerminationReason::TransportDisconnect,
+                    )
+                    .await;
+                    return Err(ServerError::InvalidRequest("run lease is no longer active".into()));
+                }
+            }
+        }
+    }
+}
+
 async fn work_attempt(
     state: &AppState,
     task: &TaskRecord,
@@ -1302,32 +1395,15 @@ async fn work_attempt(
         ));
     }
     let mut media = images::publication::Turn::default();
-    let mut execution = Box::pin(prompt_acp_session(
-        state, task, session_id, &user, &mut media,
-    ));
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
-    heartbeat.tick().await;
-    let (output, usage) = loop {
-        tokio::select! {
-            result = &mut execution => break result?,
-            _ = tick.tick() => {
-                let current = state.store.get_task(&task.id).await?;
-                if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
-                    || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
-                    return Err(ServerError::InvalidRequest("run stopped".into()));
-                }
-            }
-            _ = heartbeat.tick() => {
-                if !state.store.renew_task_lease(task, &now(), &timestamp_after_seconds(120)).await? {
-                    return Err(ServerError::InvalidRequest("run lease is no longer active".into()));
-                }
-            }
-        }
-    };
+    let (output, usage) = run_execution_with_receipt_finalization(
+        state,
+        task,
+        session_id,
+        prompt_acp_session(state, task, session_id, &user, &mut media),
+    )
+    .await?;
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
-    drop(execution);
     let output = output.or_else(|| media.has_output().then(String::new));
     let usage_raw = usage.clone();
     let usage = prompt_usage(
@@ -1594,5 +1670,196 @@ mod tests {
         assert_eq!(with_dcc_lock(Some(other.clone())).unwrap(), other);
         let bare = json!({"kind": "dcc", "app": "maya"});
         assert_eq!(with_dcc_lock(Some(bare.clone())).unwrap(), bare);
+    }
+
+    async fn test_state_with_running_task(
+        run_id: &str,
+    ) -> (tempfile::TempDir, AppState, TaskRecord, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: t }\nagents: []\n",
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let session = new_session("agent_test");
+        state.store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": run_id,
+            "agent_id": "agent_test",
+            "session_id": session.id,
+            "source": "test",
+            "kind": "prompt",
+            "prompt": "hi",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at
+        }))
+        .unwrap();
+        state.store.enqueue_task(&task, None).await.unwrap();
+        let claim = state
+            .store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = message_record(&session.id, "user", "hi");
+        assert!(state
+            .store
+            .prepare_prompt_attempt(&claim, &user)
+            .await
+            .unwrap());
+        (tmp, state, claim, session.id)
+    }
+
+    #[tokio::test]
+    async fn execution_error_after_cancel_finalizes_open_receipt_before_tick() {
+        let (_tmp, state, claim, session_id) =
+            test_state_with_running_task("run_cancel_race").await;
+        let result: Result<(), ServerError> =
+            run_execution_with_receipt_finalization(&state, &claim, &session_id, async {
+                let approvals = crate::run_approvals::PendingRunApprovals::default();
+                let privacy = crate::stream_privacy::Stream::default();
+                let node = command_receipts::ExecutionNode::local();
+                let sink = crate::DeltaSink {
+                    store: state.store.as_ref(),
+                    task: &claim,
+                    approvals: &approvals,
+                    media: None,
+                    privacy: &privacy,
+                    receipts: Some(command_receipts::ReceiptSink {
+                        store: None,
+                        base_url: "http://127.0.0.1:0",
+                        execution_node: &node,
+                    }),
+                };
+                let mut tracker = command_receipts::CommandTracker::default();
+                crate::acp_emit_command_receipt(
+                    &json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "cmd-race",
+                        "kind": "execute",
+                        "title": "sleep 60",
+                        "status": "in_progress",
+                        "content": "started before cancel"
+                    }),
+                    Some(sink),
+                    &mut tracker,
+                )
+                .await
+                .unwrap();
+
+                // Simulate cancel landing before the 250ms poll tick, followed immediately
+                // by another command event whose append_prompt_delta returns Ok(false).
+                state.store.cancel_task(&claim.id, &now()).await.unwrap();
+                crate::acp_emit_command_receipt(
+                    &json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "cmd-race",
+                        "status": "in_progress",
+                        "content": "late event after cancel"
+                    }),
+                    Some(sink),
+                    &mut tracker,
+                )
+                .await
+            })
+            .await;
+
+        assert!(result.is_err(), "late event after cancel must fail");
+        let events =
+            command_receipts::load_run_events(state.store.as_ref(), &session_id, &claim.id)
+                .await
+                .unwrap();
+        let receipts =
+            command_receipts::fold_receipts(&events, Some("cmd-race"), Some(claim.attempts));
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].state, command_receipts::CommandState::Cancelled);
+        assert_eq!(
+            receipts[0].termination_reason,
+            Some(command_receipts::TerminationReason::Cancelled)
+        );
+        assert!(receipts[0]
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("started before cancel"));
+    }
+
+    #[tokio::test]
+    async fn execution_timeout_and_disconnect_finalize_open_receipts() {
+        for (run_id, err, expected_state, expected_reason) in [
+            (
+                "run_exec_timeout",
+                ServerError::Timeout("turn timed out".into()),
+                command_receipts::CommandState::TimedOut,
+                command_receipts::TerminationReason::Timeout,
+            ),
+            (
+                "run_exec_disconnect",
+                ServerError::BadGateway("transport dropped".into()),
+                command_receipts::CommandState::Unknown,
+                command_receipts::TerminationReason::TransportDisconnect,
+            ),
+        ] {
+            let (_tmp, state, claim, session_id) = test_state_with_running_task(run_id).await;
+            let result: Result<(), ServerError> =
+                run_execution_with_receipt_finalization(&state, &claim, &session_id, async {
+                    let approvals = crate::run_approvals::PendingRunApprovals::default();
+                    let privacy = crate::stream_privacy::Stream::default();
+                    let node = command_receipts::ExecutionNode::local();
+                    let sink = crate::DeltaSink {
+                        store: state.store.as_ref(),
+                        task: &claim,
+                        approvals: &approvals,
+                        media: None,
+                        privacy: &privacy,
+                        receipts: Some(command_receipts::ReceiptSink {
+                            store: None,
+                            base_url: "http://127.0.0.1:0",
+                            execution_node: &node,
+                        }),
+                    };
+                    let mut tracker = command_receipts::CommandTracker::default();
+                    crate::acp_emit_command_receipt(
+                        &json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "cmd-open",
+                            "kind": "execute",
+                            "title": "cargo test",
+                            "status": "in_progress",
+                            "content": "running"
+                        }),
+                        Some(sink),
+                        &mut tracker,
+                    )
+                    .await
+                    .unwrap();
+                    Err(err)
+                })
+                .await;
+            assert!(result.is_err());
+            let events =
+                command_receipts::load_run_events(state.store.as_ref(), &session_id, &claim.id)
+                    .await
+                    .unwrap();
+            let receipts =
+                command_receipts::fold_receipts(&events, Some("cmd-open"), Some(claim.attempts));
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].state, expected_state);
+            assert_eq!(receipts[0].termination_reason, Some(expected_reason));
+        }
     }
 }

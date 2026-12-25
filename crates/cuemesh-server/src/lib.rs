@@ -9,6 +9,7 @@ mod bots;
 mod codebuddy_acp;
 mod codex_app_server;
 mod collaboration;
+mod command_receipts;
 pub mod companion;
 pub use backups::restore_backup;
 mod context_budget;
@@ -918,6 +919,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/v1/runs/{id}/inputs", post(steer::post_input))
         .route("/api/v1/runs/{id}/events", get(run_events))
+        .route(
+            "/api/v1/runs/{id}/commands",
+            get(command_receipts::run_commands),
+        )
         .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/goal", get(get_goal).put(put_goal))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
@@ -2792,6 +2797,7 @@ struct DeltaSink<'a> {
     approvals: &'a run_approvals::PendingRunApprovals,
     media: Option<&'a images::publication::Turn>,
     privacy: &'a stream_privacy::Stream<'a>,
+    receipts: Option<command_receipts::ReceiptSink<'a>>,
 }
 
 impl DeltaSink<'_> {
@@ -3031,12 +3037,23 @@ async fn prompt_acp_session(
             blocks.insert(blocks.len().saturating_sub(1), reference);
         }
     }
+    let tool_output_store = state.tool_output_store().ok();
+    let receipt_base_url = format!("http://{}", state.bind);
+    let receipt_node =
+        command_receipts::execution_node_for_turn(entrypoint, task.options_json.as_deref());
+    let receipt_sink = command_receipts::ReceiptSink {
+        store: tool_output_store.as_ref(),
+        base_url: &receipt_base_url,
+        execution_node: &receipt_node,
+    };
+    let privacy = stream_privacy::Stream::new(state);
     let sink = DeltaSink {
         store: state.store.as_ref(),
         task,
         approvals: &state.pending_run_approvals,
         media: Some(media),
-        privacy: &stream_privacy::Stream::new(state),
+        privacy: &privacy,
+        receipts: Some(receipt_sink),
     };
     if native_pi {
         let instructions = settings::instructions(state, agent).await?;
@@ -3599,6 +3616,9 @@ async fn acp_request_inner(
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
             let process = state.acp_sessions.lock().await.remove(&key);
+            if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                caps.remove(&key);
+            }
             if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
@@ -3648,6 +3668,9 @@ async fn acp_request_inner(
                                 .is_some_and(|current| Arc::ptr_eq(current, &process_arc))
                             {
                                 sessions.remove(&key);
+                                if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                                    caps.remove(&key);
+                                }
                             }
                             drop(sessions);
                             state.bot_sessions.close(&key).await;
@@ -3677,6 +3700,7 @@ async fn acp_request_inner(
     .await?;
     let process = Arc::new(Mutex::new(process));
     let mut process_guard = process.lock().await;
+    let mut initialize_capabilities: Option<Value> = None;
     let response = if request.method == "session/new" {
         let initialize = json!({
             "jsonrpc": "2.0",
@@ -3696,6 +3720,7 @@ async fn acp_request_inner(
                 "error": response["error"],
             })));
         }
+        initialize_capabilities = response.pointer("/result/agentCapabilities").cloned();
         let supports_http_mcp = response
             .pointer("/result/agentCapabilities/mcpCapabilities/http")
             .and_then(Value::as_bool)
@@ -3736,11 +3761,13 @@ async fn acp_request_inner(
             .ok_or_else(|| {
                 ServerError::InvalidRequest("ACP session/new returned no sessionId".to_string())
             })?;
-        state
-            .acp_sessions
-            .lock()
-            .await
-            .insert(acp_session_key(id, session_id, scope), process);
+        let key = acp_session_key(id, session_id, scope);
+        if let Some(caps) = initialize_capabilities {
+            if let Ok(mut map) = state.acp_agent_capabilities.write() {
+                map.insert(key.clone(), caps);
+            }
+        }
+        state.acp_sessions.lock().await.insert(key, process);
     } else {
         process.lock().await.terminate().await;
     }
@@ -4210,10 +4237,12 @@ async fn claude_cli_send_prompt(
 
     let activity = turn_timeouts::TurnActivity::new();
     let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let mut active_commands = command_receipts::CommandTracker::default();
     let outcome = {
         let produced_output = &produced_output;
         let activity = &activity;
         let process = &mut *process;
+        let active_commands = &mut active_commands;
         let loop_future = async move {
             let mut subturn_text = String::new();
             let mut model = None;
@@ -4224,22 +4253,38 @@ async fn claude_cli_send_prompt(
             let mut awaiting: Option<String> = None;
             loop {
                 let ready = active_tool_ids.is_empty() && awaiting.is_none();
-                let response = match inbox.read(process, delta_sink, ready).await? {
-                    steer::Frame::Provider(value) => value,
-                    steer::Frame::Input(input) => {
+                let response = match inbox.read(process, delta_sink, ready).await {
+                    Ok(steer::Frame::Provider(value)) => value,
+                    Ok(steer::Frame::Input(input)) => {
                         let mut line = serde_json::to_vec(&json!({
                             "type":"user","priority":"next","uuid":input.id,
                             "message":{"role":"user","content":[{"type":"text","text":input.content}]}
                         }))?;
                         line.push(b'\n');
-                        process.stdin.write_all(&line).await.map_err(|_| {
-                            ServerError::BadGateway("Claude input write failed".into())
-                        })?;
-                        process.stdin.flush().await.map_err(|_| {
-                            ServerError::BadGateway("Claude input flush failed".into())
-                        })?;
+                        if process.stdin.write_all(&line).await.is_err() {
+                            active_commands
+                                .flush_disconnected(delta_sink, "claude-cli")
+                                .await;
+                            return Err(ServerError::BadGateway(
+                                "Claude input write failed".into(),
+                            ));
+                        }
+                        if process.stdin.flush().await.is_err() {
+                            active_commands
+                                .flush_disconnected(delta_sink, "claude-cli")
+                                .await;
+                            return Err(ServerError::BadGateway(
+                                "Claude input flush failed".into(),
+                            ));
+                        }
                         awaiting = Some(input.id);
                         continue;
+                    }
+                    Err(error) => {
+                        active_commands
+                            .flush_disconnected(delta_sink, "claude-cli")
+                            .await;
+                        return Err(error);
                     }
                 };
 
@@ -4274,16 +4319,38 @@ async fn claude_cli_send_prompt(
                         active_tool_ids.push(tool_id.to_owned());
                         activity.open_tool();
                     }
-                    emit_tool_event(
-                        delta_sink,
-                        "prompt.tool.started",
-                        tool_id,
-                        tool_name,
-                        &format_tool_label(tool_name, None),
-                        "running",
-                        ToolKind::claude(tool_name, None),
-                    )
-                    .await?;
+                    if command_receipts::is_command_tool_name(tool_name) {
+                        active_commands.start(tool_id, tool_name);
+                        if let Some(sink) = delta_sink {
+                            let receipt = command_receipts::running_receipt(
+                                sink,
+                                tool_id,
+                                "claude-cli",
+                                command_receipts::CommandState::Running,
+                                Some(0),
+                            );
+                            command_receipts::emit_command_event(
+                                Some(sink),
+                                "prompt.tool.started",
+                                tool_id,
+                                tool_name,
+                                &format_tool_label(tool_name, None),
+                                &receipt,
+                            )
+                            .await?;
+                        }
+                    } else {
+                        emit_tool_event(
+                            delta_sink,
+                            "prompt.tool.started",
+                            tool_id,
+                            tool_name,
+                            &format_tool_label(tool_name, None),
+                            "running",
+                            ToolKind::claude(tool_name, None),
+                        )
+                        .await?;
+                    }
                 }
 
                 // 3. Real-time assistant text deltas
@@ -4362,16 +4429,38 @@ async fn claude_cli_send_prompt(
                                         activity.open_tool();
                                         "prompt.tool.started"
                                     };
-                                    emit_tool_event(
-                                        delta_sink,
-                                        event_kind,
-                                        tid,
-                                        tname,
-                                        &label,
-                                        "running",
-                                        ToolKind::claude(tname, it.get("input")),
-                                    )
-                                    .await?;
+                                    if command_receipts::is_command_tool_name(tname) {
+                                        active_commands.start(tid, tname);
+                                        if let Some(sink) = delta_sink {
+                                            let receipt = command_receipts::running_receipt(
+                                                sink,
+                                                tid,
+                                                "claude-cli",
+                                                command_receipts::CommandState::Running,
+                                                active_commands.elapsed_ms(tid),
+                                            );
+                                            command_receipts::emit_command_event(
+                                                Some(sink),
+                                                event_kind,
+                                                tid,
+                                                tname,
+                                                &label,
+                                                &receipt,
+                                            )
+                                            .await?;
+                                        }
+                                    } else {
+                                        emit_tool_event(
+                                            delta_sink,
+                                            event_kind,
+                                            tid,
+                                            tname,
+                                            &label,
+                                            "running",
+                                            ToolKind::claude(tname, it.get("input")),
+                                        )
+                                        .await?;
+                                    }
                                 }
                                 Some("thinking") if !streamed_thinking => {
                                     if let Some(th) = it.get("thinking").and_then(Value::as_str) {
@@ -4408,16 +4497,52 @@ async fn claude_cli_send_prompt(
                                 }
                                 let is_err =
                                     it.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                                emit_tool_event(
-                                    delta_sink,
-                                    "prompt.tool.completed",
-                                    tid,
-                                    "",
-                                    "",
-                                    if is_err { "failed" } else { "done" },
-                                    None,
-                                )
-                                .await?;
+                                if let Some((elapsed_ms, tname)) = active_commands.finish(tid) {
+                                    if let Some(sink) = delta_sink {
+                                        let extracted = command_receipts::extract_payload(
+                                            it,
+                                            response.get("tool_use_result"),
+                                        );
+                                        let mut receipt = command_receipts::running_receipt(
+                                            sink,
+                                            tid,
+                                            "claude-cli",
+                                            command_receipts::CommandState::Exited,
+                                            Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
+                                        );
+                                        command_receipts::apply_outcome(
+                                            &mut receipt,
+                                            &extracted,
+                                            extracted.status_hint.as_deref(),
+                                            is_err,
+                                        );
+                                        command_receipts::attach_output(
+                                            &mut receipt,
+                                            sink,
+                                            &extracted.combined,
+                                        );
+                                        command_receipts::emit_command_event(
+                                            Some(sink),
+                                            "prompt.tool.completed",
+                                            tid,
+                                            &tname,
+                                            "",
+                                            &receipt,
+                                        )
+                                        .await?;
+                                    }
+                                } else {
+                                    emit_tool_event(
+                                        delta_sink,
+                                        "prompt.tool.completed",
+                                        tid,
+                                        "",
+                                        "",
+                                        if is_err { "failed" } else { "done" },
+                                        None,
+                                    )
+                                    .await?;
+                                }
                             }
                         }
                     }
@@ -4551,6 +4676,9 @@ async fn claude_cli_send_prompt(
         Err(fired) => {
             let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed);
             process.terminate().await;
+            active_commands
+                .flush_timed_out(delta_sink, "claude-cli")
+                .await;
             let _ =
                 turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "claude-cli")
                     .await;
@@ -4905,23 +5033,28 @@ async fn acp_send_request(
 
     let activity = turn_timeouts::TurnActivity::new();
     let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let mut active_commands = command_receipts::CommandTracker::default();
     let outcome = {
         let request_id = &request_id;
         let produced_output = &produced_output;
         let activity = &activity;
         let process = &mut *process;
+        let active_commands = &mut active_commands;
         let loop_future = async move {
             let mut active_tool_ids = std::collections::HashSet::new();
             loop {
                 let mut response_line = String::new();
-                let read = process
-                    .stdout
-                    .read_line(&mut response_line)
-                    .await
-                    .map_err(|error| {
-                        ServerError::InvalidRequest(format!("ACP response read failed: {error}"))
-                    })?;
+                let read = match process.stdout.read_line(&mut response_line).await {
+                    Ok(read) => read,
+                    Err(error) => {
+                        active_commands.flush_disconnected(delta_sink, "acp").await;
+                        return Err(ServerError::InvalidRequest(format!(
+                            "ACP response read failed: {error}"
+                        )));
+                    }
+                };
                 if read == 0 {
+                    active_commands.flush_disconnected(delta_sink, "acp").await;
                     return Err(ServerError::InvalidRequest(
                         "ACP process closed stdout before responding".to_string(),
                     ));
@@ -4988,6 +5121,8 @@ async fn acp_send_request(
                         if request["method"] == "session/prompt" && response.get("id").is_none() {
                             if acp_update_open_tools(update, &mut active_tool_ids, activity) {
                                 produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
+                                acp_emit_command_receipt(update, delta_sink, active_commands)
+                                    .await?;
                             }
                             if matches!(
                                 update["sessionUpdate"].as_str(),
@@ -5101,6 +5236,7 @@ async fn acp_send_request(
                 }
             }
             process.terminate().await;
+            active_commands.flush_timed_out(delta_sink, "acp").await;
             if let Some(any_output) = any_output {
                 let _ =
                     turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
@@ -5146,6 +5282,149 @@ fn acp_update_open_tools(
         }
     }
     true
+}
+
+fn acp_is_command_update(update: &Value, tracker: &command_receipts::CommandTracker) -> bool {
+    let tool_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    if tool_id.is_some_and(|id| tracker.is_tracked(id)) {
+        return true;
+    }
+    if update.get("kind").and_then(Value::as_str) == Some("execute") {
+        return true;
+    }
+    if update.get("terminalId").is_some() || update.get("terminal_id").is_some() {
+        return true;
+    }
+    if update
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("terminal"))
+        })
+    {
+        return true;
+    }
+    update
+        .get("rawOutput")
+        .and_then(command_receipts::extract_exit_code)
+        .is_some()
+}
+
+async fn acp_emit_command_receipt(
+    update: &Value,
+    delta_sink: Option<DeltaSink<'_>>,
+    tracker: &mut command_receipts::CommandTracker,
+) -> Result<(), ServerError> {
+    let Some(sink) = delta_sink else {
+        return Ok(());
+    };
+    if !acp_is_command_update(update, tracker) {
+        return Ok(());
+    }
+    let kind = update.get("sessionUpdate").and_then(Value::as_str);
+    let tool_id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .or_else(|| update.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("acp_tool");
+    let title = update
+        .get("title")
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("execute");
+    let status = update.get("status").and_then(Value::as_str);
+    let is_terminal = matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "canceled" | "error" | "done" | "rejected")
+    );
+    if is_terminal {
+        let (elapsed_ms, last_output) = match tracker.finish_with_output(tool_id) {
+            Some((ms, _, output)) => (Some(ms), output),
+            None => (None, None),
+        };
+        let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
+        let is_err = matches!(status, Some("failed" | "error"));
+        let mut receipt = command_receipts::running_receipt(
+            sink,
+            tool_id,
+            "acp",
+            command_receipts::CommandState::Exited,
+            extracted.duration_ms.or(elapsed_ms),
+        );
+        command_receipts::apply_outcome(
+            &mut receipt,
+            &extracted,
+            extracted.status_hint.as_deref().or(status),
+            is_err,
+        );
+        let output = if extracted.combined.is_empty() {
+            last_output.as_deref().unwrap_or("")
+        } else {
+            extracted.combined.as_str()
+        };
+        command_receipts::attach_output(&mut receipt, sink, output);
+        let event_type = if receipt.is_failed_event() {
+            "prompt.tool.failed"
+        } else {
+            "prompt.tool.completed"
+        };
+        command_receipts::emit_command_event(
+            Some(sink),
+            event_type,
+            tool_id,
+            "execute",
+            title,
+            &receipt,
+        )
+        .await?;
+    } else {
+        let was_tracked = tracker.is_tracked(tool_id);
+        tracker.start(tool_id, "execute");
+        let state = if status == Some("pending") {
+            command_receipts::CommandState::Queued
+        } else {
+            command_receipts::CommandState::Running
+        };
+        let mut receipt = command_receipts::running_receipt(
+            sink,
+            tool_id,
+            "acp",
+            state,
+            tracker.elapsed_ms(tool_id),
+        );
+        let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
+        if !extracted.combined.is_empty() {
+            tracker.record_output(
+                tool_id,
+                &tool_output_preview::sanitize_tool_text(&extracted.combined),
+            );
+        }
+        command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
+        let event_type = if kind == Some("tool_call") && !was_tracked {
+            "prompt.tool.started"
+        } else {
+            "prompt.tool.updated"
+        };
+        command_receipts::emit_command_event(
+            Some(sink),
+            event_type,
+            tool_id,
+            "execute",
+            title,
+            &receipt,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn add_acp_output(mut response: Value, output: String) -> Value {

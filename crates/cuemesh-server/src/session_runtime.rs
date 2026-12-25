@@ -119,6 +119,9 @@ impl RuntimeSession {
             let key = acp_session_key(owner_agent, &upstream, Some(session));
             state.bot_sessions.close(&key).await;
             let process = state.acp_sessions.lock().await.remove(&key);
+            if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                caps.remove(&key);
+            }
             if let Some(process) = process {
                 process.lock().await.terminate().await;
             }

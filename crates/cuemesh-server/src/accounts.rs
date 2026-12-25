@@ -103,6 +103,9 @@ pub struct AccountScope {
     pub artifact_runtime_txs:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
     pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
+    /// Agent capabilities returned by ACP `initialize`, readable without
+    /// waiting on an in-flight `AcpProcess` prompt lock.
+    pub(crate) acp_agent_capabilities: Arc<std::sync::RwLock<HashMap<AcpSessionKey, Value>>>,
     pub(crate) bot_sessions: openmausbot::Sessions,
     pub(crate) runtime_sessions: session_runtime::Sessions,
     pub(crate) surface_bridge: surface_bridge::SurfaceBridgeRegistry,
@@ -140,6 +143,7 @@ impl AccountScope {
             artifact_events_tx,
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),
@@ -610,6 +614,7 @@ impl AccountRegistry {
             artifact_events_tx,
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
             bot_sessions: openmausbot::Sessions::default(),
             runtime_sessions: session_runtime::Sessions::default(),
             surface_bridge: surface_bridge::SurfaceBridgeRegistry::default(),

@@ -159,7 +159,10 @@ pub(crate) fn sanitize_tool_text(input: &str) -> String {
         }
         out.push(ch);
     }
-    redact_json_secrets(&crate::redact_secrets(&out))
+    // Run quote-aware JSON/assignment redaction first so whitespace-bearing
+    // quoted values (e.g. `password="first second"`) are redacted completely
+    // before the whitespace-delimited fallback pass runs.
+    crate::redact_secrets(&redact_json_secrets(&out))
 }
 
 /// ASCII case-insensitive substring search on a UTF-8 string. Returns the
@@ -199,7 +202,9 @@ fn redact_json_secrets(input: &str) -> String {
                 cursor = after_key;
                 continue;
             };
-            let value_start = after_key + (rest.len() - rest.trim_start().len()) + 1
+            let value_start = after_key
+                + (rest.len() - rest.trim_start().len())
+                + 1
                 + (colon_tail.len() - colon_tail.trim_start().len());
             let bytes = out.as_bytes();
             if value_start >= bytes.len() || bytes[value_start] != b'"' {
@@ -225,33 +230,94 @@ fn redact_json_secrets(input: &str) -> String {
             cursor = value_start + "\"[REDACTED]\"".len();
         }
 
-        // 2. `key=value` inside any string: mask the value up to a delimiter.
-        // Skip values already redacted (avoid `[REDACTED]]`) and treat a
-        // backslash as escaping the following byte so escaped quotes do not
-        // truncate the value and corrupt the text.
+        // 2. `key=value` inside any string: mask the full value (including
+        // quoted values containing whitespace and JSON-escaped `\"...\"` values).
         let needle = format!("{key}=");
         let mut cursor = 0;
         while let Some(start) = find_ci(&out, &needle, cursor) {
             let value_start = start + needle.len();
-            if out[value_start..].starts_with("[REDACTED]") {
+            if out[value_start..].starts_with("[REDACTED]")
+                || out[value_start..].starts_with("\"[REDACTED]\"")
+                || out[value_start..].starts_with("'[REDACTED]'")
+                || out[value_start..].starts_with("\\\"[REDACTED]\\\"")
+            {
                 cursor = value_start;
                 continue;
             }
-            let mut end = value_start;
-            while end < out.len() {
-                let ch = out.as_bytes()[end];
-                if ch == b'\\' {
-                    // Escaped byte: keep it and the following byte together.
-                    end = (end + 2).min(out.len());
-                    continue;
+            let bytes = out.as_bytes();
+            let (end, replacement) = if bytes.get(value_start) == Some(&b'"') {
+                let mut pos = value_start + 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[pos] == b'"' || bytes[pos] == b'\n' || bytes[pos] == b'\r' {
+                        break;
+                    }
+                    pos += 1;
                 }
-                if matches!(ch, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']') {
-                    break;
+                if bytes.get(pos) == Some(&b'"') {
+                    (pos + 1, "\"[REDACTED]\"")
+                } else {
+                    (pos, "\"[REDACTED]\"")
                 }
-                end += 1;
-            }
-            out.replace_range(value_start..end, "[REDACTED]");
-            cursor = value_start + "[REDACTED]".len();
+            } else if bytes.get(value_start) == Some(&b'\'') {
+                let mut pos = value_start + 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[pos] == b'\'' || bytes[pos] == b'\n' || bytes[pos] == b'\r' {
+                        break;
+                    }
+                    pos += 1;
+                }
+                if bytes.get(pos) == Some(&b'\'') {
+                    (pos + 1, "'[REDACTED]'")
+                } else {
+                    (pos, "'[REDACTED]'")
+                }
+            } else if bytes.get(value_start) == Some(&b'\\')
+                && bytes.get(value_start + 1) == Some(&b'"')
+            {
+                let mut pos = value_start + 2;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' && bytes.get(pos + 1) == Some(&b'"') {
+                        pos += 2;
+                        break;
+                    }
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[pos] == b'\n' || bytes[pos] == b'\r' {
+                        break;
+                    }
+                    pos += 1;
+                }
+                (pos, "\\\"[REDACTED]\\\"")
+            } else {
+                let mut pos = value_start;
+                while pos < out.len() {
+                    let ch = out.as_bytes()[pos];
+                    if ch == b'\\' {
+                        pos = (pos + 2).min(out.len());
+                        continue;
+                    }
+                    if matches!(
+                        ch,
+                        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']'
+                    ) {
+                        break;
+                    }
+                    pos += 1;
+                }
+                (pos, "[REDACTED]")
+            };
+            out.replace_range(value_start..end, replacement);
+            cursor = value_start + replacement.len();
         }
     }
     out
@@ -396,6 +462,46 @@ pub(crate) fn bound_tool_output(
     }
 }
 
+/// Bound and sanitize command execution output for structured receipts.
+/// Unlike `bound_tool_output`, short outputs are still sanitized so ANSI
+/// escapes and credentials never enter event summaries, and the summary omits
+/// inline artifact prose because the receipt carries `log_artifact` separately.
+pub(crate) fn bound_command_output(
+    store: Result<ArtifactStore, ArtifactStoreError>,
+    session_id: Option<&str>,
+    run_id: &str,
+    base_url: &str,
+    raw_text: &str,
+    privacy: &crate::stream_privacy::Stream<'_>,
+    summary_chars: usize,
+) -> BoundedToolOutput {
+    let sanitized = privacy.complete(&sanitize_tool_text(raw_text));
+    if sanitized.chars().count() <= summary_chars {
+        return BoundedToolOutput {
+            text: sanitized,
+            artifact_ref: None,
+            artifact_unavailable: false,
+            bounded: false,
+        };
+    }
+    match store
+        .and_then(|store| persist_tool_output(&store, session_id, run_id, &sanitized, base_url))
+    {
+        Ok(reference) => BoundedToolOutput {
+            text: bounded_preview_with_budget(&sanitized, summary_chars),
+            artifact_ref: Some(reference),
+            artifact_unavailable: false,
+            bounded: true,
+        },
+        Err(_) => BoundedToolOutput {
+            text: bounded_preview_with_budget(&sanitized, summary_chars),
+            artifact_ref: None,
+            artifact_unavailable: true,
+            bounded: true,
+        },
+    }
+}
+
 /// Bound a structured JSON tool result without breaking its envelope. The full
 /// sanitized JSON is persisted; only oversized string fields and oversized
 /// arrays are replaced in the model-facing copy, so status, error codes,
@@ -429,9 +535,9 @@ pub(crate) fn bound_tool_value(
     let mut budget = STRUCTURED_BUDGET_CHARS;
     let small = bound_json_value(&sanitized, &mut budget);
     let model_text = small.to_string();
-    match store.and_then(|store| {
-        persist_tool_output(&store, session_id, run_id, &full_text, base_url)
-    }) {
+    match store
+        .and_then(|store| persist_tool_output(&store, session_id, run_id, &full_text, base_url))
+    {
         Ok(reference) => BoundedToolValue {
             text: preview_with_reference(&model_text, &reference),
             value: small,
@@ -481,7 +587,9 @@ fn redact_value(value: &Value, privacy: &crate::stream_privacy::Stream<'_>) -> V
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(|v| redact_value(v, privacy)).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| redact_value(v, privacy)).collect())
+        }
         Value::String(text) => Value::String(redact_text_value(text, privacy)),
         other => other.clone(),
     }
@@ -579,17 +687,14 @@ pub(crate) fn read_tool_output_range(
         .and_then(Value::as_str)
         .ok_or(ToolOutputError::Forbidden)?;
     let presented = hex::encode(Sha256::digest(params.read_token.as_bytes()));
-    if expected
-        .as_bytes()
-        .ct_eq(presented.as_bytes())
-        .unwrap_u8()
-        != 1
-    {
+    if expected.as_bytes().ct_eq(presented.as_bytes()).unwrap_u8() != 1 {
         return Err(ToolOutputError::Forbidden);
     }
     let file = params.file.unwrap_or(TOOL_OUTPUT_FILE);
     let entry = manifest.files.get(file).ok_or(ToolOutputError::NotFound)?;
-    let bytes = store.read_blob(&entry.sha256).map_err(ToolOutputError::from)?;
+    let bytes = store
+        .read_blob(&entry.sha256)
+        .map_err(ToolOutputError::from)?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = params.start_line.min(lines.len());
@@ -662,7 +767,8 @@ mod tests {
     }
 
     fn persist(store: &ArtifactStore, text: &str) -> ToolOutputRef {
-        persist_tool_output(store, Some("sess_1"), "run_1", text, "http://127.0.0.1").expect("persist")
+        persist_tool_output(store, Some("sess_1"), "run_1", text, "http://127.0.0.1")
+            .expect("persist")
     }
 
     fn range<'a>(reference: &'a ToolOutputRef, start: usize, end: usize) -> ToolOutputRange<'a> {
@@ -710,7 +816,24 @@ mod tests {
         assert!(clean.starts_with("ERROR api_key=[REDACTED]"));
         assert!(!clean.contains("supersecret"));
         assert!(!clean.contains("abc123"));
-        assert!(clean.contains("\"token\":\"[REDACTED]\"") || clean.contains("\"token\": \"[REDACTED]\""));
+        assert!(
+            clean.contains("\"token\":\"[REDACTED]\"")
+                || clean.contains("\"token\": \"[REDACTED]\"")
+        );
+
+        let quoted = sanitize_tool_text(
+            "password=\"first second\" keep token='alpha beta' next {\"msg\":\"password=\\\"one two\\\"\"}",
+        );
+        assert!(!quoted.contains("first"), "leaked first: {quoted}");
+        assert!(!quoted.contains("second"), "leaked second: {quoted}");
+        assert!(!quoted.contains("alpha"), "leaked alpha: {quoted}");
+        assert!(!quoted.contains("beta"), "leaked beta: {quoted}");
+        assert!(
+            !quoted.contains("one two"),
+            "leaked escaped secret: {quoted}"
+        );
+        assert!(quoted.contains("keep"), "truncated non-secret: {quoted}");
+        assert!(quoted.contains("next"), "truncated non-secret: {quoted}");
     }
 
     #[test]
@@ -753,10 +876,14 @@ mod tests {
         );
         // Both caps apply: never more than MAX_RANGE_LINES and never more than
         // MAX_RANGE_CHARS characters in one page.
-        let capped = read_tool_output_range(&store, &range(&reference, 0, usize::MAX)).expect("capped");
+        let capped =
+            read_tool_output_range(&store, &range(&reference, 0, usize::MAX)).expect("capped");
         let page = capped["lines"].as_array().unwrap();
         assert!(page.len() <= MAX_RANGE_LINES);
-        let total_chars: usize = page.iter().map(|l| l.as_str().unwrap().chars().count()).sum();
+        let total_chars: usize = page
+            .iter()
+            .map(|l| l.as_str().unwrap().chars().count())
+            .sum();
         assert!(total_chars <= MAX_RANGE_CHARS);
         assert_eq!(capped["truncated"], json!(true));
     }
@@ -770,7 +897,10 @@ mod tests {
         let reference = persist(&store, &huge);
         let first = read_tool_output_range(&store, &range(&reference, 0, 0)).expect("first page");
         assert_eq!(first["lines"].as_array().unwrap().len(), 1);
-        assert_eq!(first["lines"][0].as_str().unwrap().chars().count(), MAX_RANGE_CHARS);
+        assert_eq!(
+            first["lines"][0].as_str().unwrap().chars().count(),
+            MAX_RANGE_CHARS
+        );
         assert_eq!(first["truncated"], json!(true));
         assert_eq!(first["next_line"], json!(0));
         assert_eq!(first["next_char_offset"], json!(MAX_RANGE_CHARS));
@@ -794,11 +924,17 @@ mod tests {
             line = page["next_line"].as_u64().unwrap() as usize;
             offset = page["next_char_offset"].as_u64().unwrap() as usize;
         }
-        assert!(seen.contains("tail-marker"), "continuation must reach the tail");
+        assert!(
+            seen.contains("tail-marker"),
+            "continuation must reach the tail"
+        );
         // Every source line is fully reconstructed across the bounded pages.
         // `lines()` drops the newline separators, so compare line-by-line.
         for expected_line in huge.lines() {
-            assert!(seen.contains(expected_line), "missing line: {expected_line}");
+            assert!(
+                seen.contains(expected_line),
+                "missing line: {expected_line}"
+            );
         }
     }
 
