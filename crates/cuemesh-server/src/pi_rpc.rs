@@ -1036,23 +1036,19 @@ async fn handle_event(
                 let effective_name = if name.is_empty() { tracked_name } else { name };
                 let result_val = value.get("result").unwrap_or(value);
                 let extracted = command_receipts::extract_payload(result_val, Some(value));
-                let (state, reason, stderr_warning) = command_receipts::classify_outcome(
-                    extracted.exit_code,
-                    extracted.status_hint.as_deref(),
-                    extracted.error_text.as_deref(),
-                    extracted.had_stderr,
-                    failed,
-                );
                 let mut receipt = command_receipts::running_receipt(
                     sink,
                     &id,
                     PROTOCOL,
-                    state,
+                    command_receipts::CommandState::Exited,
                     Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
                 );
-                receipt.exit_code = extracted.exit_code;
-                receipt.termination_reason = Some(reason);
-                receipt.has_stderr_warning = stderr_warning;
+                command_receipts::apply_outcome(
+                    &mut receipt,
+                    &extracted,
+                    extracted.status_hint.as_deref(),
+                    failed,
+                );
                 command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
                 let event_type = if receipt.is_failed_event() {
                     "prompt.tool.failed"
@@ -1408,7 +1404,16 @@ fn build_prompt_payload(blocks: &Value) -> Result<(String, Vec<Value>), ServerEr
     Ok((parts.join("\n\n"), images))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_TIMEOUTS: (Duration, Duration, Duration);
+}
+
 fn timeout_values() -> (Duration, Duration, Duration) {
+    #[cfg(test)]
+    if let Ok(limits) = TEST_TIMEOUTS.try_with(|limits| *limits) {
+        return limits;
+    }
     let lookup = |name: &str| std::env::var(name).ok();
     let parse = |name: &str, default_ms: u64| {
         lookup(name)
@@ -1542,6 +1547,7 @@ pub(super) async fn prompt(
     let resume = saved.resumable_id();
     let mut process = spawn_session(&dir, entry, instructions, resume)?;
     let mut turn = TurnState::new(&sink);
+    let mut timed_out = false;
 
     let outcome: Result<(Option<String>, Option<Value>), ServerError> = async {
         let state_response = process
@@ -1639,6 +1645,7 @@ pub(super) async fn prompt(
         let mut ready_tick = interval(Duration::from_millis(120));
         ready_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_steer: Option<(String, String)> = None;
+        let timed_out_flag = &mut timed_out;
 
         while !turn.settled {
             let open_tools = turn.tools.len();
@@ -1648,6 +1655,7 @@ pub(super) async fn prompt(
             let idle_remaining = idle_limit.saturating_sub(last_activity.elapsed());
             let wait_limit = abs_remaining.min(idle_remaining);
             if wait_limit.is_zero() {
+                *timed_out_flag = true;
                 // Return a transport error (not provider_failure) so persistence keeps
                 // the reconciliation fence when post-dispatch outcome is unknown.
                 return Err(process.annotate_error(ServerError::InvalidRequest(
@@ -1660,6 +1668,7 @@ pub(super) async fn prompt(
                 record = timeout(wait_limit, read_record(&mut process.stdout, &mut process.buffer)) => {
                     let value = match record {
                         Err(_) => {
+                            *timed_out_flag = true;
                             return Err(process.annotate_error(ServerError::InvalidRequest(
                                 "pi RPC turn timed out".into(),
                             )));
@@ -1719,7 +1728,11 @@ pub(super) async fn prompt(
     process.shutdown(Duration::from_secs(5)).await;
 
     if outcome.is_err() {
-        turn.commands.flush_disconnected(Some(sink), PROTOCOL).await;
+        if timed_out {
+            turn.commands.flush_timed_out(Some(sink), PROTOCOL).await;
+        } else {
+            turn.commands.flush_disconnected(Some(sink), PROTOCOL).await;
+        }
     }
 
     if outcome.is_ok() {
@@ -3519,5 +3532,72 @@ process.exit(0);
         let expected_abs = std::env::current_dir().unwrap().join(&rel_dir);
         assert_eq!(PathBuf::from(&args[sd_idx + 1]), expected_abs);
         let _ = std::fs::remove_dir_all(&rel_cwd);
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_flushes_open_command_as_timed_out_not_disconnected() {
+        let script = r#"
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let idx;
+  while ((idx = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'get_state') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_state', success: true,
+        data: { model: { provider: 'openai', id: 'gpt-5' }, thinkingLevel: 'medium', sessionId: 's-timeout' }
+      }) + '\n');
+    } else if (cmd.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_available_models', success: true,
+        data: { models: [{ provider: 'openai', id: 'gpt-5' }] }
+      }) + '\n');
+    } else if (cmd.type === 'prompt') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'prompt', success: true,
+        data: { disposition: 'started' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'tool_execution_start',
+        toolCallId: 'pi_cmd_timeout',
+        toolName: 'bash',
+        args: { command: 'sleep 99' }
+      }) + '\n');
+      // Stay silent until timeout fires.
+    }
+  }
+});
+"#;
+        let fake = FakePi::new(script).await;
+        let task = fake.prepare_task("trigger timeout", None);
+        let session_id = task.session_id.clone().unwrap();
+        let limits = (
+            Duration::from_millis(250),
+            Duration::from_millis(400),
+            Duration::from_millis(250),
+        );
+        let err = TEST_TIMEOUTS
+            .scope(limits, fake.execute_task(&task, None))
+            .await
+            .expect_err("silent pi RPC turn with open command must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        let events = fake.state.store.list_events(&session_id, 0).await.unwrap();
+        let receipt = events
+            .iter()
+            .filter(|ev| ev.data["run_id"] == task.id)
+            .filter_map(|ev| ev.data.get("command_receipt"))
+            .filter(|r| r["command_id"] == "pi_cmd_timeout")
+            .last()
+            .expect("pi RPC timeout must flush command_receipt");
+        assert_eq!(receipt["state"], json!("timed_out"));
+        assert_eq!(receipt["termination_reason"], json!("timeout"));
     }
 }

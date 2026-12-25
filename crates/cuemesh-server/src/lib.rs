@@ -3581,6 +3581,9 @@ async fn acp_request_inner(
         if let Some(session_id) = session_id {
             let key = acp_session_key(id, &session_id, scope);
             let process = state.acp_sessions.lock().await.remove(&key);
+            if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                caps.remove(&key);
+            }
             if let Some(process) = process {
                 process.lock().await.terminate().await;
             }
@@ -3630,6 +3633,9 @@ async fn acp_request_inner(
                                 .is_some_and(|current| Arc::ptr_eq(current, &process_arc))
                             {
                                 sessions.remove(&key);
+                                if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+                                    caps.remove(&key);
+                                }
                             }
                             drop(sessions);
                             state.bot_sessions.close(&key).await;
@@ -3659,6 +3665,7 @@ async fn acp_request_inner(
     .await?;
     let process = Arc::new(Mutex::new(process));
     let mut process_guard = process.lock().await;
+    let mut initialize_capabilities: Option<Value> = None;
     let response = if request.method == "session/new" {
         let initialize = json!({
             "jsonrpc": "2.0",
@@ -3678,6 +3685,7 @@ async fn acp_request_inner(
                 "error": response["error"],
             })));
         }
+        initialize_capabilities = response.pointer("/result/agentCapabilities").cloned();
         let supports_http_mcp = response
             .pointer("/result/agentCapabilities/mcpCapabilities/http")
             .and_then(Value::as_bool)
@@ -3718,11 +3726,13 @@ async fn acp_request_inner(
             .ok_or_else(|| {
                 ServerError::InvalidRequest("ACP session/new returned no sessionId".to_string())
             })?;
-        state
-            .acp_sessions
-            .lock()
-            .await
-            .insert(acp_session_key(id, session_id, scope), process);
+        let key = acp_session_key(id, session_id, scope);
+        if let Some(caps) = initialize_capabilities {
+            if let Ok(mut map) = state.acp_agent_capabilities.write() {
+                map.insert(key.clone(), caps);
+            }
+        }
+        state.acp_sessions.lock().await.insert(key, process);
     } else {
         process.lock().await.terminate().await;
     }
@@ -4191,17 +4201,18 @@ async fn claude_cli_send_prompt(
 
     let activity = turn_timeouts::TurnActivity::new();
     let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let mut active_commands = command_receipts::CommandTracker::default();
     let outcome = {
         let produced_output = &produced_output;
         let activity = &activity;
         let process = &mut *process;
+        let active_commands = &mut active_commands;
         let loop_future = async move {
             let mut subturn_text = String::new();
             let mut model = None;
             let mut streamed = false;
             let mut streamed_thinking = false;
             let mut active_tool_ids: Vec<String> = Vec::new();
-            let mut active_commands = command_receipts::CommandTracker::default();
             let mut inbox = steer::Inbox::new();
             let mut awaiting: Option<String> = None;
             loop {
@@ -4456,24 +4467,19 @@ async fn claude_cli_send_prompt(
                                             it,
                                             response.get("tool_use_result"),
                                         );
-                                        let (state, reason, stderr_warning) =
-                                            command_receipts::classify_outcome(
-                                                extracted.exit_code,
-                                                extracted.status_hint.as_deref(),
-                                                extracted.error_text.as_deref(),
-                                                extracted.had_stderr,
-                                                is_err,
-                                            );
                                         let mut receipt = command_receipts::running_receipt(
                                             sink,
                                             tid,
                                             "claude-cli",
-                                            state,
+                                            command_receipts::CommandState::Exited,
                                             Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
                                         );
-                                        receipt.exit_code = extracted.exit_code;
-                                        receipt.termination_reason = Some(reason);
-                                        receipt.has_stderr_warning = stderr_warning;
+                                        command_receipts::apply_outcome(
+                                            &mut receipt,
+                                            &extracted,
+                                            extracted.status_hint.as_deref(),
+                                            is_err,
+                                        );
                                         command_receipts::attach_output(
                                             &mut receipt,
                                             sink,
@@ -4634,6 +4640,9 @@ async fn claude_cli_send_prompt(
         Err(fired) => {
             let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed);
             process.terminate().await;
+            active_commands
+                .flush_timed_out(delta_sink, "claude-cli")
+                .await;
             let _ =
                 turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "claude-cli")
                     .await;
@@ -4988,14 +4997,15 @@ async fn acp_send_request(
 
     let activity = turn_timeouts::TurnActivity::new();
     let produced_output = std::sync::atomic::AtomicBool::new(false);
+    let mut active_commands = command_receipts::CommandTracker::default();
     let outcome = {
         let request_id = &request_id;
         let produced_output = &produced_output;
         let activity = &activity;
         let process = &mut *process;
+        let active_commands = &mut active_commands;
         let loop_future = async move {
             let mut active_tool_ids = std::collections::HashSet::new();
-            let mut active_commands = command_receipts::CommandTracker::default();
             loop {
                 let mut response_line = String::new();
                 let read = match process.stdout.read_line(&mut response_line).await {
@@ -5075,7 +5085,7 @@ async fn acp_send_request(
                         if request["method"] == "session/prompt" && response.get("id").is_none() {
                             if acp_update_open_tools(update, &mut active_tool_ids, activity) {
                                 produced_output.store(true, std::sync::atomic::Ordering::Relaxed);
-                                acp_emit_command_receipt(update, delta_sink, &mut active_commands)
+                                acp_emit_command_receipt(update, delta_sink, active_commands)
                                     .await?;
                             }
                             if matches!(
@@ -5190,6 +5200,7 @@ async fn acp_send_request(
                 }
             }
             process.terminate().await;
+            active_commands.flush_timed_out(delta_sink, "acp").await;
             if let Some(any_output) = any_output {
                 let _ =
                     turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
@@ -5303,23 +5314,19 @@ async fn acp_emit_command_receipt(
         let elapsed_ms = tracker.finish(tool_id).map(|(ms, _)| ms);
         let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
         let is_err = matches!(status, Some("failed" | "error"));
-        let (state, reason, stderr_warning) = command_receipts::classify_outcome(
-            extracted.exit_code,
-            extracted.status_hint.as_deref().or(status),
-            extracted.error_text.as_deref(),
-            extracted.had_stderr,
-            is_err,
-        );
         let mut receipt = command_receipts::running_receipt(
             sink,
             tool_id,
             "acp",
-            state,
+            command_receipts::CommandState::Exited,
             extracted.duration_ms.or(elapsed_ms),
         );
-        receipt.exit_code = extracted.exit_code;
-        receipt.termination_reason = Some(reason);
-        receipt.has_stderr_warning = stderr_warning;
+        command_receipts::apply_outcome(
+            &mut receipt,
+            &extracted,
+            extracted.status_hint.as_deref().or(status),
+            is_err,
+        );
         command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
         let event_type = if receipt.is_failed_event() {
             "prompt.tool.failed"

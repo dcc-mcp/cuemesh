@@ -17,7 +17,7 @@ use cuemesh_core::EventRecord;
 use cuemesh_manifest::{AgentManifest, AgentType, Entrypoint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use tokio::time::Instant;
 
 pub(crate) const RECEIPT_SCHEMA: &str = "cuemesh.command_receipt.v1";
@@ -155,7 +155,13 @@ pub(crate) struct CommandReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) signal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) termination_reason: Option<TerminationReason>,
+    /// True when the runtime explicitly reported failure without an exit code
+    /// or signal so `event_status()` stays `"failed"` instead of `"done"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) explicit_failure: bool,
     /// True when the process exited 0 while emitting stderr warnings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) has_stderr_warning: bool,
@@ -192,7 +198,9 @@ impl CommandReceipt {
             state,
             elapsed_ms: None,
             exit_code: None,
+            signal: None,
             termination_reason: None,
+            explicit_failure: false,
             has_stderr_warning: false,
             output_summary: None,
             output_bounded: false,
@@ -203,6 +211,11 @@ impl CommandReceipt {
     }
 
     pub(crate) fn event_status(&self) -> &'static str {
+        if self.state == CommandState::Exited
+            && (self.termination_reason == Some(TerminationReason::Signal) || self.explicit_failure)
+        {
+            return "failed";
+        }
         self.state.tool_event_status(self.exit_code)
     }
 
@@ -409,6 +422,7 @@ pub(crate) fn is_command_tool_name(name: &str) -> bool {
 /// diagnostic text. Never treats stderr presence alone as failure.
 pub(crate) fn classify_outcome(
     exit_code: Option<i32>,
+    signal: Option<&str>,
     status_hint: Option<&str>,
     error_text: Option<&str>,
     had_stderr: bool,
@@ -416,6 +430,7 @@ pub(crate) fn classify_outcome(
 ) -> (CommandState, TerminationReason, bool) {
     let status_lower = status_hint.map(|s| s.trim().to_ascii_lowercase());
     let err_lower = error_text.map(|s| s.trim().to_ascii_lowercase());
+    let has_signal = signal.is_some_and(|s| !s.trim().is_empty());
 
     if let Some(status) = status_lower.as_deref() {
         if matches!(
@@ -451,12 +466,19 @@ pub(crate) fn classify_outcome(
     }
 
     if let Some(code) = exit_code {
+        if code != 0 && has_signal {
+            return (CommandState::Exited, TerminationReason::Signal, false);
+        }
         let stderr_warning = code == 0 && had_stderr;
         return (
             CommandState::Exited,
             TerminationReason::Exit,
             stderr_warning,
         );
+    }
+
+    if has_signal {
+        return (CommandState::Exited, TerminationReason::Signal, false);
     }
 
     if let Some(err) = err_lower.as_deref() {
@@ -484,15 +506,54 @@ pub(crate) fn classify_outcome(
             return (CommandState::Exited, TerminationReason::Exit, had_stderr);
         }
         if matches!(status, "failed" | "error") {
-            return (CommandState::Unknown, TerminationReason::Unknown, false);
+            return (CommandState::Exited, TerminationReason::Unknown, false);
         }
     }
 
     if is_error_flag {
-        return (CommandState::Unknown, TerminationReason::Unknown, false);
+        return (CommandState::Exited, TerminationReason::Unknown, false);
     }
 
     (CommandState::Exited, TerminationReason::Exit, had_stderr)
+}
+
+/// Apply normalized outcome classification to a terminal `CommandReceipt`.
+/// Preserves explicit failure semantics when a runtime omits `exit_code` and
+/// inspects `content`/`stderr` fallback text only on explicit failures.
+pub(crate) fn apply_outcome(
+    receipt: &mut CommandReceipt,
+    extracted: &ExtractedOutput,
+    status_hint: Option<&str>,
+    is_error_flag: bool,
+) {
+    let explicit_failure = is_error_flag
+        || status_hint
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "failed" | "error"));
+    let diagnostic = extracted
+        .error_text
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            (explicit_failure && !extracted.combined.trim().is_empty())
+                .then_some(extracted.combined.as_str())
+        });
+    let (state, reason, stderr_warning) = classify_outcome(
+        extracted.exit_code,
+        extracted.signal.as_deref(),
+        status_hint,
+        diagnostic,
+        extracted.had_stderr,
+        is_error_flag,
+    );
+    receipt.state = state;
+    receipt.exit_code = extracted.exit_code;
+    receipt.signal = extracted.signal.clone();
+    receipt.termination_reason = Some(reason);
+    receipt.has_stderr_warning = stderr_warning;
+    receipt.explicit_failure = state == CommandState::Exited
+        && explicit_failure
+        && extracted.exit_code.is_none()
+        && reason != TerminationReason::Signal;
 }
 
 /// Apply sanitized output bounding (and artifact persistence when larger than
@@ -668,7 +729,10 @@ pub(crate) fn extract_payload(primary: &Value, secondary: Option<&Value>) -> Ext
         })
     {
         push_section(&mut out.combined, "", agg);
-    } else if let Some(content) = primary.get("content") {
+    } else if let Some(content) = primary
+        .get("content")
+        .or_else(|| secondary.and_then(|s| s.get("content")))
+    {
         collect_content_text(content, &mut out.combined);
     }
     if out.combined.is_empty() {
@@ -839,14 +903,54 @@ pub(crate) fn running_receipt(
     receipt
 }
 
+/// Load every persisted event for `(session_id, run_id)` across all
+/// `Store::event_page` pages so long streaming runs never silently drop
+/// command receipts past the 128-event page cap.
+pub(crate) async fn load_run_events(
+    store: &dyn crate::Store,
+    session_id: &str,
+    run_id: &str,
+) -> Result<Vec<EventRecord>, ServerError> {
+    let mut after = -1_i64;
+    let mut events = Vec::new();
+    loop {
+        let page = store.event_page(session_id, Some(run_id), after).await?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        let next_after = last.seq;
+        if next_after <= after {
+            break;
+        }
+        events.extend(page);
+        after = next_after;
+    }
+    Ok(events)
+}
+
+/// Look up cached ACP `initialize` `agentCapabilities` for `(agent_id, session_id)`
+/// without waiting on an in-flight `AcpProcess` prompt lock.
+pub(crate) fn acp_agent_capabilities_for(
+    scope: &accounts::AccountScope,
+    agent_id: &str,
+    session_id: &str,
+) -> Option<Value> {
+    let map = scope.acp_agent_capabilities.read().ok()?;
+    map.iter()
+        .find(|(key, _)| key.0 == agent_id && key.1.as_deref() == Some(session_id))
+        .map(|(_, value)| value.clone())
+}
+
 /// Fold a run's persisted event stream into deduplicated latest receipts per
-/// `(attempt, command_id)`. Replay/reconnect reads never duplicate commands.
+/// `(attempt, command_id)`, preserving first-seen event sequence order.
+/// Replay/reconnect reads never duplicate commands.
 pub(crate) fn fold_receipts(
     events: &[EventRecord],
     command_id_filter: Option<&str>,
     attempt_filter: Option<i64>,
 ) -> Vec<CommandReceipt> {
-    let mut latest: BTreeMap<(i64, String), CommandReceipt> = BTreeMap::new();
+    let mut positions: HashMap<(i64, String), usize> = HashMap::new();
+    let mut ordered: Vec<CommandReceipt> = Vec::new();
     for ev in events {
         let Some(raw) = ev.data.get("command_receipt") else {
             continue;
@@ -864,9 +968,15 @@ pub(crate) fn fold_receipts(
                 continue;
             }
         }
-        latest.insert((receipt.attempt, receipt.command_id.clone()), receipt);
+        let key = (receipt.attempt, receipt.command_id.clone());
+        if let Some(&pos) = positions.get(&key) {
+            ordered[pos] = receipt;
+        } else {
+            positions.insert(key, ordered.len());
+            ordered.push(receipt);
+        }
     }
-    latest.into_values().collect()
+    ordered
 }
 
 /// Query parameters for `GET /api/v1/runs/{id}/commands`.
@@ -896,11 +1006,12 @@ pub(crate) async fn run_commands(
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     crate::ensure_session(&state, session_id).await?;
-    let events = state.store.event_page(session_id, Some(&id), -1).await?;
+    let events = load_run_events(state.store.as_ref(), session_id, &id).await?;
     let commands = fold_receipts(&events, query.command_id.as_deref(), query.attempt);
     let agent = state.directory.agent(&task.agent_id).ok();
     let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
-    let capability = receipt_capability(agent, entrypoint, None);
+    let acp_caps = acp_agent_capabilities_for(&state, &task.agent_id, session_id);
+    let capability = receipt_capability(agent, entrypoint, acp_caps.as_ref());
     let cursor = events.last().map(|ev| ev.seq).unwrap_or(-1);
     Ok(Json(json!({
         "run_id": task.id,
@@ -996,7 +1107,7 @@ pub(crate) async fn run_local_command_receipt(
                     let had_stderr = !stderr.trim().is_empty();
                     let exit_code = output.status.code();
                     let (state, reason, stderr_warning) =
-                        classify_outcome(exit_code, None, None, had_stderr, false);
+                        classify_outcome(exit_code, None, None, None, had_stderr, false);
                     receipt.state = state;
                     receipt.exit_code = exit_code;
                     receipt.termination_reason = Some(reason);
@@ -1089,33 +1200,124 @@ mod tests {
 
     #[test]
     fn classify_distinguishes_exit_stderr_warning_launch_timeout_cancel_and_disconnect() {
-        let (state, reason, warn) = classify_outcome(Some(0), Some("completed"), None, true, false);
+        let (state, reason, warn) =
+            classify_outcome(Some(0), None, Some("completed"), None, true, false);
         assert_eq!(state, CommandState::Exited);
         assert_eq!(reason, TerminationReason::Exit);
         assert!(warn);
 
-        let (state, reason, warn) = classify_outcome(Some(7), Some("failed"), None, true, true);
+        let (state, reason, warn) =
+            classify_outcome(Some(7), None, Some("failed"), None, true, true);
         assert_eq!(state, CommandState::Exited);
         assert_eq!(reason, TerminationReason::Exit);
         assert!(!warn);
 
-        let (state, reason, _) =
-            classify_outcome(None, None, Some("program not found: ENOENT"), false, true);
+        let (state, reason, _) = classify_outcome(
+            None,
+            None,
+            None,
+            Some("program not found: ENOENT"),
+            false,
+            true,
+        );
         assert_eq!(state, CommandState::LaunchFailed);
         assert_eq!(reason, TerminationReason::LaunchError);
 
-        let (state, reason, _) = classify_outcome(None, Some("timedOut"), None, false, true);
+        let (state, reason, _) = classify_outcome(None, None, Some("timedOut"), None, false, true);
         assert_eq!(state, CommandState::TimedOut);
         assert_eq!(reason, TerminationReason::Timeout);
 
-        let (state, reason, _) = classify_outcome(None, Some("cancelled"), None, false, false);
+        let (state, reason, _) =
+            classify_outcome(None, None, Some("cancelled"), None, false, false);
         assert_eq!(state, CommandState::Cancelled);
         assert_eq!(reason, TerminationReason::Cancelled);
 
-        let (state, reason, _) = classify_outcome(None, Some("disconnected"), None, false, false);
+        let (state, reason, _) =
+            classify_outcome(None, None, Some("disconnected"), None, false, false);
         assert_eq!(state, CommandState::Unknown);
         assert_eq!(reason, TerminationReason::TransportDisconnect);
         assert_eq!(state.tool_event_status(None), "unknown");
+    }
+
+    #[test]
+    fn apply_outcome_handles_signal_missing_exit_code_and_content_diagnostics() {
+        let base = || {
+            CommandReceipt::new(
+                "cmd-x",
+                "run-1",
+                1,
+                ExecutionNode::local(),
+                "claude-cli",
+                CommandState::Running,
+            )
+        };
+
+        // Explicit failure with no exit_code preserves failed semantics instead of unknown.
+        let mut r = base();
+        let extracted = extract_payload(
+            &json!({"is_error": true, "content": [{"type": "text", "text": "syntax error"}]}),
+            None,
+        );
+        apply_outcome(&mut r, &extracted, Some("failed"), true);
+        assert_eq!(r.state, CommandState::Exited);
+        assert_eq!(r.termination_reason, Some(TerminationReason::Unknown));
+        assert_eq!(r.event_status(), "failed");
+        assert!(r.is_failed_event());
+
+        // Round-trip through JSON preserves explicit_failure status.
+        let round_tripped: CommandReceipt =
+            serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(round_tripped.event_status(), "failed");
+        assert!(round_tripped.is_failed_event());
+
+        // Error markers inside content/stderr are classified on explicit failures.
+        let mut r_launch = base();
+        let launch = extract_payload(
+            &json!({"is_error": true, "content": "bash: missing-tool: command not found"}),
+            None,
+        );
+        apply_outcome(&mut r_launch, &launch, None, true);
+        assert_eq!(r_launch.state, CommandState::LaunchFailed);
+        assert_eq!(
+            r_launch.termination_reason,
+            Some(TerminationReason::LaunchError)
+        );
+        assert_eq!(r_launch.event_status(), "failed");
+
+        // Successful command mentioning "timeout" in output must NOT be misclassified.
+        let mut r_ok = base();
+        let ok_out = extract_payload(
+            &json!({"status": "completed", "stdout": "matched timeout in docs"}),
+            None,
+        );
+        apply_outcome(&mut r_ok, &ok_out, Some("completed"), false);
+        assert_eq!(r_ok.state, CommandState::Exited);
+        assert_eq!(r_ok.termination_reason, Some(TerminationReason::Exit));
+        assert_eq!(r_ok.event_status(), "done");
+        assert!(!r_ok.is_failed_event());
+
+        // Signal termination reports TerminationReason::Signal and failed status.
+        let mut r_sig = base();
+        let sig = extract_payload(&json!({"signal": "SIGKILL"}), None);
+        apply_outcome(&mut r_sig, &sig, None, false);
+        assert_eq!(r_sig.state, CommandState::Exited);
+        assert_eq!(r_sig.signal.as_deref(), Some("SIGKILL"));
+        assert_eq!(r_sig.termination_reason, Some(TerminationReason::Signal));
+        assert_eq!(r_sig.event_status(), "failed");
+        assert!(r_sig.is_failed_event());
+
+        // Nonzero exit with signal preserves exit_code and marks TerminationReason::Signal.
+        let mut r_sig_code = base();
+        let sig_code = extract_payload(&json!({"exitCode": 137, "signal": "SIGKILL"}), None);
+        apply_outcome(&mut r_sig_code, &sig_code, Some("failed"), true);
+        assert_eq!(r_sig_code.state, CommandState::Exited);
+        assert_eq!(r_sig_code.exit_code, Some(137));
+        assert_eq!(r_sig_code.signal.as_deref(), Some("SIGKILL"));
+        assert_eq!(
+            r_sig_code.termination_reason,
+            Some(TerminationReason::Signal)
+        );
+        assert_eq!(r_sig_code.event_status(), "failed");
     }
 
     #[test]
@@ -1247,7 +1449,7 @@ mod tests {
         let folded = fold_receipts(&events, None, None);
         assert_eq!(folded.len(), 3);
         let ids: Vec<_> = folded.iter().map(|r| r.command_id.as_str()).collect();
-        assert_eq!(ids, vec!["cmd-fail", "cmd-missing", "cmd-warn"]);
+        assert_eq!(ids, vec!["cmd-warn", "cmd-fail", "cmd-missing"]);
     }
 
     #[tokio::test]
@@ -1525,5 +1727,131 @@ mod tests {
         assert_eq!(json["capability"]["status"], "unsupported");
         assert_eq!(json["capability"]["runtime"], "model-api");
         assert_eq!(json["commands"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn run_commands_paginates_past_128_events_preserves_order_and_reports_acp_terminal() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let tmp = tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: t }\nagents:\n  - id: acp-term\n    name: ACP\n    entrypoints:\n      acp:\n        command: [\"echo\", \"acp\"]\n",
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let state = crate::AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+
+        let session = new_session("acp-term");
+        state.store.upsert_session(&session).await.unwrap();
+        // Cache ACP initialize agentCapabilities advertising terminal: true.
+        state.acp_agent_capabilities.write().unwrap().insert(
+            crate::acp_session_key("acp-term", "upstream-1", Some(&session.id)),
+            json!({ "terminal": true }),
+        );
+
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "run_paged_cmd",
+            "agent_id": "acp-term",
+            "session_id": session.id,
+            "source": "test",
+            "kind": "prompt",
+            "prompt": "hi",
+            "status": "queued",
+            "attempts": 1,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at
+        }))
+        .unwrap();
+        state.store.enqueue_task(&task, None).await.unwrap();
+
+        // Emit >128 streaming events before the command receipts so a single
+        // event_page call would silently drop both commands.
+        for i in 0..140 {
+            let ev = crate::event(
+                &session.id,
+                "prompt.delta",
+                json!({ "run_id": task.id, "text": format!("d-{i}") }),
+            );
+            state.store.append_event(&ev).await.unwrap();
+        }
+        let emit = |id: &str, state_kind: CommandState, exit_code: Option<i32>| {
+            let mut receipt = CommandReceipt::new(
+                id,
+                task.id.clone(),
+                1,
+                ExecutionNode::local(),
+                "acp",
+                state_kind,
+            );
+            receipt.exit_code = exit_code;
+            crate::event(
+                &session.id,
+                "prompt.tool.completed",
+                json!({
+                    "run_id": task.id,
+                    "attempt": 1,
+                    "tool_id": id,
+                    "command_receipt": receipt,
+                }),
+            )
+        };
+        // Intentionally use cmd-2 before cmd-10 so lexicographic sorting would invert them.
+        state
+            .store
+            .append_event(&emit("cmd-2", CommandState::Running, None))
+            .await
+            .unwrap();
+        state
+            .store
+            .append_event(&emit("cmd-10", CommandState::Running, None))
+            .await
+            .unwrap();
+        state
+            .store
+            .append_event(&emit("cmd-10", CommandState::Exited, Some(0)))
+            .await
+            .unwrap();
+        let last_ev = emit("cmd-2", CommandState::Exited, Some(0));
+        state.store.append_event(&last_ev).await.unwrap();
+
+        let app = crate::router(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs/run_paged_cmd/commands")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["capability"]["status"], "supported");
+        assert_eq!(json["capability"]["source"], "acp-terminal");
+        assert_eq!(json["capability"]["supports_exit_code"], true);
+
+        let commands = json["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["command_id"], "cmd-2");
+        assert_eq!(commands[0]["state"], "exited");
+        assert_eq!(commands[1]["command_id"], "cmd-10");
+        assert_eq!(commands[1]["state"], "exited");
+        assert!(json["event_cursor"].as_i64().unwrap() >= 143);
     }
 }

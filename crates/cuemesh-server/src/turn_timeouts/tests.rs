@@ -313,6 +313,13 @@ rl.on('line', (line) => {
       if (text.includes('scenario:claude-silent')) {
         return;
       }
+      if (text.includes('scenario:claude-cmd-timeout')) {
+        send({
+          type: 'stream_event',
+          event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'cmd_claude_to', name: 'Bash' } }
+        });
+        return;
+      }
       if (text.includes('scenario:claude-tool-steer-silent')) {
         send({
           type: 'stream_event',
@@ -386,6 +393,10 @@ rl.on('line', (line) => {
     }
     if (text.includes('scenario:acp-output-silent')) {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial-reply' } });
+      return;
+    }
+    if (text.includes('scenario:acp-cmd-timeout')) {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'cmd_acp_to', kind: 'execute', title: 'sleep 99', status: 'in_progress' });
       return;
     }
     if (text.includes('scenario:acp-wedged-stdin')) {
@@ -1110,4 +1121,47 @@ async fn claude_cli_stdio_stream_open_tool_and_timeout_metadata_behave_accuratel
         "steered input UUID ({input_uuid}) must not be written into prompt.timed_out.reason: {}",
         timed_out.data
     );
+}
+
+#[tokio::test]
+async fn claude_cli_and_acp_timeouts_flush_timed_out_command_receipts() {
+    // Claude CLI real timeout flushes open command as TimedOut (not dropped).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let f = StdioFixture::open(dir.path(), 500, 1_200, 3_000).await;
+        let task = f
+            .enqueue_and_claim("claude", "scenario:claude-cmd-timeout")
+            .await;
+        let session_id = task.session_id.clone().unwrap();
+        execute_task(&f.state, task.clone()).await;
+        let events = f.state.store.list_events(&session_id, 0).await.unwrap();
+        let receipt = events
+            .iter()
+            .filter(|ev| ev.data["run_id"] == task.id)
+            .filter_map(|ev| ev.data.get("command_receipt"))
+            .filter(|r| r["command_id"] == "cmd_claude_to")
+            .last()
+            .expect("claude timeout must flush command_receipt");
+        assert_eq!(receipt["state"], json!("timed_out"));
+        assert_eq!(receipt["termination_reason"], json!("timeout"));
+    }
+
+    // ACP real timeout flushes open execute command as TimedOut (not dropped).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let f = StdioFixture::open(dir.path(), 500, 1_200, 3_000).await;
+        let task = f.enqueue_and_claim("acp", "scenario:acp-cmd-timeout").await;
+        let session_id = task.session_id.clone().unwrap();
+        execute_task(&f.state, task.clone()).await;
+        let events = f.state.store.list_events(&session_id, 0).await.unwrap();
+        let receipt = events
+            .iter()
+            .filter(|ev| ev.data["run_id"] == task.id)
+            .filter_map(|ev| ev.data.get("command_receipt"))
+            .filter(|r| r["command_id"] == "cmd_acp_to")
+            .last()
+            .expect("ACP timeout must flush command_receipt");
+        assert_eq!(receipt["state"], json!("timed_out"));
+        assert_eq!(receipt["termination_reason"], json!("timeout"));
+    }
 }

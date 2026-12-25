@@ -1028,24 +1028,19 @@ pub(super) async fn prompt(
                                     .finish(tid)
                                     .unwrap_or_else(|| (0, item_type.to_owned()));
                                 let extracted = command_receipts::extract_payload(item, None);
-                                let (state, reason, stderr_warning) =
-                                    command_receipts::classify_outcome(
-                                        extracted.exit_code,
-                                        extracted.status_hint.as_deref(),
-                                        extracted.error_text.as_deref(),
-                                        extracted.had_stderr,
-                                        failed,
-                                    );
                                 let mut receipt = command_receipts::running_receipt(
                                     sink,
                                     tid,
                                     "codex-app-server",
-                                    state,
+                                    command_receipts::CommandState::Exited,
                                     Some(extracted.duration_ms.unwrap_or(elapsed_ms)),
                                 );
-                                receipt.exit_code = extracted.exit_code;
-                                receipt.termination_reason = Some(reason);
-                                receipt.has_stderr_warning = stderr_warning;
+                                command_receipts::apply_outcome(
+                                    &mut receipt,
+                                    &extracted,
+                                    extracted.status_hint.as_deref(),
+                                    failed,
+                                );
                                 command_receipts::attach_output(
                                     &mut receipt,
                                     sink,

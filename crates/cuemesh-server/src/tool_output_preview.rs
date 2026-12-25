@@ -199,7 +199,9 @@ fn redact_json_secrets(input: &str) -> String {
                 cursor = after_key;
                 continue;
             };
-            let value_start = after_key + (rest.len() - rest.trim_start().len()) + 1
+            let value_start = after_key
+                + (rest.len() - rest.trim_start().len())
+                + 1
                 + (colon_tail.len() - colon_tail.trim_start().len());
             let bytes = out.as_bytes();
             if value_start >= bytes.len() || bytes[value_start] != b'"' {
@@ -245,7 +247,10 @@ fn redact_json_secrets(input: &str) -> String {
                     end = (end + 2).min(out.len());
                     continue;
                 }
-                if matches!(ch, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']') {
+                if matches!(
+                    ch,
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']'
+                ) {
                     break;
                 }
                 end += 1;
@@ -469,9 +474,9 @@ pub(crate) fn bound_tool_value(
     let mut budget = STRUCTURED_BUDGET_CHARS;
     let small = bound_json_value(&sanitized, &mut budget);
     let model_text = small.to_string();
-    match store.and_then(|store| {
-        persist_tool_output(&store, session_id, run_id, &full_text, base_url)
-    }) {
+    match store
+        .and_then(|store| persist_tool_output(&store, session_id, run_id, &full_text, base_url))
+    {
         Ok(reference) => BoundedToolValue {
             text: preview_with_reference(&model_text, &reference),
             value: small,
@@ -521,7 +526,9 @@ fn redact_value(value: &Value, privacy: &crate::stream_privacy::Stream<'_>) -> V
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(|v| redact_value(v, privacy)).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| redact_value(v, privacy)).collect())
+        }
         Value::String(text) => Value::String(redact_text_value(text, privacy)),
         other => other.clone(),
     }
@@ -619,17 +626,14 @@ pub(crate) fn read_tool_output_range(
         .and_then(Value::as_str)
         .ok_or(ToolOutputError::Forbidden)?;
     let presented = hex::encode(Sha256::digest(params.read_token.as_bytes()));
-    if expected
-        .as_bytes()
-        .ct_eq(presented.as_bytes())
-        .unwrap_u8()
-        != 1
-    {
+    if expected.as_bytes().ct_eq(presented.as_bytes()).unwrap_u8() != 1 {
         return Err(ToolOutputError::Forbidden);
     }
     let file = params.file.unwrap_or(TOOL_OUTPUT_FILE);
     let entry = manifest.files.get(file).ok_or(ToolOutputError::NotFound)?;
-    let bytes = store.read_blob(&entry.sha256).map_err(ToolOutputError::from)?;
+    let bytes = store
+        .read_blob(&entry.sha256)
+        .map_err(ToolOutputError::from)?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = params.start_line.min(lines.len());
@@ -702,7 +706,8 @@ mod tests {
     }
 
     fn persist(store: &ArtifactStore, text: &str) -> ToolOutputRef {
-        persist_tool_output(store, Some("sess_1"), "run_1", text, "http://127.0.0.1").expect("persist")
+        persist_tool_output(store, Some("sess_1"), "run_1", text, "http://127.0.0.1")
+            .expect("persist")
     }
 
     fn range<'a>(reference: &'a ToolOutputRef, start: usize, end: usize) -> ToolOutputRange<'a> {
@@ -750,7 +755,10 @@ mod tests {
         assert!(clean.starts_with("ERROR api_key=[REDACTED]"));
         assert!(!clean.contains("supersecret"));
         assert!(!clean.contains("abc123"));
-        assert!(clean.contains("\"token\":\"[REDACTED]\"") || clean.contains("\"token\": \"[REDACTED]\""));
+        assert!(
+            clean.contains("\"token\":\"[REDACTED]\"")
+                || clean.contains("\"token\": \"[REDACTED]\"")
+        );
     }
 
     #[test]
@@ -793,10 +801,14 @@ mod tests {
         );
         // Both caps apply: never more than MAX_RANGE_LINES and never more than
         // MAX_RANGE_CHARS characters in one page.
-        let capped = read_tool_output_range(&store, &range(&reference, 0, usize::MAX)).expect("capped");
+        let capped =
+            read_tool_output_range(&store, &range(&reference, 0, usize::MAX)).expect("capped");
         let page = capped["lines"].as_array().unwrap();
         assert!(page.len() <= MAX_RANGE_LINES);
-        let total_chars: usize = page.iter().map(|l| l.as_str().unwrap().chars().count()).sum();
+        let total_chars: usize = page
+            .iter()
+            .map(|l| l.as_str().unwrap().chars().count())
+            .sum();
         assert!(total_chars <= MAX_RANGE_CHARS);
         assert_eq!(capped["truncated"], json!(true));
     }
@@ -810,7 +822,10 @@ mod tests {
         let reference = persist(&store, &huge);
         let first = read_tool_output_range(&store, &range(&reference, 0, 0)).expect("first page");
         assert_eq!(first["lines"].as_array().unwrap().len(), 1);
-        assert_eq!(first["lines"][0].as_str().unwrap().chars().count(), MAX_RANGE_CHARS);
+        assert_eq!(
+            first["lines"][0].as_str().unwrap().chars().count(),
+            MAX_RANGE_CHARS
+        );
         assert_eq!(first["truncated"], json!(true));
         assert_eq!(first["next_line"], json!(0));
         assert_eq!(first["next_char_offset"], json!(MAX_RANGE_CHARS));
@@ -834,11 +849,17 @@ mod tests {
             line = page["next_line"].as_u64().unwrap() as usize;
             offset = page["next_char_offset"].as_u64().unwrap() as usize;
         }
-        assert!(seen.contains("tail-marker"), "continuation must reach the tail");
+        assert!(
+            seen.contains("tail-marker"),
+            "continuation must reach the tail"
+        );
         // Every source line is fully reconstructed across the bounded pages.
         // `lines()` drops the newline separators, so compare line-by-line.
         for expected_line in huge.lines() {
-            assert!(seen.contains(expected_line), "missing line: {expected_line}");
+            assert!(
+                seen.contains(expected_line),
+                "missing line: {expected_line}"
+            );
         }
     }
 

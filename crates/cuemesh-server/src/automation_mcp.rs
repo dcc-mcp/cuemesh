@@ -427,15 +427,15 @@ async fn list_command_receipts_tool(scope: &Scope, args: Value) -> Result<Value,
         .session_id
         .as_deref()
         .ok_or_else(|| invalid("run has no session"))?;
-    let events = scope
-        .state
-        .store
-        .event_page(session_id, Some(&scope.run), -1)
-        .await?;
+    let events =
+        command_receipts::load_run_events(scope.state.store.as_ref(), session_id, &scope.run)
+            .await?;
     let commands = command_receipts::fold_receipts(&events, req.command_id.as_deref(), req.attempt);
     let agent = scope.state.directory.agent(&scope.agent).ok();
     let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
-    let capability = command_receipts::receipt_capability(agent, entrypoint, None);
+    let acp_caps =
+        command_receipts::acp_agent_capabilities_for(&scope.state, &scope.agent, session_id);
+    let capability = command_receipts::receipt_capability(agent, entrypoint, acp_caps.as_ref());
     let cursor = events.last().map(|ev| ev.seq).unwrap_or(-1);
     Ok(json!({
         "run_id": scope.run,
