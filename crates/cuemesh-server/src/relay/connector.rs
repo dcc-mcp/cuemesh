@@ -53,7 +53,7 @@ impl RelayRuntimeState {
 }
 
 fn relay_config_path(state: &AppState) -> PathBuf {
-    crate::personal::workspace_root(state, "voxy-lead").join("relay.json")
+    crate::personal::workspace_root_for_state(state, "voxy-lead").join("relay.json")
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -107,6 +107,10 @@ pub fn load_relay_config(state: &AppState) -> RelayConfig {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| cuemesh_core::platform::DEFAULT_TENANT_ID.to_string()),
         alias: std::env::var("CUEMESH_NODE_ALIAS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
+        execution_node: std::env::var("CUEMESH_EXECUTION_NODE")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
@@ -257,6 +261,24 @@ pub fn start_relay_connector(state: &AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Capabilities advertised by the outbound connector in its Relay Hello frame.
+///
+/// The connector only handles `MeshExecute` through `execute_local_mesh_request`,
+/// which rejects non-local execution targets. Even when `execution_node` is
+/// configured to an SSH or sandbox target, the connector must advertise `local`
+/// so the roster never routes work it cannot execute to this node.
+fn advertised_mesh_capabilities(os: &str, configured_target: Option<&str>) -> Vec<String> {
+    if let Some(target) = configured_target
+        .map(str::trim)
+        .filter(|target| !target.is_empty() && *target != "local")
+    {
+        eprintln!(
+            "relay connector: configured execution_node={target} is not supported locally; advertising local only"
+        );
+    }
+    vec![format!("os:{os}"), "execution_node:local".to_string()]
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_single_tunnel_session(
     state: &AppState,
@@ -322,6 +344,11 @@ async fn run_single_tunnel_session(
         .into_iter()
         .map(|a| a.id)
         .collect();
+    // This connector's only MeshExecute handler is `execute_local_mesh_request`,
+    // which rejects any non-local execution target. Never advertise an SSH or
+    // sandbox target the workstation cannot actually satisfy.
+    let capabilities =
+        advertised_mesh_capabilities(std::env::consts::OS, cfg.execution_node.as_deref());
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayFrame>();
     let _ = out_tx.send(RelayFrame::Hello {
         node_id: node_id.to_string(),
@@ -333,7 +360,7 @@ async fn run_single_tunnel_session(
         alias: cfg.alias.clone(),
         os: std::env::consts::OS.to_string(),
         tags: cfg.tags.clone(),
-        capabilities: vec![format!("os:{}", std::env::consts::OS)],
+        capabilities,
         runtimes,
         live_dcc_sessions: Vec::new(),
     });
@@ -495,6 +522,11 @@ async fn execute_mesh_request(state: &AppState, body: &[u8]) -> (u16, Vec<u8>) {
                 200
             } else if res.status == "instance_changed" {
                 409
+            } else if matches!(
+                res.status.as_str(),
+                "execution_node_unavailable" | "unsupported_node_contract"
+            ) {
+                400
             } else {
                 500
             };
@@ -662,5 +694,30 @@ async fn dispatch_local_request(
 fn insert_header(headers: &mut axum::http::HeaderMap, name: &'static str, value: &str) {
     if let Ok(hv) = HeaderValue::from_str(value) {
         headers.insert(HeaderName::from_static(name), hv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advertised_mesh_capabilities;
+
+    #[test]
+    fn connector_advertises_only_local_execution_even_with_remote_config() {
+        for configured in [
+            None,
+            Some("local"),
+            Some("ssh:lab-linux"),
+            Some("sandbox:win-1"),
+        ] {
+            let caps = advertised_mesh_capabilities("linux", configured);
+            assert_eq!(
+                caps,
+                vec!["os:linux".to_string(), "execution_node:local".to_string()]
+            );
+            assert!(caps
+                .iter()
+                .all(|cap| !cap.starts_with("execution_node:ssh:")
+                    && !cap.starts_with("execution_node:sandbox:")));
+        }
     }
 }

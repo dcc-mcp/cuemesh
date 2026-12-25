@@ -32,7 +32,8 @@ async fn make_state(dir: &TempDir, mode: &str, bind: &str, token: Option<String>
         token,
     )
     .expect("create AppState")
-    .with_manifest_directory(manifest_dir)
+    .with_manifest_directory(manifest_dir.clone())
+    .with_personal_directory(manifest_dir)
 }
 
 async fn call(
@@ -224,6 +225,7 @@ async fn tokenless_workstation_keeps_mesh_dispatch_and_pairing_over_relay() {
             relay_url: Some(format!("http://{hub_addr}")),
             relay_token: Some("hub_owner_token".to_string()),
             node_id_override: Some("node_tokenless".to_string()),
+            execution_node: Some("local".to_string()),
             ..RelayConfig::default()
         },
     )
@@ -265,6 +267,7 @@ async fn tokenless_workstation_keeps_mesh_dispatch_and_pairing_over_relay() {
         .await
         .expect("dispatch json");
     assert_eq!(dispatched["ok"], true, "{dispatched}");
+    assert_eq!(dispatched["execution_node"], "local");
     assert_eq!(work_state.store.list_tasks().await.expect("tasks").len(), 1);
 
     // A proxied caller needs a credential the workstation issued.
@@ -674,6 +677,7 @@ async fn multitenant_relay_hub_and_parallel_mesh_batch_dispatch_pc8_pc3_local() 
                 node_label_override: Some(format!("{alias} Workstation")),
                 tenant_id: tenant_id.to_string(),
                 alias: Some(alias.to_string()),
+                execution_node: Some("local".to_string()),
                 tags: vec!["gpu".to_string(), alias.to_ascii_lowercase()],
             },
         )
@@ -807,9 +811,9 @@ async fn multitenant_relay_hub_and_parallel_mesh_batch_dispatch_pc8_pc3_local() 
         .await
         .expect("batch json");
 
-    assert_eq!(batch_resp["total"], 5);
-    assert_eq!(batch_resp["succeeded"], 3);
-    assert_eq!(batch_resp["failed"], 2);
+    assert_eq!(batch_resp["total"], 5, "{batch_resp}");
+    assert_eq!(batch_resp["succeeded"], 3, "{batch_resp}");
+    assert_eq!(batch_resp["failed"], 2, "{batch_resp}");
     assert_eq!(
         batch_resp["results"][0]["resolved_instance_id"],
         pc8_state.instance_id

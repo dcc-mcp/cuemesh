@@ -49,6 +49,7 @@ pub enum LiveCallError {
     /// calls depend on. Users must upgrade their Codex installation.
     CodexTooOld(String),
     DccTargetChanged,
+    Forbidden,
     ProviderMisconfigured(String),
     CallInProgress(String),
     BadOffer(String),
@@ -65,6 +66,7 @@ impl LiveCallError {
             Self::AuthRequired(_) => "auth_required",
             Self::CodexTooOld(_) => "codex_outdated",
             Self::DccTargetChanged => "dcc_target_changed",
+            Self::Forbidden => "forbidden",
             Self::ProviderMisconfigured(_) => "provider_misconfigured",
             Self::CallInProgress(_) => "call_in_progress",
             Self::BadOffer(_) => "bad_offer",
@@ -79,6 +81,7 @@ impl LiveCallError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::AuthRequired(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
             Self::CodexTooOld(_) => StatusCode::PRECONDITION_FAILED,
             Self::ProviderMisconfigured(_) | Self::CallInProgress(_) | Self::DccTargetChanged => {
                 StatusCode::CONFLICT
@@ -95,6 +98,7 @@ impl LiveCallError {
     pub fn message(&self) -> &str {
         match self {
             Self::DccTargetChanged => "Select the active DCC instance and start a new call",
+            Self::Forbidden => "owner authorization is required for approval decisions",
             Self::AuthRequired(m)
             | Self::CodexTooOld(m)
             | Self::ProviderMisconfigured(m)
@@ -131,6 +135,7 @@ impl From<ServerError> for LiveCallError {
             }
             ServerError::InvalidRequest(m) => Self::InvalidRequest(m),
             ServerError::Unauthorized => Self::AuthRequired("unauthorized".into()),
+            ServerError::Forbidden => Self::Forbidden,
             other => Self::Upstream(other.to_string()),
         }
     }
@@ -936,6 +941,10 @@ impl LiveCallBackend for DefaultLiveCallBackend {
         req: NegotiateRequest,
     ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>> {
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some(backend) = crate::accounts::test_live_call_backend() {
+                return backend.negotiate(req).await;
+            }
             match req.provider.as_str() {
                 "codex" => self.negotiate_codex(&req).await,
                 "openai" => self.negotiate_openai(&req).await,
@@ -1737,6 +1746,7 @@ async fn build_live_voice_prompt(
 /// binding as an unknown field in an ordinary session request.
 pub(super) async fn create_dcc_session(
     state: accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
     if req.dcc_target.is_none() {
@@ -1744,11 +1754,12 @@ pub(super) async fn create_dcc_session(
             "dccTarget is required".into(),
         ));
     }
-    create_session(state, Json(req)).await
+    create_session(state, axum::Extension(principal), Json(req)).await
 }
 
 pub(super) async fn create_session(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Json(req): Json<CreateLiveSessionRequest>,
 ) -> Result<Json<Value>, LiveCallError> {
     if state.live_calls.is_shutting_down() {
@@ -1970,6 +1981,7 @@ pub(super) async fn create_session(
 
     if let Some(mut server_utts) = negotiated.server_utterances {
         let pump_state = state.clone();
+        let pump_principal = principal;
         let pump_call_id = call_id.clone();
         let source = Arc::downgrade(&active);
         tokio::spawn(async move {
@@ -1977,6 +1989,7 @@ pub(super) async fn create_session(
                 let utt_id = format!("srv_{}", Uuid::new_v4().simple());
                 let result = post_utterance(
                     accounts::ScopedState(pump_state.clone()),
+                    axum::Extension(pump_principal.clone()),
                     Path(pump_call_id.clone()),
                     Json(UtteranceRequest {
                         text,
@@ -2266,6 +2279,7 @@ async fn interrupt_active_run(
 
 pub(super) async fn post_utterance(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(call_id): Path<String>,
     Json(req): Json<UtteranceRequest>,
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
@@ -2346,7 +2360,7 @@ pub(super) async fn post_utterance(
         }
         recent.insert(norm.clone(), now_ms);
     }
-    let outcome = submit_live_input(state, call.clone(), req, stopping).await;
+    let outcome = submit_live_input(state, call.clone(), req, stopping, &principal).await;
     if outcome.is_err() {
         // Never release a reservation replaced by a newer successful turn.
         let mut recent = call.recent_texts.lock().await;
@@ -2362,6 +2376,7 @@ async fn submit_live_input(
     call: Arc<ActiveCall>,
     req: UtteranceRequest,
     stopping: bool,
+    principal: &cuemesh_core::platform::Principal,
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
     let text = req.text.trim();
     call.emit(
@@ -2402,12 +2417,15 @@ async fn submit_live_input(
             classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
         match intent {
             VoiceApprovalIntent::Approve => {
+                let actor =
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
                 if let Some(opt_id) = pending
                     .allow_option_id
                     .as_deref()
                     .filter(|_| voice_may_approve(&config.approval, risk))
                 {
-                    call.decide(&state, &pending, opt_id, "allow").await?;
+                    call.decide(&state, &pending, opt_id, "allow", &actor)
+                        .await?;
                     let audit = json!({
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
@@ -2470,8 +2488,11 @@ async fn submit_live_input(
                 }
             }
             VoiceApprovalIntent::Deny => {
+                let actor =
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
                 if let Some(opt_id) = pending.deny_option_id.as_deref() {
-                    call.decide(&state, &pending, opt_id, "deny").await?;
+                    call.decide(&state, &pending, opt_id, "deny", &actor)
+                        .await?;
                 } else if call.cancel_pending(&state, &pending.run_id).await? == 0 {
                     return Err(LiveCallError::NotFound("approval already resolved".into()));
                 }
@@ -2479,6 +2500,7 @@ async fn submit_live_input(
                     "approvalId": pending.approval_id,
                     "runId": pending.run_id,
                     "decision": "denied",
+                    "decided_by": actor,
                     "risk": risk.as_str(),
                     "rawTranscript": text,
                     "source": "voice",
@@ -2506,12 +2528,15 @@ async fn submit_live_input(
             }
             VoiceApprovalIntent::Other => {
                 // Barge-in cancels any pending approval before executing the new request.
+                let actor =
+                    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
                 let cancelled = call.cancel_pending(&state, &pending.run_id).await?;
                 if cancelled > 0 {
                     let audit = json!({
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
                         "decision": "cancelled_by_barge_in",
+                        "decided_by": actor,
                         "risk": risk.as_str(),
                         "rawTranscript": text,
                         "source": "voice",
@@ -3888,7 +3913,10 @@ mod tests {
         }
     }
 
-    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+    async fn test_state_with_accounts_dir(
+        backend: Arc<dyn LiveCallBackend>,
+        accounts_dir: std::path::PathBuf,
+    ) -> AppState {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("team.cuemesh.yaml"),
@@ -3912,10 +3940,16 @@ agents:
         store.migrate().await.expect("migrate");
         let mut state =
             AppState::new(directory, store, "local", "127.0.0.1:0", None).expect("app state");
+        state.accounts.set_base_dir(accounts_dir);
         Arc::get_mut(&mut state.scope)
             .expect("test state scope must be uniquely owned")
             .live_calls = LiveCallRegistry::with_backend(backend);
         state
+    }
+
+    async fn test_state(backend: Arc<dyn LiveCallBackend>) -> AppState {
+        let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+        test_state_with_accounts_dir(backend, accounts_dir.path().to_path_buf()).await
     }
 
     #[test]

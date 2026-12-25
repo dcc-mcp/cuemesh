@@ -146,6 +146,11 @@ pub struct RelayConfig {
     /// Human-friendly short alias for cross-machine dispatch (e.g. `"PC8"`, `"PC3"`).
     #[serde(default)]
     pub alias: Option<String>,
+    /// Advertised execution target for this node (`local`, `ssh:<host>`,
+    /// `sandbox:<instance>`). Unset on desktop relay peers; remote targets
+    /// are declared only by an SSH or sandbox node adapter.
+    #[serde(default)]
+    pub execution_node: Option<String>,
     /// Optional routing tags (e.g. `["gpu", "blender", "render"]`).
     #[serde(default)]
     pub tags: Vec<String>,
@@ -163,6 +168,7 @@ pub struct UpdateRelayConfigRequest {
     pub node_label_override: Option<String>,
     pub tenant_id: Option<String>,
     pub alias: Option<String>,
+    pub execution_node: Option<String>,
     pub tags: Option<Vec<String>>,
 }
 

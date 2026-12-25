@@ -30,6 +30,14 @@ pub enum NodeTransportKind {
     Custom(String),
 }
 
+impl NodeTransportKind {
+    /// Whether this transport can reach a separate SSH host or sandbox guest.
+    /// Local execution is never a stand-in for an isolated remote workspace.
+    pub fn is_remote_execution(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+}
+
 /// Liveness state of a mesh node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +167,23 @@ pub struct MeshDispatchRequest {
     /// Optional idempotency key for safe retries across flaky WAN/4G links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Execution node advertised by the selected host (`local`, `ssh:<host>`,
+    /// `sandbox:<instance>`). Pin a run to this node rather than inferring it
+    /// from the desktop's PATH or local checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_node: Option<String>,
+    /// Versioned remote runtime required by the selected execution node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    /// Task-owned remote workspace path. Never substituted with a local path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Exact DCC gateway or instance bound to the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dcc_instance_id: Option<String>,
+    /// Scope for loopback forwarding of remote MCP services; must retain auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_endpoint: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -185,6 +210,16 @@ pub struct MeshDispatchResult {
     pub output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Exact execution target enforced for this dispatch, if one was pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_node: Option<String>,
+    /// Capability of the selected node (`headless`, `interactive_desktop`,
+    /// `unavailable`, or `unsupported`). Never inferred from the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_capability: Option<String>,
+    /// Whether the run stayed on the pinned node instead of falling back locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_fallback: Option<bool>,
 }
 
 /// Parallel fan-out batch request (e.g. dispatch to PC8, PC3, and local in one call).

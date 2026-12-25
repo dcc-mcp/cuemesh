@@ -100,6 +100,7 @@ impl ActiveCall {
         pending: &run_approvals::PendingApprovalInspect,
         option: &str,
         decision: &str,
+        actor: &str,
     ) -> Result<(), LiveCallError> {
         let prepared = state
             .pending_run_approvals
@@ -110,6 +111,7 @@ impl ActiveCall {
                 Some(option),
                 Some(decision),
                 "voice",
+                actor,
             )
             .await?
             .ok_or_else(|| LiveCallError::NotFound("approval already resolved".into()))?;

@@ -107,7 +107,15 @@ async fn approval_state(store: SqliteStore) -> AppState {
 async fn prepare_decline(state: &AppState) -> PreparedApproval {
     state
         .pending_run_approvals
-        .prepare_decision(state, "run_1", "appr_1", None, Some("deny"), "test")
+        .prepare_decision(
+            state,
+            "run_1",
+            "appr_1",
+            None,
+            Some("deny"),
+            "test",
+            "local-owner",
+        )
         .await
         .unwrap()
         .unwrap()
@@ -470,6 +478,7 @@ async fn pi_select_redacts_secrets_uses_opaque_ids_blocks_deny_bypass_and_binds_
                         None,
                         Some("injected"),
                         "http",
+                        "owner",
                     )
                     .await;
                 assert!(matches!(text_err, Err(ServerError::InvalidRequest(_))));
@@ -483,6 +492,7 @@ async fn pi_select_redacts_secrets_uses_opaque_ids_blocks_deny_bypass_and_binds_
                         Some("option_0"),
                         Some("deny"),
                         "http",
+                        "owner",
                     )
                     .await;
                 assert!(matches!(deny_err, Err(ServerError::InvalidRequest(_))));
@@ -496,6 +506,7 @@ async fn pi_select_redacts_secrets_uses_opaque_ids_blocks_deny_bypass_and_binds_
                         Some("option_0"),
                         None,
                         "http",
+                        "owner",
                     )
                     .await
                     .unwrap()
@@ -566,6 +577,7 @@ async fn pi_input_and_editor_accept_explicit_text_without_persisting_value() {
                         None,
                         None,
                         "http",
+                        "owner",
                     )
                     .await;
                 assert!(matches!(missing, Err(ServerError::InvalidRequest(_))));
@@ -579,6 +591,7 @@ async fn pi_input_and_editor_accept_explicit_text_without_persisting_value() {
                         None,
                         Some(secret_text),
                         "http",
+                        "owner",
                     )
                     .await
                     .unwrap()

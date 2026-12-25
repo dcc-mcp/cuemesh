@@ -3319,20 +3319,46 @@ async fn list_approvals(
 #[derive(Deserialize)]
 struct DecideApprovalRequest {
     decision: String,
-    decided_by: String,
+    account_id: Option<String>,
+}
+
+/// Owner-only approvals may opt into an isolated account's scope explicitly.
+/// Isolated account credentials lack `owner`, so the owner must resolve the
+/// target scope after authentication; an absent `account_id` stays on the
+/// caller's already-scoped store.
+async fn owner_approval_scope(
+    state: &AppState,
+    account_id: Option<&str>,
+) -> Result<AppState, ServerError> {
+    if let Some(id) = account_id.filter(|id| !id.trim().is_empty()) {
+        if state.account_id != accounts::DEFAULT_ACCOUNT_ID {
+            return Err(ServerError::Forbidden);
+        }
+        if id != accounts::DEFAULT_ACCOUNT_ID {
+            accounts::validate_account_id(id)?;
+            if !state.accounts.active_account_ids().iter().any(|a| a == id) {
+                return Err(ServerError::NotFound(format!("account '{id}' not found")));
+            }
+        }
+        return state.for_account_id(id).await;
+    }
+    Ok(state.clone())
 }
 
 async fn decide_approval(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalRecord>, ServerError> {
+    crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let target = owner_approval_scope(&state, request.account_id.as_deref()).await?;
     if request.decision != "allow" && request.decision != "deny" {
         return Err(ServerError::InvalidRequest(
             "decision must be allow or deny".to_string(),
         ));
     }
-    let mut approval = state
+    let mut approval = target
         .store
         .get_approval(&id)
         .await?
@@ -3342,10 +3368,14 @@ async fn decide_approval(
             "approval is already decided".to_string(),
         ));
     }
-    approval.status = request.decision;
+    approval.status = if request.decision == "allow" {
+        "approved".into()
+    } else {
+        "denied".into()
+    };
     approval.decided_at = Some(now());
-    approval.decided_by = Some(request.decided_by);
-    if !state.store.decide_pending_approval(&approval).await? {
+    approval.decided_by = Some(principal.subject_id.clone());
+    if !target.store.decide_pending_approval(&approval).await? {
         return Err(ServerError::Conflict("approval already decided".into()));
     }
     Ok(Json(approval))
@@ -6849,6 +6879,9 @@ pub fn validate_bind(mode: &str, bind: &str, token: Option<&str>) -> Result<Sock
     }
     Ok(address)
 }
+
+#[cfg(test)]
+mod node_contract_tests;
 
 #[cfg(test)]
 mod tests {

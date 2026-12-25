@@ -211,9 +211,10 @@ async fn dispatch_rpc_item(
             )
         }
         "ping" => json_rpc_ok_value(id, json!({})),
-        "tools/list" => {
-            json_rpc_ok_value(id, json!({ "tools": super_agent_tool_descriptors_for(state) }))
-        }
+        "tools/list" => json_rpc_ok_value(
+            id,
+            json!({ "tools": super_agent_tool_descriptors_for(state) }),
+        ),
         "skills/list" => match mcp_skills::handle_skills_list(state, &params).await {
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
@@ -230,7 +231,8 @@ async fn dispatch_rpc_item(
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
-        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await {
+        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await
+        {
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
@@ -1349,7 +1351,7 @@ pub(crate) fn super_agent_tool_descriptors_for(state: &AppState) -> Vec<Value> {
                     ("session_id", s_str()),
                     ("approval_id", s_str()),
                     ("option_id", s_str()),
-                    ("decided_by", s_str()),
+                    ("account_id", s_str()),
                     ("limit", json!({ "type": "integer", "minimum": 1, "maximum": 100 })),
                 ]),
                 "additionalProperties": false

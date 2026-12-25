@@ -11,12 +11,19 @@ impl Drop for Guard {
 }
 
 async fn fixture() -> (AppState, Arc<ActiveCall>, Arc<Transcripts>, Guard) {
+    let accounts_dir = tempfile::tempdir().expect("accounts tempdir");
+    fixture_with_accounts_dir(accounts_dir.path().to_path_buf()).await
+}
+
+async fn fixture_with_accounts_dir(
+    accounts_dir: std::path::PathBuf,
+) -> (AppState, Arc<ActiveCall>, Arc<Transcripts>, Guard) {
     let (inner, _, _) = StubBackend::ok("v=0\r\n");
     let backend = Arc::new(Transcripts {
         inner,
         input: Mutex::new(None),
     });
-    let mut state = test_state(backend.clone()).await;
+    let mut state = test_state_with_accounts_dir(backend.clone(), accounts_dir).await;
     let (pid, worker) = registry(&mut state).await;
     let room = open_session_for_agent(&state, "voxy").await.unwrap().id;
     let (status, data) = request(&state, "POST", BOUND, offer(&room)).await;
@@ -33,6 +40,7 @@ async fn say(
 ) -> Result<(StatusCode, Json<Value>), LiveCallError> {
     post_utterance(
         accounts::ScopedState(state.clone()),
+        axum::Extension(cuemesh_core::platform::Principal::local_owner()),
         Path(call.call_id.clone()),
         Json(serde_json::from_value(json!({"text":text, "utteranceId":id})).unwrap()),
     )
@@ -215,7 +223,15 @@ async fn run_approval_checks_the_current_pid_before_allowing() {
     assert!(refused["error"].is_string());
     assert!(state
         .pending_run_approvals
-        .resolve_pending_with_decision(&state, &run, &approval, None, Some("allow"), "mcp")
+        .resolve_pending_with_decision(
+            &state,
+            &run,
+            &approval,
+            None,
+            Some("allow"),
+            "mcp",
+            "local-owner",
+        )
         .await
         .is_err());
     // Rejecting the request is still safe after the process has gone away.

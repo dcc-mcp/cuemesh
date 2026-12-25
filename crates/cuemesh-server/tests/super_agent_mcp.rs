@@ -104,7 +104,11 @@ async fn rpc_call(app: &axum::Router, endpoint: &str, method: &str, params: Valu
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "RPC {endpoint} {method} failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "RPC {endpoint} {method} failed: {body}"
+    );
     assert!(
         body.get("error").is_none(),
         "RPC {endpoint} {method} returned error: {body}"
@@ -180,7 +184,11 @@ async fn super_agent_mcp_cuts_schema_bloat_and_drives_full_headless_workflow() {
         legacy_bytes,
         (1.0 - (sa_bytes as f64 / legacy_bytes as f64)) * 100.0
     );
-    assert!(sa_arr.len() <= 7, "expected <= 7 super-agent tools, got {}", sa_arr.len());
+    assert!(
+        sa_arr.len() <= 7,
+        "expected <= 7 super-agent tools, got {}",
+        sa_arr.len()
+    );
     assert!(
         legacy_arr.len() >= 17,
         "expected legacy /mcp to remain populated, got {}",
@@ -471,8 +479,7 @@ async fn super_agent_mcp_cuts_schema_bloat_and_drives_full_headless_workflow() {
         "sa_run",
         json!({
             "action": "approve",
-            "approval_id": approval_id,
-            "decided_by": "headless-reviewer"
+            "approval_id": approval_id
         }),
     )
     .await;
@@ -527,7 +534,10 @@ async fn super_agent_mcp_cuts_schema_bloat_and_drives_full_headless_workflow() {
     )
     .await;
     assert_eq!(inspected["subagent"]["label"], json!("Laplace"));
-    assert_eq!(inspected["subagent"]["requested_model"], json!("gpt-6.1-terra"));
+    assert_eq!(
+        inspected["subagent"]["requested_model"],
+        json!("gpt-6.1-terra")
+    );
     assert_eq!(inspected["subagent"]["strict_model"], json!(true));
 
     // 10. Deliverable Library (video registration + search) & Interactive HTML Space.
@@ -643,13 +653,19 @@ async fn super_agent_mcp_profile_tool_gating_and_default_profile_budget() {
         .expect("the legacy profile includes the scoped retained-memory tool");
     assert_eq!(retained["annotations"]["readOnlyHint"], false);
     assert_eq!(retained["annotations"]["destructiveHint"], true);
-    assert_eq!(retained["inputSchema"]["required"], json!(["agent_id", "op"]));
+    assert_eq!(
+        retained["inputSchema"]["required"],
+        json!(["agent_id", "op"])
+    );
     assert!(!sa_default["tools"]
         .as_array()
         .unwrap()
         .iter()
         .any(|tool| tool["name"] == "memory_records"));
-    assert!(sa_bytes * 2 < leg_bytes, "expected >50% schema byte savings vs default /mcp");
+    assert!(
+        sa_bytes * 2 < leg_bytes,
+        "expected >50% schema byte savings vs default /mcp"
+    );
 
     // Headless profile: omits `sa_dcc` -> strictly 6 tools.
     let (headless_app, _dir2) = build_app_with_profile("headless").await;
