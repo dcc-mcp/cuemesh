@@ -386,15 +386,22 @@ pub(super) async fn enqueue_admitted_turn(
             // the admission transaction so the fingerprint, goal, options, schedule
             // and parent lineage contracts still hold; genuine conflicts stay 409.
             if let Some(key) = key {
-                let encoded = encode_turn(state, session, &request, admission).await?;
-                if let Some((task, provenance)) = state
-                    .store
-                    .replay_task(&encoded.task, key, &encoded.fingerprint, admission)
-                    .await?
-                {
-                    super::session_provenance::record_provenance_if_absent(state, provenance)
-                        .await?;
-                    return Ok(task);
+                // Keep the original error when encoding also fails; a replay is
+                // only possible for a valid, fully encoded turn.
+                if let Ok(encoded) = encode_turn(state, session, &request, admission).await {
+                    if let Some((task, _)) = state
+                        .store
+                        .replay_task(
+                            &encoded.task,
+                            key,
+                            &encoded.fingerprint,
+                            admission,
+                            encoded.provenance.harness_id,
+                        )
+                        .await?
+                    {
+                        return Ok(task);
+                    }
                 }
             }
             return Err(error);

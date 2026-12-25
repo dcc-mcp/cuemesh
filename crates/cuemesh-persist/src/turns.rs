@@ -9,31 +9,6 @@ pub(super) const TASK_COLUMNS: &str =
 const BLOCKED_BY_PREDECESSOR: &str =
     "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
 
-/// Resolve an existing idempotent receipt without admitting a run.
-/// Returns the original task and stored fingerprint, or None for a fresh key.
-pub(crate) fn prompt_request(
-    connection: &Connection,
-    session: &str,
-    key: &str,
-) -> Result<Option<(TaskRecord, String)>, PersistError> {
-    let row = connection
-        .query_row(
-            "SELECT r.fingerprint, r.task_id FROM prompt_requests r
-             JOIN tasks t ON t.id=r.task_id
-             WHERE r.session_id=?1 AND r.key=?2",
-            params![session, key],
-            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
-        )
-        .optional()?;
-    match row {
-        Some((fingerprint, id)) => Ok(Some((
-            task_by_id(connection, &id)?.ok_or(PersistError::NotFound(id))?,
-            fingerprint,
-        ))),
-        None => Ok(None),
-    }
-}
-
 pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<(), PersistError> {
     // Admission and the fence are serialized by the caller's write transaction. Existing
     // idempotency keys are resolved before this point, so the original receipt stays readable.
@@ -248,6 +223,7 @@ pub(super) fn replay(
     key: &str,
     fingerprint: &str,
     admission: &crate::goals::Admission,
+    harness_id: Option<String>,
 ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let receipt = transaction
@@ -261,6 +237,8 @@ pub(super) fn replay(
         transaction.commit()?;
         return Ok(None);
     };
+    // The submitted content, options, context, schedule and explicit goal are
+    // covered by the fingerprint computed on the normal admission path.
     if previous != fingerprint {
         return Err(PersistError::Conflict(
             "idempotency key already used for a different run",
@@ -268,13 +246,6 @@ pub(super) fn replay(
     }
     if let Some((parent, policy)) = admission.parent.as_ref() {
         crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
-    }
-    // A submitted goal changes the fingerprint (and is rejected by create_session_run
-    // for children), so any explicit goal on a replay differs from the receipt.
-    if admission.goal.is_some() {
-        return Err(PersistError::Conflict(
-            "idempotency key already used for a different run",
-        ));
     }
     let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
     // The receipt carries the original task's immutable configuration. Bind the
@@ -296,7 +267,7 @@ pub(super) fn replay(
         schema_version: provenance::PROVENANCE_SCHEMA_VERSION,
         session_id: existing.session_id.clone().unwrap_or_default(),
         agent_id: existing.agent_id.clone(),
-        harness_id: None,
+        harness_id,
         model: text_option("model"),
         effort: text_option("effort"),
         permission_mode: text_option("permission_mode"),
