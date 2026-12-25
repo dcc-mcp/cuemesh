@@ -49,6 +49,9 @@ pub mod relay;
 mod run_approvals;
 mod run_options;
 mod runtime_discovery;
+mod runtime_fallback;
+#[cfg(test)]
+mod runtime_fallback_tests;
 mod runtime_options;
 mod runtime_registry;
 mod scheduler;
@@ -2684,6 +2687,8 @@ struct CreateTaskRequest {
     max_attempts: i64,
     #[serde(default)]
     run_after: Option<String>,
+    #[serde(default)]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 fn default_task_attempts() -> i64 {
@@ -2739,6 +2744,7 @@ async fn create_task(
             thread_id: request.thread_id,
             max_attempts: request.max_attempts,
             run_after: request.run_after,
+            runtime_fallback: request.runtime_fallback,
         },
     )
     .await?;
@@ -2794,6 +2800,7 @@ impl DeltaSink<'_> {
                 "prompt.provider_failed",
                 json!({
                     "run_id": self.task.id,
+                    "attempt": self.task.attempts,
                     "provider": provider,
                     "status": "failed",
                     "error": message,

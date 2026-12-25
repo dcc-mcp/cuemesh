@@ -51,18 +51,26 @@ pub(super) async fn save(
 ) -> Result<Json<Bot>, ServerError> {
     validate_id(&id)?;
     identifier(&body.config.name, "bot name")?;
-    custom_agents::for_agent(&state, &body.config.agent_id)
-        .await?
-        .agent(&body.config.agent_id)?;
-    let workflow = workflows::find(&state, &body.config.workflow_id)?;
+    let mut config = body.config;
+    let primary_directory = custom_agents::for_agent(&state, &config.agent_id).await?;
+    primary_directory.agent(&config.agent_id)?;
+    if let Some(runtimes) = &config.runtime_fallback {
+        let directory = custom_agents::directory(&state).await?;
+        let normalized = runtime_fallback::FallbackPolicy {
+            runtimes: runtimes.clone(),
+        }
+        .normalized_for(directory.team(), &config.agent_id)?;
+        config.runtime_fallback = (!normalized.runtimes.is_empty()).then_some(normalized.runtimes);
+    }
+    let workflow = workflows::find(&state, &config.workflow_id)?;
     workflows::validate(&state, workflow).await?;
-    workflows::validate_input(&workflow_request(&body.config))?;
+    workflows::validate_input(&workflow_request(&config))?;
     let bot = state
         .store
         .save_bot(&Bot {
             id,
             revision: body.revision,
-            config: body.config,
+            config,
         })
         .await?;
     state.scheduler_notify.notify_one();

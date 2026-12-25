@@ -10,9 +10,7 @@
 //!   `X-CueMesh-Caller` -> HTTP 409 Conflict)
 
 use crate::accounts::{self, ScopedState};
-use crate::conversations::{
-    self, prompt_run, request_cancel, run_output, terminal, TurnRequest,
-};
+use crate::conversations::{self, prompt_run, request_cancel, run_output, terminal, TurnRequest};
 use crate::{
     context_recall, custom_agents, evolution_engine, mcp_skills, now, open_session_for_agent,
     run_options, settings, AppState, ServerError,
@@ -23,9 +21,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use cuemesh_core::platform::{AuditOutcome, Principal};
-use cuemesh_evolution::{
-    ExecutionEvidence, ExecutionMode, FailureClass, RunOutcome, StrategyRule,
-};
+use cuemesh_evolution::{ExecutionEvidence, ExecutionMode, FailureClass, RunOutcome, StrategyRule};
 use cuemesh_manifest::AgentType;
 use cuemesh_persist::{Admission, GoalLimits, PersistError};
 use futures_util::stream;
@@ -82,7 +78,11 @@ impl CallLineage {
             .get("x-cuemesh-call-chain")
             .and_then(|v| v.to_str().ok())
         {
-            for item in raw_chain.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for item in raw_chain
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !out.chain.iter().any(|existing| existing == item) {
                     out.chain.push(item.to_owned());
                 }
@@ -209,6 +209,8 @@ pub(crate) struct SubagentTaskSpec {
     pub effort: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub runtime_fallback: Option<crate::runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -256,6 +258,8 @@ pub(crate) struct SuperRunRequest {
     pub call_lineage: Option<CallLineage>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub runtime_fallback: Option<crate::runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -474,7 +478,11 @@ pub(crate) async fn route_agent(
         .harness
         .kernel
         .plugin_config("super-router")
-        .and_then(|cfg| cfg.get("preferred_order").and_then(Value::as_array).cloned())
+        .and_then(|cfg| {
+            cfg.get("preferred_order")
+                .and_then(Value::as_array)
+                .cloned()
+        })
         .unwrap_or_default()
         .into_iter()
         .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
@@ -493,7 +501,10 @@ pub(crate) async fn route_agent(
             if id_low.contains(&cap_low) || role_low.contains(&cap_low) {
                 score += 30;
             }
-            if tags_low.iter().any(|t| t == &cap_low || t.contains(&cap_low)) {
+            if tags_low
+                .iter()
+                .any(|t| t == &cap_low || t.contains(&cap_low))
+            {
                 score += 25;
             }
             if desc_low.contains(&cap_low) {
@@ -614,7 +625,10 @@ fn sanitize_intent_slug(raw: &str) -> String {
 }
 
 fn derive_intent_tag(goal: &str, explicit: Option<&str>) -> String {
-    if let Some(tag) = explicit.map(str::trim).filter(|s| s.len() >= 2 && s.len() <= 96) {
+    if let Some(tag) = explicit
+        .map(str::trim)
+        .filter(|s| s.len() >= 2 && s.len() <= 96)
+    {
         return sanitize_intent_slug(tag);
     }
     let words: Vec<&str> = goal.split_whitespace().take(4).collect();
@@ -826,10 +840,7 @@ pub(crate) async fn collect_hot_topics(
         let created_raw = item.created_at.clone();
         let mut v = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
         if let Some(obj) = v.as_object_mut() {
-            obj.insert(
-                "matched_subscriptions".into(),
-                json!(matched_subscriptions),
-            );
+            obj.insert("matched_subscriptions".into(), json!(matched_subscriptions));
             obj.insert("origin".into(), json!("cuemesh_feed"));
         }
         unified.push(UnifiedHotTopic {
@@ -1095,8 +1106,11 @@ pub(crate) async fn delegate_internal(
         return Err(ServerError::InvalidRequest("goal cannot be empty".into()));
     }
 
-    let timeout_secs = req.budget.timeout_secs
-        .unwrap_or_else(|| state.harness.default_timeout_secs()).clamp(5, 600);
+    let timeout_secs = req
+        .budget
+        .timeout_secs
+        .unwrap_or_else(|| state.harness.default_timeout_secs())
+        .clamp(5, 600);
     let (super_id, request_digest) = if let Some(key) = idempotency_key {
         conversations::identifier(key, "idempotency key")?;
         let id = format!("super_{}", conversations::digest(&json!(key)));
@@ -1112,10 +1126,14 @@ pub(crate) async fn delegate_internal(
         (format!("super_{}", Uuid::new_v4().simple()), None)
     };
     if req.budget.max_runs.is_some_and(|n| n < 1) {
-        return Err(ServerError::InvalidRequest("max_runs must be positive".into()));
+        return Err(ServerError::InvalidRequest(
+            "max_runs must be positive".into(),
+        ));
     }
     let use_evolution = state.harness.kernel.is_enabled("evolution-engine")
-        && req.use_evolution.unwrap_or_else(|| state.harness.use_promoted_strategies());
+        && req
+            .use_evolution
+            .unwrap_or_else(|| state.harness.use_promoted_strategies());
     let record_evidence = req.record_evidence.unwrap_or(true);
     let intent_tag = derive_intent_tag(&req.goal, req.intent_tag.as_deref());
 
@@ -1145,15 +1163,29 @@ pub(crate) async fn delegate_internal(
 
     // Bind routing to the session owner, including calls that did not specify an agent.
     let existing_session = match &req.session_id {
-        Some(sid) => Some(state.store.get_session(sid).await?
-            .ok_or_else(|| ServerError::NotFound(format!("session '{sid}'")))?),
+        Some(sid) => Some(
+            state
+                .store
+                .get_session(sid)
+                .await?
+                .ok_or_else(|| ServerError::NotFound(format!("session '{sid}'")))?,
+        ),
         None => None,
     };
-    let first_worker = req.workers.first()
+    let first_worker = req
+        .workers
+        .first()
         .filter(|_| matches!(req.mode, SuperMode::Fanout | SuperMode::Auto));
     let specific = |id: &&str| !id.trim().is_empty() && *id != "auto";
-    let explicit_or_worker_agent = req.agent_id.as_deref().filter(specific)
-        .or_else(|| first_worker.and_then(|w| w.agent_id.as_deref()).filter(specific))
+    let explicit_or_worker_agent = req
+        .agent_id
+        .as_deref()
+        .filter(specific)
+        .or_else(|| {
+            first_worker
+                .and_then(|w| w.agent_id.as_deref())
+                .filter(specific)
+        })
         .or_else(|| existing_session.as_ref().map(|s| s.agent_id.as_str()));
     let primary_agent = route_agent(
         state,
@@ -1165,11 +1197,17 @@ pub(crate) async fn delegate_internal(
     )
     .await?;
 
-    if existing_session.as_ref().is_some_and(|s| s.agent_id != primary_agent)
-        || first_worker.and_then(|w| w.agent_id.as_deref()).filter(specific)
+    if existing_session
+        .as_ref()
+        .is_some_and(|s| s.agent_id != primary_agent)
+        || first_worker
+            .and_then(|w| w.agent_id.as_deref())
+            .filter(specific)
             .is_some_and(|id| id != primary_agent)
     {
-        return Err(ServerError::InvalidRequest("session, primary agent and first worker must agree".into()));
+        return Err(ServerError::InvalidRequest(
+            "session, primary agent and first worker must agree".into(),
+        ));
     }
 
     // 3. Anti-recursion CallLineage enforcement -> HTTP 409 on depth/cycle breach.
@@ -1262,11 +1300,14 @@ pub(crate) async fn delegate_internal(
     if matches!(effective_mode, SuperMode::Fanout | SuperMode::Hyra)
         && !state.harness.kernel.is_enabled("subagent-orchestrator")
     {
-        return Err(ServerError::Unavailable("subagent-orchestrator is disabled".into()));
+        return Err(ServerError::Unavailable(
+            "subagent-orchestrator is disabled".into(),
+        ));
     }
     let max_iterations = if effective_mode == SuperMode::Hyra {
         let cap = state.harness.max_hyra_iterations();
-        req.budget.max_iterations
+        req.budget
+            .max_iterations
             .or_else(|| promoted.as_ref().and_then(|(_, r)| r.max_iterations))
             .unwrap_or(cap)
             .clamp(1, cap)
@@ -1280,18 +1321,33 @@ pub(crate) async fn delegate_internal(
         first_worker.map_or(req.goal.as_str(), |w| w.instruction.as_str()),
         first_worker.and_then(|w| w.model.clone()),
         first_worker.and_then(|w| w.effort.clone()),
+        first_worker
+            .and_then(|w| w.runtime_fallback.clone())
+            .or_else(|| req.runtime_fallback.clone()),
     )];
     if effective_mode == SuperMode::Fanout {
         let cap = state.harness.max_parallel_subagents();
         let limit = req.budget.max_subagents.unwrap_or(cap).min(cap);
         if req.workers.len().max(1) > limit
-            || req.budget.max_runs.is_some_and(|n| n < req.workers.len() as i64)
+            || req
+                .budget
+                .max_runs
+                .is_some_and(|n| n < req.workers.len() as i64)
         {
-            return Err(ServerError::InvalidRequest("fanout exceeds the worker or run budget".into()));
+            return Err(ServerError::InvalidRequest(
+                "fanout exceeds the worker or run budget".into(),
+            ));
         }
         for worker in req.workers.iter().skip(1) {
-            let target = route_agent(state, &worker.instruction, &worker.capabilities,
-                req.dcc_target.as_ref(), worker.agent_id.as_deref(), None).await?;
+            let target = route_agent(
+                state,
+                &worker.instruction,
+                &worker.capabilities,
+                req.dcc_target.as_ref(),
+                worker.agent_id.as_deref(),
+                None,
+            )
+            .await?;
             let child_lineage = lineage.check_and_advance(state, &target)?;
             workers.push((
                 target,
@@ -1299,10 +1355,14 @@ pub(crate) async fn delegate_internal(
                 worker.instruction.as_str(),
                 worker.model.clone(),
                 worker.effort.clone(),
+                worker
+                    .runtime_fallback
+                    .clone()
+                    .or_else(|| req.runtime_fallback.clone()),
             ));
         }
     }
-    for (_, _, instruction, _, _) in &workers {
+    for (_, _, instruction, _, _, _) in &workers {
         conversations::validate_prompt(instruction)?;
     }
     let root_session = match existing_session {
@@ -1347,7 +1407,7 @@ pub(crate) async fn delegate_internal(
         _ => 4,
     };
     let mut batch = lifecycle::Batch::default();
-    for (index, (agent, lineage, instruction, worker_model, worker_effort)) in
+    for (index, (agent, lineage, instruction, worker_model, worker_effort, worker_fallback)) in
         workers.into_iter().enumerate()
     {
         let session = if index == 0 {
@@ -1365,16 +1425,25 @@ pub(crate) async fn delegate_internal(
         if worker_effort.is_some() {
             options.effort = worker_effort;
         }
-        batch.push(state, &mut record, &session, TurnRequest {
-            content: &content,
-            context: Some(context),
-            options,
-            source,
-            key: None,
-            thread_id: None,
-            max_attempts: 1,
-            run_after: None,
-        }, req.budget.max_runs.unwrap_or(default_runs)).await?;
+        batch
+            .push(
+                state,
+                &mut record,
+                &session,
+                TurnRequest {
+                    content: &content,
+                    context: Some(context),
+                    options,
+                    source,
+                    key: None,
+                    thread_id: None,
+                    max_attempts: 1,
+                    run_after: None,
+                    runtime_fallback: worker_fallback,
+                },
+                req.budget.max_runs.unwrap_or(default_runs),
+            )
+            .await?;
     }
     let record = batch.start(state, record).await?;
 
@@ -1471,7 +1540,9 @@ async fn super_run_events(
             if let Some(rec) = first {
                 let payload = super_run_receipt(&state, &rec).await;
                 let done = terminal(&rec.status);
-                let ev = Event::default().event("super_run.snapshot").data(payload.to_string());
+                let ev = Event::default()
+                    .event("super_run.snapshot")
+                    .data(payload.to_string());
                 if done {
                     return Some((Ok(ev), (state, id, None, usize::MAX)));
                 }
@@ -1487,7 +1558,11 @@ async fn super_run_events(
                     let done = terminal(&rec.status);
                     let payload = super_run_receipt(&state, &rec).await;
                     let ev = Event::default()
-                        .event(if done { "super_run.terminal" } else { "super_run.update" })
+                        .event(if done {
+                            "super_run.terminal"
+                        } else {
+                            "super_run.update"
+                        })
                         .data(payload.to_string());
                     let next_ticks = if done { usize::MAX } else { ticks };
                     Some((Ok(ev), (state, id, None, next_ticks)))
@@ -1504,7 +1579,13 @@ mod tests {
     use super::*;
     use cuemesh_persist::{FeedEntry, NewFeedEntry};
 
-    fn sample_entry(seq: i64, key: &str, observed_at_ms: i64, created_at: &str, style: Option<&str>) -> FeedEntry {
+    fn sample_entry(
+        seq: i64,
+        key: &str,
+        observed_at_ms: i64,
+        created_at: &str,
+        style: Option<&str>,
+    ) -> FeedEntry {
         FeedEntry {
             seq,
             entry: NewFeedEntry {
@@ -1526,7 +1607,13 @@ mod tests {
         // Multi-device sync case: older entry arrived later and received higher local seq=10,
         // while newer entry has smaller local seq=3.
         let mut items = vec![
-            sample_entry(10, "synced-old-highlight", 1_000_000, "2026-12-15T08:00:00Z", Some("highlight")),
+            sample_entry(
+                10,
+                "synced-old-highlight",
+                1_000_000,
+                "2026-12-15T08:00:00Z",
+                Some("highlight"),
+            ),
             sample_entry(3, "local-newest", 3_000_000, "2026-12-15T12:00:00Z", None),
             sample_entry(7, "local-mid", 2_000_000, "2026-12-15T10:00:00Z", None),
         ];
@@ -1534,17 +1621,26 @@ mod tests {
         // Default `latest` must sort strictly by (observed_at_ms DESC, created_at DESC, seq DESC).
         sort_feed_entries(&mut items, "latest");
         let keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
-        assert_eq!(keys, vec!["local-newest", "local-mid", "synced-old-highlight"]);
+        assert_eq!(
+            keys,
+            vec!["local-newest", "local-mid", "synced-old-highlight"]
+        );
 
         // `highlight_first` pins editorial highlights first, then strictly newest-first.
         sort_feed_entries(&mut items, "highlight_first");
         let hi_keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
-        assert_eq!(hi_keys, vec!["synced-old-highlight", "local-newest", "local-mid"]);
+        assert_eq!(
+            hi_keys,
+            vec!["synced-old-highlight", "local-newest", "local-mid"]
+        );
 
         // `seq` preserves raw cursor ordering when explicitly requested.
         sort_feed_entries(&mut items, "seq");
         let seq_keys: Vec<&str> = items.iter().map(|e| e.entry.event_key.as_str()).collect();
-        assert_eq!(seq_keys, vec!["synced-old-highlight", "local-mid", "local-newest"]);
+        assert_eq!(
+            seq_keys,
+            vec!["synced-old-highlight", "local-mid", "local-newest"]
+        );
     }
 
     #[test]

@@ -689,3 +689,354 @@ async fn confirmed_provider_failure_preserves_error_and_does_not_fence_session()
             .1
     );
 }
+
+async fn verify_runtime_fallback_contract(store: &dyn Store) {
+    session(store, "fb-clean").await;
+    let mut first_run = task("run-fb-clean", "fb-clean");
+    first_run.context = Some(json!({"runtime_fallback": {"runtimes": ["backup-a", "backup-b"]}}));
+    store.enqueue_task(&first_run, None).await.unwrap();
+
+    // Attempt 1 dispatches, then receives an explicit clean provider rejection
+    // (zero tool/delta activity). Requeue onto backup-a must succeed, bump
+    // lease_generation, fence the old worker, and let backup-a dispatch cleanly.
+    let mut attempt1 = claim(store, START, EXPIRE).await;
+    assert_eq!(attempt1.attempts, 1);
+    assert!(store
+        .start_prompt_attempt(&attempt1, &msg(&attempt1, START))
+        .await
+        .unwrap());
+    let clean_reject = cuemesh_core::EventRecord {
+        id: "evt_fb_clean_reject_1".into(),
+        session_id: "fb-clean".into(),
+        seq: 0,
+        event_type: "prompt.provider_failed".into(),
+        data: json!({
+            "run_id": attempt1.id,
+            "attempt": attempt1.attempts,
+            "provider": "codex-app-server",
+            "status": "rejected",
+            "error": "quota exhausted"
+        }),
+        created_at: LIVE.into(),
+    };
+    assert!(store
+        .append_prompt_delta(&attempt1, &clean_reject)
+        .await
+        .unwrap());
+
+    let fallback_ctx = json!({
+        "runtime_fallback": {"runtimes": ["backup-a", "backup-b"]},
+        "original_runtime": "studio",
+        "fallback_runtime": "backup-a",
+        "runtime_fallback_reason": "quota_exhausted"
+    });
+    assert!(store
+        .requeue_claimed_task(&attempt1, "backup-a", &fallback_ctx, None, LIVE)
+        .await
+        .unwrap());
+    // Old lease generation is fenced immediately.
+    assert!(!store.renew_task_lease(&attempt1, LIVE, END).await.unwrap());
+    attempt1.status = "failed".into();
+    attempt1.updated_at = LIVE.into();
+    attempt1.completed_at = Some(LIVE.into());
+    assert!(!store
+        .finish_claimed_task(&attempt1, None, None)
+        .await
+        .unwrap());
+
+    // Backup-a claims attempt 2 without recover_expired false-fencing attempt 1.
+    let mut attempt2 = claim(store, LIVE, END).await;
+    assert_eq!(attempt2.id, "run-fb-clean");
+    assert_eq!(attempt2.agent_id, "backup-a");
+    assert_eq!(attempt2.attempts, 2);
+    assert_eq!(attempt2.lease_generation, attempt1.lease_generation + 2);
+    assert!(store
+        .prepare_prompt_attempt(&attempt2, &msg(&attempt2, LIVE))
+        .await
+        .unwrap());
+    assert!(store
+        .start_prompt_attempt(&attempt2, &msg(&attempt2, LIVE))
+        .await
+        .unwrap());
+    let mut reply = msg(&attempt2, LATER);
+    reply.id = "msg_run-fb-clean_assistant".into();
+    reply.role = "assistant".into();
+    attempt2.status = "completed".into();
+    attempt2.updated_at = LATER.into();
+    attempt2.completed_at = Some(LATER.into());
+    assert!(store
+        .finish_claimed_task(&attempt2, Some(&reply), None)
+        .await
+        .unwrap());
+    let done = store.get_task("run-fb-clean").await.unwrap().unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.agent_id, "backup-a");
+    assert_eq!(done.context.as_ref().unwrap()["original_runtime"], "studio");
+
+    // Side-effecting attempt: once a tool event is recorded, requeue_claimed_task
+    // refuses at the persistence boundary and parking preserves context + fence.
+    session(store, "fb-parked").await;
+    let mut dirty_run = task("run-fb-dirty", "fb-parked");
+    dirty_run.context = Some(json!({"runtime_fallback": {"runtimes": ["backup-a"]}}));
+    store.enqueue_task(&dirty_run, None).await.unwrap();
+    let mut dirty = claim(store, START, EXPIRE).await;
+    assert!(store
+        .start_prompt_attempt(&dirty, &msg(&dirty, START))
+        .await
+        .unwrap());
+    let tool_ev = cuemesh_core::EventRecord {
+        id: "evt_fb_tool_1".into(),
+        session_id: "fb-parked".into(),
+        seq: 0,
+        event_type: "prompt.tool.started".into(),
+        data: json!({"run_id": dirty.id, "attempt": dirty.attempts, "tool_id": "t1"}),
+        created_at: LIVE.into(),
+    };
+    let fail_ev = cuemesh_core::EventRecord {
+        id: "evt_fb_fail_1".into(),
+        session_id: "fb-parked".into(),
+        seq: 0,
+        event_type: "prompt.provider_failed".into(),
+        data: json!({"run_id": dirty.id, "attempt": dirty.attempts, "error": "failed after tool"}),
+        created_at: LIVE.into(),
+    };
+    assert!(store.append_prompt_delta(&dirty, &tool_ev).await.unwrap());
+    assert!(store.append_prompt_delta(&dirty, &fail_ev).await.unwrap());
+    assert!(!store
+        .requeue_claimed_task(&dirty, "backup-a", &fallback_ctx, None, LIVE)
+        .await
+        .unwrap());
+
+    dirty.status = "failed".into();
+    dirty.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    dirty.context = Some(json!({
+        "runtime_fallback": {"runtimes": ["backup-a"]},
+        "original_runtime": "studio",
+        "runtime_fallback_reason": "turn_failed",
+        "runtime_fallback_status": "parked_for_reconciliation"
+    }));
+    dirty.updated_at = LIVE.into();
+    dirty.completed_at = Some(LIVE.into());
+    assert!(store.finish_claimed_task(&dirty, None, None).await.unwrap());
+    let parked = store.get_task("run-fb-dirty").await.unwrap().unwrap();
+    assert!(parked.needs_reconciliation());
+    assert_eq!(
+        parked.context.as_ref().unwrap()["runtime_fallback_status"],
+        "parked_for_reconciliation"
+    );
+    assert_eq!(
+        parked.context.as_ref().unwrap()["runtime_fallback_reason"],
+        "turn_failed"
+    );
+
+    // `dcc.mcp.tool` side effect must also block requeue_claimed_task.
+    session(store, "fb-dcc").await;
+    let mut dcc_run = task("run-fb-dcc", "fb-dcc");
+    dcc_run.context = Some(json!({"runtime_fallback": {"runtimes": ["backup-a"]}}));
+    store.enqueue_task(&dcc_run, None).await.unwrap();
+    let mut dcc_task = claim(store, START, EXPIRE).await;
+    assert!(store
+        .start_prompt_attempt(&dcc_task, &msg(&dcc_task, START))
+        .await
+        .unwrap());
+    let dcc_ev = cuemesh_core::EventRecord {
+        id: "evt_fb_dcc_1".into(),
+        session_id: "fb-dcc".into(),
+        seq: 0,
+        event_type: "dcc.mcp.tool".into(),
+        data: json!({"run_id": dcc_task.id, "tool": "create_node", "success": true}),
+        created_at: LIVE.into(),
+    };
+    let dcc_fail = cuemesh_core::EventRecord {
+        id: "evt_fb_dcc_fail".into(),
+        session_id: "fb-dcc".into(),
+        seq: 0,
+        event_type: "prompt.provider_failed".into(),
+        data: json!({"run_id": dcc_task.id, "attempt": dcc_task.attempts, "error": "after dcc"}),
+        created_at: LIVE.into(),
+    };
+    assert!(store.append_prompt_delta(&dcc_task, &dcc_ev).await.unwrap());
+    assert!(store
+        .append_prompt_delta(&dcc_task, &dcc_fail)
+        .await
+        .unwrap());
+    assert!(!store
+        .requeue_claimed_task(&dcc_task, "backup-a", &fallback_ctx, None, LIVE)
+        .await
+        .unwrap());
+
+    // Concurrent patch_task_context writes must survive finish_claimed_task.
+    let reclaim = json!({"status": "deferred", "reason": "dirty"});
+    store
+        .patch_task_context(&dcc_task.id, "worktree_reclamation", &reclaim)
+        .await
+        .unwrap();
+    dcc_task.status = "failed".into();
+    dcc_task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    dcc_task.updated_at = LIVE.into();
+    dcc_task.completed_at = Some(LIVE.into());
+    assert!(store
+        .finish_claimed_task(&dcc_task, None, None)
+        .await
+        .unwrap());
+    let finished_dcc = store.get_task("run-fb-dcc").await.unwrap().unwrap();
+    assert_eq!(
+        finished_dcc.context.as_ref().unwrap()["worktree_reclamation"],
+        reclaim
+    );
+}
+
+#[tokio::test]
+async fn sqlite_runtime_fallback_requeue_and_side_effect_guard() {
+    let store = SqliteStore::open_memory().unwrap();
+    store.migrate().await.unwrap();
+    verify_runtime_fallback_contract(&store).await;
+}
+
+#[tokio::test]
+async fn undispatched_worktree_and_concurrent_existing_key_updates_are_preserved() {
+    let store = SqliteStore::open_memory().unwrap();
+    store.migrate().await.unwrap();
+
+    // 1. Undispatched task owning a registered worktree must be rejected by requeue_claimed_task.
+    session(&store, "fb-wt").await;
+    let mut wt_run = task("run-fb-wt", "fb-wt");
+    wt_run.context = Some(json!({"runtime_fallback": {"runtimes": ["backup-a"]}}));
+    store.enqueue_task(&wt_run, None).await.unwrap();
+    let wt_claimed = claim(&store, START, EXPIRE).await;
+    let fallback_ctx = json!({
+        "runtime_fallback": {"runtimes": ["backup-a"]},
+        "original_runtime": "studio",
+        "fallback_runtime": "backup-a",
+        "runtime_fallback_reason": "offline",
+        "runtime_fallback_status": "fallback_dispatched"
+    });
+    store
+        .replace_settings(
+            "task_worktrees",
+            0,
+            json!({
+                "wt-1": { "task_id": wt_claimed.id, "checkout": "c", "worktree": "w", "delivery": "commit" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .requeue_claimed_task(&wt_claimed, "backup-a", &fallback_ctx, None, LIVE)
+            .await
+            .unwrap(),
+        "undispatched task owning a worktree must not requeue onto a fallback runtime"
+    );
+
+    // 2. Corrupted (non-object) or malformed-entry task_worktrees registry must fail closed.
+    let (rev, _) = store.settings("task_worktrees").await.unwrap();
+    store
+        .replace_settings("task_worktrees", rev, json!(["corrupted"]))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .requeue_claimed_task(&wt_claimed, "backup-a", &fallback_ctx, None, LIVE)
+            .await
+            .unwrap(),
+        "corrupted task_worktrees registry must fail closed"
+    );
+    for malformed in [
+        json!({ "wt-null": { "task_id": null } }),
+        json!({ "wt-empty": { "task_id": "   " } }),
+    ] {
+        let (rev, _) = store.settings("task_worktrees").await.unwrap();
+        store
+            .replace_settings("task_worktrees", rev, malformed)
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .requeue_claimed_task(&wt_claimed, "backup-a", &fallback_ctx, None, LIVE)
+                .await
+                .unwrap(),
+            "malformed task_worktrees entry must fail closed"
+        );
+    }
+
+    // Restore valid empty ownership registry for the merge test.
+    let (rev, _) = store.settings("task_worktrees").await.unwrap();
+    store
+        .replace_settings("task_worktrees", rev, json!({}))
+        .await
+        .unwrap();
+
+    // 3. Concurrent patch updating an EXISTING key must survive both requeue and finish.
+    session(&store, "fb-merge").await;
+    let mut merge_run = task("run-fb-merge", "fb-merge");
+    merge_run.context = Some(json!({
+        "runtime_fallback": {"runtimes": ["backup-a"]},
+        "worktree_reclamation": {"status": "deferred", "reason": "v1"},
+        "external_resume": {"thread_id": "orig-1"}
+    }));
+    store.enqueue_task(&merge_run, None).await.unwrap();
+    let mut claimed_merge = claim(&store, START, EXPIRE).await;
+    let v2 = json!({"status": "deferred", "reason": "v2"});
+    store
+        .patch_task_context(&claimed_merge.id, "worktree_reclamation", &v2)
+        .await
+        .unwrap();
+    let mut req_ctx = claimed_merge.context.clone().unwrap();
+    let obj = req_ctx.as_object_mut().unwrap();
+    obj.remove("external_resume");
+    obj.insert("original_runtime".into(), json!("studio"));
+    obj.insert("fallback_runtime".into(), json!("backup-a"));
+    obj.insert("runtime_fallback_reason".into(), json!("offline"));
+    obj.insert(
+        "runtime_fallback_status".into(),
+        json!("fallback_dispatched"),
+    );
+    assert!(store
+        .requeue_claimed_task(&claimed_merge, "backup-a", &req_ctx, None, LIVE)
+        .await
+        .unwrap());
+    let after_requeue = store.get_task("run-fb-merge").await.unwrap().unwrap();
+    let after_requeue_ctx = after_requeue.context.as_ref().unwrap();
+    assert_eq!(after_requeue_ctx["worktree_reclamation"], v2);
+    assert!(
+        after_requeue_ctx.get("external_resume").is_none(),
+        "external_resume must be removed when switching away from original runtime"
+    );
+
+    // Worker finishes with a stale v1 snapshot after a concurrent v3 update.
+    claimed_merge = claim(&store, LIVE, END).await;
+    let v3 = json!({"status": "removed", "reason": "v3"});
+    store
+        .patch_task_context(&claimed_merge.id, "worktree_reclamation", &v3)
+        .await
+        .unwrap();
+    claimed_merge.context.as_mut().unwrap()["worktree_reclamation"] =
+        json!({"status": "deferred", "reason": "v1"});
+    claimed_merge.context.as_mut().unwrap()["runtime_fallback_status"] =
+        json!("parked_for_reconciliation");
+    claimed_merge.status = "failed".into();
+    claimed_merge.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    claimed_merge.updated_at = LATER.into();
+    claimed_merge.completed_at = Some(LATER.into());
+    assert!(store
+        .finish_claimed_task(&claimed_merge, None, None)
+        .await
+        .unwrap());
+    let after_finish = store.get_task("run-fb-merge").await.unwrap().unwrap();
+    let after_finish_ctx = after_finish.context.as_ref().unwrap();
+    assert_eq!(after_finish_ctx["worktree_reclamation"], v3);
+    assert_eq!(
+        after_finish_ctx["runtime_fallback_status"],
+        "parked_for_reconciliation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated disposable PostgreSQL database"]
+async fn postgres_runtime_fallback_requeue_and_side_effect_guard() {
+    let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
+    let store = PostgresStore::open_with_pool_size(&dsn, 2).await.unwrap();
+    store.migrate().await.unwrap();
+    verify_runtime_fallback_contract(&store).await;
+}

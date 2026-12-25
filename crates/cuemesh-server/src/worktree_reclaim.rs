@@ -10,7 +10,7 @@
 use crate::artifacts::store::ArtifactStore;
 use crate::{AppState, ServerError};
 use cuemesh_persist::PersistError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 #[cfg(windows)]
@@ -142,6 +142,32 @@ pub(crate) async fn record_ownership(
         .replace_settings(OWNERSHIP_SETTINGS_KEY, revision, map)
         .await?;
     Ok(())
+}
+
+/// Return whether `task_id` currently owns a registered linked Git worktree.
+/// Fails closed on read errors or corrupted registry data so callers never
+/// migrate a task whose worktree ownership cannot be verified.
+pub(super) async fn has_owned_worktree(
+    state: &AppState,
+    task_id: &str,
+) -> Result<bool, ServerError> {
+    let (_, ownership) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await?;
+    let entries = ownership.as_object().ok_or_else(|| {
+        ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
+    })?;
+    for entry in entries.values() {
+        let owner = entry
+            .get("task_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("task worktree ownership registry is corrupted".into())
+            })?;
+        if owner == task_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Result of evaluating one owned worktree.
@@ -734,9 +760,12 @@ fn artifact_store_is_outside(
     let Ok(worktree_root) = fs::canonicalize(&ownership.worktree) else {
         return false;
     };
-    let roots = [Some(store.root().to_path_buf()), state.configured_artifact_root()]
-        .into_iter()
-        .flatten();
+    let roots = [
+        Some(store.root().to_path_buf()),
+        state.configured_artifact_root(),
+    ]
+    .into_iter()
+    .flatten();
     for root in roots {
         let Ok(canonical) = fs::canonicalize(&root) else {
             return false;

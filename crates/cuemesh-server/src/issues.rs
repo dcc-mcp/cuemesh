@@ -1590,6 +1590,7 @@ pub(crate) async fn dispatch_issue(
             parent_run_id: None,
             issue_id: Some(rec.id.clone()),
             auto_create_issue: false,
+            runtime_fallback: None,
         },
     )
     .await?;
@@ -1647,7 +1648,10 @@ pub(crate) async fn find_issue_for_session(
         .issue_snapshot(IssueSelection::Session(session_id.to_owned()))
         .await
         .ok()?;
-    stored.records.values().next()
+    stored
+        .records
+        .values()
+        .next()
         .map(|rec| (rec.id.clone(), rec.key.clone()))
 }
 

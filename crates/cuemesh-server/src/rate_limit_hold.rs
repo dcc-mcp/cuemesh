@@ -99,6 +99,13 @@ fn is_due(run_after: &str, claim_at: &str) -> bool {
     }
 }
 
+pub(super) async fn load_config(state: &AppState) -> HoldConfig {
+    let Ok((_, settings)) = state.store.settings(SETTINGS_KEY).await else {
+        return HoldConfig::default();
+    };
+    HoldConfig::from_settings(&settings)
+}
+
 fn is_fresh_snapshot(
     resolved: &context_budget::ResolvedAgentRateLimits,
     config: HoldConfig,
@@ -111,6 +118,62 @@ fn is_fresh_snapshot(
     updated_at > 0
         && updated_at <= now_ms.saturating_add(context_budget::FUTURE_SLACK_MS)
         && now_ms.saturating_sub(updated_at) <= max_age_ms
+}
+
+pub(super) fn has_active_exhausted_window(
+    resolved: &context_budget::ResolvedAgentRateLimits,
+    config: HoldConfig,
+    now_ms: i64,
+) -> bool {
+    is_fresh_snapshot(resolved, config, now_ms)
+        && resolved.limits.iter().any(|window| {
+            window.used_percent >= EXHAUSTED_PERCENT
+                && window.resets_at.is_none_or(|ts| ts <= 0 || ts > now_ms)
+        })
+}
+
+/// Returns `true` when `task` declares an ordered `runtime_fallback` policy
+/// with at least one enabled, promptable, available candidate whose quota
+/// snapshot is not freshly exhausted. Such tasks bypass rate-limit holding so
+/// the scheduler can immediately dispatch them down the fallback path.
+fn has_available_fallback(
+    state: &AppState,
+    task: &TaskRecord,
+    directory: Option<&cuemesh_manifest::TeamManifest>,
+    discovery: Option<&crate::runtime_discovery::LocalDiscovery>,
+    config: HoldConfig,
+    now_ms: i64,
+    resolved_cache: &mut HashMap<String, context_budget::ResolvedAgentRateLimits>,
+) -> bool {
+    let Some(policy) = crate::runtime_fallback::from_context(task.context.as_ref()) else {
+        return false;
+    };
+    let Some(directory) = directory else {
+        return false;
+    };
+    policy.runtimes.iter().any(|candidate| {
+        if candidate == &task.agent_id {
+            return false;
+        }
+        let promptable = directory
+            .agents
+            .iter()
+            .find(|agent| agent.id == *candidate)
+            .is_some_and(crate::runtime_fallback::is_promptable_runtime);
+        if !promptable {
+            return false;
+        }
+        let available = discovery
+            .and_then(|report| report.available(candidate))
+            .unwrap_or(true);
+        if !available {
+            return false;
+        }
+        let snapshot = resolved_cache
+            .entry(candidate.clone())
+            .or_insert_with(|| context_budget::resolve_limits_for_agent(state, candidate));
+        !has_active_exhausted_window(snapshot, config, now_ms)
+    })
 }
 
 fn has_exhausted(limits: &[context_budget::RateLimitWindow]) -> bool {
@@ -244,6 +307,15 @@ pub(super) async fn hold_due(state: &AppState, claim_at: &str) {
         Err(_) => return,
     };
     let now_ms = timestamp_millis(claim_at).unwrap_or_else(|| Utc::now().timestamp_millis());
+    let directory = crate::custom_agents::directory(state).await.ok();
+    let discovery = if tasks
+        .iter()
+        .any(|task| crate::runtime_fallback::from_context(task.context.as_ref()).is_some())
+    {
+        crate::local_runtime_discovery(state, false).await
+    } else {
+        None
+    };
     let mut resolved_cache: HashMap<String, context_budget::ResolvedAgentRateLimits> =
         HashMap::new();
     for task in tasks {
@@ -255,11 +327,24 @@ pub(super) async fn hold_due(state: &AppState, claim_at: &str) {
         {
             continue;
         }
-        let resolved = resolved_cache
-            .entry(task.agent_id.clone())
-            .or_insert_with(|| context_budget::resolve_limits_for_agent(state, &task.agent_id));
-        if let HoldDecision::Hold { until, reason } = decide(&task, Some(resolved), config, now_ms)
-        {
+        let decision = {
+            let resolved = resolved_cache
+                .entry(task.agent_id.clone())
+                .or_insert_with(|| context_budget::resolve_limits_for_agent(state, &task.agent_id));
+            decide(&task, Some(resolved), config, now_ms)
+        };
+        if let HoldDecision::Hold { until, reason } = decision {
+            if has_available_fallback(
+                state,
+                &task,
+                directory.as_ref().map(|d| d.team()),
+                discovery.as_ref(),
+                config,
+                now_ms,
+                &mut resolved_cache,
+            ) {
+                continue;
+            }
             let _ = defer(state, &task, claim_at, &until, &reason).await;
         }
     }
@@ -299,6 +384,15 @@ pub(super) async fn release_expired(state: &AppState) {
     };
     let now_ms = Utc::now().timestamp_millis();
     let now_text = now();
+    let directory = crate::custom_agents::directory(state).await.ok();
+    let discovery = if tasks
+        .iter()
+        .any(|task| crate::runtime_fallback::from_context(task.context.as_ref()).is_some())
+    {
+        crate::local_runtime_discovery(state, false).await
+    } else {
+        None
+    };
     let mut resolved_cache: HashMap<String, context_budget::ResolvedAgentRateLimits> =
         HashMap::new();
     for task in tasks {
@@ -327,11 +421,25 @@ pub(super) async fn release_expired(state: &AppState) {
             .and_then(timestamp_millis)
             .is_some_and(|until| now_ms >= until);
         let recovered = !disabled && !opted_out && !expired && {
-            let snapshot = resolved_cache
-                .entry(task.agent_id.clone())
-                .or_insert_with(|| context_budget::resolve_limits_for_agent(state, &task.agent_id));
-            is_fresh_snapshot(snapshot, config, now_ms)
-                && decide(&task, Some(snapshot), config, now_ms) == HoldDecision::Dispatch
+            let primary_ok = {
+                let snapshot = resolved_cache
+                    .entry(task.agent_id.clone())
+                    .or_insert_with(|| {
+                        context_budget::resolve_limits_for_agent(state, &task.agent_id)
+                    });
+                is_fresh_snapshot(snapshot, config, now_ms)
+                    && decide(&task, Some(snapshot), config, now_ms) == HoldDecision::Dispatch
+            };
+            primary_ok
+                || has_available_fallback(
+                    state,
+                    &task,
+                    directory.as_ref().map(|d| d.team()),
+                    discovery.as_ref(),
+                    config,
+                    now_ms,
+                    &mut resolved_cache,
+                )
         };
         if !disabled && !opted_out && !expired && !recovered {
             continue;
@@ -614,5 +722,22 @@ mod tests {
             decide(&task(None), Some(&resolved), HoldConfig::default(), now_ms),
             HoldDecision::Dispatch
         );
+    }
+
+    #[test]
+    fn has_active_exhausted_window_treats_non_positive_reset_as_unknown() {
+        let now_ms = 1_700_000_000_000;
+        let config = HoldConfig::default();
+        for reset in [Some(0), Some(-1), None] {
+            let mut snapshot = limits(100.0, reset);
+            snapshot.updated_at = Some(now_ms);
+            assert!(
+                has_active_exhausted_window(&snapshot, config, now_ms),
+                "resets_at={reset:?} must be treated as unknown exhausted window"
+            );
+        }
+        let mut past_reset = limits(100.0, Some(now_ms - 1_000));
+        past_reset.updated_at = Some(now_ms);
+        assert!(!has_active_exhausted_window(&past_reset, config, now_ms));
     }
 }

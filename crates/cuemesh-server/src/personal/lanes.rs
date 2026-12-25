@@ -374,6 +374,7 @@ pub(crate) async fn start_personal_run(
             thread_id: Some(resolved_lane_id.clone()),
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
         &personal_admission(req.parent_run_id),
     )
@@ -615,6 +616,7 @@ pub(crate) async fn steer_personal_run(
             thread_id: Some(new_lane.clone()),
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
         &personal_admission((!dispatch).then(|| run_id.clone())),
     )

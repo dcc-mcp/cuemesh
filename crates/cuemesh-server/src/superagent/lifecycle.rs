@@ -231,9 +231,10 @@ async fn reconcile(
             && failure.is_some()
             && record.iterations < record.max_iterations
             && !last.needs_reconciliation()
-            && last.last_error.as_deref().is_none_or(|err| {
-                !err.starts_with(cuemesh_persist::GOAL_LIMIT_ERROR)
-            });
+            && last
+                .last_error
+                .as_deref()
+                .is_none_or(|err| !err.starts_with(cuemesh_persist::GOAL_LIMIT_ERROR));
         record.updated_at = now();
         if should_retry {
             if let Err(err) = prepare_retry(state, &mut record, last, &mut next).await {
@@ -278,6 +279,30 @@ async fn prepare_retry(
         record.goal, iteration, record.max_iterations, error
     );
     let options = options_for_skills(&record.skill_ids);
+    let mut retry_context = last.context.clone();
+    if let Some(ref mut ctx) = retry_context {
+        crate::runtime_fallback::strip_transient_fields(ctx);
+    }
+    if let Some(existing) = crate::runtime_fallback::from_context(retry_context.as_ref()) {
+        let directory = crate::custom_agents::directory(state).await?;
+        match crate::runtime_fallback::filter_promptable(
+            directory.team(),
+            &record.primary_agent_id,
+            &existing.runtimes,
+        ) {
+            Some(filtered) => {
+                retry_context = Some(crate::runtime_fallback::with_context(
+                    retry_context,
+                    &filtered,
+                )?);
+            }
+            None => {
+                if let Some(obj) = retry_context.as_mut().and_then(Value::as_object_mut) {
+                    obj.remove("runtime_fallback");
+                }
+            }
+        }
+    }
     batch
         .push(
             state,
@@ -285,13 +310,14 @@ async fn prepare_retry(
             &session,
             TurnRequest {
                 content: &prompt,
-                context: last.context.clone(),
+                context: retry_context,
                 options,
                 source: &last.source,
                 key: None,
                 thread_id: None,
                 max_attempts: 1,
                 run_after: None,
+                runtime_fallback: None,
             },
             0,
         )
@@ -347,4 +373,144 @@ async fn record_outcome(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Directory;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::{SqliteStore, Store};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn prepare_retry_filters_disabled_and_deleted_fallback_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("team.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: hyra-retry-test}
+agents:
+  - id: primary
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-primary"]
+        protocol: cli
+  - id: backup
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-backup"]
+        protocol: cli
+  - id: disabled_backup
+    enabled: false
+    type: generic
+    entrypoints:
+      acp:
+        command: ["placeholder-disabled"]
+        protocol: cli
+"#,
+        )
+        .unwrap();
+        let db = Arc::new(SqliteStore::open_memory().unwrap());
+        db.migrate().await.unwrap();
+        let state = AppState::new(
+            Directory::new(ManifestSet::load(dir.path()).unwrap()),
+            db,
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap();
+
+        let make_record = || SuperRunRecord {
+            id: "sr_1".into(),
+            goal: "retry me".into(),
+            intent_tag: "test".into(),
+            requested_mode: "hyra".into(),
+            effective_mode: "hyra".into(),
+            status: "running".into(),
+            primary_agent_id: "primary".into(),
+            root_session_id: "ses_1".into(),
+            root_run_id: Some("root_1".into()),
+            child_run_ids: vec!["root_1".into()],
+            iterations: 1,
+            max_iterations: 3,
+            call_lineage: CallLineage::default(),
+            evolution_applied: None,
+            evidence_recorded: false,
+            request_digest: Some("d".into()),
+            record_evidence: false,
+            skill_ids: vec![],
+            curriculum_case_ids: vec![],
+            hydrated_context_refs: vec![],
+            error: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            completed_at: None,
+        };
+        let make_last = |ctx: Value| TaskRecord {
+            id: "root_1".into(),
+            session_id: Some("ses_1".into()),
+            agent_id: "primary".into(),
+            kind: "prompt".into(),
+            source: "superagent".into(),
+            thread_id: None,
+            worker_id: None,
+            execution_dir: None,
+            prompt: "retry me".into(),
+            options_json: None,
+            context: Some(ctx),
+            status: "failed".into(),
+            attempts: 1,
+            max_attempts: 1,
+            run_after: "2026-01-01T00:00:00Z".into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 1,
+            waiting_reason: None,
+            last_error: Some("boom".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            completed_at: Some("2026-01-01T00:00:00Z".into()),
+        };
+
+        // Mix of disabled, deleted, and healthy backups: keeps only healthy backup.
+        let mut rec = make_record();
+        let last = make_last(json!({
+            "kind": "runtime",
+            "app": "cuemesh",
+            "runtime_fallback": {"runtimes": ["disabled_backup", "deleted_backup", "backup"]},
+            "original_runtime": "primary",
+            "fallback_runtime": "backup",
+            "runtime_fallback_tried": ["primary"]
+        }));
+        let mut batch = Batch::default();
+        prepare_retry(&state, &mut rec, &last, &mut batch)
+            .await
+            .expect("disabled fallback must not abort Hyra retry");
+        let retry_ctx = batch.runs[0].0.context.as_ref().unwrap();
+        assert_eq!(
+            retry_ctx["runtime_fallback"],
+            json!({"runtimes": ["backup"]})
+        );
+        assert!(retry_ctx.get("original_runtime").is_none());
+
+        // Only disabled/deleted backups: removes runtime_fallback and still admits retry.
+        let mut rec2 = make_record();
+        let last2 = make_last(json!({
+            "kind": "runtime",
+            "app": "cuemesh",
+            "runtime_fallback": {"runtimes": ["disabled_backup", "deleted_backup"]}
+        }));
+        let mut batch2 = Batch::default();
+        prepare_retry(&state, &mut rec2, &last2, &mut batch2)
+            .await
+            .expect("all-disabled fallback list must be removed so healthy primary retries");
+        let retry_ctx2 = batch2.runs[0].0.context.as_ref().unwrap();
+        assert!(retry_ctx2.get("runtime_fallback").is_none());
+    }
 }

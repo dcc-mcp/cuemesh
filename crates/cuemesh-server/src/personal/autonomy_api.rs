@@ -2,7 +2,9 @@ use super::lanes::ensure_personal_session;
 use super::scheduler::{dispatch_autonomy_task_inner, dispatch_proactive_pulse_inner, Pulse};
 use super::types::*;
 use super::workspace::*;
-use crate::{enqueue_turn, now, AppState, ServerError, TurnRequest};
+use crate::{
+    custom_agents, enqueue_turn, now, runtime_fallback, AppState, ServerError, TurnRequest,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -33,6 +35,13 @@ pub(crate) struct SavePersonalScheduleRequest {
     timezone: Option<Option<String>>,
     #[serde(default, alias = "ignoreRateLimitHold")]
     ignore_rate_limit_hold: Option<bool>,
+    /// Outer `None` preserves an existing fallback policy on update; `Some(None)`
+    /// or an empty list clears it.
+    #[serde(
+        default,
+        deserialize_with = "crate::runtime_fallback::deserialize_tri_state_policy"
+    )]
+    runtime_fallback: Option<Option<runtime_fallback::FallbackPolicy>>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -57,6 +66,15 @@ pub(crate) async fn save_personal_schedule(
         ));
     }
     let mut timezone = parse_schedule_timezone(req.timezone.as_ref().and_then(|tz| tz.as_deref()))?;
+    let mut normalized_fallback: Option<Option<Vec<String>>> = match &req.runtime_fallback {
+        Some(Some(policy)) => {
+            let directory = custom_agents::directory(&state).await?;
+            let normalized = policy.normalized_for(directory.team(), &agent_id)?;
+            Some((!normalized.runtimes.is_empty()).then_some(normalized.runtimes))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
     let root = workspace_root(&state, &agent_id);
     let _guard = schedules_lock().lock().await;
     ensure_workspace_dirs(&root)?;
@@ -89,6 +107,9 @@ pub(crate) async fn save_personal_schedule(
         if req.ignore_rate_limit_hold.is_some() {
             existing.ignore_rate_limit_hold = req.ignore_rate_limit_hold;
         }
+        if let Some(updated_fallback) = normalized_fallback.take() {
+            existing.runtime_fallback = updated_fallback;
+        }
         existing.enabled = req.enabled;
     } else {
         items.insert(
@@ -101,6 +122,7 @@ pub(crate) async fn save_personal_schedule(
                 target_dcc: req.target_dcc,
                 timezone,
                 ignore_rate_limit_hold: req.ignore_rate_limit_hold,
+                runtime_fallback: normalized_fallback.flatten(),
                 enabled: req.enabled,
                 created_at: now(),
                 last_run_at: None,
@@ -140,6 +162,13 @@ pub(crate) async fn run_personal_schedule_now(
         "[Scheduled Task · {} ({})]\n{}",
         sched.name, sched.schedule_expr, sched.prompt
     );
+    let fallback = match sched.runtime_fallback.as_ref() {
+        Some(runtimes) if !runtimes.is_empty() => {
+            let directory = custom_agents::directory(&state).await?;
+            runtime_fallback::filter_promptable(directory.team(), &agent_id, runtimes)
+        }
+        _ => None,
+    };
     let task = enqueue_turn(
         &state,
         &session,
@@ -157,6 +186,7 @@ pub(crate) async fn run_personal_schedule_now(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: fallback,
         },
     )
     .await?;

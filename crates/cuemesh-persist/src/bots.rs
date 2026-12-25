@@ -21,6 +21,39 @@ pub struct BotConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub ignore_rate_limit_hold: Option<bool>,
+    /// Ordered runtime fallback IDs for runs dispatched by this bot.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_runtime_fallback"
+    )]
+    pub runtime_fallback: Option<Vec<String>>,
+}
+
+fn deserialize_runtime_fallback<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PolicyObject {
+        #[serde(default)]
+        runtimes: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawFallback {
+        List(Vec<String>),
+        Object(PolicyObject),
+    }
+
+    Ok(
+        Option::<RawFallback>::deserialize(deserializer)?.map(|raw| match raw {
+            RawFallback::List(runtimes) => runtimes,
+            RawFallback::Object(obj) => obj.runtimes,
+        }),
+    )
 }
 
 #[derive(Clone, Serialize)]

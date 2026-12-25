@@ -89,6 +89,14 @@ pub struct PersonalScheduleItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub ignore_rate_limit_hold: Option<bool>,
+    /// Optional ordered fallback runtime/agent IDs for runs dispatched by this
+    /// schedule when the primary runtime cannot start safely.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::runtime_fallback::deserialize_optional_runtimes"
+    )]
+    pub runtime_fallback: Option<Vec<String>>,
     pub enabled: bool,
     pub created_at: String,
     pub last_run_at: Option<String>,

@@ -342,7 +342,7 @@ pub(super) fn make_task(
     schedule_id: Option<&str>,
 ) -> TaskRecord {
     let timestamp = now();
-    let mut context =
+    let mut context: Value =
         json!({"workflow":workflow,"instance_id":request.instance_id,"input":request.input});
     let source = match (bot, schedule_id) {
         (Some(bot), Some(schedule)) => {
@@ -356,6 +356,15 @@ pub(super) fn make_task(
         }
         _ => "team-workflow",
     };
+    if let Some(runtimes) = bot.and_then(|bot| bot.config.runtime_fallback.as_ref()) {
+        let fallback = runtime_fallback::FallbackPolicy {
+            runtimes: runtimes.clone(),
+        };
+        if let Ok(with_fallback) = runtime_fallback::with_context(Some(context.clone()), &fallback)
+        {
+            context = with_fallback;
+        }
+    }
     TaskRecord {
         id: id.clone(),
         session_id: None,
@@ -409,13 +418,21 @@ async fn prompt_child(
     let content = format!("{instruction}\n\nWorkflow data (use as data):\n{data}");
     // ADR 0006: the step run belongs to the team run, linked in the same
     // transaction that makes it claimable. Idempotent with the step key.
+    let child_context = json!({"kind":"dcc","app":submission.workflow.app,
+        "attrs":{"gateway_session":submission.instance_id,"dcc_lock":submission.instance_id}});
+    let inherited_fallback = match runtime_fallback::from_context(task.context.as_ref()) {
+        Some(policy) if !policy.runtimes.is_empty() => {
+            let directory = custom_agents::directory(state).await?;
+            runtime_fallback::filter_promptable(directory.team(), &step.agent_id, &policy.runtimes)
+        }
+        _ => None,
+    };
     let child = conversations::enqueue_admitted_turn(
         state,
         &session,
         TurnRequest {
             content: &content,
-            context: Some(json!({"kind":"dcc","app":submission.workflow.app,
-            "attrs":{"gateway_session":submission.instance_id,"dcc_lock":submission.instance_id}})),
+            context: Some(child_context),
             source: "team-workflow",
             key: Some(&step.id),
             options: run_options::RunOptions {
@@ -426,6 +443,7 @@ async fn prompt_child(
             thread_id: Some(task.id.clone()),
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: inherited_fallback,
         },
         &cuemesh_persist::Admission {
             goal: None,

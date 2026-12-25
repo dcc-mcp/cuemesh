@@ -206,6 +206,20 @@ pub async fn tick_scheduler_for(state: &AppState) {
                             "[Scheduled Task · {} ({})]\n{}",
                             sched.name, sched.schedule_expr, sched.prompt
                         );
+                        let fallback = match sched.runtime_fallback.as_ref() {
+                            Some(runtimes) if !runtimes.is_empty() => {
+                                let all_agents =
+                                    custom_agents::directory(state).await.unwrap_or_else(|_| {
+                                        std::borrow::Cow::Borrowed(&state.directory)
+                                    });
+                                crate::runtime_fallback::filter_promptable(
+                                    all_agents.team(),
+                                    &agent_id,
+                                    runtimes,
+                                )
+                            }
+                            _ => None,
+                        };
                         if let Ok(task) = enqueue_turn(
                             state,
                             &session,
@@ -225,6 +239,7 @@ pub async fn tick_scheduler_for(state: &AppState) {
                                 thread_id: None,
                                 max_attempts: 1,
                                 run_after: None,
+                                runtime_fallback: fallback,
                             },
                         )
                         .await
@@ -476,6 +491,7 @@ pub(crate) async fn dispatch_autonomy_task_inner(
             thread_id: Some(format!("{}:lane:bg_autonomy", session.id)),
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
     )
     .await?;
@@ -598,6 +614,7 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
         thread_id: Some(format!("{}:lane:bg_proactive", session.id)),
         max_attempts: 1,
         run_after: None,
+        runtime_fallback: None,
     };
     let task = match enqueue_turn(state, &session, make_req(heartbeat_options)).await {
         Ok(task) => task,
@@ -702,6 +719,7 @@ pub(crate) async fn dispatch_script_watch_event(
             thread_id: Some(format!("{}:lane:watcher", session.id)),
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
     )
     .await;
