@@ -114,6 +114,7 @@ port = $port
     Invoke-RustTest @('--test', 'migrations', 'postgres_runtime_capacity_claim_waiting_reason_and_cancel_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--lib', 'feed::tests::postgres_feed_memory_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_uncertain_prompt_restart', '--', '--ignored', '--exact')
+    Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_runtime_fallback_requeue_and_side_effect_guard', '--', '--ignored', '--exact')
     Invoke-RustTest @('--lib', 'resume::tests::postgres_resume_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'feed_database', 'postgres_concurrent_', '--', '--ignored')
     Invoke-RustTest @('--test', 'subscriptions', 'postgres_subscription_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_subscription_contract'

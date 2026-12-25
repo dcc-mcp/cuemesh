@@ -85,7 +85,7 @@ fn task_event_id(task: &TaskRecord, kind: &str) -> String {
     format!("evt_{}_{kind}_{}", task.id, task.attempts)
 }
 
-fn task_event(
+pub(super) fn task_event(
     connection: &Connection,
     task: &TaskRecord,
     kind: &str,
@@ -436,7 +436,8 @@ pub(super) fn finish(
     }
     if matches!(task.status.as_str(), "retry_wait" | "failed" | "cancelled")
         && started(&transaction, &task)?
-        && !(task.status == "failed" && confirmed_provider_failure(&transaction, &task)?)
+        && (task.needs_reconciliation()
+            || !(task.status == "failed" && confirmed_provider_failure(&transaction, &task)?))
     {
         mark_uncertain(&mut task);
     }
@@ -556,8 +557,19 @@ pub(super) fn recover_expired(connection: &Connection, at: &str) -> Result<usize
     let mut statement = connection.prepare(
         "SELECT id FROM tasks WHERE (status IN ('running', 'cancel_requested')
          AND (lease_until IS NULL OR lease_until <= ?1)) OR (status IN ('retry_wait','queued') AND attempts>0 AND kind<>'team'
-         AND EXISTS(SELECT 1 FROM events WHERE event_type='prompt.started' AND session_id=tasks.session_id
-                    AND json_extract(data_json,'$.run_id')=tasks.id))"
+         AND EXISTS(
+             SELECT 1 FROM events AS started
+             WHERE started.event_type='prompt.started' AND started.session_id=tasks.session_id
+               AND json_extract(started.data_json,'$.run_id')=tasks.id
+               AND NOT EXISTS(
+                   SELECT 1 FROM events AS fb
+                   WHERE fb.session_id=started.session_id
+                     AND fb.event_type='prompt.runtime_fallback'
+                     AND json_extract(fb.data_json,'$.run_id')=tasks.id
+                     AND CAST(json_extract(fb.data_json,'$.attempt') AS TEXT)
+                         = CAST(json_extract(started.data_json,'$.attempt') AS TEXT)
+               )
+         ))"
     )?;
     let expired = statement
         .query_map([at], |r| r.get::<String>(0))?
@@ -613,18 +625,73 @@ fn started(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
     if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
         return Ok(false);
     }
-    connection.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.started' AND json_extract(data_json,'$.run_id')=?2)", params![task.session_id,task.id], |row| row.get(0))
+    connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events AS started
+             WHERE started.session_id=?1
+               AND started.event_type='prompt.started'
+               AND json_extract(started.data_json,'$.run_id')=?2
+               AND NOT EXISTS(
+                   SELECT 1 FROM events AS fb
+                   WHERE fb.session_id=started.session_id
+                     AND fb.event_type='prompt.runtime_fallback'
+                     AND json_extract(fb.data_json,'$.run_id')=?2
+                     AND CAST(json_extract(fb.data_json,'$.attempt') AS TEXT)
+                         = CAST(json_extract(started.data_json,'$.attempt') AS TEXT)
+               )
+         )",
+        params![task.session_id, task.id],
+        |row| row.get(0),
+    )
 }
 
 fn confirmed_provider_failure(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
     if task.kind == "team" || task.attempts == 0 || task.session_id.is_none() {
         return Ok(false);
     }
+    let attempt = task.attempts.to_string();
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND event_type='prompt.provider_failed' AND json_extract(data_json,'$.run_id')=?2)",
-        params![task.session_id, task.id],
+        "SELECT EXISTS(
+             SELECT 1 FROM events
+             WHERE session_id=?1
+               AND event_type='prompt.provider_failed'
+               AND json_extract(data_json,'$.run_id')=?2
+               AND (json_extract(data_json,'$.attempt') IS NULL
+                    OR CAST(json_extract(data_json,'$.attempt') AS TEXT)=?3)
+         )",
+        params![task.session_id, task.id, attempt],
         |row| row.get(0),
     )
+}
+
+pub(super) fn can_fallback_attempt(connection: &Connection, task: &TaskRecord) -> db::Result<bool> {
+    if !started(connection, task)? {
+        return Ok(true);
+    }
+    if !confirmed_provider_failure(connection, task)? {
+        return Ok(false);
+    }
+    let has_effects: bool = connection.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events
+             WHERE session_id=?1
+               AND json_extract(data_json,'$.run_id')=?2
+               AND event_type IN (
+                   'prompt.tool.started',
+                   'prompt.tool.updated',
+                   'prompt.tool.completed',
+                   'prompt.tool.failed',
+                   'dcc.mcp.tool',
+                   'prompt.delta',
+                   'openmausbot.needs_approval',
+                   'prompt.approval.requested',
+                   'prompt.approval.resolved'
+               )
+         )",
+        params![task.session_id, task.id],
+        |row| row.get(0),
+    )?;
+    Ok(!has_effects)
 }
 
 fn mark_uncertain(task: &mut TaskRecord) {
@@ -684,6 +751,37 @@ fn settle(
     Ok(())
 }
 
+fn merged_context_json(
+    connection: &Connection,
+    task_id: &str,
+    incoming: Option<&serde_json::Value>,
+) -> Result<Option<String>, PersistError> {
+    let existing_raw: Option<Option<String>> = connection
+        .query_row(
+            "SELECT context_json FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let existing_raw = existing_raw.flatten();
+    let Some(incoming) = incoming else {
+        return Ok(existing_raw);
+    };
+    let existing = existing_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let merged = match (existing, incoming) {
+        (Some(serde_json::Value::Object(mut base)), serde_json::Value::Object(patch)) => {
+            for (k, v) in patch {
+                base.insert(k.clone(), v.clone());
+            }
+            serde_json::Value::Object(base)
+        }
+        (_, other) => other.clone(),
+    };
+    Ok(Some(merged.to_string()))
+}
+
 fn update_finished(
     connection: &Connection,
     task: &TaskRecord,
@@ -694,10 +792,11 @@ fn update_finished(
     } else {
         task.waiting_reason.as_deref()
     };
+    let context_json = merged_context_json(connection, &task.id, task.context.as_ref())?;
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
          completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,
-         waiting_reason = ?8 WHERE id = ?6",
+         waiting_reason = ?8, context_json = ?9 WHERE id = ?6",
         params![
             task.status,
             task.run_after,
@@ -706,7 +805,8 @@ fn update_finished(
             task.completed_at,
             task.id,
             task.attempts,
-            waiting_reason
+            waiting_reason,
+            context_json
         ],
     )?;
     if task.status == "retry_wait" {

@@ -1161,6 +1161,15 @@ fn external_rate_limits_path(state: &AppState) -> Option<PathBuf> {
         .map(|d| d.join("rate-limits.json"))
 }
 
+pub(super) fn is_agent_quota_exhausted(state: &AppState, agent_id: &str) -> bool {
+    let now_ms = Utc::now().timestamp_millis();
+    let resolved = resolve_limits_for_agent(state, agent_id);
+    crate::rate_limit_hold::is_fresh_with_default_max_age(&resolved, now_ms)
+        && resolved.limits.iter().any(|window| {
+            window.used_percent >= 100.0 && window.resets_at.is_none_or(|ts| ts > now_ms)
+        })
+}
+
 pub(super) async fn get_rate_limits_handler(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {

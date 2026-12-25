@@ -1,6 +1,8 @@
 use super::*;
 use cuemesh_manifest::{AgentManifest, AgentType, ModelApiProtocol, TeamManifest};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -34,7 +36,11 @@ impl ModelApiTier {
     /// source. Explicit selection wins; otherwise scheduled/lightweight sources
     /// default to `Auxiliary` and everything else stays `Primary`.
     fn resolve(explicit: Option<&str>, source: &str) -> Self {
-        match explicit.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        match explicit
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("auxiliary") => Self::Auxiliary,
             Some("primary") | Some("standard") => Self::Primary,
             _ if AUXILIARY_TASK_SOURCES.contains(&source.trim().to_ascii_lowercase().as_str()) => {
@@ -57,7 +63,9 @@ fn reasoning_disable_fields(provider: Option<&str>, protocol: ModelApiProtocol) 
             Some(json!({ "thinking": { "type": "disabled" } }))
         }
         ModelApiProtocol::Chat
-            if provider.contains("qwen") || provider.contains("dashscope") || provider.contains("aliyun") =>
+            if provider.contains("qwen")
+                || provider.contains("dashscope")
+                || provider.contains("aliyun") =>
         {
             Some(json!({ "enable_thinking": false }))
         }
@@ -89,7 +97,11 @@ fn wants_reasoning(req: &ModelRequest) -> bool {
 fn explicit_none_effort(req: &ModelRequest) -> bool {
     req.tier == ModelApiTier::Auxiliary
         || matches!(
-            req.effort.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            req.effort
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
             Some("none")
         )
 }
@@ -100,7 +112,8 @@ fn explicit_none_effort(req: &ModelRequest) -> bool {
 /// Providers that expose a dedicated disable control in the capability table
 /// use that control instead, so the two mechanisms are not stacked.
 fn should_emit_explicit_none(req: &ModelRequest, protocol: ModelApiProtocol) -> bool {
-    explicit_none_effort(req) && reasoning_disable_fields(req.provider.as_deref(), protocol).is_none()
+    explicit_none_effort(req)
+        && reasoning_disable_fields(req.provider.as_deref(), protocol).is_none()
 }
 
 /// Merge a provider's explicit disable fields into an otherwise reasoning-free
@@ -221,7 +234,12 @@ impl ModelApiError {
 
 impl std::fmt::Display for ModelApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[model-api:{}] {}", self.code(), redact_secrets(self.message()))
+        write!(
+            f,
+            "[model-api:{}] {}",
+            self.code(),
+            redact_secrets(self.message())
+        )
     }
 }
 
@@ -287,10 +305,7 @@ pub(crate) fn is_model_api_agent(agent: &AgentManifest) -> bool {
     agent.agent_type == AgentType::ModelApi
 }
 
-pub(crate) fn resolve_env_secret(
-    scope: &accounts::AccountScope,
-    var_name: &str,
-) -> Option<String> {
+pub(crate) fn resolve_env_secret(scope: &accounts::AccountScope, var_name: &str) -> Option<String> {
     if let Some(val) = scope
         .account_secrets
         .read()
@@ -425,9 +440,7 @@ pub(crate) async fn validate_target_url_ssrf(
             let addrs = tokio::net::lookup_host((host_clean, port))
                 .await
                 .map_err(|err| {
-                    ModelApiError::NetworkBlocked(format!(
-                        "DNS lookup failed for '{host}': {err}"
-                    ))
+                    ModelApiError::NetworkBlocked(format!("DNS lookup failed for '{host}': {err}"))
                 })?;
             let mut resolved_any = false;
             for addr in addrs {
@@ -537,7 +550,8 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                 "input": input,
                 "stream": req.stream,
             });
-            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty())
+            {
                 body["instructions"] = json!(instructions);
             }
             if wants_reasoning(req) {
@@ -560,7 +574,8 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
         }
         ModelApiProtocol::Chat => {
             let mut messages = Vec::new();
-            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty())
+            {
                 messages.push(json!({ "role": "system", "content": instructions }));
             }
             for m in &req.messages {
@@ -597,15 +612,16 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                 .iter()
                 .map(|m| json!({ "role": m.role, "content": m.content }))
                 .collect();
-            let max_tokens = capped_max_output_tokens(req.tier, req.max_output_tokens)
-                .unwrap_or(4096);
+            let max_tokens =
+                capped_max_output_tokens(req.tier, req.max_output_tokens).unwrap_or(4096);
             let mut body = json!({
                 "model": req.model,
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "stream": req.stream,
             });
-            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty())
+            {
                 body["system"] = json!(instructions);
             }
             if let Some(temp) = req.temperature {
@@ -622,12 +638,17 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
             let contents: Vec<Value> = sanitize_alternating_messages(&req.messages)
                 .iter()
                 .map(|m| {
-                    let role = if m.role == "assistant" { "model" } else { "user" };
+                    let role = if m.role == "assistant" {
+                        "model"
+                    } else {
+                        "user"
+                    };
                     json!({ "role": role, "parts": [{ "text": m.content }] })
                 })
                 .collect();
             let mut body = json!({ "contents": contents });
-            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(instructions) = req.instructions.as_deref().filter(|s| !s.trim().is_empty())
+            {
                 body["systemInstruction"] = json!({ "parts": [{ "text": instructions }] });
             }
             let mut gen_config = serde_json::Map::new();
@@ -642,10 +663,7 @@ fn build_request_body(protocol: ModelApiProtocol, req: &ModelRequest) -> Value {
                 // only on models that allow thinking to be turned off. Models
                 // such as Gemini 2.5 Pro reject a zero budget, so keep the
                 // provider default for them instead of sending an invalid body.
-                gen_config.insert(
-                    "thinkingConfig".into(),
-                    json!({ "thinkingBudget": 0 }),
-                );
+                gen_config.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
             }
             if !gen_config.is_empty() {
                 body["generationConfig"] = Value::Object(gen_config);
@@ -726,9 +744,7 @@ fn merge_usage(acc: &mut Option<ModelUsage>, next: ModelUsage) {
 }
 
 fn extract_messages_usage(val: &Value, provider: Option<&str>) -> Option<ModelUsage> {
-    let usage = val
-        .get("usage")
-        .or_else(|| val.pointer("/message/usage"))?;
+    let usage = val.get("usage").or_else(|| val.pointer("/message/usage"))?;
     let cache_read = usage
         .get("cache_read_input_tokens")
         .and_then(Value::as_i64)
@@ -839,9 +855,8 @@ fn parse_sse_data_line(
     if trimmed == "[DONE]" {
         return Ok(vec![ModelStreamEvent::Completed]);
     }
-    let val: Value = serde_json::from_str(trimmed).map_err(|err| {
-        ModelApiError::ProtocolError(format!("malformed SSE JSON frame: {err}"))
-    })?;
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|err| ModelApiError::ProtocolError(format!("malformed SSE JSON frame: {err}")))?;
     let mut events = Vec::new();
     match protocol {
         ModelApiProtocol::Responses => {
@@ -925,7 +940,8 @@ fn parse_sse_data_line(
                         .unwrap_or("");
                     match delta_type {
                         "text_delta" => {
-                            if let Some(delta) = val.pointer("/delta/text").and_then(Value::as_str) {
+                            if let Some(delta) = val.pointer("/delta/text").and_then(Value::as_str)
+                            {
                                 if !delta.is_empty() {
                                     events.push(ModelStreamEvent::TextDelta(delta.to_string()));
                                 }
@@ -936,7 +952,8 @@ fn parse_sse_data_line(
                                 val.pointer("/delta/thinking").and_then(Value::as_str)
                             {
                                 if !thought.is_empty() {
-                                    events.push(ModelStreamEvent::ThoughtDelta(thought.to_string()));
+                                    events
+                                        .push(ModelStreamEvent::ThoughtDelta(thought.to_string()));
                                 }
                             }
                         }
@@ -1098,7 +1115,10 @@ pub(crate) async fn execute_prompt(
         })?;
 
     if !resolved.allowed_models.is_empty()
-        && !resolved.allowed_models.iter().any(|allowed| allowed == &model)
+        && !resolved
+            .allowed_models
+            .iter()
+            .any(|allowed| allowed == &model)
     {
         return Err(ModelApiError::ModelNotFound(format!(
             "model '{model}' is not in gateway allowlist"
@@ -1106,7 +1126,10 @@ pub(crate) async fn execute_prompt(
         .into_server_error());
     }
 
-    let effort = run_options.effort.clone().or_else(|| resolved.effort.clone());
+    let effort = run_options
+        .effort
+        .clone()
+        .or_else(|| resolved.effort.clone());
 
     // Resolve the task tier from the explicit option (when present) or the
     // task source. Scheduled/proactive turns become auxiliary automatically;
@@ -1296,7 +1319,9 @@ pub(crate) async fn execute_prompt(
         match req_builder.send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RATE_LIMIT_RETRIES {
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && attempt < MAX_RATE_LIMIT_RETRIES
+                {
                     let wait_secs = parse_retry_after(resp.headers())
                         .unwrap_or(1)
                         .min(MAX_RETRY_AFTER_SECS);
@@ -1328,7 +1353,10 @@ pub(crate) async fn execute_prompt(
             }
             Err(err) => {
                 let mapped = map_reqwest_error(err);
-                if matches!(mapped, ModelApiError::Timeout(_) | ModelApiError::UpstreamUnavailable(_)) {
+                if matches!(
+                    mapped,
+                    ModelApiError::Timeout(_) | ModelApiError::UpstreamUnavailable(_)
+                ) {
                     // Outcome is unconfirmed: fence via prompt.started + reconciliation, never retry.
                     let _ = sink.mark_dispatch(user).await;
                     return Err(ServerError::ReconciliationRequired(format!(
@@ -1354,14 +1382,10 @@ pub(crate) async fn execute_prompt(
     if resolved.stream && content_type.contains("text/event-stream") {
         let mut total_bytes: usize = 0;
         let mut byte_buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| {
-                let mapped = map_reqwest_error(err);
-                ServerError::ReconciliationRequired(format!("{}: {}", task.id, mapped))
-            })?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            let mapped = map_reqwest_error(err);
+            ServerError::ReconciliationRequired(format!("{}: {}", task.id, mapped))
+        })? {
             total_bytes = total_bytes.saturating_add(chunk.len());
             if total_bytes > MAX_RESPONSE_BYTES {
                 return Err(ModelApiError::ProtocolError(format!(
@@ -1376,12 +1400,9 @@ pub(crate) async fn execute_prompt(
                 let decoded = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
                 let raw_line = decoded.trim_end_matches('\r');
                 if let Some(data) = raw_line.strip_prefix("data:") {
-                    let events = parse_sse_data_line(
-                        resolved.protocol,
-                        data,
-                        resolved.provider.as_deref(),
-                    )
-                    .map_err(ModelApiError::into_server_error)?;
+                    let events =
+                        parse_sse_data_line(resolved.protocol, data, resolved.provider.as_deref())
+                            .map_err(ModelApiError::into_server_error)?;
                     for ev in events {
                         match ev {
                             ModelStreamEvent::TextDelta(delta) => {
@@ -1426,14 +1447,10 @@ pub(crate) async fn execute_prompt(
         }
     } else {
         let mut buf = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| {
-                let mapped = map_reqwest_error(err);
-                ServerError::ReconciliationRequired(format!("{}: {}", task.id, mapped))
-            })?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            let mapped = map_reqwest_error(err);
+            ServerError::ReconciliationRequired(format!("{}: {}", task.id, mapped))
+        })? {
             if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err(ModelApiError::ProtocolError(format!(
                     "response exceeded {} byte limit",
@@ -1524,7 +1541,11 @@ mod tests {
         (status, val)
     }
 
-    fn test_request(tier: ModelApiTier, effort: Option<&str>, provider: Option<&str>) -> ModelRequest {
+    fn test_request(
+        tier: ModelApiTier,
+        effort: Option<&str>,
+        provider: Option<&str>,
+    ) -> ModelRequest {
         ModelRequest {
             model: "test-model".into(),
             instructions: None,
@@ -1549,9 +1570,17 @@ mod tests {
             // An explicit opt-out must be forwarded verbatim: gateways such as
             // GPT-5.x default to medium reasoning when the field is omitted.
             if protocol == ModelApiProtocol::Chat {
-                assert_eq!(body["reasoning_effort"], json!("none"), "must disable reasoning: {body}");
+                assert_eq!(
+                    body["reasoning_effort"],
+                    json!("none"),
+                    "must disable reasoning: {body}"
+                );
             } else {
-                assert_eq!(body["reasoning"]["effort"], json!("none"), "must disable reasoning: {body}");
+                assert_eq!(
+                    body["reasoning"]["effort"],
+                    json!("none"),
+                    "must disable reasoning: {body}"
+                );
             }
         }
     }
@@ -1572,7 +1601,10 @@ mod tests {
 
     #[test]
     fn primary_medium_effort_keeps_reasoning_fields() {
-        let chat = build_request_body(ModelApiProtocol::Chat, &test_request(ModelApiTier::Primary, Some("medium"), None));
+        let chat = build_request_body(
+            ModelApiProtocol::Chat,
+            &test_request(ModelApiTier::Primary, Some("medium"), None),
+        );
         assert_eq!(chat["reasoning_effort"], json!("medium"));
         let responses = build_request_body(
             ModelApiProtocol::Responses,
@@ -1585,7 +1617,8 @@ mod tests {
     fn unset_effort_omits_reasoning_fields() {
         // Without an explicit opt-out, absence is the universal safe default.
         for protocol in [ModelApiProtocol::Chat, ModelApiProtocol::Responses] {
-            let body = build_request_body(protocol, &test_request(ModelApiTier::Primary, None, None));
+            let body =
+                build_request_body(protocol, &test_request(ModelApiTier::Primary, None, None));
             assert!(body.get("reasoning").is_none() && body.get("reasoning_effort").is_none());
         }
     }
@@ -1601,15 +1634,26 @@ mod tests {
                 "reasoning"
             };
             if key == "reasoning_effort" {
-                assert_eq!(body[key], json!("none"), "auxiliary must disable reasoning: {body}");
+                assert_eq!(
+                    body[key],
+                    json!("none"),
+                    "auxiliary must disable reasoning: {body}"
+                );
             } else {
-                assert_eq!(body[key]["effort"], json!("none"), "auxiliary must disable reasoning: {body}");
+                assert_eq!(
+                    body[key]["effort"],
+                    json!("none"),
+                    "auxiliary must disable reasoning: {body}"
+                );
             }
         }
         // Messages and Gemini do not carry an effort field; they must simply
         // enable no reasoning at all for an auxiliary turn.
         for protocol in [ModelApiProtocol::Messages, ModelApiProtocol::Gemini] {
-            let body = build_request_body(protocol, &test_request(ModelApiTier::Auxiliary, Some("high"), None));
+            let body = build_request_body(
+                protocol,
+                &test_request(ModelApiTier::Auxiliary, Some("high"), None),
+            );
             assert!(
                 body.get("reasoning").is_none() && body.get("reasoning_effort").is_none(),
                 "auxiliary must not enable reasoning for {protocol:?}: {body}"
@@ -1651,7 +1695,10 @@ mod tests {
             ModelApiProtocol::Gemini,
             &test_request(ModelApiTier::Auxiliary, None, None),
         );
-        assert_eq!(gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(0));
+        assert_eq!(
+            gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
     }
 
     #[test]
@@ -1670,7 +1717,10 @@ mod tests {
         let mut flash = test_request(ModelApiTier::Auxiliary, None, None);
         flash.model = "gemini-2.5-flash".into();
         let body = build_request_body(ModelApiProtocol::Gemini, &flash);
-        assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], json!(0));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
     }
 
     #[test]
@@ -1701,23 +1751,41 @@ mod tests {
         let deadline = now + Duration::from_millis(30_000);
 
         // First attempt gets the full budget.
-        assert_eq!(attempt_timeout(Some(deadline), 30_000, now), Some(Duration::from_millis(30_000)));
+        assert_eq!(
+            attempt_timeout(Some(deadline), 30_000, now),
+            Some(Duration::from_millis(30_000))
+        );
         // A later attempt gets only the remaining time.
         assert_eq!(
             attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(12)),
             Some(Duration::from_secs(18))
         );
         // Once the budget is exhausted, no attempt may be dispatched.
-        assert_eq!(attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(30)), None);
-        assert_eq!(attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(45)), None);
+        assert_eq!(
+            attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(
+            attempt_timeout(Some(deadline), 30_000, now + Duration::from_secs(45)),
+            None
+        );
         // Primary turns keep the full per-attempt timeout regardless of elapsed time.
-        assert_eq!(attempt_timeout(None, 30_000, now + Duration::from_secs(45)), Some(Duration::from_millis(30_000)));
+        assert_eq!(
+            attempt_timeout(None, 30_000, now + Duration::from_secs(45)),
+            Some(Duration::from_millis(30_000))
+        );
     }
 
     #[test]
     fn task_source_and_explicit_tier_resolve_auxiliary_or_primary() {
-        assert_eq!(ModelApiTier::resolve(None, "proactive"), ModelApiTier::Auxiliary);
-        assert_eq!(ModelApiTier::resolve(None, "schedule"), ModelApiTier::Auxiliary);
+        assert_eq!(
+            ModelApiTier::resolve(None, "proactive"),
+            ModelApiTier::Auxiliary
+        );
+        assert_eq!(
+            ModelApiTier::resolve(None, "schedule"),
+            ModelApiTier::Auxiliary
+        );
         assert_eq!(ModelApiTier::resolve(None, "web"), ModelApiTier::Primary);
         assert_eq!(
             ModelApiTier::resolve(Some("primary"), "proactive"),
@@ -1741,7 +1809,11 @@ mod tests {
             "https://100.64.0.1/v1",
         ] {
             let err = validate_target_url_ssrf(blocked, false).await.unwrap_err();
-            assert_eq!(err.code(), "network_blocked", "expected block for {blocked}: {err}");
+            assert_eq!(
+                err.code(),
+                "network_blocked",
+                "expected block for {blocked}: {err}"
+            );
         }
         assert!(validate_target_url_ssrf("http://127.0.0.1:8080/v1", true)
             .await
@@ -1852,10 +1924,16 @@ agents:
         conversations::execute_task(&state, claimed).await;
 
         let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
-        assert_eq!(finished.status, "completed", "task error: {:?}", finished.last_error);
+        assert_eq!(
+            finished.status, "completed",
+            "task error: {:?}",
+            finished.last_error
+        );
 
         let msgs = state.store.list_messages(&session.id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "Hello Muse!"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "Hello Muse!"));
 
         let events = state.store.list_events(&session.id, 0).await.unwrap();
         let deltas: Vec<&str> = events
@@ -1973,6 +2051,7 @@ agents:
                 thread_id: None,
                 max_attempts: 1,
                 run_after: None,
+                runtime_fallback: None,
             },
         )
         .await
@@ -1990,7 +2069,12 @@ agents:
             .unwrap()
             .unwrap();
         conversations::execute_task(&state, claimed).await;
-        let failed = state.store.get_task(&missing_task.id).await.unwrap().unwrap();
+        let failed = state
+            .store
+            .get_task(&missing_task.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             failed
                 .last_error
@@ -2068,7 +2152,10 @@ agents:
         let failed = state.store.get_task(&task.id).await.unwrap().unwrap();
         let err_text = failed.last_error.unwrap_or_default();
         assert!(err_text.contains("network_blocked"), "{err_text}");
-        assert!(!err_text.contains(secret), "token leaked in error: {err_text}");
+        assert!(
+            !err_text.contains(secret),
+            "token leaked in error: {err_text}"
+        );
 
         let events = state.store.list_events(&session.id, 0).await.unwrap();
         for ev in events {
@@ -2080,7 +2167,11 @@ agents:
 
     #[tokio::test]
     async fn messages_protocol_streams_text_thinking_and_merged_usage() {
-        let seen_headers = Arc::new(tokio::sync::Mutex::new((None::<String>, None::<String>, Value::Null)));
+        let seen_headers = Arc::new(tokio::sync::Mutex::new((
+            None::<String>,
+            None::<String>,
+            Value::Null,
+        )));
         let seen_clone = seen_headers.clone();
         let mock = Router::new().route(
             "/v1/messages",
@@ -2153,7 +2244,11 @@ agents:
         conversations::execute_task(&state, claimed).await;
 
         let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
-        assert_eq!(finished.status, "completed", "error: {:?}", finished.last_error);
+        assert_eq!(
+            finished.status, "completed",
+            "error: {:?}",
+            finished.last_error
+        );
 
         let (key, ver, body) = seen_headers.lock().await.clone();
         assert_eq!(key.as_deref(), Some("sk-ant-test-123"));
@@ -2169,7 +2264,9 @@ agents:
         assert_eq!(body["max_tokens"], 4096);
 
         let msgs = state.store.list_messages(&session.id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "Anthropic OK"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "Anthropic OK"));
 
         let usage = state.store.list_usage().await.unwrap();
         let rec = usage.iter().find(|u| u.agent_id == "claude-http").unwrap();
@@ -2250,12 +2347,22 @@ agents:
         conversations::execute_task(&state, claimed).await;
 
         let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
-        assert_eq!(finished.status, "completed", "task error: {:?}", finished.last_error);
+        assert_eq!(
+            finished.status, "completed",
+            "task error: {:?}",
+            finished.last_error
+        );
         let sent = seen.lock().await.clone();
-        assert_eq!(sent["reasoning_effort"], json!("none"), "auxiliary must disable reasoning: {sent}");
+        assert_eq!(
+            sent["reasoning_effort"],
+            json!("none"),
+            "auxiliary must disable reasoning: {sent}"
+        );
         assert_eq!(sent["max_tokens"], json!(AUXILIARY_MAX_OUTPUT_TOKENS));
         let msgs = state.store.list_messages(&session.id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "Aux OK"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "Aux OK"));
 
         std::env::remove_var(token_var);
     }
@@ -2266,32 +2373,34 @@ agents:
         let seen_clone = seen.clone();
         let mock = Router::new().route(
             "/v1/models/gemini-2.5-pro:generateContent",
-            post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let s = seen_clone.clone();
-                async move {
-                    let key = headers
-                        .get("x-goog-api-key")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    *s.lock().await = (key, body);
-                    axum::Json(json!({
-                        "modelVersion": "gemini-2.5-pro",
-                        "candidates": [{
-                            "content": {
-                                "parts": [
-                                    { "text": "internal plan", "thought": true },
-                                    { "text": "Gemini reply" }
-                                ]
+            post(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let s = seen_clone.clone();
+                    async move {
+                        let key = headers
+                            .get("x-goog-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *s.lock().await = (key, body);
+                        axum::Json(json!({
+                            "modelVersion": "gemini-2.5-pro",
+                            "candidates": [{
+                                "content": {
+                                    "parts": [
+                                        { "text": "internal plan", "thought": true },
+                                        { "text": "Gemini reply" }
+                                    ]
+                                }
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 14,
+                                "candidatesTokenCount": 6,
+                                "cachedContentTokenCount": 3
                             }
-                        }],
-                        "usageMetadata": {
-                            "promptTokenCount": 14,
-                            "candidatesTokenCount": 6,
-                            "cachedContentTokenCount": 3
-                        }
-                    }))
-                }
-            }),
+                        }))
+                    }
+                },
+            ),
         );
         let base_url = spawn_mock_provider(mock).await;
         let token_var = "CUEMESH_TEST_MODEL_API_GEMINI_KEY";
@@ -2324,12 +2433,16 @@ agents:
                 .method("POST")
                 .uri("/api/v1/agents/gemini-http/acp")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({"method":"initialize","params":{}}).to_string()))
+                .body(Body::from(
+                    json!({"method":"initialize","params":{}}).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
         assert_eq!(acp_status, StatusCode::BAD_REQUEST);
-        assert!(acp_err.to_string().contains("model-api agents do not support raw ACP requests"));
+        assert!(acp_err
+            .to_string()
+            .contains("model-api agents do not support raw ACP requests"));
 
         let session = open_session_for_agent(&state, "gemini-http").await.unwrap();
         let task = enqueue_prompt(&state, &session, "Hi Gemini", "api", None)
@@ -2344,14 +2457,20 @@ agents:
         conversations::execute_task(&state, claimed).await;
 
         let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
-        assert_eq!(finished.status, "completed", "error: {:?}", finished.last_error);
+        assert_eq!(
+            finished.status, "completed",
+            "error: {:?}",
+            finished.last_error
+        );
 
         let (key, body) = seen.lock().await.clone();
         assert_eq!(key.as_deref(), Some("goog-secret-456"));
         assert_eq!(body["contents"][0]["role"], "user");
 
         let msgs = state.store.list_messages(&session.id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "Gemini reply"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "Gemini reply"));
 
         let usage = state.store.list_usage().await.unwrap();
         let rec = usage.iter().find(|u| u.agent_id == "gemini-http").unwrap();
@@ -2370,10 +2489,14 @@ agents:
         let base = reqwest::Url::parse("https://generativelanguage.googleapis.com/v1beta").unwrap();
         assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, "../secret", false).is_err());
         assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, r"..\secret", false).is_err());
-        assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, r"%2e%2e\other", false).is_err());
-        assert!(build_endpoint_url(&base, ModelApiProtocol::Gemini, "gemini-2.5-pro", true)
-            .unwrap()
-            .ends_with("/models/gemini-2.5-pro:streamGenerateContent?alt=sse"));
+        assert!(
+            build_endpoint_url(&base, ModelApiProtocol::Gemini, r"%2e%2e\other", false).is_err()
+        );
+        assert!(
+            build_endpoint_url(&base, ModelApiProtocol::Gemini, "gemini-2.5-pro", true)
+                .unwrap()
+                .ends_with("/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+        );
 
         let thought_usage = extract_gemini_usage(
             &json!({"modelVersion":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6,"thoughtsTokenCount":100}}),
@@ -2389,10 +2512,22 @@ agents:
         assert_eq!(plain_usage.output_tokens, Some(6));
 
         let sanitized = sanitize_alternating_messages(&[
-            ModelTurnMessage { role: "assistant".into(), content: "stale".into() },
-            ModelTurnMessage { role: "user".into(), content: "one".into() },
-            ModelTurnMessage { role: "user".into(), content: "two".into() },
-            ModelTurnMessage { role: "assistant".into(), content: "ok".into() },
+            ModelTurnMessage {
+                role: "assistant".into(),
+                content: "stale".into(),
+            },
+            ModelTurnMessage {
+                role: "user".into(),
+                content: "one".into(),
+            },
+            ModelTurnMessage {
+                role: "user".into(),
+                content: "two".into(),
+            },
+            ModelTurnMessage {
+                role: "assistant".into(),
+                content: "ok".into(),
+            },
         ]);
         assert_eq!(sanitized.len(), 2);
         assert_eq!(sanitized[0].role, "user");
@@ -2453,9 +2588,15 @@ agents:
         conversations::execute_task(&state, claimed).await;
 
         let finished = state.store.get_task(&task.id).await.unwrap().unwrap();
-        assert_eq!(finished.status, "completed", "error: {:?}", finished.last_error);
+        assert_eq!(
+            finished.status, "completed",
+            "error: {:?}",
+            finished.last_error
+        );
         let msgs = state.store.list_messages(&session.id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.role == "assistant" && m.content == "café"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "café"));
         std::env::remove_var(token_var);
     }
 }

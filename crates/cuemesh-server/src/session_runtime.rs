@@ -30,6 +30,7 @@ impl Sessions {
 
 #[derive(Default)]
 pub(super) struct RuntimeSession {
+    agent_id: Option<String>,
     upstream: Option<String>,
     prompted: bool,
 }
@@ -43,7 +44,14 @@ impl RuntimeSession {
         entry: &cuemesh_manifest::Entrypoint,
     ) -> Result<String, ServerError> {
         if let Some(upstream) = &self.upstream {
-            return Ok(upstream.clone());
+            if self.agent_id.as_deref() == Some(agent.id.as_str()) {
+                return Ok(upstream.clone());
+            }
+            // A prior turn on this session ran on a different agent (e.g. after
+            // runtime fallback). Close the previous agent's process under its
+            // owning ID and reset `prompted` so the new runtime replays history.
+            let previous_agent = self.agent_id.clone().unwrap_or_else(|| agent.id.clone());
+            self.disconnect(state, &previous_agent, session).await;
         }
         let cwd = entrypoint_cwd(entry).or_else(|| {
             managed_stdio(entry)
@@ -63,12 +71,16 @@ impl RuntimeSession {
             Some(session),
         )
         .await?;
+        if runtime_discovery::is_acp_auth_error(&response) {
+            return Err(ServerError::Unauthorized);
+        }
         let upstream = response["result"]["sessionId"]
             .as_str()
             .ok_or_else(|| {
                 ServerError::InvalidRequest("ACP runtime could not open the session".into())
             })?
             .to_owned();
+        self.agent_id = Some(agent.id.clone());
         self.upstream = Some(upstream.clone());
         if managed_stdio(entry) {
             let replay = async {
@@ -101,8 +113,10 @@ impl RuntimeSession {
 
     pub(super) async fn disconnect(&mut self, state: &AppState, agent: &str, session: &str) {
         self.prompted = false;
+        let owner = self.agent_id.take();
+        let owner_agent = owner.as_deref().unwrap_or(agent);
         if let Some(upstream) = self.upstream.take() {
-            let key = acp_session_key(agent, &upstream, Some(session));
+            let key = acp_session_key(owner_agent, &upstream, Some(session));
             state.bot_sessions.close(&key).await;
             let process = state.acp_sessions.lock().await.remove(&key);
             if let Some(process) = process {

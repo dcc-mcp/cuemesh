@@ -461,6 +461,18 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         output: Option<&MessageRecord>,
         usage: Option<&UsageRecord>,
     ) -> Result<bool, PersistError>;
+    /// Requeue a claimed run on another runtime under the caller's lease when
+    /// the current attempt is proven free of unconfirmed external effects.
+    /// Increments `lease_generation` so the original worker's heartbeat and
+    /// completion cannot touch the requeued attempt.
+    async fn requeue_claimed_task(
+        &self,
+        task: &TaskRecord,
+        agent_id: &str,
+        context: &Value,
+        options_json: Option<&str>,
+        at: &str,
+    ) -> Result<bool, PersistError>;
     async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError>;
     async fn event_page(
         &self,
@@ -1906,6 +1918,60 @@ impl Store for RelationalStore {
         usage: Option<&UsageRecord>,
     ) -> Result<bool, PersistError> {
         turns::finish(&mut *self.connection()?, task, output, usage)
+    }
+
+    async fn requeue_claimed_task(
+        &self,
+        task: &TaskRecord,
+        agent_id: &str,
+        context: &Value,
+        options_json: Option<&str>,
+        at: &str,
+    ) -> Result<bool, PersistError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if turns::active_task(&transaction, task, at)?.as_deref() != Some("running") {
+            return Ok(false);
+        }
+        if !turns::can_fallback_attempt(&transaction, task)? {
+            return Ok(false);
+        }
+        let generation = task
+            .lease_generation
+            .checked_add(1)
+            .ok_or(PersistError::Conflict("task lease generation exhausted"))?;
+        let changed = transaction.execute(
+            "UPDATE tasks SET status = 'queued', agent_id = ?1, context_json = ?2,
+             options_json = ?3,
+             max_attempts = CASE WHEN max_attempts > attempts THEN max_attempts ELSE attempts + 1 END,
+             run_after = ?4, updated_at = ?4, lease_until = NULL, lease_owner = NULL,
+             lease_generation = ?5, waiting_reason = NULL, last_error = NULL,
+             completed_at = NULL WHERE id = ?6",
+            params![
+                agent_id,
+                context.to_string(),
+                options_json,
+                at,
+                generation,
+                task.id
+            ],
+        )? == 1;
+        if changed {
+            let transitioned = TaskRecord {
+                agent_id: agent_id.into(),
+                status: "queued".into(),
+                context: Some(context.clone()),
+                options_json: options_json.map(str::to_owned),
+                last_error: None,
+                waiting_reason: None,
+                ..task.clone()
+            };
+            turns::task_event(&transaction, &transitioned, "prompt.runtime_fallback", at)?;
+            handoff::transition(&transaction, &transitioned, "waiting", None, at)?;
+            crate::sync::capture_run(&transaction, &task.id)?;
+        }
+        transaction.commit()?;
+        Ok(changed)
     }
 
     async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError> {

@@ -231,9 +231,10 @@ async fn reconcile(
             && failure.is_some()
             && record.iterations < record.max_iterations
             && !last.needs_reconciliation()
-            && last.last_error.as_deref().is_none_or(|err| {
-                !err.starts_with(cuemesh_persist::GOAL_LIMIT_ERROR)
-            });
+            && last
+                .last_error
+                .as_deref()
+                .is_none_or(|err| !err.starts_with(cuemesh_persist::GOAL_LIMIT_ERROR));
         record.updated_at = now();
         if should_retry {
             if let Err(err) = prepare_retry(state, &mut record, last, &mut next).await {
@@ -278,6 +279,10 @@ async fn prepare_retry(
         record.goal, iteration, record.max_iterations, error
     );
     let options = options_for_skills(&record.skill_ids);
+    let mut retry_context = last.context.clone();
+    if let Some(ref mut ctx) = retry_context {
+        crate::runtime_fallback::strip_transient_fields(ctx);
+    }
     batch
         .push(
             state,
@@ -285,13 +290,14 @@ async fn prepare_retry(
             &session,
             TurnRequest {
                 content: &prompt,
-                context: last.context.clone(),
+                context: retry_context,
                 options,
                 source: &last.source,
                 key: None,
                 thread_id: None,
                 max_attempts: 1,
                 run_after: None,
+                runtime_fallback: None,
             },
             0,
         )

@@ -761,6 +761,7 @@ pub(super) async fn prompt(
                         "prompt.provider_failed",
                         json!({
                             "run_id": sink.task.id,
+                            "attempt": sink.task.attempts,
                             "provider": "codex-app-server",
                             "status": "rejected",
                             "error": detail,
@@ -1045,6 +1046,7 @@ pub(super) async fn prompt(
                                 "prompt.provider_failed",
                                 json!({
                                     "run_id": sink.task.id,
+                                    "attempt": sink.task.attempts,
                                     "provider": "codex-app-server",
                                     "status": status,
                                     "error": clean_detail,

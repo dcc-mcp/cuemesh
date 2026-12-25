@@ -430,6 +430,27 @@ impl LocalDiscovery {
         self.availability(id).map(|value| value.available)
     }
 
+    pub(super) fn unavailability_hint(
+        &self,
+        id: &str,
+    ) -> Option<super::runtime_fallback::UnavailabilityReason> {
+        let runtime = self.runtimes.iter().find(|runtime| runtime.id == id)?;
+        let effective = if runtime.availability == Availability::Checking {
+            runtime.last_availability.unwrap_or(Availability::Checking)
+        } else {
+            runtime.availability
+        };
+        match effective {
+            Availability::NeedsLogin => {
+                Some(super::runtime_fallback::UnavailabilityReason::LoginRequired)
+            }
+            Availability::Missing | Availability::Unavailable => {
+                Some(super::runtime_fallback::UnavailabilityReason::Offline)
+            }
+            _ => None,
+        }
+    }
+
     /// Availability plus a pending marker for one discovered runtime.
     /// `pending` is true while a (re)probe is in flight; `available` keeps the
     /// last known good answer during that window so callers can still act.
@@ -672,7 +693,7 @@ async fn probe_codex(program: &str) -> Availability {
     }
 }
 
-fn is_acp_auth_error(response: &Value) -> bool {
+pub(super) fn is_acp_auth_error(response: &Value) -> bool {
     response.get("error").is_some_and(|error| {
         error["code"].as_i64() == Some(-32000) || error["data"]["category"].as_str() == Some("auth")
     })

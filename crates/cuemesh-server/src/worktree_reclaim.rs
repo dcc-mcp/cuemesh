@@ -10,7 +10,7 @@
 use crate::artifacts::store::ArtifactStore;
 use crate::{AppState, ServerError};
 use cuemesh_persist::PersistError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 #[cfg(windows)]
@@ -142,6 +142,18 @@ pub(crate) async fn record_ownership(
         .replace_settings(OWNERSHIP_SETTINGS_KEY, revision, map)
         .await?;
     Ok(())
+}
+
+/// Return whether `task_id` currently owns a registered linked Git worktree.
+pub(super) async fn has_owned_worktree(state: &AppState, task_id: &str) -> bool {
+    let Ok((_, ownership)) = state.store.settings(OWNERSHIP_SETTINGS_KEY).await else {
+        return false;
+    };
+    ownership.as_object().is_some_and(|entries| {
+        entries
+            .values()
+            .any(|entry| entry.get("task_id").and_then(Value::as_str) == Some(task_id))
+    })
 }
 
 /// Result of evaluating one owned worktree.
@@ -734,9 +746,12 @@ fn artifact_store_is_outside(
     let Ok(worktree_root) = fs::canonicalize(&ownership.worktree) else {
         return false;
     };
-    let roots = [Some(store.root().to_path_buf()), state.configured_artifact_root()]
-        .into_iter()
-        .flatten();
+    let roots = [
+        Some(store.root().to_path_buf()),
+        state.configured_artifact_root(),
+    ]
+    .into_iter()
+    .flatten();
     for root in roots {
         let Ok(canonical) = fs::canonicalize(&root) else {
             return false;

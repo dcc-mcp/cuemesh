@@ -1119,6 +1119,30 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn requeue_claimed_task(
+        &self,
+        task: &TaskRecord,
+        agent_id: &str,
+        context: &Value,
+        options_json: Option<&str>,
+        at: &str,
+    ) -> Result<bool, PersistError> {
+        let task = task.to_owned();
+        let context = context.clone();
+        let agent_id = agent_id.to_owned();
+        let options_json = options_json.map(str::to_owned);
+        let at = at.to_owned();
+        dispatch!(
+            self,
+            Store::requeue_claimed_task,
+            &task,
+            &agent_id,
+            &context,
+            options_json.as_deref(),
+            &at
+        )
+    }
+
     async fn append_message(&self, message: &MessageRecord) -> Result<MessageRecord, PersistError> {
         let message = message.to_owned();
         dispatch!(self, Store::append_message, &message)

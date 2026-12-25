@@ -2702,6 +2702,7 @@ async fn submit_live_input(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
         &admission,
     )

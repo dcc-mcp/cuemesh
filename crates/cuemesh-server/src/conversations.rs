@@ -18,6 +18,9 @@ pub(super) struct CreateRunRequest {
     /// ADR 0007: bound the tree this run roots. Only valid without a parent.
     #[serde(default)]
     goal: Option<RunGoal>,
+    /// Ordered runtime fallbacks declared for this scheduled or delegated run.
+    #[serde(default)]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,7 @@ pub(super) async fn create_session_run(
             thread_id: None,
             max_attempts: 1,
             run_after: request.run_after,
+            runtime_fallback: request.runtime_fallback,
         },
         &admission,
     )
@@ -134,6 +138,17 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
     });
     if let Some(context) = &task.context {
         run["context"] = context.clone();
+        for key in [
+            "runtime_fallback",
+            "original_runtime",
+            "fallback_runtime",
+            "runtime_fallback_reason",
+            "runtime_fallback_status",
+        ] {
+            if let Some(value) = context.get(key) {
+                run[key] = value.clone();
+            }
+        }
     }
     run
 }
@@ -302,6 +317,7 @@ pub(super) fn prompt_request<'a>(
         thread_id: None,
         max_attempts: 1,
         run_after: None,
+        runtime_fallback: None,
     }
 }
 
@@ -314,6 +330,7 @@ pub(super) struct TurnRequest<'a> {
     pub thread_id: Option<String>,
     pub max_attempts: i64,
     pub run_after: Option<String>,
+    pub runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 /// Give every DCC turn a stable host key so the claim query can serialize
@@ -421,7 +438,18 @@ pub(super) async fn prepare_turn(
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
-    let context = strip_reserved_task_context(context);
+    let mut context = strip_reserved_task_context(context);
+    if let Some(policy) = &request.runtime_fallback {
+        let directory = custom_agents::directory(state).await?;
+        let normalized = policy.normalized_for(directory.team(), &session.agent_id)?;
+        context = Some(runtime_fallback::with_context(context, &normalized)?);
+        validate_context(context.as_ref())?;
+    } else if let Some(existing) = runtime_fallback::from_context(context.as_ref()) {
+        let directory = custom_agents::directory(state).await?;
+        let normalized = existing.normalized_for(directory.team(), &session.agent_id)?;
+        context = Some(runtime_fallback::with_context(context, &normalized)?);
+        validate_context(context.as_ref())?;
+    }
     if context
         .as_ref()
         .and_then(|ctx| ctx.pointer("/external_resume"))
@@ -530,6 +558,9 @@ pub(super) async fn prepare_turn(
     if let Some((objective, limits)) = &admission.goal {
         // Absent goals add nothing, so fingerprints of existing keys are unchanged.
         input.push(json!({ "goal": { "objective": objective, "limits": limits } }));
+    }
+    if let Some(policy) = runtime_fallback::from_context(context.as_ref()) {
+        input.push(json!({ "runtime_fallback": policy }));
     }
     let fingerprint = digest(&json!(input));
     let task = TaskRecord {
@@ -779,6 +810,20 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
     let outcome = work_attempt(state, &task).await;
     let timestamp = now();
     task.updated_at = timestamp.clone();
+    if let Err(error) = &outcome {
+        if runtime_fallback::from_context(task.context.as_ref()).is_some() {
+            match fallback_decision(state, &task, error).await {
+                Ok(Some(runtime_fallback::Decision::Park(reason))) => {
+                    return park_for_reconciliation(state, &mut task, reason).await;
+                }
+                Ok(Some(runtime_fallback::Decision::Fallback { runtime, reason })) => {
+                    return dispatch_fallback(state, &mut task, &runtime, reason).await;
+                }
+                Ok(Some(runtime_fallback::Decision::Settle)) | Ok(None) => {}
+                Err(error) => eprintln!("CueMesh runtime fallback check failed: {error}"),
+            }
+        }
+    }
     let (output, usage) = match outcome {
         Ok((output, usage)) => {
             task.status = "completed".into();
@@ -856,6 +901,259 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         if let Some(session) = task.session_id.as_deref() {
             let key = session_runtime::key(session, &task);
             discard_upstream(state, &task.agent_id, session, Some(&key)).await;
+        }
+    }
+}
+
+pub(super) async fn fallback_decision(
+    state: &AppState,
+    task: &TaskRecord,
+    error: &ServerError,
+) -> Result<Option<runtime_fallback::Decision>, ServerError> {
+    let session_id = task
+        .session_id
+        .as_deref()
+        .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    let task_cancelled = state
+        .store
+        .get_task(&task.id)
+        .await?
+        .is_some_and(|current| matches!(current.status.as_str(), "cancel_requested" | "cancelled"));
+    let events = state.store.list_events(session_id, 0).await?;
+    let matches_current_attempt = |item: &EventRecord| -> bool {
+        if item.data.get("run_id").and_then(Value::as_str) != Some(task.id.as_str()) {
+            return false;
+        }
+        match item.data.get("attempt").and_then(Value::as_i64) {
+            Some(attempt) => attempt == task.attempts,
+            None => true,
+        }
+    };
+    let dispatched = events
+        .iter()
+        .any(|item| item.event_type == "prompt.started" && matches_current_attempt(item));
+    let provider_failure_event = events
+        .iter()
+        .rev()
+        .find(|item| item.event_type == "prompt.provider_failed" && matches_current_attempt(item));
+    let confirmed_provider_failure = provider_failure_event.is_some();
+    let provider_error_info = provider_failure_event
+        .and_then(|item| item.data.get("codex_error_info"))
+        .and_then(|info| {
+            info.as_str()
+                .map(str::to_owned)
+                .or_else(|| (!info.is_null()).then(|| info.to_string()))
+        });
+    let has_side_effect_events = events.iter().any(|item| {
+        item.data.get("run_id").and_then(Value::as_str) == Some(task.id.as_str())
+            && matches!(
+                item.event_type.as_str(),
+                "prompt.tool.started"
+                    | "prompt.tool.updated"
+                    | "prompt.tool.completed"
+                    | "prompt.tool.failed"
+                    | "dcc.mcp.tool"
+                    | "prompt.delta"
+                    | "openmausbot.needs_approval"
+                    | "prompt.approval.requested"
+                    | "prompt.approval.resolved"
+            )
+    });
+    let owns_worktree = worktree_reclaim::has_owned_worktree(state, &task.id).await;
+    let safety = if !dispatched && !matches!(error, ServerError::ReconciliationRequired(_)) {
+        runtime_fallback::AttemptSafety::NotDispatched
+    } else if confirmed_provider_failure
+        && !has_side_effect_events
+        && !owns_worktree
+        && !matches!(error, ServerError::ReconciliationRequired(_))
+    {
+        runtime_fallback::AttemptSafety::CleanProviderRejection
+    } else {
+        runtime_fallback::AttemptSafety::UncertainOrSideEffects
+    };
+
+    let discovery = local_runtime_discovery(state, false).await;
+    let discovery_hint = discovery
+        .as_ref()
+        .and_then(|d| d.unavailability_hint(&task.agent_id));
+    let quota_exhausted = context_budget::is_agent_quota_exhausted(state, &task.agent_id);
+    let reason = runtime_fallback::classify_failure(
+        error,
+        dispatched,
+        task_cancelled,
+        discovery_hint,
+        quota_exhausted,
+        provider_error_info.as_deref(),
+    );
+    let directory = custom_agents::directory(state).await?;
+    Ok(Some(runtime_fallback::decide(
+        task,
+        reason,
+        safety,
+        |candidate| {
+            let promptable = directory.agent(candidate).is_ok_and(|agent| {
+                agent.enabled != Some(false)
+                    && (agent.agent_type == AgentType::ModelApi
+                        || agent.entrypoints.contains_key("acp"))
+            });
+            let available = discovery
+                .as_ref()
+                .and_then(|value| value.available(candidate))
+                .unwrap_or(true);
+            promptable && available && !context_budget::is_agent_quota_exhausted(state, candidate)
+        },
+    )))
+}
+
+/// A turn whose outcome is unknown or may have changed external state is never
+/// replayed on another runtime: park the run for reconciliation, fence the
+/// session, and record the unavailability reason.
+pub(super) async fn park_for_reconciliation(
+    state: &AppState,
+    task: &mut TaskRecord,
+    reason: runtime_fallback::UnavailabilityReason,
+) {
+    if let Some(session_id) = task.session_id.as_deref() {
+        let key = session_runtime::key(session_id, task);
+        discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
+    }
+    let original = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("original_runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or(task.agent_id.as_str())
+        .to_owned();
+    let mut context = task.context.take().unwrap_or_else(|| json!({}));
+    runtime_fallback::record(&mut context, "original_runtime", json!(original));
+    runtime_fallback::record(
+        &mut context,
+        "runtime_fallback_reason",
+        json!(reason.as_str()),
+    );
+    runtime_fallback::record(
+        &mut context,
+        "runtime_fallback_status",
+        json!("parked_for_reconciliation"),
+    );
+    task.context = Some(context);
+    task.last_error = Some(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.into());
+    task.status = "failed".into();
+    task.completed_at = Some(task.updated_at.clone());
+    let committed = state.store.finish_claimed_task(task, None, None).await;
+    match committed {
+        Ok(true) => {
+            personal::record_turn_diary(state, task, None);
+            super::superagent::on_task_finished(state, task).await;
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("CueMesh could not persist parked run: {error}"),
+    }
+}
+
+/// Requeue the same turn on the next declared runtime, recording provenance.
+pub(super) async fn dispatch_fallback(
+    state: &AppState,
+    task: &mut TaskRecord,
+    runtime: &str,
+    reason: runtime_fallback::UnavailabilityReason,
+) {
+    if let Some(session_id) = task.session_id.as_deref() {
+        let key = session_runtime::key(session_id, task);
+        discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
+    }
+    let original = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.get("original_runtime"))
+        .and_then(Value::as_str)
+        .unwrap_or(task.agent_id.as_str())
+        .to_owned();
+    let mut fallback_context = task.context.clone().unwrap_or_else(|| json!({}));
+    let mut tried: Vec<String> = fallback_context
+        .get("runtime_fallback_tried")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if !tried.iter().any(|item| item == &task.agent_id) {
+        tried.push(task.agent_id.clone());
+    }
+    if runtime != original {
+        if let Some(object) = fallback_context.as_object_mut() {
+            object.remove("external_resume");
+        }
+    }
+    runtime_fallback::record(&mut fallback_context, "original_runtime", json!(original));
+    runtime_fallback::record(&mut fallback_context, "fallback_runtime", json!(runtime));
+    runtime_fallback::record(
+        &mut fallback_context,
+        "runtime_fallback_reason",
+        json!(reason.as_str()),
+    );
+    runtime_fallback::record(
+        &mut fallback_context,
+        "runtime_fallback_status",
+        json!("fallback_dispatched"),
+    );
+    runtime_fallback::record(
+        &mut fallback_context,
+        "runtime_fallback_tried",
+        json!(tried),
+    );
+    let adapted_options = match custom_agents::directory(state).await {
+        Ok(directory) => runtime_fallback::adapt_options_for_runtime(
+            &directory,
+            runtime,
+            task.options_json.as_deref(),
+        ),
+        Err(_) => None,
+    };
+    match state
+        .store
+        .requeue_claimed_task(
+            task,
+            runtime,
+            &fallback_context,
+            adapted_options.as_deref(),
+            &task.updated_at,
+        )
+        .await
+    {
+        Ok(true) => state.scheduler_notify.notify_one(),
+        Ok(false) => {
+            // Keep the original un-mutated context: the switch to `runtime`
+            // never happened. If the task was concurrently cancelled, settle as
+            // cancelled without stamping fallback or reconciliation fields.
+            if let Ok(Some(current)) = state.store.get_task(&task.id).await {
+                if matches!(current.status.as_str(), "cancel_requested" | "cancelled") {
+                    if current.status == "cancel_requested" {
+                        task.status = "cancelled".into();
+                        task.last_error = None;
+                        task.completed_at = Some(task.updated_at.clone());
+                        if matches!(
+                            state.store.finish_claimed_task(task, None, None).await,
+                            Ok(true)
+                        ) {
+                            personal::record_turn_diary(state, task, None);
+                            super::superagent::on_task_finished(state, task).await;
+                        }
+                    }
+                    return;
+                }
+                if current.status != "running" {
+                    return;
+                }
+            }
+            park_for_reconciliation(state, task, reason).await;
+        }
+        Err(error) => {
+            eprintln!("CueMesh could not queue runtime fallback: {error}");
+            // Never leave the claimed lease orphaned until expiry: settle via
+            // parking with the original un-mutated context.
+            park_for_reconciliation(state, task, reason).await;
         }
     }
 }

@@ -18,6 +18,8 @@ pub(super) struct SubagentRecipient {
     pub(super) instructions: String,
     #[serde(default)]
     pub(super) skill_ids: Vec<String>,
+    #[serde(default)]
+    pub(super) runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 fn deserialize_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -33,6 +35,7 @@ pub(super) struct SubagentAssignmentOptions {
     pub(super) open_in_pane: Option<bool>,
     pub(super) issue_id: Option<String>,
     pub(super) auto_create_issue: Option<bool>,
+    pub(super) runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +91,8 @@ struct StoredChildRecord {
     effective_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dcc_read_scope: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -115,6 +120,8 @@ struct StoredChildMetadata {
     effective_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dcc_read_scope: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -486,6 +493,14 @@ async fn spawn_managed_child(
     // never changes cancellation, approval or execution permissions.
     let observation = companion::prepare(state, parent_session_id, parent_run).await;
     let child_session = open_session_for_agent(state, &recipient.agent_id).await?;
+    let effective_fallback = options
+        .and_then(|o| o.runtime_fallback.clone())
+        .or_else(|| recipient.runtime_fallback.clone())
+        .or_else(|| {
+            source
+                .as_ref()
+                .and_then(|run| runtime_fallback::from_context(run.context.as_ref()))
+        });
     let meta = StoredChildMetadata {
         parent_session_id: parent_session_id.to_owned(),
         proposal_id: proposal_id.to_owned(),
@@ -497,6 +512,7 @@ async fn spawn_managed_child(
         instructions: recipient.instructions.clone(),
         effective_skill_ids: recipient.skill_ids.clone(),
         dcc_read_scope: dcc_read_scope.clone(),
+        runtime_fallback: effective_fallback.clone(),
     };
     let meta_value = serde_json::to_value(&meta)?;
     save_settings_with_retry(state, &child_settings_key(&child_session.id), |_| {
@@ -529,10 +545,12 @@ async fn spawn_managed_child(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: effective_fallback,
         },
         &admission,
     )
     .await?;
+    let normalized_child_fallback = runtime_fallback::from_context(prepared.task.context.as_ref());
     let record = StoredChildRecord {
         proposal_id: proposal_id.to_owned(),
         assigned_run_id: assign_key.as_ref().map(|_| prepared.task.id.clone()),
@@ -547,6 +565,7 @@ async fn spawn_managed_child(
         strict_model,
         effective_skill_ids: recipient.skill_ids.clone(),
         dcc_read_scope,
+        runtime_fallback: normalized_child_fallback,
     };
     let key = parent_settings_key(parent_session_id);
     let (revision, raw) = state.store.settings(&key).await?;
@@ -1127,6 +1146,8 @@ pub(crate) struct SpawnNamedSubagentRequest {
     pub issue_id: Option<String>,
     #[serde(default)]
     pub auto_create_issue: bool,
+    #[serde(default)]
+    pub runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
 }
 
 /// Programmatic entry point shared by `cuemesh_subagent` MCP tool and Codex-style
@@ -1236,6 +1257,7 @@ pub(crate) async fn spawn_named_subagent(
         role: req.role,
         instructions: req.instructions.unwrap_or_default(),
         skill_ids: req.skill_ids,
+        runtime_fallback: req.runtime_fallback.clone(),
     };
     let options = SubagentAssignmentOptions {
         model: req.model,
@@ -1244,6 +1266,7 @@ pub(crate) async fn spawn_named_subagent(
         open_in_pane: Some(req.open_in_pane),
         issue_id: req.issue_id.clone(),
         auto_create_issue: Some(req.auto_create_issue),
+        runtime_fallback: req.runtime_fallback,
     };
     let proposal_id = format!("prop_assign_{}", Uuid::new_v4().simple());
     let seed = format!("assign:{assign_key}");
@@ -1401,6 +1424,7 @@ pub(crate) async fn send_subagent_followup(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: meta.runtime_fallback.clone(),
         },
         &cuemesh_persist::Admission {
             goal: None,

@@ -263,6 +263,7 @@ async fn prompt(
             thread_id: None,
             max_attempts: 1,
             run_after: None,
+            runtime_fallback: None,
         },
         &Default::default(),
     )

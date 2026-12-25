@@ -299,6 +299,8 @@ struct CreateSchedule {
     timezone: Option<String>,
     #[serde(default, alias = "ignoreRateLimitHold")]
     ignore_rate_limit_hold: Option<bool>,
+    #[serde(default)]
+    runtime_fallback: Option<crate::runtime_fallback::FallbackPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -400,6 +402,7 @@ fn schedule_view(item: &PersonalScheduleItem) -> Value {
         "id": item.id, "name": item.name, "cron": item.schedule_expr, "prompt": item.prompt,
         "target_dcc": item.target_dcc, "enabled": item.enabled,
         "timezone": item.timezone,
+        "runtime_fallback": item.runtime_fallback,
         "last_run_at": item.last_run_at, "last_run_id": item.last_run_id, "run_count": item.run_count,
     });
     if let Some(ignore_hold) = item.ignore_rate_limit_hold {
@@ -455,9 +458,15 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     }
     // The agent must exist in this service's directory; its schedules run as
     // turns in its personal session.
-    custom_agents::for_agent(&scope.state, &scope.agent)
-        .await?
-        .agent(&scope.agent)?;
+    let directory = custom_agents::directory(&scope.state).await?;
+    directory.agent(&scope.agent)?;
+    let runtime_fallback = match &request.runtime_fallback {
+        Some(policy) => {
+            let normalized = policy.normalized_for(directory.team(), &scope.agent)?;
+            (!normalized.runtimes.is_empty()).then_some(normalized.runtimes)
+        }
+        None => None,
+    };
     let root = workspace_root(&scope.state, &scope.agent);
     let _guard = schedules_lock().lock().await;
     if !scope.active.load(Ordering::SeqCst) {
@@ -478,6 +487,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         target_dcc: target_dcc.map(|dcc| redact_secrets(&dcc)),
         timezone,
         ignore_rate_limit_hold: request.ignore_rate_limit_hold,
+        runtime_fallback,
         enabled: true,
         created_at: now(),
         last_run_at: None,
@@ -842,7 +852,12 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "cron": {"type": "string", "description": "Five-field cron, for example '0 9 * * 1-5'"},
                     "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"},
                     "timezone": {"type": "string", "description": "Optional IANA timezone for the cron expression, for example 'Asia/Tokyo'; omitted uses host local time"},
-                    "ignore_rate_limit_hold": {"type": "boolean", "description": "Optional opt-out from the scheduler's quota rate-limit hold"}
+                    "ignore_rate_limit_hold": {"type": "boolean", "description": "Optional opt-out from the scheduler's quota rate-limit hold"},
+                    "runtime_fallback": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional ordered fallback runtime/agent IDs tried when this agent's runtime cannot start safely"
+                    }
                 },
                 "required": ["name", "prompt"],
                 "additionalProperties": false

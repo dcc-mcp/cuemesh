@@ -79,11 +79,7 @@ pub async fn handle_mcp_post(
             }
         }
         if replies.is_empty() {
-            return (
-                StatusCode::ACCEPTED,
-                [("mcp-session-id", session_header)],
-            )
-                .into_response();
+            return (StatusCode::ACCEPTED, [("mcp-session-id", session_header)]).into_response();
         }
         return (
             StatusCode::OK,
@@ -106,11 +102,7 @@ pub async fn handle_mcp_post(
             Json(reply),
         )
             .into_response(),
-        None => (
-            StatusCode::ACCEPTED,
-            [("mcp-session-id", session_header)],
-        )
-            .into_response(),
+        None => (StatusCode::ACCEPTED, [("mcp-session-id", session_header)]).into_response(),
     }
 }
 
@@ -187,7 +179,8 @@ async fn dispatch_rpc_item(
                 extra_tools.push("`cuemesh_dcc` for progressive live DCC discovery/search/invocation & workflows");
             }
             if include_surface {
-                extra_tools.push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
+                extra_tools
+                    .push("`cuemesh_surface` to inspect/control the connected Desktop UI surface");
             }
             let extra_suffix = if extra_tools.is_empty() {
                 String::new()
@@ -234,7 +227,8 @@ async fn dispatch_rpc_item(
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
-        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await {
+        "resources/directory/read" => match mcp_skills::handle_directory_read(state, &params).await
+        {
             Ok(res) => json_rpc_ok_value(id, res),
             Err((code, msg)) => json_rpc_error_value(id, code, &msg),
         },
@@ -247,9 +241,10 @@ async fn dispatch_rpc_item(
                 ));
             };
             if !mcp_tool_enabled(state, name) {
-                return Some(json_rpc_ok_value(id, tool_error_payload(
-                    "tool disabled by the active harness profile",
-                )));
+                return Some(json_rpc_ok_value(
+                    id,
+                    tool_error_payload("tool disabled by the active harness profile"),
+                ));
             }
             let args = params
                 .get("arguments")
@@ -753,7 +748,10 @@ async fn call_super_delegate(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    let caller = args.get("caller").and_then(Value::as_str).map(str::to_owned);
+    let caller = args
+        .get("caller")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let call_depth = args.get("call_depth").and_then(Value::as_u64).unwrap_or(0) as u32;
     let call_chain: Vec<String> = args
         .get("call_chain")
@@ -772,20 +770,34 @@ async fn call_super_delegate(
     let req = superagent::SuperRunRequest {
         goal,
         mode,
-        agent_id: args.get("agent_id").and_then(Value::as_str).map(str::to_owned),
+        agent_id: args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         capabilities,
         skill_ids,
         context_refs,
         dcc_target,
         workers,
-        session_id: args.get("session_id").and_then(Value::as_str).map(str::to_owned),
+        session_id: args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         use_evolution: args.get("use_evolution").and_then(Value::as_bool),
         record_evidence: args.get("record_evidence").and_then(Value::as_bool),
-        intent_tag: args.get("intent_tag").and_then(Value::as_str).map(str::to_owned),
+        intent_tag: args
+            .get("intent_tag")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         budget,
         wait: args.get("wait").and_then(Value::as_bool).unwrap_or(true),
         call_lineage: None,
         source: Some("mcp".into()),
+        runtime_fallback: args
+            .get("runtime_fallback")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?,
     };
     let idem = args.get("idempotency_key").and_then(Value::as_str);
     let (_, receipt) = superagent::delegate_internal(state, req, lineage, idem, principal).await?;
@@ -793,10 +805,7 @@ async fn call_super_delegate(
 }
 
 async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, ServerError> {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("list");
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
     match action {
         "spawn" => {
             let task = args
@@ -821,7 +830,10 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
             // identify the next owner so missing ownership is audited.
             let agent_id = match args.get("agent_id") {
                 None if args.get("parent_session_id").is_none()
-                    && args.get("parent_run_id").is_none() => "auto",
+                    && args.get("parent_run_id").is_none() =>
+                {
+                    "auto"
+                }
                 other => other.and_then(Value::as_str).unwrap_or_default(),
             }
             .to_owned();
@@ -846,7 +858,10 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                     .map(str::to_owned),
                 skill_ids,
                 model: args.get("model").and_then(Value::as_str).map(str::to_owned),
-                effort: args.get("effort").and_then(Value::as_str).map(str::to_owned),
+                effort: args
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 strict_model: args
                     .get("strict_model")
                     .and_then(Value::as_bool)
@@ -872,6 +887,11 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                     .get("auto_create_issue")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                runtime_fallback: args
+                    .get("runtime_fallback")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?,
             };
             crate::subagents::spawn_named_subagent(state, req).await
         }
@@ -920,7 +940,9 @@ async fn call_super_subagent(state: &AppState, args: &Value) -> Result<Value, Se
                 child_session_id,
                 message,
                 args.get("model").and_then(Value::as_str).map(str::to_owned),
-                args.get("effort").and_then(Value::as_str).map(str::to_owned),
+                args.get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             )
             .await
         }
@@ -1325,10 +1347,7 @@ async fn call_super_feed(state: &AppState, args: &Value) -> Result<Value, Server
         .get("include_runs")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let sort_mode = args
-        .get("sort")
-        .and_then(Value::as_str)
-        .unwrap_or("latest");
+    let sort_mode = args.get("sort").and_then(Value::as_str).unwrap_or("latest");
     let agent_id = args
         .get("agent_id")
         .and_then(Value::as_str)
@@ -1718,9 +1737,7 @@ async fn call_super_dcc(
     headers: &HeaderMap,
     args: &Value,
 ) -> Result<Value, ServerError> {
-    if !state.harness.kernel.is_enabled("dcc-capabilities")
-        || !mcp_group_enabled(state, "dcc")
-    {
+    if !state.harness.kernel.is_enabled("dcc-capabilities") || !mcp_group_enabled(state, "dcc") {
         return Err(ServerError::InvalidRequest(
             "cuemesh_dcc is disabled in the active harness profile (use --profile superagent or desktop)".into(),
         ));
@@ -2027,7 +2044,10 @@ async fn call_super_surface(
             "cuemesh_surface is disabled in the active harness profile".into(),
         ));
     }
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("state");
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("state");
     match action {
         "state" => {
             let snap = state.surface_bridge.snapshot().await;
@@ -2248,7 +2268,11 @@ fn mcp_tool_enabled(state: &AppState, name: &str) -> bool {
 fn mcp_tool_descriptors_for(state: &AppState) -> Vec<Value> {
     mcp_tool_descriptors()
         .into_iter()
-        .filter(|tool| tool["name"].as_str().is_some_and(|name| mcp_tool_enabled(state, name)))
+        .filter(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| mcp_tool_enabled(state, name))
+        })
         .collect()
 }
 
@@ -2490,9 +2514,15 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                                 "role": { "type": "string" },
                                 "instruction": { "type": "string" },
                                 "agent_id": { "type": "string" },
-                                "capabilities": { "type": "array", "items": { "type": "string" } }
+                                "capabilities": { "type": "array", "items": { "type": "string" } },
+                                "runtime_fallback": { "type": "array", "items": { "type": "string" } }
                             }
                         }
+                    },
+                    "runtime_fallback": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional ordered fallback runtime/agent IDs tried when the selected runtime cannot start safely."
                     },
                     "session_id": { "type": "string" },
                     "use_evolution": { "type": "boolean" },
@@ -2649,6 +2679,7 @@ fn mcp_tool_descriptors() -> Vec<Value> {
                     "parent_run_id": { "type": "string", "description": "Optional parent run ID for ADR 0006 cascade cancellation." },
                     "issue_id": { "type": "string", "description": "Optional CueMesh Issue ID or key (e.g. 'CM-101') to bind to this subagent." },
                     "auto_create_issue": { "type": "boolean", "default": false, "description": "Auto-create a CueMesh Issue bound to this subagent when no issue_id is supplied." },
+                    "runtime_fallback": { "type": "array", "items": { "type": "string" }, "description": "Optional ordered fallback runtime/agent IDs tried when the selected runtime cannot start safely." },
                     "idempotency_key": { "type": "string" }
                 },
                 "additionalProperties": false

@@ -96,10 +96,7 @@ async fn load_bindings(
     Ok(out)
 }
 
-async fn save_binding(
-    state: &AppState,
-    binding: StoredTrackerBinding,
-) -> Result<(), ServerError> {
+async fn save_binding(state: &AppState, binding: StoredTrackerBinding) -> Result<(), ServerError> {
     let key = binding_key(&binding.tracker_id, &binding.external_id);
     for _ in 0..5 {
         let (rev, raw) = state.store.settings(TRACKER_SESSIONS_KEY).await?;
@@ -233,9 +230,12 @@ fn resolve_secret_token(state: &AppState, spec: &CustomRuntimeSpec) -> Option<St
 
 fn tracker_destination_fingerprint(spec: &CustomRuntimeSpec) -> String {
     let driver = driver_of(spec);
-    let endpoint = cfg_str(spec, &["base_url", "url", "gateway_url", "binary_path", "repo"])
-        .unwrap_or("")
-        .trim_end_matches('/');
+    let endpoint = cfg_str(
+        spec,
+        &["base_url", "url", "gateway_url", "binary_path", "repo"],
+    )
+    .unwrap_or("")
+    .trim_end_matches('/');
     format!("{driver}@{endpoint}")
 }
 
@@ -414,7 +414,10 @@ async fn enforce_tracker_write_policy(
                     action: format!("work_tracker.{action}"),
                     resource,
                     outcome: AuditOutcome::Denied,
-                    metadata: BTreeMap::from([("matched_rule_id".into(), json!(eval.matched_rule_id))]),
+                    metadata: BTreeMap::from([(
+                        "matched_rule_id".into(),
+                        json!(eval.matched_rule_id),
+                    )]),
                 })
                 .await;
             Err(ServerError::Forbidden)
@@ -630,9 +633,14 @@ fn normalize_shotgrid_task(
         .pointer("/entity/name")
         .and_then(Value::as_str)
         .unwrap_or("root");
-    let entity_id = row
-        .pointer("/entity/id")
-        .map(|v| format!("{entity_type}:{}", v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())));
+    let entity_id = row.pointer("/entity/id").map(|v| {
+        format!(
+            "{entity_type}:{}",
+            v.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        )
+    });
     let folder = Some(WorkFolder {
         project: project_name,
         folder_type: entity_type.to_owned(),
@@ -752,9 +760,7 @@ fn normalize_kitsu_task(
                 representations: vec![WorkRepresentation {
                     name: "preview".into(),
                     ext: "mp4".into(),
-                    uri: format!(
-                        "{trimmed_base}/api/movies/originals/preview-files/{prev_id}.mp4"
-                    ),
+                    uri: format!("{trimmed_base}/api/movies/originals/preview-files/{prev_id}.mp4"),
                     mime_type: Some("video/mp4".into()),
                     gateway_review_id: None,
                 }],
@@ -787,9 +793,11 @@ fn normalize_kitsu_task(
             .and_then(|arr| arr.first())
             .and_then(Value::as_str)
             .map(str::to_owned),
-        priority: row
-            .get("priority")
-            .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())),
+        priority: row.get("priority").map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        }),
         labels: Vec::new(),
         url: None,
         folder: Some(WorkFolder {
@@ -986,11 +994,7 @@ fn normalize_jira_issue(
         .map(str::to_owned);
     let raw_status = fields
         .get("status")
-        .and_then(|s| {
-            s.get("name")
-                .and_then(Value::as_str)
-                .or_else(|| s.as_str())
-        })
+        .and_then(|s| s.get("name").and_then(Value::as_str).or_else(|| s.as_str()))
         .unwrap_or("To Do")
         .to_owned();
     let priority = fields
@@ -1018,7 +1022,11 @@ fn normalize_jira_issue(
         .unwrap_or_default();
     let project_key = fields
         .get("project")
-        .and_then(|p| p.get("key").or_else(|| p.get("name")).and_then(Value::as_str))
+        .and_then(|p| {
+            p.get("key")
+                .or_else(|| p.get("name"))
+                .and_then(Value::as_str)
+        })
         .map(str::to_owned);
     let folder = project_key.as_ref().map(|pk| WorkFolder {
         project: pk.clone(),
@@ -1101,10 +1109,7 @@ fn normalize_generic_issue(
         .or_else(|| row.get("kind"))
         .and_then(|v| v.as_str().or_else(|| v.get("name").and_then(Value::as_str)))
         .map(str::to_owned);
-    let is_subtask = row
-        .get("subtask")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_subtask = row.get("subtask").and_then(Value::as_bool).unwrap_or(false);
     let kind = raw_type
         .as_deref()
         .map(|rt| WorkItemKind::normalize(rt, is_subtask))
@@ -1215,7 +1220,11 @@ fn extract_rows(body: &Value) -> Option<&[Value]> {
         }
         if let Some(arr) = body
             .get(key)
-            .and_then(|v| v.get("entities").or_else(|| v.get("items")).or_else(|| v.get("tasks")))
+            .and_then(|v| {
+                v.get("entities")
+                    .or_else(|| v.get("items"))
+                    .or_else(|| v.get("tasks"))
+            })
             .and_then(Value::as_array)
         {
             return Some(arr);
@@ -1277,7 +1286,8 @@ pub(crate) async fn list_items(
 
     let mut items: Vec<WorkItem> = match driver.as_str() {
         "dcc-mcp-fpt" => {
-            let gw = cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
+            let gw =
+                cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
             let client = build_tracker_http_client(gw)?;
             let (dcc_type, inst_short) = resolve_fpt_gateway_instance(&client, gw).await?;
             let mut args = json!({
@@ -1338,7 +1348,9 @@ pub(crate) async fn list_items(
         }
         "kitsu" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("kitsu tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("kitsu tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let url = match filter
@@ -1371,7 +1383,9 @@ pub(crate) async fn list_items(
         }
         "ayon" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("ayon tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("ayon tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let project = filter
                 .project
@@ -1406,7 +1420,9 @@ pub(crate) async fn list_items(
         }
         "jira" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("jira tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("jira tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let url = match filter
@@ -1414,7 +1430,9 @@ pub(crate) async fn list_items(
                 .as_deref()
                 .or_else(|| cfg_str(&spec, &["default_project"]))
             {
-                Some(proj) => format!("{base}/rest/api/3/search?jql=project={proj}&maxResults={limit}"),
+                Some(proj) => {
+                    format!("{base}/rest/api/3/search?jql=project={proj}&maxResults={limit}")
+                }
                 None => format!("{base}/rest/api/3/search?maxResults={limit}"),
             };
             let mut req = client.get(&url);
@@ -1439,7 +1457,9 @@ pub(crate) async fn list_items(
         }
         "tapd" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("tapd tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("tapd tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let url = match filter
@@ -1472,7 +1492,9 @@ pub(crate) async fn list_items(
         }
         "ftrack" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("ftrack tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("ftrack tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let url = format!("{base}/tasks?limit={limit}");
@@ -1498,7 +1520,9 @@ pub(crate) async fn list_items(
         }
         "multica" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("multica tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("multica tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let url = match cfg_str(&spec, &["workspace_id"]) {
@@ -1526,13 +1550,17 @@ pub(crate) async fn list_items(
                 .collect()
         }
         "github" => {
-            let base = cfg_str(&spec, &["base_url"]).unwrap_or("https://api.github.com").trim_end_matches('/');
+            let base = cfg_str(&spec, &["base_url"])
+                .unwrap_or("https://api.github.com")
+                .trim_end_matches('/');
             let repo = filter
                 .project
                 .as_deref()
                 .or_else(|| cfg_str(&spec, &["repo", "default_project"]))
                 .ok_or_else(|| {
-                    ServerError::InvalidRequest("github tracker requires config.repo (owner/name)".into())
+                    ServerError::InvalidRequest(
+                        "github tracker requires config.repo (owner/name)".into(),
+                    )
                 })?;
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -1559,7 +1587,11 @@ pub(crate) async fn list_items(
         }
         _ => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest(format!("tracker '{driver}' requires config.base_url")))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest(format!(
+                        "tracker '{driver}' requires config.base_url"
+                    ))
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client.get(format!("{base}/items"));
@@ -1594,13 +1626,21 @@ pub(crate) async fn list_items(
     }
 
     // Apply client filters (status, assignee, query) and deterministic newest-first sorting.
-    if let Some(status_q) = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(status_q) = filter
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let norm = WorkStatusState::normalize(status_q, custom_map.as_ref());
-        items.retain(|i| {
-            i.status_state == norm || i.raw_status.eq_ignore_ascii_case(status_q)
-        });
+        items.retain(|i| i.status_state == norm || i.raw_status.eq_ignore_ascii_case(status_q));
     }
-    if let Some(assignee_q) = filter.assignee.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(assignee_q) = filter
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let low = assignee_q.to_ascii_lowercase();
         items.retain(|i| {
             i.assignee
@@ -1608,7 +1648,12 @@ pub(crate) async fn list_items(
                 .is_some_and(|a| a.to_ascii_lowercase().contains(&low))
         });
     }
-    if let Some(q) = filter.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(q) = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let low = q.to_ascii_lowercase();
         items.retain(|i| {
             i.title.to_ascii_lowercase().contains(&low)
@@ -1660,11 +1705,15 @@ pub(crate) async fn get_item(
                 match req.send().await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.json::<Value>().await {
-                            if body.is_object() && (body.get("key").is_some() || body.get("id").is_some()) {
+                            if body.is_object()
+                                && (body.get("key").is_some() || body.get("id").is_some())
+                            {
                                 let mut item =
                                     normalize_jira_issue(&spec.id, &body, custom_map.as_ref());
                                 let bindings = load_bindings(state).await.unwrap_or_default();
-                                if let Some(b) = bindings.get(&binding_key(&spec.id, &item.external_id)) {
+                                if let Some(b) =
+                                    bindings.get(&binding_key(&spec.id, &item.external_id))
+                                {
                                     item.agent_session =
                                         Some(reconcile_session_state(state, &b.session).await);
                                 }
@@ -1680,7 +1729,9 @@ pub(crate) async fn get_item(
                         )));
                     }
                     Err(e) => {
-                        return Err(ServerError::BadGateway(format!("jira get_item failed: {e}")));
+                        return Err(ServerError::BadGateway(format!(
+                            "jira get_item failed: {e}"
+                        )));
                     }
                 }
             }
@@ -1697,10 +1748,16 @@ pub(crate) async fn get_item(
                     if resp.status().is_success() {
                         if let Ok(body) = resp.json::<Value>().await {
                             if body.is_object() && body.get("id").is_some() {
-                                let mut item =
-                                    normalize_kitsu_task(&spec.id, base, &body, custom_map.as_ref());
+                                let mut item = normalize_kitsu_task(
+                                    &spec.id,
+                                    base,
+                                    &body,
+                                    custom_map.as_ref(),
+                                );
                                 let bindings = load_bindings(state).await.unwrap_or_default();
-                                if let Some(b) = bindings.get(&binding_key(&spec.id, &item.external_id)) {
+                                if let Some(b) =
+                                    bindings.get(&binding_key(&spec.id, &item.external_id))
+                                {
                                     item.agent_session =
                                         Some(reconcile_session_state(state, &b.session).await);
                                 }
@@ -1720,8 +1777,7 @@ pub(crate) async fn get_item(
             ) {
                 let base = base.trim_end_matches('/');
                 let client = build_tracker_http_client(base)?;
-                let mut req =
-                    client.get(format!("{base}/api/projects/{proj}/tasks/{external_id}"));
+                let mut req = client.get(format!("{base}/api/projects/{proj}/tasks/{external_id}"));
                 if let Some(tok) = &token {
                     req = req.header("X-Api-Key", tok);
                 }
@@ -1732,7 +1788,9 @@ pub(crate) async fn get_item(
                                 let mut item =
                                     normalize_ayon_task(&spec.id, proj, &body, custom_map.as_ref());
                                 let bindings = load_bindings(state).await.unwrap_or_default();
-                                if let Some(b) = bindings.get(&binding_key(&spec.id, &item.external_id)) {
+                                if let Some(b) =
+                                    bindings.get(&binding_key(&spec.id, &item.external_id))
+                                {
                                     item.agent_session =
                                         Some(reconcile_session_state(state, &b.session).await);
                                 }
@@ -1766,7 +1824,9 @@ pub(crate) async fn get_item(
                     .is_some_and(|tail| tail == external_id)
         })
         .ok_or_else(|| {
-            ServerError::NotFound(format!("work item '{external_id}' in tracker '{tracker_id}'"))
+            ServerError::NotFound(format!(
+                "work item '{external_id}' in tracker '{tracker_id}'"
+            ))
         })
 }
 
@@ -1811,7 +1871,8 @@ pub(crate) async fn transition_item(
             "ayon transition requires project".into(),
         ));
     }
-    let normalized_state = WorkStatusState::normalize(target_status, custom_status_map(&spec).as_ref());
+    let normalized_state =
+        WorkStatusState::normalize(target_status, custom_status_map(&spec).as_ref());
     let plan = TrackerWritePlan {
         tracker_id: spec.id.clone(),
         action: "transition".into(),
@@ -1849,7 +1910,8 @@ pub(crate) async fn transition_item(
     let token = resolve_secret_token(state, &spec);
     let driver_response = match driver.as_str() {
         "dcc-mcp-fpt" => {
-            let gw = cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
+            let gw =
+                cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
             let client = build_tracker_http_client(gw)?;
             let (dcc_type, inst_short) = resolve_fpt_gateway_instance(&client, gw).await?;
             let numeric_id = external_id.strip_prefix("Task:").unwrap_or(external_id);
@@ -1873,7 +1935,9 @@ pub(crate) async fn transition_item(
         }
         "kitsu" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("kitsu requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("kitsu requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -1892,7 +1956,9 @@ pub(crate) async fn transition_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
         "ayon" => {
             let base = cfg_str(&spec, &["base_url", "url"])
@@ -1918,7 +1984,9 @@ pub(crate) async fn transition_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
         "jira" => {
             let base = cfg_str(&spec, &["base_url", "url"])
@@ -1938,7 +2006,10 @@ pub(crate) async fn transition_item(
                 ServerError::BadGateway(format!("jira transitions lookup failed: {e}"))
             })?;
             if list_resp.status().is_success() {
-                let body = list_resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                let body = list_resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|_| json!({}));
                 let tid = body
                     .get("transitions")
                     .and_then(Value::as_array)
@@ -1998,7 +2069,9 @@ pub(crate) async fn transition_item(
                         resp.status().as_u16()
                     )));
                 }
-                resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+                resp.json::<Value>()
+                    .await
+                    .unwrap_or_else(|_| json!({ "ok": true }))
             } else {
                 return Err(ServerError::BadGateway(format!(
                     "jira transitions lookup returned HTTP {}",
@@ -2008,7 +2081,9 @@ pub(crate) async fn transition_item(
         }
         "multica" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("multica requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("multica requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -2027,11 +2102,15 @@ pub(crate) async fn transition_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
         _ => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -2050,7 +2129,9 @@ pub(crate) async fn transition_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
     };
 
@@ -2098,7 +2179,9 @@ pub(crate) async fn comment_item(
     let driver = driver_of(&spec);
     let body_text = input.body.trim();
     if body_text.is_empty() {
-        return Err(ServerError::InvalidRequest("comment body cannot be empty".into()));
+        return Err(ServerError::InvalidRequest(
+            "comment body cannot be empty".into(),
+        ));
     }
     let effective_project = input
         .project
@@ -2148,7 +2231,8 @@ pub(crate) async fn comment_item(
     let token = resolve_secret_token(state, &spec);
     let driver_response = match driver.as_str() {
         "dcc-mcp-fpt" => {
-            let gw = cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
+            let gw =
+                cfg_str(&spec, &["gateway_url", "base_url"]).unwrap_or("http://127.0.0.1:9765");
             let client = build_tracker_http_client(gw)?;
             let (dcc_type, inst_short) = resolve_fpt_gateway_instance(&client, gw).await?;
             let numeric_id = external_id.strip_prefix("Task:").unwrap_or(external_id);
@@ -2172,7 +2256,9 @@ pub(crate) async fn comment_item(
         }
         "kitsu" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("kitsu requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("kitsu requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -2191,7 +2277,9 @@ pub(crate) async fn comment_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
         "ayon" => {
             let base = cfg_str(&spec, &["base_url", "url"])
@@ -2219,7 +2307,9 @@ pub(crate) async fn comment_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
         "jira" => {
             let base = cfg_str(&spec, &["base_url", "url"])
@@ -2253,10 +2343,9 @@ pub(crate) async fn comment_item(
                     if let Some(tok) = &token {
                         req = req.bearer_auth(tok);
                     }
-                    let fallback = req
-                        .send()
-                        .await
-                        .map_err(|e| ServerError::BadGateway(format!("jira comment failed: {e}")))?;
+                    let fallback = req.send().await.map_err(|e| {
+                        ServerError::BadGateway(format!("jira comment failed: {e}"))
+                    })?;
                     if !fallback.status().is_success() {
                         return Err(ServerError::BadGateway(format!(
                             "jira comment returned HTTP {}",
@@ -2275,15 +2364,15 @@ pub(crate) async fn comment_item(
                     )));
                 }
                 Err(e) => {
-                    return Err(ServerError::BadGateway(format!(
-                        "jira comment failed: {e}"
-                    )));
+                    return Err(ServerError::BadGateway(format!("jira comment failed: {e}")));
                 }
             }
         }
         "multica" => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("multica requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("multica requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -2302,11 +2391,15 @@ pub(crate) async fn comment_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
         _ => {
             let base = cfg_str(&spec, &["base_url", "url"])
-                .ok_or_else(|| ServerError::InvalidRequest("tracker requires config.base_url".into()))?
+                .ok_or_else(|| {
+                    ServerError::InvalidRequest("tracker requires config.base_url".into())
+                })?
                 .trim_end_matches('/');
             let client = build_tracker_http_client(base)?;
             let mut req = client
@@ -2325,7 +2418,9 @@ pub(crate) async fn comment_item(
                     resp.status().as_u16()
                 )));
             }
-            resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }))
+            resp.json::<Value>()
+                .await
+                .unwrap_or_else(|_| json!({ "ok": true }))
         }
     };
 
@@ -2423,9 +2518,9 @@ pub(crate) async fn dispatch_item(
         wait: input.wait,
         call_lineage: None,
         source: Some(format!("tracker:{tracker_id}")),
+        runtime_fallback: None,
     };
-    let (_, receipt) =
-        superagent::delegate_internal(state, req, lineage, None, principal).await?;
+    let (_, receipt) = superagent::delegate_internal(state, req, lineage, None, principal).await?;
 
     let super_run_id = receipt
         .get("id")
@@ -2616,7 +2711,15 @@ async fn transition_item_handler(
     Json(input): Json<TransitionInput>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(
-        transition_item(&state, principal.as_deref(), &headers, &id, &external_id, input).await?,
+        transition_item(
+            &state,
+            principal.as_deref(),
+            &headers,
+            &id,
+            &external_id,
+            input,
+        )
+        .await?,
     ))
 }
 
@@ -2628,7 +2731,15 @@ async fn comment_item_handler(
     Json(input): Json<CommentInput>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(
-        comment_item(&state, principal.as_deref(), &headers, &id, &external_id, input).await?,
+        comment_item(
+            &state,
+            principal.as_deref(),
+            &headers,
+            &id,
+            &external_id,
+            input,
+        )
+        .await?,
     ))
 }
 
@@ -2640,7 +2751,15 @@ async fn dispatch_item_handler(
     Json(input): Json<DispatchItemInput>,
 ) -> Result<Json<Value>, ServerError> {
     Ok(Json(
-        dispatch_item(&state, principal.as_deref(), &headers, &id, &external_id, input).await?,
+        dispatch_item(
+            &state,
+            principal.as_deref(),
+            &headers,
+            &id,
+            &external_id,
+            input,
+        )
+        .await?,
     ))
 }
 
