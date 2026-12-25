@@ -799,12 +799,25 @@ pub(crate) async fn emit_command_event(
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
     let kind = ToolKind::CommandExecution;
+    let safe_tool_name = sink
+        .privacy
+        .complete(&tool_output_preview::sanitize_tool_text(tool_name));
+    let safe_title = sink
+        .privacy
+        .complete(&tool_output_preview::sanitize_tool_text(title));
+    let mut receipt = receipt.clone();
+    if let Some(signal) = receipt.signal.take() {
+        receipt.signal = Some(
+            sink.privacy
+                .complete(&tool_output_preview::sanitize_tool_text(&signal)),
+        );
+    }
     let data = json!({
         "run_id": sink.task.id,
         "attempt": sink.task.attempts,
         "tool_id": tool_id,
-        "tool_name": sink.privacy.complete(tool_name),
-        "title": sink.privacy.complete(title),
+        "tool_name": safe_tool_name,
+        "title": safe_title,
         "status": receipt.event_status(),
         "tool_transport": kind.transport(),
         "kind": kind,
@@ -2065,7 +2078,7 @@ mod tests {
                 "sessionUpdate": "tool_call",
                 "toolCallId": "acp-retain",
                 "kind": "execute",
-                "title": "echo hi",
+                "title": "echo hi password=\"title secret\"",
                 "status": "in_progress",
                 "content": "retained stdout password=\"first second\""
             }),
@@ -2079,7 +2092,9 @@ mod tests {
             &json!({
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "acp-retain",
-                "status": "completed"
+                "status": "completed",
+                "title": "echo done token=\"end secret\"",
+                "signal": "SIGTERM api_key=\"sig secret\""
             }),
             Some(sink),
             &mut tracker,
@@ -2089,6 +2104,30 @@ mod tests {
         let events = load_run_events(&store, &session_id, &claim.id)
             .await
             .unwrap();
+        for ev in events
+            .iter()
+            .filter(|ev| ev.data.get("tool_id").and_then(Value::as_str) == Some("acp-retain"))
+        {
+            let title = ev.data.get("title").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                !title.contains("title") && !title.contains("secret"),
+                "leaked title secret: {title}"
+            );
+            assert!(
+                !title.contains("end") && !title.contains("secret"),
+                "leaked title secret: {title}"
+            );
+            if let Some(sig) = ev
+                .data
+                .pointer("/command_receipt/signal")
+                .and_then(Value::as_str)
+            {
+                assert!(
+                    !sig.contains("sig") && !sig.contains("secret"),
+                    "leaked signal secret: {sig}"
+                );
+            }
+        }
         let folded = fold_receipts(&events, Some("acp-retain"), None);
         assert_eq!(folded.len(), 1);
         let summary = folded[0].output_summary.as_deref().unwrap_or("");
