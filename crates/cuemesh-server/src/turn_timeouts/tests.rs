@@ -262,7 +262,8 @@ const clearTimers = () => {
   timers = [];
 };
 
-createInterface({ input: process.stdin }).on('line', (line) => {
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
   if (!line.trim()) return;
   if (logFile) {
     fs.appendFileSync(logFile, line + '\n');
@@ -384,6 +385,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     if (text.includes('scenario:acp-output-silent')) {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial-reply' } });
+      return;
+    }
+    if (text.includes('scenario:acp-wedged-stdin')) {
+      rl.close();
+      process.stdin.pause();
+      timers.push(setTimeout(() => {}, 60000));
+      const pad = 'w'.repeat(65536);
+      for (let i = 0; i < 20; i++) {
+        send({ jsonrpc: '2.0', id: `${i}-${pad}`, method: 'vendor/ping' });
+      }
       return;
     }
     if (text.includes('scenario:acp-tool-ok')) {
@@ -924,6 +935,40 @@ async fn acp_concurrent_prompt_timeout_and_session_close_do_not_deadlock() {
         json!({ "method": "session/close", "params": { "sessionId": new_sid } }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn acp_timeout_terminates_wedged_child_when_stdin_pipe_is_saturated() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = StdioFixture::open(dir.path(), 800, 1_600, 5_000).await;
+    let task = f
+        .enqueue_and_claim("acp", "scenario:acp-wedged-stdin")
+        .await;
+    let run_id = task.id.clone();
+    let session_id = task.session_id.clone().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(12), execute_task(&f.state, task))
+        .await
+        .expect("saturated stdin pipe must not block session/cancel or process.terminate()");
+
+    let pid = f.last_pid().expect("wedged ACP child recorded pid");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cuemesh_lifecycle::is_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("wedged ACP child must be terminated even when stdin write blocks");
+
+    let finished = f.state.store.get_task(&run_id).await.unwrap().unwrap();
+    assert_eq!(finished.status, "failed", "{finished:?}");
+    let events = f.state.store.list_events(&session_id, 0).await.unwrap();
+    let timed_out = events
+        .iter()
+        .find(|ev| ev.event_type == "prompt.timed_out" && ev.data["run_id"] == run_id)
+        .expect("ACP timeout event must be recorded after process termination");
+    assert_eq!(timed_out.data["provider"], json!("acp"));
+    assert_eq!(timed_out.data["timeout"], json!("idle"));
 }
 
 #[tokio::test]

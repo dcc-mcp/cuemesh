@@ -4471,15 +4471,11 @@ async fn claude_cli_send_prompt(
     match outcome {
         Ok(result) => result,
         Err(fired) => {
-            let _ = turn_timeouts::record_timeout(
-                delta_sink,
-                fired,
-                None,
-                produced_output.load(std::sync::atomic::Ordering::Relaxed),
-                "claude-cli",
-            )
-            .await;
+            let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed);
             process.terminate().await;
+            let _ =
+                turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "claude-cli")
+                    .await;
             Err(fired.error("Claude CLI"))
         }
     }
@@ -4982,13 +4978,14 @@ async fn acp_send_request(
     match outcome {
         Ok(result) => result,
         Err(fired) => {
+            let any_output = cancel_session.map(|_| {
+                produced_output.load(std::sync::atomic::Ordering::Relaxed)
+                    || !process.output.trim().is_empty()
+            });
             if let Some(upstream) = cancel_session {
-                let any_output = produced_output.load(std::sync::atomic::Ordering::Relaxed)
-                    || !process.output.trim().is_empty();
-                let _ =
-                    turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
-                // First ask the runtime to cancel its turn via an ACP notification,
-                // then terminate only this run's process tree.
+                // First ask the runtime to cancel its turn via an ACP notification
+                // within a bounded 200ms grace window, then terminate only this
+                // run's process tree before persisting timeout telemetry.
                 let cancel = json!({
                     "jsonrpc": "2.0",
                     "method": "session/cancel",
@@ -4996,9 +4993,13 @@ async fn acp_send_request(
                 });
                 if let Ok(mut line) = serde_json::to_vec(&cancel) {
                     line.push(b'\n');
-                    let _ = process.stdin.write_all(&line).await;
-                    let _ = process.stdin.flush().await;
                     let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                        if process.stdin.write_all(&line).await.is_err() {
+                            return;
+                        }
+                        if process.stdin.flush().await.is_err() {
+                            return;
+                        }
                         let mut reply = String::new();
                         loop {
                             reply.clear();
@@ -5022,6 +5023,10 @@ async fn acp_send_request(
                 }
             }
             process.terminate().await;
+            if let Some(any_output) = any_output {
+                let _ =
+                    turn_timeouts::record_timeout(delta_sink, fired, None, any_output, "acp").await;
+            }
             Err(fired.error("ACP"))
         }
     }
