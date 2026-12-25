@@ -89,11 +89,10 @@ async fn read_record(
                 _ => buffer.as_slice(),
             };
             if !trimmed.iter().all(u8::is_ascii_whitespace) {
-                let parsed = serde_json::from_slice::<Value>(trimmed).map_err(|error| {
-                    ServerError::InvalidRequest(format!("pi RPC frame is not valid JSON: {error}"))
-                });
                 buffer.clear();
-                return parsed.map(Some);
+                return Err(ServerError::InvalidRequest(
+                    "pi RPC stream ended with incomplete frame (missing LF)".into(),
+                ));
             }
             return Err(ServerError::InvalidRequest(
                 "pi RPC process closed stdout before result".into(),
@@ -239,9 +238,15 @@ impl PiProcess {
         self.send(command)
             .await
             .map_err(|err| self.annotate_error(err))?;
-        let step_limit = Duration::from_millis(timeout_ms);
+        let mut deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            let next = timeout(step_limit, read_record(&mut self.stdout, &mut self.buffer)).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.annotate_error(ServerError::InvalidRequest(
+                    "pi RPC command timed out".into(),
+                )));
+            }
+            let next = timeout(remaining, read_record(&mut self.stdout, &mut self.buffer)).await;
             let value = match next {
                 Err(_) => {
                     return Err(self.annotate_error(ServerError::InvalidRequest(
@@ -255,9 +260,27 @@ impl PiProcess {
             if matches_response(&value, &id) {
                 return Ok(value);
             }
+            let before_approvals = turn.approvals;
+            let wait_started = Instant::now();
             handle_inbound(&value, sink, turn, self).await?;
+            if turn.approvals > before_approvals {
+                // Interactive extension UI waits enforce their own bounded TTL;
+                // exclude human wait time from the non-interactive command budget.
+                deadline += wait_started.elapsed();
+            }
         }
     }
+}
+
+fn absolutize_dir(dir: &Path) -> Result<PathBuf, ServerError> {
+    if dir.is_absolute() {
+        return Ok(dir.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|base| base.join(dir))
+        .map_err(|error| {
+            ServerError::InvalidRequest(format!("pi session directory unavailable: {error}"))
+        })
 }
 
 /// Deterministic CueMesh-owned session directory inside the workspace.
@@ -271,7 +294,14 @@ fn owned_session_dir(state: &AppState, session: &str, entry: &Entrypoint) -> Pat
     let root = entrypoint_cwd(entry)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("cuemesh-pi"));
-    root.join("sessions").join(name)
+    let path = root.join("sessions").join(name);
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|base| base.join(&path))
+            .unwrap_or(path)
+    }
 }
 
 #[derive(Default)]
@@ -353,7 +383,8 @@ fn spawn_command(
     instructions: Option<&str>,
     resume: Option<&str>,
 ) -> Result<PiProcess, ServerError> {
-    std::fs::create_dir_all(dir).map_err(|error| {
+    let dir = absolutize_dir(dir)?;
+    std::fs::create_dir_all(&dir).map_err(|error| {
         ServerError::InvalidRequest(format!("pi session directory unavailable: {error}"))
     })?;
     let mut process = runtime_discovery::agent_command(program, args);
@@ -370,7 +401,7 @@ fn spawn_command(
             }
         }
     }
-    process.arg("--session-dir").arg(dir);
+    process.arg("--session-dir").arg(&dir);
     if let Some(resume) = resume.filter(|id| !id.is_empty()) {
         process.arg("--session").arg(resume);
     }
@@ -1227,22 +1258,65 @@ async fn confirm_options(
     })))
 }
 
-fn prompt_text(blocks: &Value) -> String {
+fn build_prompt_payload(blocks: &Value) -> Result<(String, Vec<Value>), ServerError> {
     let mut parts = Vec::new();
+    let mut images = Vec::new();
     match blocks {
         Value::Array(items) => {
             for item in items {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        parts.push(text.to_owned());
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") | None => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                parts.push(text.to_owned());
+                            }
+                        } else if item.get("type").is_none() {
+                            return Err(ServerError::InvalidRequest(
+                                "pi RPC prompt block is missing a type".into(),
+                            ));
+                        }
+                    }
+                    Some("image") => {
+                        let mime_type = item
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ServerError::InvalidRequest(
+                                    "pi RPC prompt image block is missing mimeType".into(),
+                                )
+                            })?;
+                        let data = item
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ServerError::InvalidRequest(
+                                    "pi RPC prompt image block is missing data".into(),
+                                )
+                            })?;
+                        images.push(json!({
+                            "type": "image",
+                            "mimeType": mime_type,
+                            "data": data,
+                        }));
+                    }
+                    Some(other) => {
+                        return Err(ServerError::InvalidRequest(format!(
+                            "pi RPC prompt does not support '{other}' attachment blocks"
+                        )));
                     }
                 }
             }
         }
         Value::String(text) => parts.push(text.clone()),
-        _ => {}
+        _ => {
+            return Err(ServerError::InvalidRequest(
+                "pi RPC prompt must be a string or content block array".into(),
+            ));
+        }
     }
-    parts.join("\n\n")
+    Ok((parts.join("\n\n"), images))
 }
 
 fn timeout_values() -> (Duration, Duration, Duration) {
@@ -1369,11 +1443,12 @@ pub(super) async fn prompt(
     sink: DeltaSink<'_>,
     user: Option<&MessageRecord>,
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
+    let (message, images) = build_prompt_payload(blocks)?;
     let saved = saved_session(state, session).await;
     let dir = if saved.session_dir.as_os_str().is_empty() {
         owned_session_dir(state, session, entry)
     } else {
-        saved.session_dir.clone()
+        absolutize_dir(&saved.session_dir)?
     };
     let resume = saved.resumable_id();
     let mut process = spawn_session(&dir, entry, instructions, resume)?;
@@ -1426,9 +1501,13 @@ pub(super) async fn prompt(
         let mut prompt_cmd = json!({
             "id": next_id(),
             "type": "prompt",
-            "message": prompt_text(blocks),
+            "message": message,
         });
-        if state.store.session_resume(session).await?["needs_reconciliation"] != true {
+        if !images.is_empty() {
+            prompt_cmd["images"] = Value::Array(images);
+        }
+        let resume_session = sink.task.session_id.as_deref().unwrap_or(session);
+        if state.store.session_resume(resume_session).await?["needs_reconciliation"] != true {
             // Steering and follow-ups are managed by CueMesh's durable input queue.
             prompt_cmd["streamingBehavior"] = Value::String("steer".into());
         }
@@ -1480,9 +1559,11 @@ pub(super) async fn prompt(
             let idle_remaining = idle_limit.saturating_sub(last_activity.elapsed());
             let wait_limit = abs_remaining.min(idle_remaining);
             if wait_limit.is_zero() {
-                return Err(sink
-                    .provider_failure(PROTOCOL, "pi RPC turn timed out")
-                    .await);
+                // Return a transport error (not provider_failure) so persistence keeps
+                // the reconciliation fence when post-dispatch outcome is unknown.
+                return Err(process.annotate_error(ServerError::InvalidRequest(
+                    "pi RPC turn timed out".into(),
+                )));
             }
 
             tokio::select! {
@@ -1490,11 +1571,12 @@ pub(super) async fn prompt(
                 record = timeout(wait_limit, read_record(&mut process.stdout, &mut process.buffer)) => {
                     let value = match record {
                         Err(_) => {
-                            return Err(sink.provider_failure(PROTOCOL, "pi RPC turn timed out").await);
+                            return Err(process.annotate_error(ServerError::InvalidRequest(
+                                "pi RPC turn timed out".into(),
+                            )));
                         }
                         Ok(Err(error)) => {
-                            let annotated = process.annotate_error(error);
-                            return Err(sink.provider_failure(PROTOCOL, &annotated.to_string()).await);
+                            return Err(process.annotate_error(error));
                         }
                         Ok(Ok(None)) => continue,
                         Ok(Ok(Some(value))) => value,
@@ -1524,8 +1606,7 @@ pub(super) async fn prompt(
                             }))
                             .await
                         {
-                            let annotated = process.annotate_error(error);
-                            return Err(sink.provider_failure(PROTOCOL, &annotated.to_string()).await);
+                            return Err(process.annotate_error(error));
                         }
                         pending_steer = Some((steer_id, input.id));
                     }
@@ -1533,14 +1614,11 @@ pub(super) async fn prompt(
             }
         }
 
-        if let Some((_, input_id)) = pending_steer.take() {
-            // Turn settled before Pi acknowledged the queued steer; reschedule for next turn.
-            let _ = sink.store.resolve_input(sink.task, &input_id, false).await;
-        }
-        if turn.output.is_empty() {
-            if let Some(error) = turn.last_error.as_deref() {
-                return Err(sink.provider_failure(PROTOCOL, error).await);
-            }
+        // Leave any unacknowledged in-flight steer in `sending` so `settle` marks
+        // it `unconfirmed` instead of replaying a command Pi may already have applied.
+        drop(pending_steer.take());
+        if let Some(error) = turn.last_error.as_deref() {
+            return Err(sink.provider_failure(PROTOCOL, error).await);
         }
         let output = (!turn.output.is_empty()).then(|| turn.output.clone());
         let usage = turn.usage.normalized(turn.model.as_deref());
@@ -1774,10 +1852,12 @@ mod tests {
 
     #[test]
     fn joins_prompt_blocks_as_text() {
-        assert_eq!(
-            prompt_text(&json!([{"type":"text","text":"first"},{"type":"text","text":"second"}])),
-            "first\n\nsecond"
-        );
+        let (text, images) = build_prompt_payload(
+            &json!([{"type":"text","text":"first"},{"type":"text","text":"second"}]),
+        )
+        .unwrap();
+        assert_eq!(text, "first\n\nsecond");
+        assert!(images.is_empty());
     }
 
     fn resolve_node_binary() -> String {
@@ -2724,13 +2804,19 @@ agents:
                             .for_session(&session_id)
                             .await;
                         if let Some(card) = pending.iter().find(|c| c.run_id == run_id) {
+                            let target_id = card
+                                .options
+                                .iter()
+                                .find(|o| o.id == expected_choice || o.label == expected_choice)
+                                .map(|o| o.id.as_str())
+                                .unwrap_or(expected_choice);
                             state_clone
                                 .pending_run_approvals
                                 .resolve_pending_with_decision(
                                     &state_clone,
                                     &run_id,
                                     &card.approval_id,
-                                    Some(expected_choice),
+                                    Some(target_id),
                                     None,
                                     "http",
                                 )
@@ -2789,5 +2875,551 @@ agents:
                 json!({"hasUI": true, "confirmed": false, "selected": null}),
             ]
         );
+    }
+
+    #[test]
+    fn run_options_admits_pi_model_and_effort_and_rejects_invalid_values() {
+        let entry = Entrypoint {
+            command: Some(vec!["pi".into(), "--mode".into(), "rpc".into()]),
+            extra: [("protocol".into(), json!("pi-rpc"))].into(),
+            ..Entrypoint::default()
+        };
+        let opts = run_options::RunOptions {
+            model: Some("anthropic/claude-sonnet".into()),
+            effort: Some("high".into()),
+            tier: Some("standard".into()),
+            ..Default::default()
+        };
+        let encoded = opts.encode_with_skills(&entry, &[]).unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["model"], "anthropic/claude-sonnet");
+        assert_eq!(parsed["effort"], "high");
+
+        let bad_model = run_options::RunOptions {
+            model: Some("--bad".into()),
+            ..Default::default()
+        };
+        assert!(bad_model.encode_with_skills(&entry, &[]).is_err());
+
+        let bad_effort = run_options::RunOptions {
+            effort: Some("turbo".into()),
+            ..Default::default()
+        };
+        assert!(bad_effort.encode_with_skills(&entry, &[]).is_err());
+
+        let bad_tier = run_options::RunOptions {
+            tier: Some("fast".into()),
+            ..Default::default()
+        };
+        assert!(bad_tier.encode_with_skills(&entry, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_forwards_image_blocks_and_rejects_unsupported_blocks_before_dispatch() {
+        let script = r#"
+const fs = require('node:fs');
+const calls = process.env.FAKE_PI_CALLS;
+const log = (entry) => { if (calls) fs.appendFileSync(calls, JSON.stringify(entry) + '\n'); };
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let idx;
+  while ((idx = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    log({ inbound: cmd });
+    if (cmd.type === 'get_state') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_state', success: true,
+        data: { model: { provider: 'openai', id: 'gpt-5' }, thinkingLevel: 'medium', sessionId: 'pi-img-1' }
+      }) + '\n');
+    } else if (cmd.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_available_models', success: true,
+        data: { models: [{ provider: 'openai', id: 'gpt-5' }] }
+      }) + '\n');
+    } else if (cmd.type === 'prompt') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'prompt', success: true,
+        data: { disposition: 'started' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\n');
+    }
+  }
+});
+"#;
+        let fake = FakePi::new(script).await;
+        let task = fake.prepare_task("describe image", None);
+        let mut user = conversations::message_record(&fake.session.id, "user", &task.prompt);
+        user.id = format!("msg_{}_user", task.id);
+        fake.state.store.upsert_task(&task).await.unwrap();
+        fake.state
+            .store
+            .prepare_prompt_attempt(&task, &user)
+            .await
+            .unwrap();
+        let privacy = stream_privacy::Stream::new(&fake.state);
+        let sink = DeltaSink {
+            store: fake.state.store.as_ref(),
+            task: &task,
+            approvals: &fake.state.pending_run_approvals,
+            media: None,
+            privacy: &privacy,
+        };
+        let bad_blocks = json!([{"type": "audio", "data": "abc"}]);
+        let err = prompt(
+            &fake.state,
+            &fake.session.id,
+            &fake.entry,
+            None,
+            &bad_blocks,
+            sink,
+            Some(&user),
+        )
+        .await
+        .expect_err("unsupported attachment block must be rejected");
+        assert!(err.to_string().contains("audio"));
+        let events_before = fake
+            .state
+            .store
+            .list_events(&fake.session.id, 0)
+            .await
+            .unwrap();
+        assert!(!events_before
+            .iter()
+            .any(|e| e.event_type == "prompt.started"));
+
+        let good_blocks = json!([
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+            {"type": "text", "text": "describe image"}
+        ]);
+        let (out, _) = prompt(
+            &fake.state,
+            &fake.session.id,
+            &fake.entry,
+            None,
+            &good_blocks,
+            sink,
+            Some(&user),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.as_deref(), Some("ok"));
+        let prompt_cmd = fake
+            .calls()
+            .into_iter()
+            .find(|c| c["inbound"]["type"] == "prompt")
+            .expect("prompt command")["inbound"]
+            .clone();
+        assert_eq!(prompt_cmd["message"], "describe image");
+        assert_eq!(
+            prompt_cmd["images"],
+            json!([{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}])
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_stream_followed_by_error_fails_turn() {
+        let script = r#"
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let idx;
+  while ((idx = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'get_state') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_state', success: true,
+        data: { model: { provider: 'openai', id: 'gpt-5' }, thinkingLevel: 'medium', sessionId: 'pi-err-1' }
+      }) + '\n');
+    } else if (cmd.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_available_models', success: true,
+        data: { models: [{ provider: 'openai', id: 'gpt-5' }] }
+      }) + '\n');
+    } else if (cmd.type === 'prompt') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'prompt', success: true,
+        data: { disposition: 'started' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'partial output' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'rate limit exceeded' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\n');
+    }
+  }
+});
+"#;
+        let fake = FakePi::new(script).await;
+        let task = fake.prepare_task("fail after partial", None);
+        let err = fake
+            .execute_task(&task, None)
+            .await
+            .expect_err("error after partial text must fail the turn");
+        assert!(err.to_string().contains("rate limit exceeded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn post_dispatch_eof_preserves_reconciliation_fence() {
+        let script = r#"
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let idx;
+  while ((idx = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'get_state') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_state', success: true,
+        data: { model: { provider: 'openai', id: 'gpt-5' }, thinkingLevel: 'medium', sessionId: 'pi-fence-1' }
+      }) + '\n');
+    } else if (cmd.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_available_models', success: true,
+        data: { models: [{ provider: 'openai', id: 'gpt-5' }] }
+      }) + '\n');
+    } else if (cmd.type === 'prompt') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'prompt', success: true,
+        data: { disposition: 'started' }
+      }) + '\n');
+      setTimeout(() => process.exit(1), 20);
+    }
+  }
+});
+"#;
+        let fake = FakePi::new(script).await;
+        let mut task = fake.prepare_task("crash post dispatch", None);
+        assert!(fake.execute_task(&task, None).await.is_err());
+        let events = fake
+            .state
+            .store
+            .list_events(&fake.session.id, 0)
+            .await
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.event_type == "prompt.provider_failed"),
+            "EOF after dispatch must not record prompt.provider_failed"
+        );
+        task.status = "failed".into();
+        task.last_error = Some("eof".into());
+        task.completed_at = Some(now());
+        task.updated_at = now();
+        assert!(fake
+            .state
+            .store
+            .finish_claimed_task(&task, None, None)
+            .await
+            .unwrap());
+        let persisted = fake.state.store.get_task(&task.id).await.unwrap().unwrap();
+        assert!(
+            persisted.needs_reconciliation(),
+            "EOF after dispatch must keep reconciliation fence"
+        );
+    }
+
+    #[tokio::test]
+    async fn secondary_lane_key_resolves_session_resume_against_session_id() {
+        let script = r#"
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let idx;
+  while ((idx = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'get_state') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_state', success: true,
+        data: { model: { provider: 'openai', id: 'gpt-5' }, thinkingLevel: 'medium', sessionId: 'pi-lane-1' }
+      }) + '\n');
+    } else if (cmd.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_available_models', success: true,
+        data: { models: [{ provider: 'openai', id: 'gpt-5' }] }
+      }) + '\n');
+    } else if (cmd.type === 'prompt') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'prompt', success: true,
+        data: { disposition: 'started' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'lane ok' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\n');
+    }
+  }
+});
+"#;
+        let fake = FakePi::new(script).await;
+        let mut task = fake.prepare_task("secondary lane prompt", None);
+        task.thread_id = Some("thread_wf_2".into());
+        let runtime_key = session_runtime::key(&fake.session.id, &task);
+        assert_ne!(runtime_key, fake.session.id);
+
+        let mut user = conversations::message_record(&fake.session.id, "user", &task.prompt);
+        user.id = format!("msg_{}_user", task.id);
+        fake.state.store.upsert_task(&task).await.unwrap();
+        fake.state
+            .store
+            .prepare_prompt_attempt(&task, &user)
+            .await
+            .unwrap();
+        let privacy = stream_privacy::Stream::new(&fake.state);
+        let sink = DeltaSink {
+            store: fake.state.store.as_ref(),
+            task: &task,
+            approvals: &fake.state.pending_run_approvals,
+            media: None,
+            privacy: &privacy,
+        };
+        let blocks = json!([{"type": "text", "text": task.prompt}]);
+        let (out, _) = prompt(
+            &fake.state,
+            &runtime_key,
+            &fake.entry,
+            None,
+            &blocks,
+            sink,
+            Some(&user),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.as_deref(), Some("lane ok"));
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_steer_settles_unconfirmed_instead_of_requeueing() {
+        let script = r#"
+process.stdin.setEncoding('utf8');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let idx;
+  while ((idx = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === 'get_state') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_state', success: true,
+        data: { model: { provider: 'openai', id: 'gpt-5' }, thinkingLevel: 'medium', sessionId: 'pi-steer-1' }
+      }) + '\n');
+    } else if (cmd.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'get_available_models', success: true,
+        data: { models: [{ provider: 'openai', id: 'gpt-5' }] }
+      }) + '\n');
+    } else if (cmd.type === 'prompt') {
+      process.stdout.write(JSON.stringify({
+        id: cmd.id, type: 'response', command: 'prompt', success: true,
+        data: { disposition: 'started' }
+      }) + '\n');
+      process.stdout.write(JSON.stringify({
+        type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'done' }
+      }) + '\n');
+    } else if (cmd.type === 'steer') {
+      // Settle before sending any response for the steer command.
+      process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\n');
+    }
+  }
+});
+"#;
+        let fake = FakePi::new(script).await;
+        let mut task = fake.prepare_task("steer race", None);
+        let state_for_steer = fake.state.clone();
+        let task_for_steer = task.clone();
+        let steerer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = steer::submit(
+                &state_for_steer,
+                &task_for_steer,
+                "maybe applied",
+                "idem-pi-unconfirmed",
+            )
+            .await;
+        });
+        let (out, _) = fake.execute_task(&task, None).await.unwrap();
+        assert_eq!(out.as_deref(), Some("done"));
+        task.status = "completed".into();
+        task.completed_at = Some(now());
+        task.updated_at = now();
+        assert!(fake
+            .state
+            .store
+            .finish_claimed_task(&task, None, None)
+            .await
+            .unwrap());
+        let _ = steerer.await;
+        let input_key = digest(&json!("idem-pi-unconfirmed"));
+        let input = fake
+            .state
+            .store
+            .steer_input(&task.id, &input_key)
+            .await
+            .unwrap()
+            .expect("steer input persisted");
+        assert_eq!(input.state, "unconfirmed");
+    }
+
+    #[tokio::test]
+    async fn exchange_in_turn_times_out_despite_unrelated_status_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("spam-pi.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const timer = setInterval(() => {
+  process.stdout.write(JSON.stringify({
+    type: 'extension_ui_request', id: 's', method: 'setStatus', statusKey: 'k', statusText: 'busy'
+  }) + '\n');
+}, 15);
+process.stdin.on('end', () => { clearInterval(timer); process.exit(0); });
+"#,
+        )
+        .unwrap();
+        let entry = Entrypoint {
+            command: Some(vec![
+                resolve_node_binary(),
+                script.to_string_lossy().into_owned(),
+            ]),
+            extra: [("protocol".into(), json!("pi-rpc"))].into(),
+            ..Entrypoint::default()
+        };
+        let mut proc = spawn_session(&dir.path().join("sess"), &entry, None, None).unwrap();
+        let store = Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let session = new_session("pi");
+        store.upsert_session(&session).await.unwrap();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "run_spam", "session_id": session.id, "agent_id": "pi",
+            "kind": "prompt", "source": "web", "prompt": "hi", "status": "running",
+            "attempts": 1, "max_attempts": 1, "lease_owner": "w",
+            "lease_until": timestamp_after_seconds(60), "run_after": now(),
+            "created_at": now(), "updated_at": now()
+        }))
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet {
+            team: Default::default(),
+            files: vec![],
+        });
+        let state = AppState::new(directory, store, "local", "127.0.0.1:0", None).unwrap();
+        let privacy = stream_privacy::Stream::new(&state);
+        let sink = DeltaSink {
+            store: state.store.as_ref(),
+            task: &task,
+            approvals: &state.pending_run_approvals,
+            media: None,
+            privacy: &privacy,
+        };
+        let mut turn = TurnState::new(&sink);
+        let started = Instant::now();
+        let err = proc
+            .exchange_in_turn(
+                json!({ "id": "req-1", "type": "get_state" }),
+                180,
+                sink,
+                &mut turn,
+            )
+            .await
+            .expect_err("unrelated status frames must not extend command deadline");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        proc.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn read_record_rejects_unterminated_frame_at_eof() {
+        let script = "process.stdout.write('{\"type\":\"agent_settled\"}');";
+        let mut child = tokio::process::Command::new(resolve_node_binary())
+            .args(["-e", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut buffer = Vec::new();
+        let err = read_record(&mut stdout, &mut buffer)
+            .await
+            .expect_err("EOF without LF must fail framing");
+        assert!(err.to_string().contains("missing LF"), "{err}");
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn relative_cwd_resolves_session_dir_and_prompt_file_to_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("args-pi.cjs");
+        let args_out = dir.path().join("args.json");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const spIdx = args.indexOf('--append-system-prompt');
+const promptExists = spIdx >= 0 && fs.existsSync(args[spIdx + 1]);
+fs.writeFileSync(process.env.ARGS_OUT, JSON.stringify({ args, promptExists }));
+process.exit(0);
+"#,
+        )
+        .unwrap();
+        let rel_cwd = PathBuf::from("target").join("tmp-pi-rel-cwd");
+        let rel_dir = rel_cwd.join("sessions").join("pi-rel");
+        let _ = std::fs::remove_dir_all(&rel_cwd);
+        std::fs::create_dir_all(&rel_cwd).unwrap();
+        let entry = Entrypoint {
+            command: Some(vec![
+                resolve_node_binary(),
+                script.to_string_lossy().into_owned(),
+            ]),
+            extra: [
+                ("protocol".into(), json!("pi-rpc")),
+                ("cwd".into(), json!(rel_cwd.to_string_lossy())),
+                (
+                    "env".into(),
+                    json!({ "ARGS_OUT": args_out.to_string_lossy() }),
+                ),
+            ]
+            .into(),
+            ..Entrypoint::default()
+        };
+        let mut proc = spawn_session(&rel_dir, &entry, Some("be concise"), None).unwrap();
+        proc.shutdown(Duration::from_secs(2)).await;
+        let recorded: Value =
+            serde_json::from_str(&std::fs::read_to_string(&args_out).unwrap()).unwrap();
+        let args: Vec<String> = serde_json::from_value(recorded["args"].clone()).unwrap();
+        let sd_idx = args.iter().position(|a| a == "--session-dir").unwrap();
+        let sp_idx = args
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .unwrap();
+        assert!(Path::new(&args[sd_idx + 1]).is_absolute());
+        assert!(Path::new(&args[sp_idx + 1]).is_absolute());
+        assert_eq!(recorded["promptExists"], true);
+        let expected_abs = std::env::current_dir().unwrap().join(&rel_dir);
+        assert_eq!(PathBuf::from(&args[sd_idx + 1]), expected_abs);
+        let _ = std::fs::remove_dir_all(&rel_cwd);
     }
 }

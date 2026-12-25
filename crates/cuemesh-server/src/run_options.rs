@@ -121,7 +121,7 @@ pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
     let Some(entrypoint) = agent.entrypoints.get("acp") else {
         return json!({"models": [], "efforts": [], "tiers": []});
     };
-    if codex_app_server::matches(entrypoint) {
+    if codex_app_server::matches(entrypoint) || pi_rpc::matches(entrypoint) {
         let models = if entrypoint
             .extra
             .get("models")
@@ -280,7 +280,7 @@ impl RunOptions {
             || self.tier.is_some()
             || self.skill_ids.is_some();
         if has_model_or_effort_opts {
-            if codex_app_server::matches(entrypoint) {
+            if codex_app_server::matches(entrypoint) || pi_rpc::matches(entrypoint) {
                 if let Some(model) = self.model.as_deref() {
                     if model.is_empty()
                         || model.starts_with('-')

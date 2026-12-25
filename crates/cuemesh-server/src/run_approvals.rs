@@ -1,11 +1,18 @@
 use super::*;
 
 const APPROVAL_TTL_SECS: i64 = 300;
+const MAX_APPROVAL_TEXT_BYTES: usize = 64 * 1024;
 
 type PendingMap = HashMap<(String, String), PendingApprovalEntry>;
 
 #[derive(Clone, Default)]
 pub(crate) struct PendingRunApprovals(Arc<Mutex<PendingMap>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApprovalReply {
+    option_id: String,
+    value: Option<String>,
+}
 
 struct PendingApprovalEntry {
     slot: Arc<ApprovalSlot>,
@@ -17,7 +24,9 @@ struct PendingApprovalEntry {
     expires_at: String,
     expires_at_unix: i64,
     options: Vec<ApprovalOptionView>,
-    sender: tokio::sync::oneshot::Sender<String>,
+    value_option_ids: std::collections::HashSet<String>,
+    text_option_ids: std::collections::HashSet<String>,
+    sender: tokio::sync::oneshot::Sender<ApprovalReply>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,12 +57,16 @@ pub(crate) struct ApprovalOptionView {
     pub(crate) label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) accepts_text: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DecideRunApprovalInput {
     option_id: String,
+    #[serde(default)]
+    value: Option<String>,
 }
 
 // Each registration has its own identity, even if a run and approval ID are reused.
@@ -127,6 +140,26 @@ fn approval_choice(value: &str) -> Option<&'static str> {
     }
 }
 
+fn classify_entry_option(
+    entry: &PendingApprovalEntry,
+    opt: &ApprovalOptionView,
+) -> Option<&'static str> {
+    // Opaque value-returning options (e.g. Pi `select`/`input`/`editor`) must
+    // never be classified as allow/deny or exempt from DCC host verification.
+    if entry.value_option_ids.contains(&opt.id) {
+        return None;
+    }
+    classify_approval_option(opt)
+}
+
+fn task_bound_call(task: &TaskRecord) -> Option<String> {
+    task.context
+        .as_ref()
+        .filter(|ctx| ctx["kind"] == "dcc" && task.source == "live")
+        .and_then(|ctx| ctx["attrs"]["call_id"].as_str())
+        .map(str::to_owned)
+}
+
 pub(super) fn has_allow_option(request: &Value) -> bool {
     parse_permission_options(request)
         .iter()
@@ -138,6 +171,7 @@ pub(crate) struct PreparedApproval {
     slot: Arc<ApprovalSlot>,
     task: TaskRecord,
     chosen: String,
+    value: Option<String>,
     source: &'static str,
 }
 
@@ -184,12 +218,12 @@ impl PendingRunApprovals {
                 let allow_option_id = entry
                     .options
                     .iter()
-                    .find(|o| classify_approval_option(o) == Some("allow"))
+                    .find(|o| classify_entry_option(entry, o) == Some("allow"))
                     .map(|o| o.id.clone());
                 let deny_option_id = entry
                     .options
                     .iter()
-                    .find(|o| classify_approval_option(o) == Some("deny"))
+                    .find(|o| classify_entry_option(entry, o) == Some("deny"))
                     .map(|o| o.id.clone());
                 PendingApprovalInspect {
                     bound_call: entry.bound_call.clone(),
@@ -215,8 +249,39 @@ impl PendingRunApprovals {
         decision: Option<&str>,
         source: &'static str,
     ) -> Result<Option<String>, ServerError> {
+        self.resolve_pending_with_value(
+            state,
+            run_id,
+            approval_id,
+            option_id,
+            decision,
+            None,
+            source,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_pending_with_value(
+        &self,
+        state: &AppState,
+        run_id: &str,
+        approval_id: &str,
+        option_id: Option<&str>,
+        decision: Option<&str>,
+        value: Option<&str>,
+        source: &'static str,
+    ) -> Result<Option<String>, ServerError> {
         let Some(prepared) = self
-            .prepare_decision(state, run_id, approval_id, option_id, decision, source)
+            .prepare_decision_with_value(
+                state,
+                run_id,
+                approval_id,
+                option_id,
+                decision,
+                value,
+                source,
+            )
             .await?
         else {
             return Ok(None);
@@ -231,6 +296,29 @@ impl PendingRunApprovals {
         approval_id: &str,
         option_id: Option<&str>,
         decision: Option<&str>,
+        source: &'static str,
+    ) -> Result<Option<PreparedApproval>, ServerError> {
+        self.prepare_decision_with_value(
+            state,
+            run_id,
+            approval_id,
+            option_id,
+            decision,
+            None,
+            source,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_decision_with_value(
+        &self,
+        state: &AppState,
+        run_id: &str,
+        approval_id: &str,
+        option_id: Option<&str>,
+        decision: Option<&str>,
+        value: Option<&str>,
         source: &'static str,
     ) -> Result<Option<PreparedApproval>, ServerError> {
         let guard = self.0.lock().await;
@@ -249,7 +337,7 @@ impl PendingRunApprovals {
                 )));
             };
             if let Some(dec) = decision {
-                if classify_approval_option(opt) != Some(dec) {
+                if classify_entry_option(existing, opt) != Some(dec) {
                     return Err(ServerError::InvalidRequest(format!(
                         "option_id '{oid}' does not confirm decision '{dec}'"
                     )));
@@ -260,7 +348,7 @@ impl PendingRunApprovals {
             let matched = existing
                 .options
                 .iter()
-                .find(|o| classify_approval_option(o) == Some(dec))
+                .find(|o| classify_entry_option(existing, o) == Some(dec))
                 .map(|o| o.id.clone());
             let Some(oid) = matched else {
                 return Err(ServerError::InvalidRequest(format!(
@@ -274,13 +362,33 @@ impl PendingRunApprovals {
             ));
         };
 
+        let accepted_value = match value {
+            Some(_) if !existing.text_option_ids.contains(&chosen) => {
+                return Err(ServerError::InvalidRequest(format!(
+                    "option_id '{chosen}' does not accept text input"
+                )));
+            }
+            Some(text) if text.len() > MAX_APPROVAL_TEXT_BYTES => {
+                return Err(ServerError::InvalidRequest(
+                    "approval text value exceeds 64 KiB limit".into(),
+                ));
+            }
+            Some(text) => Some(text.to_owned()),
+            None if existing.text_option_ids.contains(&chosen) => {
+                return Err(ServerError::InvalidRequest(format!(
+                    "value is required for option_id '{chosen}'"
+                )));
+            }
+            None => None,
+        };
+
         // Only a known rejection can bypass process verification. The HTTP,
         // MCP and voice paths must all check the same execution attempt.
         let declining = existing
             .options
             .iter()
             .find(|opt| opt.id == chosen)
-            .and_then(classify_approval_option)
+            .and_then(|opt| classify_entry_option(existing, opt))
             == Some("deny");
         let attempt = existing.attempt;
         let slot = existing.slot.clone();
@@ -299,6 +407,7 @@ impl PendingRunApprovals {
             slot,
             task,
             chosen,
+            value: accepted_value,
             source,
         }))
     }
@@ -372,7 +481,11 @@ impl PendingRunApprovals {
         let mut pending = self.0.lock().await;
         let entry = slot.take(&mut pending).ok_or_else(missing)?;
         // A false receipt fences a stopped or superseded attempt permanently.
-        if !stored || !active(&entry) || entry.sender.send(prepared.chosen.clone()).is_err() {
+        let reply = ApprovalReply {
+            option_id: prepared.chosen.clone(),
+            value: prepared.value.clone(),
+        };
+        if !stored || !active(&entry) || entry.sender.send(reply).is_err() {
             return Err(missing());
         }
         Ok(())
@@ -426,6 +539,7 @@ fn parse_permission_options(params: &Value) -> Vec<ApprovalOptionView> {
                 id: id.to_owned(),
                 label: label.to_owned(),
                 kind,
+                accepts_text: false,
             });
         }
     }
@@ -468,7 +582,7 @@ pub(super) async fn request_acp_permission(
         .or_else(|| params.get("detail"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+    let (sender, receiver) = tokio::sync::oneshot::channel::<ApprovalReply>();
     let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
         slot.key.clone(),
@@ -476,18 +590,14 @@ pub(super) async fn request_acp_permission(
             slot: slot.clone(),
             session_id: session_id.to_owned(),
             attempt: sink.task.attempts,
-            bound_call: sink
-                .task
-                .context
-                .as_ref()
-                .filter(|ctx| ctx["kind"] == "dcc" && sink.task.source == "live")
-                .and_then(|ctx| ctx["attrs"]["call_id"].as_str())
-                .map(str::to_owned),
+            bound_call: task_bound_call(sink.task),
             title: title.to_owned(),
             detail: detail.to_owned(),
             expires_at: expires_at.clone(),
             expires_at_unix,
             options: options.clone(),
+            value_option_ids: std::collections::HashSet::new(),
+            text_option_ids: std::collections::HashSet::new(),
             sender,
         },
     );
@@ -523,7 +633,7 @@ pub(super) async fn request_acp_permission(
     match decision {
         Ok(Ok(selected)) => Ok(Some(json!({
             "outcome": "selected",
-            "optionId": selected,
+            "optionId": selected.option_id,
         }))),
         Ok(Err(_)) => Err(ServerError::InvalidRequest("run stopped".into())),
         Err(_) => {
@@ -554,6 +664,8 @@ struct PiUiPlan {
     detail: String,
     options: Vec<ApprovalOptionView>,
     replies: HashMap<String, PiUiReplyKind>,
+    value_option_ids: std::collections::HashSet<String>,
+    text_option_ids: std::collections::HashSet<String>,
 }
 
 impl PiUiReplyKind {
@@ -587,20 +699,24 @@ fn is_pi_fire_and_forget_method(method: &str) -> bool {
 
 fn build_pi_select_options(
     params: &Value,
-) -> (Vec<ApprovalOptionView>, HashMap<String, PiUiReplyKind>) {
+) -> (
+    Vec<ApprovalOptionView>,
+    HashMap<String, PiUiReplyKind>,
+    std::collections::HashSet<String>,
+) {
     let mut out = Vec::new();
     let mut replies = HashMap::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut value_option_ids = std::collections::HashSet::new();
     if let Some(items) = params.get("options").and_then(Value::as_array) {
         for (index, item) in items.iter().enumerate() {
-            let (raw_value, label, kind) = if let Some(text) = item.as_str() {
+            let (raw_value, raw_label) = if let Some(text) = item.as_str() {
                 let trimmed = text.trim();
                 let label = if trimmed.is_empty() {
                     format!("Option {}", index + 1)
                 } else {
                     trimmed.to_owned()
                 };
-                (text.to_owned(), label, None)
+                (text.to_owned(), label)
             } else {
                 let Some(raw) = item
                     .get("value")
@@ -619,35 +735,22 @@ fn build_pi_select_options(
                 if label.is_empty() {
                     continue;
                 }
-                let kind = item
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                (raw.to_owned(), label.to_owned(), kind)
+                (raw.to_owned(), label.to_owned())
             };
-            let candidate = raw_value.trim();
-            let id = if conversations::identifier(candidate, "option_id").is_ok()
-                && !candidate.eq_ignore_ascii_case("cancel")
-                && !seen.contains(candidate)
-            {
-                candidate.to_owned()
-            } else {
-                let mut fallback = format!("option_{index}");
-                let mut suffix = index;
-                while seen.contains(&fallback) {
-                    suffix += 1;
-                    fallback = format!("option_{suffix}");
-                }
-                fallback
-            };
-            seen.insert(id.clone());
+            // Always use opaque option IDs so raw values (secrets or deny/cancel
+            // strings) never leak into events/summaries or alter decision semantics.
+            let id = format!("option_{index}");
+            value_option_ids.insert(id.clone());
             replies.insert(id.clone(), PiUiReplyKind::Value(raw_value));
-            out.push(ApprovalOptionView { id, label, kind });
+            out.push(ApprovalOptionView {
+                id,
+                label: redact_secrets(&raw_label),
+                kind: None,
+                accepts_text: false,
+            });
         }
     }
-    (out, replies)
+    (out, replies, value_option_ids)
 }
 
 fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
@@ -658,21 +761,23 @@ fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
     if is_pi_fire_and_forget_method(method) {
         return None;
     }
-    let title = params
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Approve pi extension request")
-        .to_owned();
-    let detail = params
-        .get("message")
-        .or_else(|| params.get("prefill"))
-        .or_else(|| params.get("placeholder"))
-        .or_else(|| params.get("detail"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let title = redact_secrets(
+        params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Approve pi extension request"),
+    );
+    let detail = redact_secrets(
+        params
+            .get("message")
+            .or_else(|| params.get("prefill"))
+            .or_else(|| params.get("placeholder"))
+            .or_else(|| params.get("detail"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
 
     match method {
         "confirm" => {
@@ -681,16 +786,19 @@ fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
                     id: "confirm".into(),
                     label: "Confirm".into(),
                     kind: Some("allow_once".into()),
+                    accepts_text: false,
                 },
                 ApprovalOptionView {
                     id: "deny".into(),
                     label: "Deny".into(),
                     kind: Some("reject_once".into()),
+                    accepts_text: false,
                 },
                 ApprovalOptionView {
                     id: "cancel".into(),
                     label: "Cancel".into(),
                     kind: Some("cancel".into()),
+                    accepts_text: false,
                 },
             ];
             let replies = HashMap::from([
@@ -703,45 +811,51 @@ fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
                 detail,
                 options,
                 replies,
+                value_option_ids: std::collections::HashSet::new(),
+                text_option_ids: std::collections::HashSet::new(),
             })
         }
         "select" => {
-            let (mut options, mut replies) = build_pi_select_options(params);
+            let (mut options, mut replies, value_option_ids) = build_pi_select_options(params);
             if options.is_empty() {
                 return Some(PiUiPlan {
                     title,
                     detail,
                     options: Vec::new(),
                     replies,
+                    value_option_ids,
+                    text_option_ids: std::collections::HashSet::new(),
                 });
             }
-            let cancel_id = if replies.contains_key("cancel") {
-                "__pi_cancel".to_owned()
-            } else {
-                "cancel".to_owned()
-            };
             options.push(ApprovalOptionView {
-                id: cancel_id.clone(),
+                id: "cancel".into(),
                 label: "Cancel".into(),
                 kind: Some("cancel".into()),
+                accepts_text: false,
             });
-            replies.insert(cancel_id, PiUiReplyKind::Cancelled);
+            replies.insert("cancel".into(), PiUiReplyKind::Cancelled);
             Some(PiUiPlan {
                 title,
                 detail,
                 options,
                 replies,
+                value_option_ids,
+                text_option_ids: std::collections::HashSet::new(),
             })
         }
         "editor" => {
             let mut options = Vec::new();
             let mut replies = HashMap::new();
+            let mut value_option_ids = std::collections::HashSet::new();
+            let mut text_option_ids = std::collections::HashSet::new();
             if let Some(prefill) = params.get("prefill").and_then(Value::as_str) {
                 options.push(ApprovalOptionView {
                     id: "accept_prefill".into(),
                     label: "Submit prefill".into(),
-                    kind: Some("allow_once".into()),
+                    kind: None,
+                    accepts_text: false,
                 });
+                value_option_ids.insert("accept_prefill".into());
                 replies.insert(
                     "accept_prefill".into(),
                     PiUiReplyKind::Value(prefill.to_owned()),
@@ -750,14 +864,25 @@ fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
                 options.push(ApprovalOptionView {
                     id: "submit_empty".into(),
                     label: "Submit empty".into(),
-                    kind: Some("allow_once".into()),
+                    kind: None,
+                    accepts_text: false,
                 });
+                value_option_ids.insert("submit_empty".into());
                 replies.insert("submit_empty".into(), PiUiReplyKind::Value(String::new()));
             }
+            options.push(ApprovalOptionView {
+                id: "submit_text".into(),
+                label: "Submit text".into(),
+                kind: None,
+                accepts_text: true,
+            });
+            value_option_ids.insert("submit_text".into());
+            text_option_ids.insert("submit_text".into());
             options.push(ApprovalOptionView {
                 id: "cancel".into(),
                 label: "Cancel".into(),
                 kind: Some("cancel".into()),
+                accepts_text: false,
             });
             replies.insert("cancel".into(), PiUiReplyKind::Cancelled);
             Some(PiUiPlan {
@@ -765,6 +890,8 @@ fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
                 detail,
                 options,
                 replies,
+                value_option_ids,
+                text_option_ids,
             })
         }
         // `input` and any future interactive dialog methods require an explicit
@@ -774,23 +901,36 @@ fn plan_pi_ui_dialog(params: &Value) -> Option<PiUiPlan> {
                 ApprovalOptionView {
                     id: "submit_empty".into(),
                     label: "Submit empty".into(),
-                    kind: Some("allow_once".into()),
+                    kind: None,
+                    accepts_text: false,
+                },
+                ApprovalOptionView {
+                    id: "submit_text".into(),
+                    label: "Submit text".into(),
+                    kind: None,
+                    accepts_text: true,
                 },
                 ApprovalOptionView {
                     id: "cancel".into(),
                     label: "Cancel".into(),
                     kind: Some("cancel".into()),
+                    accepts_text: false,
                 },
             ];
             let replies = HashMap::from([
                 ("submit_empty".into(), PiUiReplyKind::Value(String::new())),
                 ("cancel".into(), PiUiReplyKind::Cancelled),
             ]);
+            let value_option_ids =
+                std::collections::HashSet::from(["submit_empty".into(), "submit_text".into()]);
+            let text_option_ids = std::collections::HashSet::from(["submit_text".into()]);
             Some(PiUiPlan {
                 title,
                 detail,
                 options,
                 replies,
+                value_option_ids,
+                text_option_ids,
             })
         }
     }
@@ -835,7 +975,7 @@ pub(super) async fn request_pi_ui_request(
     let expires_dt = Utc::now() + ChronoDuration::milliseconds(ttl_ms.max(1_000));
     let expires_at = expires_dt.to_rfc3339();
     let expires_at_unix = expires_dt.timestamp();
-    let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+    let (sender, receiver) = tokio::sync::oneshot::channel::<ApprovalReply>();
     let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
         slot.key.clone(),
@@ -843,12 +983,14 @@ pub(super) async fn request_pi_ui_request(
             slot: slot.clone(),
             session_id: session_id.to_owned(),
             attempt: sink.task.attempts,
-            bound_call: None,
+            bound_call: task_bound_call(sink.task),
             title: plan.title.clone(),
             detail: plan.detail.clone(),
             expires_at: expires_at.clone(),
             expires_at_unix,
             options: plan.options.clone(),
+            value_option_ids: plan.value_option_ids.clone(),
+            text_option_ids: plan.text_option_ids.clone(),
             sender,
         },
     );
@@ -864,8 +1006,8 @@ pub(super) async fn request_pi_ui_request(
             "attempt": sink.task.attempts,
             "approval_id": approval_id,
             "provider": "pi-rpc",
-            "title": redact_secrets(&plan.title),
-            "detail": redact_secrets(&plan.detail),
+            "title": plan.title,
+            "detail": plan.detail,
             "expires_at": expires_at,
             "options": plan.options,
         }),
@@ -879,11 +1021,17 @@ pub(super) async fn request_pi_ui_request(
     }
     match timeout(wait_duration, receiver).await {
         Ok(Ok(selected)) => {
-            let reply = plan
-                .replies
-                .get(&selected)
-                .cloned()
-                .unwrap_or(PiUiReplyKind::Cancelled);
+            let reply = if let (Some(text), true) = (
+                selected.value,
+                plan.text_option_ids.contains(&selected.option_id),
+            ) {
+                PiUiReplyKind::Value(text)
+            } else {
+                plan.replies
+                    .get(&selected.option_id)
+                    .cloned()
+                    .unwrap_or(PiUiReplyKind::Cancelled)
+            };
             Ok(Some(reply.into_wire(request_id)))
         }
         Ok(Err(_)) => Err(ServerError::InvalidRequest("run stopped".into())),
@@ -910,12 +1058,13 @@ pub(super) async fn decide(
     conversations::identifier(&input.option_id, "option_id")?;
     state
         .pending_run_approvals
-        .resolve_pending_with_decision(
+        .resolve_pending_with_value(
             &state,
             &run_id,
             &approval_id,
             Some(&input.option_id),
             None,
+            input.value.as_deref(),
             "http",
         )
         .await?
