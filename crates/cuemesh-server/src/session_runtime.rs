@@ -127,6 +127,7 @@ pub(super) fn managed_stdio(entry: &cuemesh_manifest::Entrypoint) -> bool {
         && entry.endpoint.is_none()
         && !is_claude_cli(entry)
         && !codex_app_server::matches(entry)
+        && !pi_rpc::matches(entry)
 }
 
 pub(super) async fn get_options(

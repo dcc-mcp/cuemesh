@@ -16,7 +16,7 @@ const MAX_CONCURRENT_PROBES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Availability {
+pub(super) enum Availability {
     Available,
     Checking,
     NeedsLogin,
@@ -38,7 +38,7 @@ struct RuntimeDefinition {
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 22] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
@@ -230,8 +230,18 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 21] = [
         protocol: None,
     },
     RuntimeDefinition {
-        id: "pi-acp",
+        id: "pi",
         name: "Pi",
+        program: "pi",
+        aliases: &[],
+        provider: "pi",
+        agent_type: AgentType::Generic,
+        args: &["--mode", "rpc"],
+        protocol: Some("pi-rpc"),
+    },
+    RuntimeDefinition {
+        id: "pi-acp",
+        name: "Pi ACP",
         program: "pi-acp",
         aliases: &[],
         provider: "pi",
@@ -628,6 +638,7 @@ async fn probe(definition: RuntimeDefinition, workspace: &Path) -> Availability 
     match definition.id {
         "claude-code" => probe_claude(definition.program).await,
         "codex" => probe_codex(definition.program).await,
+        "pi" => super::pi_rpc::probe(&definition.entrypoint(workspace)).await,
         "openmausbot" => bot_availability(openmausbot::probe().await),
         // DSH mounts a complete plugin profile before it reads initialize.
         "dsh" => probe_acp(definition.entrypoint(workspace), workspace, 30_000).await,
@@ -818,6 +829,14 @@ fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
             "@tencent-ai/codebuddy-code/bin/codebuddy"
         }
         "dsh" => "@deepseek-ai/dsh/lib/bin.js",
+        "pi" => [
+            "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "@earendil-works/pi-coding-agent/dist/cli.js",
+            "@mariozechner/pi-coding-agent/dist/bundle/cli.js",
+            "@mariozechner/pi-coding-agent/dist/cli.js",
+        ]
+        .into_iter()
+        .find(|candidate| modules.join(candidate).is_file())?,
         "gemini" => "@google/gemini-cli/bundle/gemini.js",
         "copilot" => "@github/copilot/npm-loader.js",
         "qwen" => [
@@ -876,8 +895,8 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("qoder", "Qoder", "qoder"),
         ("auggie", "Auggie", "auggie"),
         ("mistral-vibe", "Mistral Vibe", "vibe-acp"),
-        ("pi-acp", "Pi ACP", "pi-acp"),
         ("pi", "Pi", "pi"),
+        ("pi-acp", "Pi ACP", "pi-acp"),
         ("magpie", "Magpie Gateway", "magpie"),
     ]
     .into_iter()
@@ -1173,6 +1192,14 @@ mod tests {
                     Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
                     Missing, Missing, Available,
                 ]),
+                Ready("pi"),
+            ),
+            (
+                fill(&[
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Available,
+                ]),
                 Ready("pi-acp"),
             ),
             (
@@ -1246,6 +1273,7 @@ mod tests {
                 "qoder",
                 "auggie",
                 "mistral-vibe",
+                "pi",
                 "pi-acp",
                 "dsh",
                 "openmausbot",
@@ -1267,6 +1295,31 @@ mod tests {
                 .agent_type,
             AgentType::OpenCode
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_npm_pi_entrypoints_across_current_and_legacy_packages() {
+        for rel in [
+            "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "@earendil-works/pi-coding-agent/dist/cli.js",
+            "@mariozechner/pi-coding-agent/dist/cli.js",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let shim = dir.path().join("pi.cmd");
+            std::fs::write(&shim, "@echo off\r\n").unwrap();
+            let fake_node = dir.path().join("node.exe");
+            std::fs::write(&fake_node, b"MZ").unwrap();
+            let cli = dir.path().join("node_modules").join(rel);
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "// pi cli").unwrap();
+
+            let cmd = npm_runtime_command("pi", &shim).expect("pi npm entrypoint should resolve");
+            let std_cmd = cmd.as_std();
+            assert_eq!(Path::new(std_cmd.get_program()), fake_node);
+            let args: Vec<_> = std_cmd.get_args().map(Path::new).collect();
+            assert_eq!(args, vec![cli.as_path()]);
+        }
     }
 
     #[test]

@@ -16,18 +16,22 @@ fn spoken_prompt_and_resolution_share_the_same_option_semantics() {
     }
 }
 
-async fn register(approvals: &PendingRunApprovals) -> tokio::sync::oneshot::Receiver<String> {
+async fn register(
+    approvals: &PendingRunApprovals,
+) -> tokio::sync::oneshot::Receiver<ApprovalReply> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let options = vec![
         ApprovalOptionView {
             id: "accept".into(),
             label: "Allow once".into(),
             kind: Some("allow_once".into()),
+            accepts_text: false,
         },
         ApprovalOptionView {
             id: "decline".into(),
             label: "Decline".into(),
             kind: Some("reject_once".into()),
+            accepts_text: false,
         },
     ];
     let slot = ApprovalSlot::new(("run_1".into(), "appr_1".into()));
@@ -43,6 +47,8 @@ async fn register(approvals: &PendingRunApprovals) -> tokio::sync::oneshot::Rece
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options,
+            value_option_ids: std::collections::HashSet::new(),
+            text_option_ids: std::collections::HashSet::new(),
             sender: tx,
         },
     );
@@ -147,7 +153,7 @@ async fn failed_resolution_write_preserves_the_waiter_for_exactly_one_retry() {
         (left, right),
         (Ok(_), Err(ServerError::NotFound(_))) | (Err(ServerError::NotFound(_)), Ok(_))
     ));
-    assert_eq!(receiver.await.unwrap(), "decline");
+    assert_eq!(receiver.await.unwrap().option_id, "decline");
     assert!(approvals.for_session("ses_1").await.is_empty());
     let events = state.store.list_events("ses_1", -1).await.unwrap();
     assert_eq!(events.len(), 1);
@@ -197,7 +203,7 @@ async fn stale_selection_and_cleanup_leave_a_same_key_replacement_intact() {
         .commit_decision(&state, prepare_decline(&state).await)
         .await
         .unwrap();
-    assert_eq!(replacement.await.unwrap(), "decline");
+    assert_eq!(replacement.await.unwrap().option_id, "decline");
 }
 
 #[tokio::test]
@@ -288,5 +294,312 @@ async fn dropping_the_write_future_releases_only_its_reservation() {
     assert!(futures_util::poll!(&mut saving).is_pending());
     drop(saving);
     approvals.commit_decision(&state, prepared).await.unwrap();
-    assert_eq!(receiver.await.unwrap(), "decline");
+    assert_eq!(receiver.await.unwrap().option_id, "decline");
+}
+
+#[test]
+fn plans_pi_extension_ui_dialogs_and_skips_fire_and_forget_notifications() {
+    for method in [
+        "notify",
+        "setStatus",
+        "setWidget",
+        "setTitle",
+        "set_editor_text",
+    ] {
+        assert!(
+            plan_pi_ui_dialog(&json!({
+                "type": "extension_ui_request",
+                "id": "ui-1",
+                "method": method,
+                "message": "Heads up"
+            }))
+            .is_none(),
+            "{method} is fire-and-forget and must not open a pending dialog"
+        );
+    }
+
+    let select_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-2",
+        "method": "select",
+        "title": "Allow dangerous command?",
+        "options": ["Allow", "Block"]
+    }))
+    .expect("select dialog plan");
+    assert_eq!(select_plan.options.len(), 3);
+    assert_eq!(select_plan.options[0].id, "option_0");
+    assert_eq!(select_plan.options[0].label, "Allow");
+    assert!(select_plan.options[0].kind.is_none());
+    assert_eq!(select_plan.options[1].id, "option_1");
+    assert_eq!(select_plan.options[1].label, "Block");
+    assert!(select_plan.options[1].kind.is_none());
+    assert_eq!(select_plan.options[2].id, "cancel");
+    assert_eq!(
+        select_plan.replies["option_0"].clone().into_wire("ui-2"),
+        json!({"type": "extension_ui_response", "id": "ui-2", "value": "Allow"})
+    );
+    assert_eq!(
+        select_plan.replies["cancel"].clone().into_wire("ui-2"),
+        json!({"type": "extension_ui_response", "id": "ui-2", "cancelled": true})
+    );
+    assert!(select_plan.value_option_ids.contains("option_0"));
+    assert!(select_plan.value_option_ids.contains("option_1"));
+    assert!(!select_plan.value_option_ids.contains("cancel"));
+
+    let confirm_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-3",
+        "method": "confirm",
+        "title": "Clear session?",
+        "message": "All messages will be lost."
+    }))
+    .expect("confirm dialog plan");
+    assert_eq!(
+        confirm_plan.replies["confirm"].clone().into_wire("ui-3"),
+        json!({"type": "extension_ui_response", "id": "ui-3", "confirmed": true})
+    );
+    assert_eq!(
+        confirm_plan.replies["deny"].clone().into_wire("ui-3"),
+        json!({"type": "extension_ui_response", "id": "ui-3", "confirmed": false})
+    );
+    assert_eq!(
+        confirm_plan.replies["cancel"].clone().into_wire("ui-3"),
+        json!({"type": "extension_ui_response", "id": "ui-3", "cancelled": true})
+    );
+
+    let editor_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-4",
+        "method": "editor",
+        "title": "Edit",
+        "prefill": "hello"
+    }))
+    .expect("editor dialog plan");
+    assert_eq!(
+        editor_plan.replies["accept_prefill"]
+            .clone()
+            .into_wire("ui-4"),
+        json!({"type": "extension_ui_response", "id": "ui-4", "value": "hello"})
+    );
+    assert!(editor_plan.text_option_ids.contains("submit_text"));
+    assert!(editor_plan
+        .options
+        .iter()
+        .any(|o| o.id == "submit_text" && o.accepts_text));
+
+    let input_plan = plan_pi_ui_dialog(&json!({
+        "type": "extension_ui_request",
+        "id": "ui-5",
+        "method": "input",
+        "title": "Enter value"
+    }))
+    .expect("input dialog plan");
+    assert!(input_plan.text_option_ids.contains("submit_text"));
+    assert_eq!(
+        input_plan.replies["cancel"].clone().into_wire("ui-5"),
+        json!({"type": "extension_ui_response", "id": "ui-5", "cancelled": true})
+    );
+}
+
+#[tokio::test]
+async fn pi_select_redacts_secrets_uses_opaque_ids_blocks_deny_bypass_and_binds_call() {
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let secret = "sk-proj-1234567890abcdefghijklmnop";
+    let secret_kv = format!("api_key={secret}");
+    let task: TaskRecord = serde_json::from_value(json!({
+        "id": "run_pi_sec", "session_id": "ses_1", "agent_id": "agent",
+        "kind": "prompt", "source": "live", "prompt": "test", "status": "running",
+        "context": { "kind": "dcc", "attrs": { "call_id": "call_live_42" } },
+        "attempts": 1, "max_attempts": 1, "lease_owner": "worker",
+        "lease_until": timestamp_after_seconds(120), "run_after": now(),
+        "created_at": now(), "updated_at": now()
+    }))
+    .unwrap();
+    state.store.upsert_task(&task).await.unwrap();
+    let privacy = stream_privacy::Stream::new(&state);
+    let sink = DeltaSink {
+        store: state.store.as_ref(),
+        task: &task,
+        approvals: &state.pending_run_approvals,
+        media: None,
+        privacy: &privacy,
+    };
+    let params = json!({
+        "type": "extension_ui_request",
+        "id": "ui-sec-1",
+        "method": "select",
+        "timeout": 5000,
+        "title": format!("Pick key {secret_kv}"),
+        "message": format!("Detail {secret_kv}"),
+        "options": [
+            { "value": secret, "label": "deny", "kind": "reject_once" },
+            { "value": "safe", "label": format!("Use {secret_kv}") }
+        ]
+    });
+
+    let state_clone = state.clone();
+    let handle = tokio::spawn(async move {
+        let mut saw_card = false;
+        for _ in 0..100 {
+            let cards = state_clone.pending_run_approvals.for_session("ses_1").await;
+            if let Some(card) = cards.iter().find(|c| c.run_id == "run_pi_sec") {
+                saw_card = true;
+                assert!(!card.title.contains(secret));
+                assert!(!card.detail.contains(secret));
+                assert_eq!(card.options[0].id, "option_0");
+                assert!(card.options[0].kind.is_none());
+                assert!(!card.options[1].label.contains(secret));
+                // Verify bound_call is preserved for Live Call voice resolution.
+                let peek = state_clone
+                    .pending_run_approvals
+                    .peek_for_call("ses_1", Some("call_live_42"))
+                    .await
+                    .expect("bound card");
+                assert_eq!(peek.bound_call.as_deref(), Some("call_live_42"));
+                // The spoofed "deny" / "reject_once" select option must not be classified as deny.
+                assert_eq!(peek.deny_option_id.as_deref(), Some("cancel"));
+                assert!(peek.allow_option_id.is_none());
+                // Passing text value to a select option must be rejected.
+                let text_err = state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_value(
+                        &state_clone,
+                        "run_pi_sec",
+                        &card.approval_id,
+                        Some("option_0"),
+                        None,
+                        Some("injected"),
+                        "http",
+                    )
+                    .await;
+                assert!(matches!(text_err, Err(ServerError::InvalidRequest(_))));
+                // Passing decision="deny" for option_0 must be rejected.
+                let deny_err = state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_decision(
+                        &state_clone,
+                        "run_pi_sec",
+                        &card.approval_id,
+                        Some("option_0"),
+                        Some("deny"),
+                        "http",
+                    )
+                    .await;
+                assert!(matches!(deny_err, Err(ServerError::InvalidRequest(_))));
+                // Resolving option_0 delivers the original raw value on the wire only.
+                state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_decision(
+                        &state_clone,
+                        "run_pi_sec",
+                        &card.approval_id,
+                        Some("option_0"),
+                        None,
+                        "http",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(saw_card, "pi select approval card never appeared");
+    });
+
+    let reply = request_pi_ui_request(sink, &params).await.unwrap().unwrap();
+    handle.await.unwrap();
+    assert_eq!(
+        reply,
+        json!({"type": "extension_ui_response", "id": "ui-sec-1", "value": secret})
+    );
+    // Stored events must never contain the raw secret.
+    let events = state.store.list_events("ses_1", -1).await.unwrap();
+    let serialized = serde_json::to_string(&events).unwrap();
+    assert!(
+        !serialized.contains(secret),
+        "secret leaked into events: {serialized}"
+    );
+}
+
+#[tokio::test]
+async fn pi_input_and_editor_accept_explicit_text_without_persisting_value() {
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let secret_text = "sk-user-entered-1234567890abcdef";
+    let task: TaskRecord = serde_json::from_value(json!({
+        "id": "run_pi_input", "session_id": "ses_1", "agent_id": "agent",
+        "kind": "prompt", "source": "web", "prompt": "test", "status": "running",
+        "attempts": 1, "max_attempts": 1, "lease_owner": "worker",
+        "lease_until": timestamp_after_seconds(120), "run_after": now(),
+        "created_at": now(), "updated_at": now()
+    }))
+    .unwrap();
+    state.store.upsert_task(&task).await.unwrap();
+    let privacy = stream_privacy::Stream::new(&state);
+    let sink = DeltaSink {
+        store: state.store.as_ref(),
+        task: &task,
+        approvals: &state.pending_run_approvals,
+        media: None,
+        privacy: &privacy,
+    };
+    let params = json!({
+        "type": "extension_ui_request",
+        "id": "ui-input-1",
+        "method": "input",
+        "timeout": 5000,
+        "title": "Enter API token"
+    });
+    let state_clone = state.clone();
+    let handle = tokio::spawn(async move {
+        for _ in 0..100 {
+            let cards = state_clone.pending_run_approvals.for_session("ses_1").await;
+            if let Some(card) = cards.iter().find(|c| c.run_id == "run_pi_input") {
+                // Omitting value for submit_text must be rejected.
+                let missing = state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_value(
+                        &state_clone,
+                        "run_pi_input",
+                        &card.approval_id,
+                        Some("submit_text"),
+                        None,
+                        None,
+                        "http",
+                    )
+                    .await;
+                assert!(matches!(missing, Err(ServerError::InvalidRequest(_))));
+                state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_value(
+                        &state_clone,
+                        "run_pi_input",
+                        &card.approval_id,
+                        Some("submit_text"),
+                        None,
+                        Some(secret_text),
+                        "http",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("pi input approval card never appeared");
+    });
+
+    let reply = request_pi_ui_request(sink, &params).await.unwrap().unwrap();
+    handle.await.unwrap();
+    assert_eq!(
+        reply,
+        json!({"type": "extension_ui_response", "id": "ui-input-1", "value": secret_text})
+    );
+    let events = state.store.list_events("ses_1", -1).await.unwrap();
+    let serialized = serde_json::to_string(&events).unwrap();
+    assert!(
+        !serialized.contains(secret_text),
+        "entered text leaked into events: {serialized}"
+    );
 }

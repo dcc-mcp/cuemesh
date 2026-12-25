@@ -8,7 +8,7 @@
 use std::io;
 use std::process::ExitStatus;
 use std::time::Duration;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// A child process together with the tree of processes it starts.
 ///
@@ -51,6 +51,10 @@ impl ContainedChild {
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// Wait for the root to exit, then stop whatever remains of its tree.

@@ -76,7 +76,7 @@ try {
     "cursor", "opencode", "gemini-cli", "github-copilot",
     "qwen-code", "kimi-cli", "goose", "kiro-cli",
     "hermes-agent", "openclaw", "cline", "qoder",
-    "auggie", "mistral-vibe", "pi-acp", "dsh", "openmausbot",
+    "auggie", "mistral-vibe", "pi", "pi-acp", "dsh", "openmausbot",
   ];
   for (const item of catalog.local_discovery.runtimes) {
     // A desktop installation alone cannot authorize the Bot API.
@@ -155,7 +155,7 @@ try {
   assert.ok(catalog.installed_commands.some((item) => item.id === "gemini-cli" && item.command === "gemini"));
   assert.ok(catalog.installed_commands.some((item) => item.id === "opencode" && item.command === "opencode"));
   const { data: refreshed } = await service.request("/runtimes?refresh=true");
-  assert.equal(refreshed.local_discovery.runtimes.length, 21);
+  assert.equal(refreshed.local_discovery.runtimes.length, 22);
   const settled = await until(async () => {
     const { data } = await service.request("/runtimes");
     return !data.discovery_pending && data;
@@ -431,4 +431,4 @@ try {
   await service.stop();
   await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
-console.log("First-run no-runtime handling, 21-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");
+console.log("First-run no-runtime handling, 22-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");
