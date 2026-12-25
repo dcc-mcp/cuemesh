@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.0](https://github.com/dcc-mcp/cuemesh/compare/v0.16.0...v0.17.0) (2026-12-25)
+
+
+### Features
+
+* **runtime:** support pi coding agent over native RPC ([bb23287](https://github.com/dcc-mcp/cuemesh/commit/bb232876b6b577c37bc0c6eafce733af3472e8fe))
+
+
+### Bug Fixes
+
+* **runtime:** address pi RPC admission, fencing, framing, and approval review findings ([dae67f9](https://github.com/dcc-mcp/cuemesh/commit/dae67f91f40f2fd896ac32b03f9d35a38589141e))
+
 ## [0.16.0](https://github.com/dcc-mcp/cuemesh/compare/v0.15.0...v0.16.0) (2026-12-25)
 
 
