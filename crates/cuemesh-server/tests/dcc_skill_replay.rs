@@ -77,6 +77,18 @@ async fn load_skill(State(g): State<Gateway>, Json(request): Json<Value>) -> Jso
     }))
 }
 
+async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
 async fn post(app: &Router, uri: &str, key: Option<&str>, body: Value) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method("POST")
@@ -388,4 +400,425 @@ agents:
     assert_eq!(status, StatusCode::ACCEPTED, "{fresh}");
 
     gateway_task.abort();
+}
+
+#[tokio::test]
+async fn stale_dcc_target_returns_409_dcc_target_changed_and_replays_accepted_receipt() {
+    let gateway_state = Gateway {
+        a_loaded: Arc::new(AtomicBool::new(true)),
+        a_installed: Arc::new(AtomicBool::new(true)),
+        ..Gateway::default()
+    };
+    let present = Arc::new(AtomicBool::new(true));
+    let present_for_route = present.clone();
+    let gateway = Router::new()
+        .route(
+            "/v1/instances",
+            get(move || {
+                let present = present_for_route.clone();
+                async move {
+                    if !present.load(Ordering::SeqCst) {
+                        return Json(json!({"instances": []}));
+                    }
+                    instances().await
+                }
+            }),
+        )
+        .route("/v1/list_skills", axum_post(list_skills))
+        .route("/v1/load_skill", axum_post(load_skill))
+        .with_state(gateway_state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway_task = tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+
+    let team: TeamManifest = serde_yaml::from_str(
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: dcc-stale-target
+agents:
+  - id: blender
+    type: claude
+    role: blender-3d-artist
+    capabilities: { sessions: supported, acp: supported, skills: supported }
+    entrypoints:
+      acp:
+        protocol: claude-cli
+        command: ["echo", "blender"]
+"#,
+    )
+    .unwrap();
+    let directory = Directory::new(ManifestSet {
+        team,
+        files: vec![],
+    });
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+    store
+        .upsert_session(&SessionRecord {
+            id: "ses_stale".into(),
+            agent_id: "blender".into(),
+            status: "open".into(),
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let state = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+        .unwrap()
+        .with_dcc_mcp_url(url)
+        .unwrap();
+    let app = router(state);
+
+    let ctx = |app_name: &str, instance: &str, pid: usize| {
+        json!({
+            "kind": "dcc", "app": app_name,
+            "attrs": {
+                "gateway_session": instance, "dcc_lock": instance, "pid": pid,
+                "requested_dcc_skill": "blender-camera"
+            }
+        })
+    };
+
+    // Changed app, changed PID, and disappeared instance UUID all return 409 dcc_target_changed.
+    let missing_uuid = "00000000-0000-4000-8000-000000000009";
+    for (label, stale_ctx) in [
+        ("wrong-app", ctx("maya", A, 111)),
+        ("wrong-pid", ctx("blender", A, 999)),
+        ("missing-instance", ctx("blender", missing_uuid, 111)),
+    ] {
+        let (status, payload) = post(
+            &app,
+            "/api/v1/sessions/ses_stale/runs",
+            None,
+            json!({"content": "inspect", "context": stale_ctx}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label}: {payload}");
+        assert_eq!(payload["code"], "dcc_target_changed", "{label}: {payload}");
+    }
+
+    // Admit a valid turn, then disappear the instance: a new turn returns 409
+    // dcc_target_changed, whereas the accepted key's retry still replays 202.
+    let accepted_body = json!({"content": "inspect", "context": ctx("blender", A, 111)});
+    let (status, first) = post(
+        &app,
+        "/api/v1/sessions/ses_stale/runs",
+        Some("before-exit"),
+        accepted_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+
+    present.store(false, Ordering::SeqCst);
+    let (status, fresh_stale) = post(
+        &app,
+        "/api/v1/sessions/ses_stale/runs",
+        Some("after-exit"),
+        accepted_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{fresh_stale}");
+    assert_eq!(fresh_stale["code"], "dcc_target_changed");
+
+    let (status, replayed) = post(
+        &app,
+        "/api/v1/sessions/ses_stale/runs",
+        Some("before-exit"),
+        accepted_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed["id"], first["id"]);
+
+    gateway_task.abort();
+}
+
+#[tokio::test]
+async fn start_fresh_keeps_session_unbound_on_pre_reset_replay_and_model_api_preserves_default_model(
+) {
+    let gateway_state = Gateway {
+        a_loaded: Arc::new(AtomicBool::new(true)),
+        a_installed: Arc::new(AtomicBool::new(true)),
+        ..Gateway::default()
+    };
+    let gateway = Router::new()
+        .route("/v1/instances", get(instances))
+        .route("/v1/list_skills", axum_post(list_skills))
+        .route("/v1/load_skill", axum_post(load_skill))
+        .with_state(gateway_state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let gateway_task = tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+
+    let team: TeamManifest = serde_yaml::from_str(
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: dcc-model-api-replay
+agents:
+  - id: studio-api
+    type: model-api
+    provider: fixture
+    model: default-studio-model
+    entrypoints:
+      model:
+        base_url: http://127.0.0.1:9/v1
+        protocol: chat
+        stream: false
+        allow_private_base_url: true
+        models: [default-studio-model, override-studio-model]
+    capabilities: { sessions: supported, skills: supported }
+"#,
+    )
+    .unwrap();
+    let directory = Directory::new(ManifestSet {
+        team,
+        files: vec![],
+    });
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+    store
+        .upsert_session(&SessionRecord {
+            id: "ses_model_fresh".into(),
+            agent_id: "studio-api".into(),
+            status: "open".into(),
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let state = AppState::new(directory, store.clone(), "local", "127.0.0.1:0", None)
+        .unwrap()
+        .with_dcc_mcp_url(url)
+        .unwrap();
+    let app = router(state);
+
+    let body = json!({
+        "content": "render camera preview",
+        "run_after": "2027-01-01T00:00:00Z",
+        "context": {
+            "kind": "dcc", "app": "blender",
+            "attrs": {
+                "gateway_session": A, "dcc_lock": A, "pid": 111,
+                "requested_dcc_skill": "blender-camera"
+            }
+        }
+    });
+    let (status, first) = post(
+        &app,
+        "/api/v1/sessions/ses_model_fresh/runs",
+        Some("pre-reset-key"),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+
+    // Simulate a first request that committed the task but failed before writing
+    // `session_provenance:ses_model_fresh` (no `session.fresh_start` event yet).
+    let (rev, _) = store
+        .settings("session_provenance:ses_model_fresh")
+        .await
+        .unwrap();
+    store
+        .merge_settings(
+            "session_provenance:ses_model_fresh",
+            rev,
+            json!({ "binding": Value::Null }),
+        )
+        .await
+        .unwrap();
+
+    gateway_state.a_installed.store(false, Ordering::SeqCst);
+    let (status, repaired_replay) = post(
+        &app,
+        "/api/v1/sessions/ses_model_fresh/runs",
+        Some("pre-reset-key"),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{repaired_replay}");
+    assert_eq!(repaired_replay["id"], first["id"]);
+
+    let (status, prov) = get_json(&app, "/api/v1/sessions/ses_model_fresh/provenance").await;
+    assert_eq!(status, StatusCode::OK, "{prov}");
+    assert_eq!(prov["bound"], true, "{prov}");
+    assert_eq!(prov["provenance"]["harness_id"], "model-api");
+    assert_eq!(prov["provenance"]["model"], "default-studio-model");
+
+    // Trigger Start Fresh (`POST /api/v1/sessions/{id}/reset`).
+    let (status, reset) = post(
+        &app,
+        "/api/v1/sessions/ses_model_fresh/reset",
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    let (_, prov_after_reset) = get_json(&app, "/api/v1/sessions/ses_model_fresh/provenance").await;
+    assert_eq!(prov_after_reset["bound"], false, "{prov_after_reset}");
+
+    // Delayed retries of the pre-reset key (both while skill is unloaded and
+    // while skill is loaded) replay the receipt without re-binding old provenance.
+    for skill_installed in [false, true] {
+        gateway_state
+            .a_installed
+            .store(skill_installed, Ordering::SeqCst);
+        let (status, delayed) = post(
+            &app,
+            "/api/v1/sessions/ses_model_fresh/runs",
+            Some("pre-reset-key"),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{delayed}");
+        assert_eq!(delayed["id"], first["id"]);
+        let (_, still_unbound) =
+            get_json(&app, "/api/v1/sessions/ses_model_fresh/provenance").await;
+        assert_eq!(
+            still_unbound["bound"], false,
+            "installed={skill_installed}: {still_unbound}"
+        );
+    }
+
+    // A genuinely new post-reset turn binds its own post-reset model cleanly.
+    let (status, fresh_turn) = post(
+        &app,
+        "/api/v1/sessions/ses_model_fresh/runs",
+        Some("post-reset-key"),
+        json!({
+            "content": "fresh turn",
+            "run_after": "2027-01-01T00:00:00Z",
+            "options": { "model": "override-studio-model" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{fresh_turn}");
+    let (_, fresh_prov) = get_json(&app, "/api/v1/sessions/ses_model_fresh/provenance").await;
+    assert_eq!(fresh_prov["bound"], true, "{fresh_prov}");
+    assert_eq!(fresh_prov["provenance"]["model"], "override-studio-model");
+
+    gateway_task.abort();
+}
+
+#[tokio::test]
+async fn non_dcc_preflight_failure_does_not_replay_or_attach_parent_lineage() {
+    let team: TeamManifest = serde_yaml::from_str(
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: non-dcc-preflight
+agents:
+  - id: blender
+    type: claude
+    role: blender-3d-artist
+    capabilities: { sessions: supported, acp: supported, skills: supported }
+    entrypoints:
+      acp:
+        protocol: claude-cli
+        command: ["echo", "blender"]
+"#,
+    )
+    .unwrap();
+    let directory = Directory::new(ManifestSet {
+        team,
+        files: vec![],
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("preflight.db");
+    let store = Arc::new(SqliteStore::open(&db_path).unwrap());
+    store.migrate().await.unwrap();
+    store
+        .upsert_session(&SessionRecord {
+            id: "ses_preflight".into(),
+            agent_id: "blender".into(),
+            status: "open".into(),
+            created_at: "2026-12-24T00:00:00Z".into(),
+            updated_at: "2026-12-24T00:00:00Z".into(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let state = AppState::new(directory, store.clone(), "local", "127.0.0.1:0", None).unwrap();
+    let app = router(state);
+
+    // Upload a valid JPEG signature image so initial admission passes `images::validate_reference`.
+    let (status, uploaded) = post(
+        &app,
+        "/api/v1/sessions/ses_preflight/images",
+        None,
+        json!({
+            "name": "ref.jpg",
+            "mime_type": "image/jpeg",
+            "data": "/9j/2Q=="
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let image_id = uploaded["id"].as_str().unwrap().to_owned();
+
+    let (status, root) = post(
+        &app,
+        "/api/v1/sessions/ses_preflight/runs",
+        Some("img-root"),
+        json!({
+            "content": "inspect image",
+            "run_after": "2027-01-01T00:00:00Z",
+            "context": {
+                "kind": "other",
+                "app": "viewer",
+                "attrs": { "reference_image_id": image_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{root}");
+    let root_id = root["id"].as_str().unwrap().to_owned();
+
+    let (status, candidate_parent) = post(
+        &app,
+        "/api/v1/sessions/ses_preflight/runs",
+        Some("other-root"),
+        json!({
+            "content": "parent",
+            "run_after": "2027-01-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{candidate_parent}");
+
+    // Delete the stored reference image so `images::validate_reference` fails on retry.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "DELETE FROM workspace_settings WHERE key LIKE 'session-image:%'",
+            [],
+        )
+        .unwrap();
+
+    // Retrying the same key with a new `parent_run_id` must fail at reference validation
+    // (404) without entering `replay_task` or attaching `candidate_parent` to `root_id`.
+    let (status, refused) = post(
+        &app,
+        "/api/v1/sessions/ses_preflight/runs",
+        Some("img-root"),
+        json!({
+            "content": "inspect image",
+            "run_after": "2027-01-01T00:00:00Z",
+            "parent_run_id": candidate_parent["id"],
+            "context": {
+                "kind": "other",
+                "app": "viewer",
+                "attrs": { "reference_image_id": image_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert!(store.run_parent(&root_id).await.unwrap().is_none());
 }

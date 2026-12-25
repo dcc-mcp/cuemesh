@@ -6,13 +6,14 @@ use uuid::Uuid;
 
 const PAGE_SIZE: usize = 50;
 const MAX_PAGES: usize = 32;
+pub const MAX_DCC_SKILL_NAME_LEN: usize = 128;
 
 fn invalid_catalog() -> AdapterError {
     AdapterError::Failed("Inconsistent skill catalog for the selected DCC instance".into())
 }
 
 fn changed_instance() -> AdapterError {
-    AdapterError::Failed("The selected DCC instance changed while reading skills".into())
+    AdapterError::TargetChanged("The selected DCC instance changed while reading skills".into())
 }
 
 struct Target<'a> {
@@ -23,14 +24,23 @@ struct Target<'a> {
 
 impl<'a> Target<'a> {
     fn resolve(instances: &'a [Value], id: &'a str) -> Result<Self, AdapterError> {
-        if !Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id)
-            || instances
-                .iter()
-                .filter(|row| row["instance_id"] == id)
-                .count()
-                != 1
+        if !Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id) {
+            return Err(AdapterError::Unsupported(
+                "Invalid DCC instance identifier".into(),
+            ));
+        }
+        match instances
+            .iter()
+            .filter(|row| row["instance_id"] == id)
+            .count()
         {
-            return Err(changed_instance());
+            0 => return Err(changed_instance()),
+            1 => {}
+            _ => {
+                return Err(AdapterError::Failed(
+                    "DCC-MCP instance ID is ambiguous".into(),
+                ));
+            }
         }
         let app = live_instance_app(instances, id)?;
         let (registration, _) = scoped_dcc_instance(instances, app, id)?;
@@ -116,7 +126,7 @@ impl<'a> Target<'a> {
                 }
                 let name = row["name"].as_str().ok_or_else(invalid_catalog)?;
                 if name.is_empty()
-                    || name.len() > 128
+                    || name.len() > MAX_DCC_SKILL_NAME_LEN
                     || name.trim() != name
                     || name.chars().any(char::is_control)
                     || result.contains_key(name)

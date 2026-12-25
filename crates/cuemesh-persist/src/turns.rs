@@ -213,6 +213,32 @@ pub(super) fn enqueue(
     enqueue_in(transaction, task, idempotency, admission, handoff, None)
 }
 
+fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate),
+        chrono::DateTime::parse_from_rfc3339(baseline),
+    ) {
+        (Ok(candidate), Ok(baseline)) => candidate > baseline,
+        _ => candidate > baseline,
+    }
+}
+
+fn has_fresh_start_after(
+    connection: &Connection,
+    session_id: &str,
+    created_at: &str,
+) -> Result<bool, PersistError> {
+    let mut stmt = connection.prepare(
+        "SELECT created_at FROM events WHERE session_id=?1 AND event_type='session.fresh_start'",
+    )?;
+    for row in stmt.query_map(params![session_id], |row| row.get::<String>(0))? {
+        if is_timestamp_after(&row?, created_at) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Resolve an existing receipt inside the admission write reservation, replaying
 /// its run and session provenance only when the submitted goal, parent lineage,
 /// options and schedule all match. A fingerprint mismatch is a 409, never a new
@@ -224,7 +250,8 @@ pub(super) fn replay(
     fingerprint: &str,
     admission: &crate::goals::Admission,
     harness_id: Option<String>,
-) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
+    default_model: Option<String>,
+) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let receipt = transaction
         .query_row(
@@ -248,6 +275,19 @@ pub(super) fn replay(
         crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
     }
     let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
+    let session_id = existing.session_id.clone().unwrap_or_default();
+    let (_, stored) = read_settings(&transaction, &provenance::provenance_key(&session_id))?;
+    if let Some(bound) = provenance::extract_binding(&stored) {
+        transaction.commit()?;
+        return Ok(Some((existing, Some(bound))));
+    }
+    // An explicit Start Fresh reset clears session provenance so the next new
+    // turn captures post-reset settings; replaying a pre-reset receipt must not
+    // resurrect the pre-reset binding.
+    if has_fresh_start_after(&transaction, &session_id, &existing.created_at)? {
+        transaction.commit()?;
+        return Ok(Some((existing, None)));
+    }
     // The receipt carries the original task's immutable configuration. Bind the
     // session's write-once provenance to it if the first request failed after
     // committing, so a later turn cannot capture its own settings instead.
@@ -265,10 +305,11 @@ pub(super) fn replay(
     };
     let binding = provenance::SessionProvenance {
         schema_version: provenance::PROVENANCE_SCHEMA_VERSION,
-        session_id: existing.session_id.clone().unwrap_or_default(),
+        session_id,
         agent_id: existing.agent_id.clone(),
         harness_id,
-        model: text_option("model"),
+        model: text_option("model")
+            .or_else(|| default_model.filter(|value| !value.trim().is_empty())),
         effort: text_option("effort"),
         permission_mode: text_option("permission_mode"),
         project_dir: existing.execution_dir.clone(),
@@ -276,7 +317,7 @@ pub(super) fn replay(
     };
     provenance::bind_in(&transaction, &existing, &binding)?;
     transaction.commit()?;
-    Ok(Some((existing, binding)))
+    Ok(Some((existing, Some(binding))))
 }
 
 pub(super) fn remember_event(

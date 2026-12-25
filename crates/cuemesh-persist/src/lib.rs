@@ -354,7 +354,8 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         fingerprint: &str,
         admission: &Admission,
         harness_id: Option<String>,
-    ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError>;
+        default_model: Option<String>,
+    ) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError>;
     /// Commit all queued tasks, lineage, goals and orchestration state together.
     async fn commit_run_batch(
         &self,
@@ -1346,7 +1347,8 @@ impl Store for RelationalStore {
         fingerprint: &str,
         admission: &Admission,
         harness_id: Option<String>,
-    ) -> Result<Option<(TaskRecord, provenance::SessionProvenance)>, PersistError> {
+        default_model: Option<String>,
+    ) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
         turns::replay(
             &mut *self.connection()?,
             task,
@@ -1354,6 +1356,7 @@ impl Store for RelationalStore {
             fingerprint,
             admission,
             harness_id,
+            default_model,
         )
     }
 
@@ -3456,10 +3459,12 @@ mod tests {
                     parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
                 },
                 Some("acp".into()),
+                None,
             )
             .await
             .unwrap()
             .unwrap();
+        let binding = binding.expect("initial replay repairs missing provenance");
         assert_eq!(replayed.id, "run_child");
         assert_eq!(binding.harness_id.as_deref(), Some("acp"));
         assert_eq!(binding.model.as_deref(), Some("sonnet"));
@@ -3468,7 +3473,25 @@ mod tests {
             .settings(&provenance::provenance_key("session"))
             .await
             .unwrap();
-        assert_eq!(provenance::extract_binding(&stored), Some(binding));
+        assert_eq!(provenance::extract_binding(&stored), Some(binding.clone()));
+
+        // When a binding already exists, replay returns the stored binding unchanged.
+        let (_, existing_binding) = store
+            .replay_task(
+                &task("run_ignored"),
+                "key",
+                "fingerprint",
+                &Admission {
+                    goal: None,
+                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
+                },
+                Some("model-api".into()),
+                Some("other-default".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(existing_binding, Some(binding));
 
         // A changed fingerprint (e.g. adding or changing a goal) is a conflict;
         // a repeated replay of the inherited child stays idempotent.
@@ -3483,23 +3506,122 @@ mod tests {
                         parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
                     },
                     Some("acp".into()),
+                    None,
                 )
                 .await,
             Err(PersistError::Conflict(_))
         ));
-        assert!(store
+    }
+
+    #[tokio::test]
+    async fn replay_task_uses_default_model_and_skips_pre_reset_provenance_after_fresh_start() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("replay-fresh.db")).unwrap();
+        store.migrate().await.unwrap();
+        store
+            .upsert_session(&SessionRecord {
+                id: "session".into(),
+                agent_id: "model-agent".into(),
+                status: "open".into(),
+                created_at: "2026-12-24T00:00:00Z".into(),
+                updated_at: "2026-12-24T00:00:00Z".into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+        let at = "2026-12-24T00:00:00Z";
+        let task = TaskRecord {
+            id: "run_default_model".into(),
+            session_id: Some("session".into()),
+            agent_id: "model-agent".into(),
+            kind: "prompt".into(),
+            source: "web".into(),
+            thread_id: Some("session".into()),
+            worker_id: None,
+            execution_dir: None,
+            prompt: "inspect".into(),
+            options_json: None,
+            context: None,
+            status: "queued".into(),
+            attempts: 0,
+            max_attempts: 1,
+            run_after: at.into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 0,
+            waiting_reason: None,
+            last_error: None,
+            created_at: at.into(),
+            updated_at: at.into(),
+            completed_at: None,
+        };
+        store
+            .enqueue_task(&task, Some(("default-key", "fp-default")))
+            .await
+            .unwrap();
+
+        // Repairing an unbound model-api receipt preserves the resolved default model.
+        let (replayed, repaired) = store
             .replay_task(
-                &task("run_ignored"),
-                "key",
-                "fingerprint",
-                &Admission {
-                    goal: None,
-                    parent: Some(("run_root".into(), REQUEST_CANCEL.into())),
-                },
-                Some("acp".into()),
+                &task,
+                "default-key",
+                "fp-default",
+                &Admission::default(),
+                Some("model-api".into()),
+                Some("gpt-5.4".into()),
             )
             .await
             .unwrap()
-            .is_some());
+            .unwrap();
+        assert_eq!(replayed.id, "run_default_model");
+        let repaired = repaired.expect("model-api replay repairs default model");
+        assert_eq!(repaired.harness_id.as_deref(), Some("model-api"));
+        assert_eq!(repaired.model.as_deref(), Some("gpt-5.4"));
+
+        // Start Fresh clears provenance and appends a `session.fresh_start` event
+        // (test mixed RFC3339 `+00:00` vs `Z` formatting so ordering is chronological).
+        let (rev, _) = store
+            .settings(&provenance::provenance_key("session"))
+            .await
+            .unwrap();
+        store
+            .merge_settings(
+                &provenance::provenance_key("session"),
+                rev,
+                json!({ "binding": Value::Null }),
+            )
+            .await
+            .unwrap();
+        store
+            .append_event(&EventRecord {
+                id: "evt_fresh_1".into(),
+                session_id: "session".into(),
+                seq: 0,
+                event_type: "session.fresh_start".into(),
+                data: json!({ "reset_at": "2026-12-24T00:00:00.500+00:00" }),
+                created_at: "2026-12-24T00:00:00.500+00:00".into(),
+            })
+            .await
+            .unwrap();
+
+        let (replayed_after_reset, binding_after_reset) = store
+            .replay_task(
+                &task,
+                "default-key",
+                "fp-default",
+                &Admission::default(),
+                Some("model-api".into()),
+                Some("gpt-5.4".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed_after_reset.id, "run_default_model");
+        assert!(binding_after_reset.is_none());
+        let (_, stored_after_reset) = store
+            .settings(&provenance::provenance_key("session"))
+            .await
+            .unwrap();
+        assert!(provenance::extract_binding(&stored_after_reset).is_none());
     }
 }
