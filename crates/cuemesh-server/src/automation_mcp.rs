@@ -431,7 +431,12 @@ async fn list_command_receipts_tool(scope: &Scope, args: Value) -> Result<Value,
         command_receipts::load_run_events(scope.state.store.as_ref(), session_id, &scope.run)
             .await?;
     let commands = command_receipts::fold_receipts(&events, req.command_id.as_deref(), req.attempt);
-    let agent = scope.state.directory.agent(&scope.agent).ok();
+    let directory = custom_agents::for_agent(&scope.state, &scope.agent)
+        .await
+        .ok();
+    let agent = directory
+        .as_deref()
+        .and_then(|dir| dir.agent(&scope.agent).ok());
     let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
     let acp_caps =
         command_receipts::acp_agent_capabilities_for(&scope.state, &scope.agent, session_id);

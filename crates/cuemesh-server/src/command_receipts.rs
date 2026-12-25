@@ -242,6 +242,32 @@ impl ReceiptSink<'_> {
     }
 }
 
+/// Derive the execution node honestly from an entrypoint manifest and
+/// effective per-turn policy defaults (e.g. Codex defaults to `read-only`
+/// sandbox when `sandbox` is omitted).
+pub(crate) fn execution_node_for_turn(
+    entry: &Entrypoint,
+    options_json: Option<&str>,
+) -> ExecutionNode {
+    if entry.extra.contains_key("execution_node") || entry.endpoint.is_some() {
+        return execution_node_for_entrypoint(entry);
+    }
+    if crate::codex_app_server::matches(entry) {
+        let run_sandbox = options_json
+            .and_then(|raw| serde_json::from_str::<crate::run_options::RunOptions>(raw).ok())
+            .and_then(|opts| opts.codex_sandbox_mode());
+        let sandbox = run_sandbox
+            .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str))
+            .unwrap_or("read-only")
+            .trim();
+        if !sandbox.is_empty() && !sandbox.eq_ignore_ascii_case("danger-full-access") {
+            return ExecutionNode::sandbox(Some(sandbox.to_owned()));
+        }
+        return ExecutionNode::local();
+    }
+    execution_node_for_entrypoint(entry)
+}
+
 /// Derive the execution node honestly from an entrypoint manifest.
 pub(crate) fn execution_node_for_entrypoint(entry: &Entrypoint) -> ExecutionNode {
     if let Some(raw) = entry.extra.get("execution_node") {
@@ -529,14 +555,17 @@ pub(crate) fn apply_outcome(
     let explicit_failure = is_error_flag
         || status_hint
             .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "failed" | "error"));
-    let diagnostic = extracted
-        .error_text
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            (explicit_failure && !extracted.combined.trim().is_empty())
-                .then_some(extracted.combined.as_str())
-        });
+    let diagnostic = if explicit_failure {
+        extracted
+            .error_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!extracted.combined.trim().is_empty()).then_some(extracted.combined.as_str())
+            })
+    } else {
+        None
+    };
     let (state, reason, stderr_warning) = classify_outcome(
         extracted.exit_code,
         extracted.signal.as_deref(),
@@ -649,6 +678,8 @@ fn collect_content_text(value: &Value, out: &mut String) {
 pub(crate) fn extract_payload(primary: &Value, secondary: Option<&Value>) -> ExtractedOutput {
     let mut out = ExtractedOutput::default();
     let sources = [Some(primary), secondary];
+    let mut explicit_status: Option<String> = None;
+    let mut generic_status: Option<String> = None;
     for src in sources.into_iter().flatten() {
         if out.exit_code.is_none() {
             out.exit_code = extract_exit_code(src);
@@ -669,19 +700,22 @@ pub(crate) fn extract_payload(primary: &Value, secondary: Option<&Value>) -> Ext
                 .or_else(|| src.get("elapsed_ms"))
                 .and_then(Value::as_u64);
         }
-        if out.status_hint.is_none() {
+        if explicit_status.is_none() {
             if src.get("timedOut").and_then(Value::as_bool) == Some(true)
                 || src.get("timed_out").and_then(Value::as_bool) == Some(true)
             {
-                out.status_hint = Some("timed_out".to_string());
+                explicit_status = Some("timed_out".to_string());
             } else if src.get("cancelled").and_then(Value::as_bool) == Some(true)
                 || src.get("canceled").and_then(Value::as_bool) == Some(true)
                 || src.get("aborted").and_then(Value::as_bool) == Some(true)
                 || src.get("interrupted").and_then(Value::as_bool) == Some(true)
             {
-                out.status_hint = Some("cancelled".to_string());
-            } else if let Some(s) = src.get("status").and_then(Value::as_str) {
-                out.status_hint = Some(s.to_string());
+                explicit_status = Some("cancelled".to_string());
+            }
+        }
+        if generic_status.is_none() {
+            if let Some(s) = src.get("status").and_then(Value::as_str) {
+                generic_status = Some(s.to_string());
             }
         }
         if out.error_text.is_none() {
@@ -698,6 +732,7 @@ pub(crate) fn extract_payload(primary: &Value, secondary: Option<&Value>) -> Ext
             };
         }
     }
+    out.status_hint = explicit_status.or(generic_status);
 
     let stdout = primary
         .get("stdout")
@@ -782,32 +817,61 @@ pub(crate) async fn emit_command_event(
     Ok(())
 }
 
-/// Per-turn tracker for open command invocations so elapsed time is recorded
-/// and transport disconnects emit `CommandState::Unknown` (never pretending a
+struct TrackedCommand {
+    started: Instant,
+    tool_name: String,
+    last_output: Option<String>,
+}
+
+/// Per-turn tracker for open command invocations so elapsed time is recorded,
+/// sanitized intermediate output survives status-only completion updates, and
+/// transport disconnects emit `CommandState::Unknown` (never pretending a
 /// disconnect proves command failure).
 #[derive(Default)]
 pub(crate) struct CommandTracker {
-    open: HashMap<String, (Instant, String)>,
+    open: HashMap<String, TrackedCommand>,
 }
 
 impl CommandTracker {
     pub(crate) fn start(&mut self, command_id: &str, tool_name: &str) {
         self.open
             .entry(command_id.to_owned())
-            .or_insert_with(|| (Instant::now(), tool_name.to_owned()));
+            .or_insert_with(|| TrackedCommand {
+                started: Instant::now(),
+                tool_name: tool_name.to_owned(),
+                last_output: None,
+            });
+    }
+
+    pub(crate) fn record_output(&mut self, command_id: &str, sanitized_output: &str) {
+        if sanitized_output.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.open.get_mut(command_id) {
+            entry.last_output = Some(sanitized_output.to_owned());
+        }
     }
 
     pub(crate) fn elapsed_ms(&self, command_id: &str) -> Option<u64> {
         self.open
             .get(command_id)
-            .map(|(started, _)| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+            .map(|entry| entry.started.elapsed().as_millis().min(u64::MAX as u128) as u64)
     }
 
     pub(crate) fn finish(&mut self, command_id: &str) -> Option<(u64, String)> {
-        self.open.remove(command_id).map(|(started, name)| {
+        self.finish_with_output(command_id)
+            .map(|(ms, name, _)| (ms, name))
+    }
+
+    pub(crate) fn finish_with_output(
+        &mut self,
+        command_id: &str,
+    ) -> Option<(u64, String, Option<String>)> {
+        self.open.remove(command_id).map(|entry| {
             (
-                started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                name,
+                entry.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                entry.tool_name,
+                entry.last_output,
             )
         })
     }
@@ -855,7 +919,7 @@ impl CommandTracker {
             .map(|r| r.execution_node.clone())
             .unwrap_or_else(ExecutionNode::local);
         let pending: Vec<_> = self.open.drain().collect();
-        for (command_id, (started, tool_name)) in pending {
+        for (command_id, entry) in pending {
             let mut receipt = CommandReceipt::new(
                 command_id.clone(),
                 sink.task.id.clone(),
@@ -864,18 +928,64 @@ impl CommandTracker {
                 runtime,
                 state,
             );
-            receipt.elapsed_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+            receipt.elapsed_ms =
+                Some(entry.started.elapsed().as_millis().min(u64::MAX as u128) as u64);
             receipt.termination_reason = Some(reason);
+            if let Some(output) = entry.last_output.as_deref() {
+                attach_output(&mut receipt, sink, output);
+            }
             let _ = emit_command_event(
                 Some(sink),
                 event_type,
                 &command_id,
-                &tool_name,
+                &entry.tool_name,
                 "",
                 &receipt,
             )
             .await;
         }
+    }
+}
+
+/// Finalize any command receipts still in `queued` or `running` for the given
+/// attempt after an outer run cancellation or lease loss drops the execution
+/// future before runtime-level trackers can flush. Writes directly via
+/// `append_event` because the task is no longer in `running` state.
+pub(crate) async fn finalize_open_receipts(
+    state: &crate::AppState,
+    task: &cuemesh_core::TaskRecord,
+    session_id: &str,
+    final_state: CommandState,
+    final_reason: TerminationReason,
+) {
+    let Ok(events) = load_run_events(state.store.as_ref(), session_id, &task.id).await else {
+        return;
+    };
+    let open = fold_receipts(&events, None, Some(task.attempts));
+    for mut receipt in open {
+        if !matches!(receipt.state, CommandState::Queued | CommandState::Running) {
+            continue;
+        }
+        let command_id = receipt.command_id.clone();
+        receipt.state = final_state;
+        receipt.termination_reason = Some(final_reason);
+        let kind = ToolKind::CommandExecution;
+        let ev = crate::event(
+            session_id,
+            "prompt.tool.completed",
+            json!({
+                "run_id": task.id,
+                "attempt": task.attempts,
+                "tool_id": command_id,
+                "tool_name": "",
+                "title": "",
+                "status": receipt.event_status(),
+                "tool_transport": kind.transport(),
+                "kind": kind,
+                "command_receipt": receipt,
+            }),
+        );
+        let _ = state.store.append_event(&ev).await;
     }
 }
 
@@ -1008,7 +1118,12 @@ pub(crate) async fn run_commands(
     crate::ensure_session(&state, session_id).await?;
     let events = load_run_events(state.store.as_ref(), session_id, &id).await?;
     let commands = fold_receipts(&events, query.command_id.as_deref(), query.attempt);
-    let agent = state.directory.agent(&task.agent_id).ok();
+    let directory = crate::custom_agents::for_agent(&state, &task.agent_id)
+        .await
+        .ok();
+    let agent = directory
+        .as_deref()
+        .and_then(|dir| dir.agent(&task.agent_id).ok());
     let entrypoint = agent.and_then(|a| a.entrypoints.get("acp"));
     let acp_caps = acp_agent_capabilities_for(&state, &task.agent_id, session_id);
     let capability = receipt_capability(agent, entrypoint, acp_caps.as_ref());
@@ -1853,5 +1968,267 @@ mod tests {
         assert_eq!(commands[1]["command_id"], "cmd-10");
         assert_eq!(commands[1]["state"], "exited");
         assert!(json["event_cursor"].as_i64().unwrap() >= 143);
+    }
+
+    #[test]
+    fn apply_outcome_gates_error_text_and_prefers_secondary_explicit_flags() {
+        let base = || {
+            CommandReceipt::new(
+                "cmd-edge",
+                "run-1",
+                1,
+                ExecutionNode::local(),
+                "acp",
+                CommandState::Running,
+            )
+        };
+
+        // Completed command with non-empty error text containing "not found"
+        // must not be reclassified as LaunchFailed when exit_code is absent.
+        let mut ok_with_err_text = base();
+        let extracted = extract_payload(
+            &json!({"status": "completed", "error": "lookup: key not found"}),
+            None,
+        );
+        apply_outcome(&mut ok_with_err_text, &extracted, Some("completed"), false);
+        assert_eq!(ok_with_err_text.state, CommandState::Exited);
+        assert_eq!(
+            ok_with_err_text.termination_reason,
+            Some(TerminationReason::Exit)
+        );
+        assert_eq!(ok_with_err_text.event_status(), "done");
+
+        // Secondary rawOutput timedOut flag overrides generic primary status: "completed".
+        let mut secondary_timeout = base();
+        let extracted_to = extract_payload(
+            &json!({"status": "completed"}),
+            Some(&json!({"timedOut": true})),
+        );
+        apply_outcome(
+            &mut secondary_timeout,
+            &extracted_to,
+            extracted_to.status_hint.as_deref(),
+            false,
+        );
+        assert_eq!(secondary_timeout.state, CommandState::TimedOut);
+        assert_eq!(
+            secondary_timeout.termination_reason,
+            Some(TerminationReason::Timeout)
+        );
+        assert_eq!(secondary_timeout.event_status(), "failed");
+    }
+
+    #[test]
+    fn execution_node_for_turn_matches_codex_default_sandbox_policy() {
+        let codex_default: Entrypoint = serde_json::from_value(json!({
+            "command": ["codex", "app-server"],
+            "protocol": "codex-app-server"
+        }))
+        .unwrap();
+        assert_eq!(
+            execution_node_for_turn(&codex_default, None),
+            ExecutionNode::sandbox(Some("read-only".into()))
+        );
+        let full_access = json!({"permission_mode": "danger-full-access"}).to_string();
+        assert_eq!(
+            execution_node_for_turn(&codex_default, Some(&full_access)),
+            ExecutionNode::local()
+        );
+        let workspace_write = json!({"permission_mode": "workspace-write"}).to_string();
+        assert_eq!(
+            execution_node_for_turn(&codex_default, Some(&workspace_write)),
+            ExecutionNode::sandbox(Some("workspace-write".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_status_only_completion_retains_output_and_cancel_finalizes_open_receipts() {
+        let (_dir, store, artifacts, claim, session_id) = test_context().await;
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = crate::stream_privacy::Stream::default();
+        let node = ExecutionNode::local();
+        let sink = DeltaSink {
+            store: &store,
+            task: &claim,
+            approvals: &approvals,
+            media: None,
+            privacy: &privacy,
+            receipts: Some(ReceiptSink {
+                store: Some(&artifacts),
+                base_url: "http://127.0.0.1:0",
+                execution_node: &node,
+            }),
+        };
+        let mut tracker = CommandTracker::default();
+        crate::acp_emit_command_receipt(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "acp-retain",
+                "kind": "execute",
+                "title": "echo hi",
+                "status": "in_progress",
+                "content": "retained stdout password=\"first second\""
+            }),
+            Some(sink),
+            &mut tracker,
+        )
+        .await
+        .unwrap();
+        // Status-only completion update with no content/output.
+        crate::acp_emit_command_receipt(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "acp-retain",
+                "status": "completed"
+            }),
+            Some(sink),
+            &mut tracker,
+        )
+        .await
+        .unwrap();
+        let events = load_run_events(&store, &session_id, &claim.id)
+            .await
+            .unwrap();
+        let folded = fold_receipts(&events, Some("acp-retain"), None);
+        assert_eq!(folded.len(), 1);
+        let summary = folded[0].output_summary.as_deref().unwrap_or("");
+        assert!(summary.contains("retained stdout"), "summary={summary}");
+        assert!(!summary.contains("first"), "leaked secret: {summary}");
+        assert!(!summary.contains("second"), "leaked secret: {summary}");
+
+        // Open command left running when outer run is cancelled gets finalized.
+        crate::acp_emit_command_receipt(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "acp-cancel-me",
+                "kind": "execute",
+                "title": "sleep 99",
+                "status": "in_progress",
+                "content": "started work"
+            }),
+            Some(sink),
+            &mut tracker,
+        )
+        .await
+        .unwrap();
+        let tmp = tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: t }\nagents: []\n",
+        )
+        .unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let state = crate::AppState::new(
+            directory,
+            std::sync::Arc::new(store),
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap()
+        .with_manifest_directory(manifests);
+        finalize_open_receipts(
+            &state,
+            &claim,
+            &session_id,
+            CommandState::Cancelled,
+            TerminationReason::Cancelled,
+        )
+        .await;
+        let after = load_run_events(state.store.as_ref(), &session_id, &claim.id)
+            .await
+            .unwrap();
+        let cancelled = fold_receipts(&after, Some("acp-cancel-me"), Some(claim.attempts));
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].state, CommandState::Cancelled);
+        assert_eq!(
+            cancelled[0].termination_reason,
+            Some(TerminationReason::Cancelled)
+        );
+        assert_eq!(cancelled[0].event_status(), "cancelled");
+        assert!(cancelled[0]
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("started work"));
+        // Already-exited command must not be overwritten.
+        let still_done = fold_receipts(&after, Some("acp-retain"), Some(claim.attempts));
+        assert_eq!(still_done[0].state, CommandState::Exited);
+    }
+
+    #[tokio::test]
+    async fn run_commands_resolves_custom_agent_template_capability() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let tmp = tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("team.cuemesh.yaml"),
+            "apiVersion: cuemesh.dev/v1\nkind: Team\nmetadata: { name: t }\nagents:\n  - id: codex-tpl\n    name: Codex\n    capabilities:\n      acp: supported\n    entrypoints:\n      acp:\n        command: [\"codex\", \"app-server\"]\n        protocol: codex-app-server\n",
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        store
+            .merge_settings(
+                "custom-agents",
+                0,
+                json!({
+                    "custom-my-codex": {
+                        "template_id": "codex-tpl",
+                        "name": "My Codex"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let state = crate::AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        let session = new_session("custom-my-codex");
+        state.store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let task: TaskRecord = serde_json::from_value(json!({
+            "id": "run_custom_cmd",
+            "agent_id": "custom-my-codex",
+            "session_id": session.id,
+            "source": "test",
+            "kind": "prompt",
+            "prompt": "hi",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at
+        }))
+        .unwrap();
+        state.store.enqueue_task(&task, None).await.unwrap();
+
+        let app = crate::router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/runs/run_custom_cmd/commands")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["capability"]["status"], "supported");
+        assert_eq!(json["capability"]["runtime"], "codex-app-server");
     }
 }

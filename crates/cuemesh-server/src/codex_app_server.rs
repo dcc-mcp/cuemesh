@@ -1134,20 +1134,6 @@ pub(super) async fn prompt(
         }
     };
 
-    match &turn_result {
-        Err(ServerError::Timeout(_)) => {
-            active_commands
-                .flush_timed_out(Some(sink), "codex-app-server")
-                .await;
-        }
-        Err(_) => {
-            active_commands
-                .flush_disconnected(Some(sink), "codex-app-server")
-                .await;
-        }
-        Ok(_) => {}
-    }
-
     match turn_result {
         Ok(output) => {
             if let Some((pool, lane)) = warm {
@@ -1170,7 +1156,18 @@ pub(super) async fn prompt(
             Ok(output)
         }
         Err(err) => {
+            // Stop the contained process tree before any store write so a stalled
+            // receipt flush cannot keep timed-out or failed commands running.
             process.terminate().await;
+            if matches!(err, ServerError::Timeout(_)) {
+                active_commands
+                    .flush_timed_out(Some(sink), "codex-app-server")
+                    .await;
+            } else {
+                active_commands
+                    .flush_disconnected(Some(sink), "codex-app-server")
+                    .await;
+            }
             Err(err)
         }
     }

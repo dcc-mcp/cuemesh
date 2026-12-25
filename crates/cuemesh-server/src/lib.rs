@@ -3035,7 +3035,8 @@ async fn prompt_acp_session(
     }
     let tool_output_store = state.tool_output_store().ok();
     let receipt_base_url = format!("http://{}", state.bind);
-    let receipt_node = command_receipts::execution_node_for_entrypoint(entrypoint);
+    let receipt_node =
+        command_receipts::execution_node_for_turn(entrypoint, task.options_json.as_deref());
     let receipt_sink = command_receipts::ReceiptSink {
         store: tool_output_store.as_ref(),
         base_url: &receipt_base_url,
@@ -5311,7 +5312,10 @@ async fn acp_emit_command_receipt(
         Some("completed" | "failed" | "cancelled" | "canceled" | "error" | "done" | "rejected")
     );
     if is_terminal {
-        let elapsed_ms = tracker.finish(tool_id).map(|(ms, _)| ms);
+        let (elapsed_ms, last_output) = match tracker.finish_with_output(tool_id) {
+            Some((ms, _, output)) => (Some(ms), output),
+            None => (None, None),
+        };
         let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
         let is_err = matches!(status, Some("failed" | "error"));
         let mut receipt = command_receipts::running_receipt(
@@ -5327,7 +5331,12 @@ async fn acp_emit_command_receipt(
             extracted.status_hint.as_deref().or(status),
             is_err,
         );
-        command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
+        let output = if extracted.combined.is_empty() {
+            last_output.as_deref().unwrap_or("")
+        } else {
+            extracted.combined.as_str()
+        };
+        command_receipts::attach_output(&mut receipt, sink, output);
         let event_type = if receipt.is_failed_event() {
             "prompt.tool.failed"
         } else {
@@ -5358,6 +5367,12 @@ async fn acp_emit_command_receipt(
             tracker.elapsed_ms(tool_id),
         );
         let extracted = command_receipts::extract_payload(update, update.get("rawOutput"));
+        if !extracted.combined.is_empty() {
+            tracker.record_output(
+                tool_id,
+                &tool_output_preview::sanitize_tool_text(&extracted.combined),
+            );
+        }
         command_receipts::attach_output(&mut receipt, sink, &extracted.combined);
         let event_type = if kind == Some("tool_call") && !was_tracked {
             "prompt.tool.started"

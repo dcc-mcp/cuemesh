@@ -1225,13 +1225,45 @@ async fn work_attempt(
             result = &mut execution => break result?,
             _ = tick.tick() => {
                 let current = state.store.get_task(&task.id).await?;
+                let cancelled = current.as_ref().is_some_and(|run| {
+                    matches!(run.status.as_str(), "cancel_requested" | "cancelled")
+                });
                 if current.is_none_or(|run| run.status != "running" || run.lease_generation != task.lease_generation
                     || run.lease_owner != task.lease_owner || run.attempts != task.attempts) {
+                    drop(execution);
+                    let (final_state, final_reason) = if cancelled {
+                        (
+                            command_receipts::CommandState::Cancelled,
+                            command_receipts::TerminationReason::Cancelled,
+                        )
+                    } else {
+                        (
+                            command_receipts::CommandState::Unknown,
+                            command_receipts::TerminationReason::TransportDisconnect,
+                        )
+                    };
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        final_state,
+                        final_reason,
+                    )
+                    .await;
                     return Err(ServerError::InvalidRequest("run stopped".into()));
                 }
             }
             _ = heartbeat.tick() => {
                 if !state.store.renew_task_lease(task, &now(), &timestamp_after_seconds(120)).await? {
+                    drop(execution);
+                    command_receipts::finalize_open_receipts(
+                        state,
+                        task,
+                        session_id,
+                        command_receipts::CommandState::Unknown,
+                        command_receipts::TerminationReason::TransportDisconnect,
+                    )
+                    .await;
                     return Err(ServerError::InvalidRequest("run lease is no longer active".into()));
                 }
             }

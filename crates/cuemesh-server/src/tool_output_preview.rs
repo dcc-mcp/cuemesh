@@ -159,7 +159,10 @@ pub(crate) fn sanitize_tool_text(input: &str) -> String {
         }
         out.push(ch);
     }
-    redact_json_secrets(&crate::redact_secrets(&out))
+    // Run quote-aware JSON/assignment redaction first so whitespace-bearing
+    // quoted values (e.g. `password="first second"`) are redacted completely
+    // before the whitespace-delimited fallback pass runs.
+    crate::redact_secrets(&redact_json_secrets(&out))
 }
 
 /// ASCII case-insensitive substring search on a UTF-8 string. Returns the
@@ -227,36 +230,94 @@ fn redact_json_secrets(input: &str) -> String {
             cursor = value_start + "\"[REDACTED]\"".len();
         }
 
-        // 2. `key=value` inside any string: mask the value up to a delimiter.
-        // Skip values already redacted (avoid `[REDACTED]]`) and treat a
-        // backslash as escaping the following byte so escaped quotes do not
-        // truncate the value and corrupt the text.
+        // 2. `key=value` inside any string: mask the full value (including
+        // quoted values containing whitespace and JSON-escaped `\"...\"` values).
         let needle = format!("{key}=");
         let mut cursor = 0;
         while let Some(start) = find_ci(&out, &needle, cursor) {
             let value_start = start + needle.len();
-            if out[value_start..].starts_with("[REDACTED]") {
+            if out[value_start..].starts_with("[REDACTED]")
+                || out[value_start..].starts_with("\"[REDACTED]\"")
+                || out[value_start..].starts_with("'[REDACTED]'")
+                || out[value_start..].starts_with("\\\"[REDACTED]\\\"")
+            {
                 cursor = value_start;
                 continue;
             }
-            let mut end = value_start;
-            while end < out.len() {
-                let ch = out.as_bytes()[end];
-                if ch == b'\\' {
-                    // Escaped byte: keep it and the following byte together.
-                    end = (end + 2).min(out.len());
-                    continue;
+            let bytes = out.as_bytes();
+            let (end, replacement) = if bytes.get(value_start) == Some(&b'"') {
+                let mut pos = value_start + 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[pos] == b'"' || bytes[pos] == b'\n' || bytes[pos] == b'\r' {
+                        break;
+                    }
+                    pos += 1;
                 }
-                if matches!(
-                    ch,
-                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']'
-                ) {
-                    break;
+                if bytes.get(pos) == Some(&b'"') {
+                    (pos + 1, "\"[REDACTED]\"")
+                } else {
+                    (pos, "\"[REDACTED]\"")
                 }
-                end += 1;
-            }
-            out.replace_range(value_start..end, "[REDACTED]");
-            cursor = value_start + "[REDACTED]".len();
+            } else if bytes.get(value_start) == Some(&b'\'') {
+                let mut pos = value_start + 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[pos] == b'\'' || bytes[pos] == b'\n' || bytes[pos] == b'\r' {
+                        break;
+                    }
+                    pos += 1;
+                }
+                if bytes.get(pos) == Some(&b'\'') {
+                    (pos + 1, "'[REDACTED]'")
+                } else {
+                    (pos, "'[REDACTED]'")
+                }
+            } else if bytes.get(value_start) == Some(&b'\\')
+                && bytes.get(value_start + 1) == Some(&b'"')
+            {
+                let mut pos = value_start + 2;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' && bytes.get(pos + 1) == Some(&b'"') {
+                        pos += 2;
+                        break;
+                    }
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[pos] == b'\n' || bytes[pos] == b'\r' {
+                        break;
+                    }
+                    pos += 1;
+                }
+                (pos, "\\\"[REDACTED]\\\"")
+            } else {
+                let mut pos = value_start;
+                while pos < out.len() {
+                    let ch = out.as_bytes()[pos];
+                    if ch == b'\\' {
+                        pos = (pos + 2).min(out.len());
+                        continue;
+                    }
+                    if matches!(
+                        ch,
+                        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']'
+                    ) {
+                        break;
+                    }
+                    pos += 1;
+                }
+                (pos, "[REDACTED]")
+            };
+            out.replace_range(value_start..end, replacement);
+            cursor = value_start + replacement.len();
         }
     }
     out
@@ -759,6 +820,20 @@ mod tests {
             clean.contains("\"token\":\"[REDACTED]\"")
                 || clean.contains("\"token\": \"[REDACTED]\"")
         );
+
+        let quoted = sanitize_tool_text(
+            "password=\"first second\" keep token='alpha beta' next {\"msg\":\"password=\\\"one two\\\"\"}",
+        );
+        assert!(!quoted.contains("first"), "leaked first: {quoted}");
+        assert!(!quoted.contains("second"), "leaked second: {quoted}");
+        assert!(!quoted.contains("alpha"), "leaked alpha: {quoted}");
+        assert!(!quoted.contains("beta"), "leaked beta: {quoted}");
+        assert!(
+            !quoted.contains("one two"),
+            "leaked escaped secret: {quoted}"
+        );
+        assert!(quoted.contains("keep"), "truncated non-secret: {quoted}");
+        assert!(quoted.contains("next"), "truncated non-secret: {quoted}");
     }
 
     #[test]
