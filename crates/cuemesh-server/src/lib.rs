@@ -73,6 +73,16 @@ mod turn_admission;
 mod web_chat;
 mod work;
 mod work_trackers;
+mod rate_limit_hold;
+/// Test-only bridge for the scheduler rate-limit hold integration suite.
+#[cfg(any(test, feature = "rate-limit-hold-test"))]
+#[doc(hidden)]
+pub mod rate_limit_hold_test {
+    pub use super::rate_limit_hold::{apply, release_expired};
+}
+#[cfg(not(any(test, feature = "rate-limit-hold-test")))]
+#[doc(hidden)]
+pub mod rate_limit_hold_test {}
 mod workflows;
 mod worktree_reclaim;
 

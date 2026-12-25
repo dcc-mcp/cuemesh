@@ -11,6 +11,9 @@ pub(super) struct RunOptions {
     pub(super) permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) skill_ids: Option<Vec<String>>,
+    /// Opt out of the scheduler's rate-limit hold for an interactive turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ignore_rate_limit_hold: Option<bool>,
 }
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];

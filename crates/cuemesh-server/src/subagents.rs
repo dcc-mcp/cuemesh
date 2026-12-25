@@ -466,6 +466,7 @@ async fn spawn_managed_child(
         tier: None,
         permission_mode: None,
         skill_ids: (!recipient.skill_ids.is_empty()).then(|| recipient.skill_ids.clone()),
+        ignore_rate_limit_hold: None,
     };
     if target.agent_type == AgentType::ModelApi {
         let resolved = directory
@@ -1395,6 +1396,7 @@ pub(crate) async fn send_subagent_followup(
         permission_mode: None,
         skill_ids: (!meta.effective_skill_ids.is_empty())
             .then(|| meta.effective_skill_ids.clone()),
+        ignore_rate_limit_hold: None,
     };
 
     let prepared = conversations::prepare_turn(

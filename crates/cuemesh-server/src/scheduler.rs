@@ -416,6 +416,9 @@ pub(super) fn start(
             }
             let mut fault = None;
             if recovered {
+                // Holds are persisted on queued tasks so they survive a restart.
+                // Release expired or recovered holds before claiming new work.
+                rate_limit_hold::release_expired(&state).await;
                 // Reclaim stopped, delivered task worktrees before admitting new
                 // lanes. Deferrals are persisted on the task and status registry
                 // so the reason stays visible without blocking scheduling.
@@ -546,6 +549,18 @@ pub(super) fn start(
                                     break;
                                 }
                             };
+                        // Check rate-limit windows only before the first dispatch.
+                        // A claimed task (attempts > 0) is already in flight or
+                        // being reconciled and must never be held or replayed.
+                        match rate_limit_hold::apply(&scoped, &task).await {
+                            Ok(true) => {
+                                rate_limit_hold::clear(&scoped, &task).await;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(_) => {}
+                        }
+                        rate_limit_hold::clear(&scoped, &task).await;
                         let lane_state = scoped.clone();
                         let lane = tokio::spawn(async move {
                             let _claim = claim;

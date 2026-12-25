@@ -19,7 +19,7 @@ const MAX_EXTERNAL_RATE_LIMITS_BYTES: u64 = 512 * 1024;
 const MAX_RATE_LIMITS_PER_AGENT: usize = 16;
 const MIN_MILLIS: i64 = 1_000_000_000_000;
 const MAX_MILLIS: i64 = 4_102_444_800_000;
-const FUTURE_SLACK_MS: i64 = 5 * 60 * 1000;
+pub(super) const FUTURE_SLACK_MS: i64 = 5 * 60 * 1000;
 
 const MAX_DRIFT_ENTRIES: usize = 256;
 const MAX_WIRE_SESSIONS: usize = 32;
@@ -550,6 +550,26 @@ pub fn resolve_agent_rate_limits(
         source: None,
         external: false,
     }
+}
+
+/// Resolve the active agent's rate-limit windows from the native stream
+/// telemetry and the external feed, using the same precedence as the API.
+pub(super) fn resolve_limits_for_agent(
+    state: &AppState,
+    agent_id: &str,
+) -> ResolvedAgentRateLimits {
+    let now_ms = Utc::now().timestamp_millis();
+    let native_snapshot = telemetry()
+        .lock()
+        .ok()
+        .and_then(|g| g.native_rate_limits.get(agent_id).cloned());
+    let external_map = external_rate_limits_path(state)
+        .map(|p| load_external_rate_limits_feed(&p))
+        .unwrap_or_default();
+    let native_ref = native_snapshot
+        .as_ref()
+        .map(|s| (s.limits.as_slice(), s.updated_at));
+    resolve_agent_rate_limits(agent_id, native_ref, external_map.get(agent_id), now_ms)
 }
 
 pub fn load_external_rate_limits_feed(path: &FsPath) -> BTreeMap<String, ExternalRateLimitEntry> {
@@ -1139,21 +1159,6 @@ fn external_rate_limits_path(state: &AppState) -> Option<PathBuf> {
         .manifest_dir
         .as_deref()
         .map(|d| d.join("rate-limits.json"))
-}
-
-fn resolve_limits_for_agent(state: &AppState, agent_id: &str) -> ResolvedAgentRateLimits {
-    let now_ms = Utc::now().timestamp_millis();
-    let native_snapshot = telemetry()
-        .lock()
-        .ok()
-        .and_then(|g| g.native_rate_limits.get(agent_id).cloned());
-    let external_map = external_rate_limits_path(state)
-        .map(|p| load_external_rate_limits_feed(&p))
-        .unwrap_or_default();
-    let native_ref = native_snapshot
-        .as_ref()
-        .map(|s| (s.limits.as_slice(), s.updated_at));
-    resolve_agent_rate_limits(agent_id, native_ref, external_map.get(agent_id), now_ms)
 }
 
 pub(super) async fn get_rate_limits_handler(
