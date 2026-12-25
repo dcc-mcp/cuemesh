@@ -262,6 +262,7 @@ fn task_runtime_keys(task: &TaskRecord) -> Vec<String> {
 /// `waiting_reason = "waiting_for_runtime_capacity"`.
 async fn claim_with_capacity(
     scoped: &AppState,
+    claim_at: &str,
     lease_until: &str,
 ) -> Result<Option<(TaskRecord, RuntimePermit)>, PersistError> {
     let _claim_guard = scoped.runtime_usage.claim_lock.lock().await;
@@ -269,7 +270,7 @@ async fn claim_with_capacity(
     let saturated = scoped.runtime_usage.saturated_keys(&limits);
     let claim = scoped
         .store
-        .claim_next_task_excluding(&now(), lease_until, &scoped.instance_id, &saturated)
+        .claim_next_task_excluding(claim_at, lease_until, &scoped.instance_id, &saturated)
         .await?;
     let Some(task) = claim else {
         return Ok(None);
@@ -520,6 +521,10 @@ pub(super) fn start(
                     if handoff::dispatch_pending(&scoped).await.is_err() {
                         fault = Some(Fault::ScheduleDispatch);
                     }
+                    // Holds are persisted on queued tasks so they survive a restart.
+                    // Release expired or recovered holds in every account scope
+                    // before claiming new work.
+                    rate_limit_hold::release_expired(&scoped).await;
                     let account_lanes = scoped.lanes.clone();
                     while !*stopping.borrow() {
                         // Acquire global, account, and drain-gate permits before claiming
@@ -534,11 +539,16 @@ pub(super) fn start(
                         let Ok(claim) = state.scheduler_gate.clone().try_read_owned() else {
                             break;
                         };
+                        // Evaluate rate-limit holds against the same clock used for
+                        // the claim so exhausted-quota tasks stay queued with zero
+                        // attempts while healthy runtimes can still be claimed.
+                        let claim_at = now();
+                        rate_limit_hold::hold_due(&scoped, &claim_at).await;
                         // Each claim carries its own deadline: a claim that waited on
                         // a database lock must not shorten the next run's lease.
                         let lease_until = timestamp_after_seconds(LEASE_SECONDS);
-                        let (task, runtime_permit) =
-                            match claim_with_capacity(&scoped, &lease_until).await {
+                        let (mut task, runtime_permit) =
+                            match claim_with_capacity(&scoped, &claim_at, &lease_until).await {
                                 Ok(Some(claimed)) => claimed,
                                 Ok(None) => break,
                                 Err(_) => {
@@ -546,6 +556,7 @@ pub(super) fn start(
                                     break;
                                 }
                             };
+                        rate_limit_hold::clear(&scoped, &mut task).await;
                         let lane_state = scoped.clone();
                         let lane = tokio::spawn(async move {
                             let _claim = claim;
@@ -686,7 +697,7 @@ mod tests {
         }
 
         // First claim acquires `first` (`slow`) and its 1/1 permit.
-        let (first, first_permit) = claim_with_capacity(&state, &future_until)
+        let (first, first_permit) = claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
@@ -696,7 +707,7 @@ mod tests {
         // Second claim sees `slow` saturated: it must skip `third` WITHOUT claiming it
         // as `running` (`status == "queued"`, `attempts == 0`), mark `third` with
         // `waiting_for_runtime_capacity`, and dispatch `second` (`fast`).
-        let (second, second_permit) = claim_with_capacity(&state, &future_until)
+        let (second, second_permit) = claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
@@ -715,7 +726,7 @@ mod tests {
         );
 
         // No further eligible task can be claimed while `slow` is still held.
-        assert!(claim_with_capacity(&state, &future_until)
+        assert!(claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .is_none());
@@ -734,7 +745,7 @@ mod tests {
         drop(first_permit);
         drop(second_permit);
 
-        let (third, _third_permit) = claim_with_capacity(&state, &future_until)
+        let (third, _third_permit) = claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
@@ -829,7 +840,7 @@ mod tests {
         }
 
         // Start `fast-1` while `fast` has NO configured limit.
-        let (fast1, fast1_permit) = claim_with_capacity(&state, &future_until)
+        let (fast1, fast1_permit) = claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
@@ -871,7 +882,7 @@ mod tests {
         assert_eq!(fast_rt["entrypoints"]["acp"]["max_concurrent_runs"], 1);
 
         // The already-running `fast-1` turn immediately counts toward `fast: 1`, so `fast-2` waits.
-        assert!(claim_with_capacity(&state, &future_until)
+        assert!(claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .is_none());
@@ -905,7 +916,7 @@ mod tests {
             http_call(&app, "GET", "/api/v1/scheduler", None, None, None).await;
         assert_eq!(sched_after_clear["waiting_for_runtime_capacity"], json!([]));
 
-        let (fast2, fast2_permit) = claim_with_capacity(&state, &future_until)
+        let (fast2, fast2_permit) = claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
@@ -1144,24 +1155,24 @@ mod tests {
 
         // Claiming on Default claims `default-1`, saturating Default's `slow: 1` pool
         // and marking `default-2` waiting, without touching Tenant B's store.
-        let (def1, _def1_permit) = claim_with_capacity(&state, &future_until)
+        let (def1, _def1_permit) = claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(def1.id, "default-1");
-        assert!(claim_with_capacity(&state, &future_until)
+        assert!(claim_with_capacity(&state, &now(), &future_until)
             .await
             .unwrap()
             .is_none());
 
         // Claiming on Tenant B claims `tenant-1` from Tenant B's isolated store
         // (never claiming Default's `default-2`).
-        let (ten1, _ten1_permit) = claim_with_capacity(&tenant_state, &future_until)
+        let (ten1, _ten1_permit) = claim_with_capacity(&tenant_state, &now(), &future_until)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(ten1.id, "tenant-1");
-        assert!(claim_with_capacity(&tenant_state, &future_until)
+        assert!(claim_with_capacity(&tenant_state, &now(), &future_until)
             .await
             .unwrap()
             .is_none());

@@ -297,6 +297,8 @@ struct CreateSchedule {
     target_dcc: Option<String>,
     #[serde(default)]
     timezone: Option<String>,
+    #[serde(default, alias = "ignoreRateLimitHold")]
+    ignore_rate_limit_hold: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -394,12 +396,16 @@ fn invalid(message: impl Into<String>) -> ServerError {
 }
 
 fn schedule_view(item: &PersonalScheduleItem) -> Value {
-    json!({
+    let mut view = json!({
         "id": item.id, "name": item.name, "cron": item.schedule_expr, "prompt": item.prompt,
         "target_dcc": item.target_dcc, "enabled": item.enabled,
         "timezone": item.timezone,
         "last_run_at": item.last_run_at, "last_run_id": item.last_run_id, "run_count": item.run_count,
-    })
+    });
+    if let Some(ignore_hold) = item.ignore_rate_limit_hold {
+        view["ignore_rate_limit_hold"] = json!(ignore_hold);
+    }
+    view
 }
 
 async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
@@ -471,6 +477,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         prompt: redact_secrets(request.prompt.trim()),
         target_dcc: target_dcc.map(|dcc| redact_secrets(&dcc)),
         timezone,
+        ignore_rate_limit_hold: request.ignore_rate_limit_hold,
         enabled: true,
         created_at: now(),
         last_run_at: None,
@@ -834,7 +841,8 @@ fn tools(can_recall: bool, can_read_external_sessions: bool) -> Value {
                     "every_minutes": {"type": "integer", "description": "1-6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720 or 1440"},
                     "cron": {"type": "string", "description": "Five-field cron, for example '0 9 * * 1-5'"},
                     "target_dcc": {"type": "string", "description": "Optional DCC the work is about, such as maya"},
-                    "timezone": {"type": "string", "description": "Optional IANA timezone for the cron expression, for example 'Asia/Tokyo'; omitted uses host local time"}
+                    "timezone": {"type": "string", "description": "Optional IANA timezone for the cron expression, for example 'Asia/Tokyo'; omitted uses host local time"},
+                    "ignore_rate_limit_hold": {"type": "boolean", "description": "Optional opt-out from the scheduler's quota rate-limit hold"}
                 },
                 "required": ["name", "prompt"],
                 "additionalProperties": false

@@ -11,6 +11,9 @@ pub(super) struct RunOptions {
     pub(super) permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) skill_ids: Option<Vec<String>>,
+    /// Opt out of the scheduler's rate-limit hold for an interactive turn.
+    #[serde(alias = "ignoreRateLimitHold", skip_serializing_if = "Option::is_none")]
+    pub(super) ignore_rate_limit_hold: Option<bool>,
 }
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
@@ -184,6 +187,7 @@ impl RunOptions {
             && self.tier.is_none()
             && self.permission_mode.is_none()
             && self.skill_ids.is_none()
+            && self.ignore_rate_limit_hold.is_none()
         {
             return Ok(None);
         }
@@ -260,6 +264,7 @@ impl RunOptions {
             && self.tier.is_none()
             && self.permission_mode.is_none()
             && self.skill_ids.is_none()
+            && self.ignore_rate_limit_hold.is_none()
         {
             return Ok(None);
         }

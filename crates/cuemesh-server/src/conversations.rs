@@ -123,6 +123,7 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "id": task.id, "session_id": task.session_id, "agent_id": task.agent_id,
         "kind": "prompt", "source": task.source, "status": task.status,
         "attempts": task.attempts, "max_attempts": task.max_attempts,
+        "run_after": task.run_after,
         "created_at": task.created_at, "updated_at": task.updated_at,
         "completed_at": task.completed_at, "error": task.last_error,
         // This run's original outcome is immutable. GET session /resume reports
@@ -400,6 +401,16 @@ pub(super) struct PreparedTurn {
     pub(super) fingerprint: String,
 }
 
+/// Strip scheduler-owned deferral state from caller-supplied context so client
+/// requests cannot impersonate an active rate-limit hold.
+fn strip_reserved_task_context(context: Option<Value>) -> Option<Value> {
+    let mut context = context?;
+    if let Some(object) = context.as_object_mut() {
+        object.remove(rate_limit_hold::CONTEXT_KEY);
+    }
+    Some(context)
+}
+
 /// Validate and encode the turn before any worker in a batch becomes runnable.
 pub(super) async fn prepare_turn(
     state: &AppState,
@@ -410,6 +421,7 @@ pub(super) async fn prepare_turn(
     let context = with_dcc_lock(request.context);
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
+    let context = strip_reserved_task_context(context);
     if context
         .as_ref()
         .and_then(|ctx| ctx.pointer("/external_resume"))

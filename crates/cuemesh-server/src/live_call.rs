@@ -602,7 +602,7 @@ fn codex_realtime_start_error(method: &str, message: &str) -> Option<LiveCallErr
     (message.contains("does not support realtime conversation")
         || lower.contains("method not found")
         || lower.contains("unknown method"))
-        .then(codex_live_call_unsupported_error)
+    .then(codex_live_call_unsupported_error)
 }
 
 /// Classify a Codex app-server JSON-RPC error response. The realtime-start
@@ -2897,6 +2897,7 @@ async fn build_voice_run_options(
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
+        ignore_rate_limit_hold: None,
     };
 
     if model_api::is_model_api_agent(agent) {
@@ -2956,6 +2957,7 @@ async fn build_voice_run_options(
         tier: None,
         permission_mode: Some(permission_mode.into()),
         skill_ids: None,
+        ignore_rate_limit_hold: None,
     }
 }
 

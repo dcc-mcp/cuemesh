@@ -43,6 +43,7 @@ mod openmausbot;
 mod personal;
 mod plugin_capability;
 mod plugins;
+mod rate_limit_hold;
 pub mod relay;
 mod run_approvals;
 mod run_options;
@@ -2671,6 +2672,10 @@ struct CreateTaskRequest {
     thread_id: Option<String>,
     prompt: String,
     context: Option<Value>,
+    #[serde(default)]
+    options: run_options::RunOptions,
+    #[serde(default, alias = "ignoreRateLimitHold")]
+    ignore_rate_limit_hold: Option<bool>,
     #[serde(default = "default_task_attempts")]
     max_attempts: i64,
     #[serde(default)]
@@ -2710,13 +2715,17 @@ async fn create_task(
             "session agent does not match task agent".into(),
         ));
     }
+    let mut options = request.options;
+    if options.ignore_rate_limit_hold.is_none() {
+        options.ignore_rate_limit_hold = request.ignore_rate_limit_hold;
+    }
     let task = enqueue_turn(
         &state,
         &session,
         TurnRequest {
             content: &request.prompt,
             context: request.context,
-            options: Default::default(),
+            options,
             source: request
                 .source
                 .as_deref()

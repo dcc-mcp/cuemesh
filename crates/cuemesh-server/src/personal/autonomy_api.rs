@@ -31,6 +31,8 @@ pub(crate) struct SavePersonalScheduleRequest {
     /// `Some(None)` clears it back to host-local time.
     #[serde(default, deserialize_with = "deserialize_optional_timezone")]
     timezone: Option<Option<String>>,
+    #[serde(default, alias = "ignoreRateLimitHold")]
+    ignore_rate_limit_hold: Option<bool>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -84,6 +86,9 @@ pub(crate) async fn save_personal_schedule(
             // The previous minute key was computed under a different schedule.
             existing.last_minute_key = None;
         }
+        if req.ignore_rate_limit_hold.is_some() {
+            existing.ignore_rate_limit_hold = req.ignore_rate_limit_hold;
+        }
         existing.enabled = req.enabled;
     } else {
         items.insert(
@@ -95,6 +100,7 @@ pub(crate) async fn save_personal_schedule(
                 prompt: req.prompt.trim().to_string(),
                 target_dcc: req.target_dcc,
                 timezone,
+                ignore_rate_limit_hold: req.ignore_rate_limit_hold,
                 enabled: req.enabled,
                 created_at: now(),
                 last_run_at: None,
@@ -144,7 +150,10 @@ pub(crate) async fn run_personal_schedule_now(
             ),
             source: "schedule",
             key: None,
-            options: Default::default(),
+            options: crate::run_options::RunOptions {
+                ignore_rate_limit_hold: sched.ignore_rate_limit_hold,
+                ..Default::default()
+            },
             thread_id: None,
             max_attempts: 1,
             run_after: None,
