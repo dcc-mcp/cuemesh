@@ -152,6 +152,10 @@ pub struct AppState {
     personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
+    /// Hot-reloadable per-runtime concurrency caps from manifests and settings.
+    pub(crate) runtime_limits: scheduler::RuntimeLimits,
+    /// Active per-runtime concurrency permits held by scheduler lanes.
+    pub(crate) runtime_usage: scheduler::RuntimeUsage,
     // Shared across account scopes. A queued writer prevents new claims while
     // already claimed tasks keep their read permits through durable completion.
     scheduler_gate: Arc<tokio::sync::RwLock<()>>,
@@ -504,6 +508,8 @@ impl AppState {
             personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
             scheduler_health: Default::default(),
+            runtime_limits: Default::default(),
+            runtime_usage: Default::default(),
             scheduler_gate: Default::default(),
             sync,
             mobile_pair_tickets: Arc::new(Mutex::new(HashMap::new())),
@@ -1140,6 +1146,7 @@ where
         return Ok(());
     }
     let _publication = publish(&state, address)?;
+    scheduler::Health::configure(&state).await;
     let sync_handle = sync::spawn(&state);
     let scheduler_handle = scheduler::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
@@ -1715,6 +1722,7 @@ async fn list_runtimes(
                         protocol,
                         entrypoint,
                     );
+                    let max_concurrent_runs = agent.max_concurrent_runs;
                     let (transport, configured, controls) = if is_model_api {
                         let valid = directory.team().resolve_model_api(agent).is_ok();
                         (
@@ -1769,6 +1777,7 @@ async fn list_runtimes(
                             "configured": configured,
                             "available": availability.available,
                             "controls": controls,
+                            "max_concurrent_runs": max_concurrent_runs,
                         }),
                     )
                 })

@@ -41,13 +41,16 @@ pub(super) async fn apply(
         )
         .into());
     }
-    let root = state.manifest_dir.ok_or_else(|| {
+    let root = state.manifest_dir.clone().ok_or_else(|| {
         ServerError::InvalidRequest("this instance has no writable manifest directory".into())
     })?;
-    tokio::task::spawn_blocking(move || write_change(&root, change))
+    let result = tokio::task::spawn_blocking(move || write_change(&root, change))
         .await
-        .map_err(|_| ServerError::InvalidRequest("Cuefile change worker failed".into()))?
-        .map(|(status, result)| (status, Json(result)))
+        .map_err(|_| ServerError::InvalidRequest("Cuefile change worker failed".into()))?;
+    if result.is_ok() {
+        scheduler::Health::configure(&state).await;
+    }
+    result.map(|(status, result)| (status, Json(result)))
 }
 
 fn invalid(message: impl Into<String>) -> ServerError {

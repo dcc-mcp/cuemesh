@@ -960,6 +960,37 @@ impl Store for PostgresStore {
         )
     }
 
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_agents: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError> {
+        let now = now.to_owned();
+        let lease_until = lease_until.to_owned();
+        let lease_owner = lease_owner.to_owned();
+        let exclude_agents = exclude_agents.to_vec();
+        dispatch!(
+            self,
+            Store::claim_next_task_excluding,
+            &now,
+            &lease_until,
+            &lease_owner,
+            &exclude_agents
+        )
+    }
+
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError> {
+        let id = id.to_owned();
+        let reason = reason.map(str::to_owned);
+        dispatch!(self, Store::set_task_waiting_reason, &id, reason.as_deref())
+    }
+
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError> {
         let now = now.to_owned();
         dispatch!(self, Store::recover_running_tasks, &now)

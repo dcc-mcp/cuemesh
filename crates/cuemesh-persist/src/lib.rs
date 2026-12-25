@@ -390,6 +390,20 @@ pub trait Store: work::WorkStore + SteerStore + Send + Sync {
         lease_until: &str,
         lease_owner: &str,
     ) -> Result<Option<TaskRecord>, PersistError>;
+    /// Claim the oldest eligible task whose `agent_id` is not in `exclude_agents`.
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_agents: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError>;
+    /// Record why an eligible queued task was skipped by the scheduler.
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError>;
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError>;
     async fn renew_task_lease(
         &self,
@@ -1388,7 +1402,7 @@ impl Store for RelationalStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute(
-            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json"),
+            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason"),
             params![
                 task.id,
                 task.session_id,
@@ -1411,6 +1425,7 @@ impl Store for RelationalStore {
                 task.completed_at,
                 task.options_json,
                 task.context,
+                task.waiting_reason,
             ],
         )?;
         Ok(())
@@ -1495,13 +1510,23 @@ impl Store for RelationalStore {
         lease_until: &str,
         lease_owner: &str,
     ) -> Result<Option<TaskRecord>, PersistError> {
+        self.claim_next_task_excluding(now, lease_until, lease_owner, &[])
+            .await
+    }
+
+    async fn claim_next_task_excluding(
+        &self,
+        now: &str,
+        lease_until: &str,
+        lease_owner: &str,
+        exclude_agents: &[String],
+    ) -> Result<Option<TaskRecord>, PersistError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         turns::recover_expired(&transaction, now)?;
         steer::schedule_followups(&transaction, now)?;
-        let task = transaction
-            .query_row(
-                &format!("SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
+        let mut sql = format!(
+            "SELECT {TASK_COLUMNS} FROM tasks AS ready WHERE status IN ('queued', 'retry_wait') AND attempts < max_attempts AND run_after <= ?1 AND (lease_until IS NULL OR lease_until <= ?1)
                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.session_id=ready.session_id
                     AND t.status IN ('failed','cancelled') AND t.last_error=?2
                     AND NOT EXISTS(SELECT 1 FROM prompt_reconciliations r WHERE r.run_id=t.id AND r.session_id=t.session_id))
@@ -1525,10 +1550,27 @@ impl Store for RelationalStore {
                     AND json_extract(owner.context_json, '$.instance_id') = json_extract(ready.context_json, '$.instance_id')
                     AND (owner.status IN ('running', 'cancel_requested') OR
                         (owner.status IN ('queued', 'retry_wait') AND (owner.created_at, owner.id) < (ready.created_at, ready.id))))
-                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"),
-                params![now, cuemesh_core::RECONCILIATION_REQUIRED_ERROR],
-                task_from_row,
-            )
+                ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+        );
+        if !exclude_agents.is_empty() {
+            let placeholders = vec!["?"; exclude_agents.len()].join(", ");
+            sql = sql.replace(
+                "ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1",
+                &format!(
+                    "AND ready.agent_id NOT IN ({placeholders}) ORDER BY run_after ASC, created_at ASC, id ASC LIMIT 1"
+                ),
+            );
+        }
+        let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(now.to_owned()),
+            Box::new(cuemesh_core::RECONCILIATION_REQUIRED_ERROR.to_owned()),
+        ];
+        for agent in exclude_agents {
+            bound.push(Box::new(agent.clone()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
+        let task = transaction
+            .query_row(&sql, refs.as_slice(), task_from_row)
             .optional()?;
         let Some(mut task) = task else {
             transaction.commit()?;
@@ -1548,7 +1590,8 @@ impl Store for RelationalStore {
             .ok_or(PersistError::Conflict("task lease generation exhausted"))?;
         transaction.execute(
             "UPDATE tasks SET status = 'running', attempts = ?1, lease_until = ?2,
-             lease_owner = ?3, worker_id = ?3, updated_at = ?4, lease_generation = ?5 WHERE id = ?6",
+             lease_owner = ?3, worker_id = ?3, updated_at = ?4, lease_generation = ?5,
+             waiting_reason = NULL WHERE id = ?6",
             params![attempts, lease_until, lease_owner, now, generation, task.id],
         )?;
         handoff::transition(&transaction, &task, "running", None, now)?;
@@ -1560,7 +1603,21 @@ impl Store for RelationalStore {
         task.lease_generation = generation;
         task.worker_id = Some(lease_owner.to_string());
         task.updated_at = now.to_string();
+        task.waiting_reason = None;
         Ok(Some(task))
+    }
+
+    async fn set_task_waiting_reason(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, PersistError> {
+        let connection = self.connection()?;
+        Ok(connection.execute(
+            "UPDATE tasks SET waiting_reason = ?1 WHERE id = ?2
+             AND status IN ('queued', 'retry_wait') AND waiting_reason IS NOT ?1",
+            params![reason, id],
+        )? > 0)
     }
 
     async fn recover_running_tasks(&self, now: &str) -> Result<usize, PersistError> {
@@ -2012,6 +2069,7 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         options_json: row.get(19)?,
         context: row.get(20)?,
         lease_generation: row.get(21)?,
+        waiting_reason: row.get(22)?,
     })
 }
 
@@ -2303,6 +2361,7 @@ mod tests {
                 lease_until: None,
                 lease_owner: None,
                 lease_generation: 0,
+                waiting_reason: None,
                 last_error: None,
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -2386,6 +2445,7 @@ mod tests {
             lease_until: None,
             lease_owner: None,
             lease_generation: 0,
+            waiting_reason: None,
             last_error: None,
             created_at: start.into(),
             updated_at: start.into(),
@@ -2549,6 +2609,7 @@ mod tests {
                 lease_until: None,
                 lease_owner: None,
                 lease_generation: 0,
+                waiting_reason: None,
                 last_error: None,
                 created_at: created_at.into(),
                 updated_at: at.into(),
@@ -2669,5 +2730,87 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(same_lock.id, "dcc-4");
+    }
+
+    #[tokio::test]
+    async fn claim_next_task_excluding_skips_saturated_agents_and_exposes_waiting_reason() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let start = "2026-01-01T00:00:00Z";
+        let expires = "2026-01-01T00:01:00Z";
+        for (id, agent) in [("first", "slow"), ("second", "fast"), ("third", "slow")] {
+            store
+                .enqueue_task(
+                    &TaskRecord {
+                        id: id.into(),
+                        session_id: None,
+                        agent_id: agent.into(),
+                        kind: "prompt".into(),
+                        source: "api".into(),
+                        prompt: "do work".into(),
+                        status: "queued".into(),
+                        attempts: 0,
+                        max_attempts: 1,
+                        run_after: start.into(),
+                        created_at: start.into(),
+                        updated_at: start.into(),
+                        waiting_reason: None,
+                        completed_at: None,
+                        lease_until: None,
+                        lease_owner: None,
+                        lease_generation: 0,
+                        last_error: None,
+                        thread_id: None,
+                        worker_id: None,
+                        execution_dir: None,
+                        options_json: None,
+                        context: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let first = store
+            .claim_next_task(start, expires, "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, "first");
+        store
+            .set_task_waiting_reason("third", Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY))
+            .await
+            .unwrap();
+        let second = store
+            .claim_next_task_excluding(start, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, "second");
+        assert!(store
+            .claim_next_task_excluding(start, expires, "worker", &["slow".into()])
+            .await
+            .unwrap()
+            .is_none());
+        let waiting = store.get_task("third").await.unwrap().unwrap();
+        assert_eq!(
+            waiting.waiting_reason.as_deref(),
+            Some(cuemesh_core::WAITING_FOR_RUNTIME_CAPACITY)
+        );
+        let mut first_done = first.clone();
+        first_done.status = "completed".into();
+        first_done.completed_at = Some(start.into());
+        first_done.waiting_reason = None;
+        assert!(store
+            .finish_claimed_task(&first_done, None, None)
+            .await
+            .unwrap());
+        let third = store
+            .claim_next_task_excluding(start, expires, "worker", &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.id, "third");
+        assert_eq!(third.waiting_reason, None);
     }
 }

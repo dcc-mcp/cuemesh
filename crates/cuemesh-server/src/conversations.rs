@@ -535,6 +535,7 @@ pub(super) async fn prepare_turn(
         lease_until: None,
         lease_owner: None,
         lease_generation: 0,
+        waiting_reason: None,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,

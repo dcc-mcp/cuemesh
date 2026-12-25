@@ -211,6 +211,7 @@ fn baseline(db: &Connection) -> Result<(), PersistError> {
         ("tasks", "execution_dir", "TEXT"),
         ("tasks", "options_json", "TEXT"),
         ("tasks", "context_json", "TEXT"),
+        ("tasks", "waiting_reason", "TEXT"),
         ("messages", "context_json", "TEXT"),
     ] {
         let present = connection

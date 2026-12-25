@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS channel_sessions (
 ALTER TABLE tasks ADD COLUMN lease_owner TEXT;
 ALTER TABLE tasks ADD COLUMN options_json TEXT;
 ALTER TABLE tasks ADD COLUMN context_json TEXT;
+ALTER TABLE tasks ADD COLUMN waiting_reason TEXT;
 ALTER TABLE messages ADD COLUMN context_json TEXT;
 CREATE UNIQUE INDEX messages_session_seq ON messages(session_id, seq);
 

@@ -354,6 +354,7 @@ mod tests {
             lease_until: Some("2099-12-21T00:00:00Z".into()),
             lease_owner: Some("test-owner".into()),
             lease_generation: 0,
+            waiting_reason: None,
             last_error: None,
             created_at: "2026-12-21T00:00:00Z".into(),
             updated_at: "2026-12-21T00:00:00Z".into(),

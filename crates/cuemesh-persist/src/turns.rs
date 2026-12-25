@@ -3,7 +3,8 @@ use super::*;
 pub(super) const TASK_COLUMNS: &str =
     "id, session_id, agent_id, kind, source, thread_id, worker_id,
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
-    last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation";
+    last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation,
+    waiting_reason";
 
 const BLOCKED_BY_PREDECESSOR: &str =
     "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
@@ -21,7 +22,7 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0)"
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22)"
         ),
         params![
             task.id,
@@ -44,7 +45,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             task.updated_at,
             task.completed_at,
             task.options_json,
-            task.context
+            task.context,
+            task.waiting_reason
         ],
     )?;
     Ok(())
@@ -681,7 +683,8 @@ fn update_finished(
 ) -> Result<(), PersistError> {
     connection.execute(
         "UPDATE tasks SET status = ?1, run_after = ?2, last_error = ?3, updated_at = ?4,
-         completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7 WHERE id = ?6",
+         completed_at = ?5, lease_until = NULL, lease_owner = NULL, attempts = ?7,
+         waiting_reason = ?8 WHERE id = ?6",
         params![
             task.status,
             task.run_after,
@@ -689,7 +692,8 @@ fn update_finished(
             task.updated_at,
             task.completed_at,
             task.id,
-            task.attempts
+            task.attempts,
+            task.waiting_reason
         ],
     )?;
     if task.status == "retry_wait" {
