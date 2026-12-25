@@ -321,6 +321,7 @@ pub(super) fn prompt_request<'a>(
     }
 }
 
+#[derive(Clone)]
 pub(super) struct TurnRequest<'a> {
     pub content: &'a str,
     pub context: Option<Value>,
@@ -377,9 +378,51 @@ pub(super) async fn enqueue_admitted_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
-    let prepared = prepare_turn(state, session, request, admission).await?;
-    let (task, provenance) = prepared.commit(state, key, admission).await?;
-    super::session_provenance::record_provenance_if_absent(state, provenance).await?;
+    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    if let Err(error) = dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await
+    {
+        // A concurrent or reconnect retry can reach the live skill check after
+        // the original run committed and its skill unloaded or host changed.
+        // Resolve the receipt in the admission transaction so the fingerprint,
+        // goal, options, schedule and parent lineage contracts still hold;
+        // genuine conflicts stay 409, while non-DCC preflight errors never enter
+        // this fallback.
+        if let Some(key) = key {
+            if let Some((task, _)) = state
+                .store
+                .replay_task(
+                    &prepared.task,
+                    key,
+                    &prepared.fingerprint,
+                    admission,
+                    prepared.provenance.harness_id.clone(),
+                    prepared.provenance.model.clone(),
+                )
+                .await?
+            {
+                return Ok(task);
+            }
+        }
+        return Err(error);
+    }
+    let replay_task = prepared.task.clone();
+    let replay_fingerprint = prepared.fingerprint.clone();
+    let (task, provenance, created) = prepared.commit_with_status(state, key, admission).await?;
+    if created {
+        super::session_provenance::record_provenance_if_absent(state, provenance).await?;
+    } else if let Some(key) = key {
+        state
+            .store
+            .replay_task(
+                &replay_task,
+                key,
+                &replay_fingerprint,
+                admission,
+                provenance.harness_id,
+                provenance.model,
+            )
+            .await?;
+    }
     state.scheduler_notify.notify_one();
     Ok(task)
 }
@@ -392,13 +435,30 @@ impl PreparedTurn {
         key: Option<&str>,
         admission: &cuemesh_persist::Admission,
     ) -> Result<(TaskRecord, super::session_provenance::SessionProvenance), ServerError> {
+        let (task, provenance, _) = self.commit_with_status(state, key, admission).await?;
+        Ok((task, provenance))
+    }
+
+    async fn commit_with_status(
+        self,
+        state: &AppState,
+        key: Option<&str>,
+        admission: &cuemesh_persist::Admission,
+    ) -> Result<
+        (
+            TaskRecord,
+            super::session_provenance::SessionProvenance,
+            bool,
+        ),
+        ServerError,
+    > {
         let Self {
             task,
             fingerprint,
             mut provenance,
         } = self;
         let idempotency = key.map(|key| (key, fingerprint.as_str()));
-        let (task, _) = if admission.goal.is_some() || admission.parent.is_some() {
+        let (task, created) = if admission.goal.is_some() || admission.parent.is_some() {
             state
                 .store
                 .admit_task(&task, idempotency, admission)
@@ -408,7 +468,7 @@ impl PreparedTurn {
         };
         provenance.bound_at = task.created_at.clone();
         provenance.project_dir = task.execution_dir.clone();
-        Ok((task, provenance))
+        Ok((task, provenance, created))
     }
 }
 
@@ -437,7 +497,18 @@ pub(super) async fn prepare_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
-    let context = with_dcc_lock(request.context);
+    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await?;
+    Ok(prepared)
+}
+
+async fn prepare_turn_without_skill_check(
+    state: &AppState,
+    session: &SessionRecord,
+    request: &TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+) -> Result<PreparedTurn, ServerError> {
+    let context = with_dcc_lock(request.context.clone());
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
     let mut context = strip_reserved_task_context(context);
@@ -462,6 +533,19 @@ pub(super) async fn prepare_turn(
     }
     sync::ensure_session_home(state, &session.id).await?;
     images::validate_reference(state, &session.id, context.as_ref()).await?;
+    encode_turn(state, session, request, admission, context).await
+}
+
+/// Encode a validated turn into its deterministic fingerprint and task payload.
+/// Shared with the idempotent replay fallback so a receipt is resolved against
+/// the exact admission contract (options, goal, context, schedule) of the retry.
+async fn encode_turn(
+    state: &AppState,
+    session: &SessionRecord,
+    request: &TurnRequest<'_>,
+    admission: &cuemesh_persist::Admission,
+    context: Option<Value>,
+) -> Result<PreparedTurn, ServerError> {
     if !(1..=10).contains(&request.max_attempts) || session.status != "open" {
         return Err(ServerError::InvalidRequest(
             "run requires an open session and 1 to 10 attempts".into(),
@@ -541,9 +625,13 @@ pub(super) async fn prepare_turn(
     let timestamp = now();
     let scheduled = request
         .run_after
-        .map(|value| utc_timestamp(&value))
+        .as_deref()
+        .map(utc_timestamp)
         .transpose()?;
-    let thread_id = request.thread_id.unwrap_or_else(|| session.id.clone());
+    let thread_id = request
+        .thread_id
+        .clone()
+        .unwrap_or_else(|| session.id.clone());
     let mut input = vec![
         json!(request.content),
         json!(request.source),

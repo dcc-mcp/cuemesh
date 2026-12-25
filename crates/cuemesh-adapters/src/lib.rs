@@ -1,4 +1,6 @@
+mod dcc_skills;
 pub mod openmausbot;
+pub use dcc_skills::MAX_DCC_SKILL_NAME_LEN;
 
 use async_trait::async_trait;
 use cuemesh_core::{McpServerView, ResourceList, SkillView, ToolView};
@@ -563,9 +565,7 @@ impl DccMcpAdapter {
         let slug = if capability.split('.').count() >= 3 {
             capability.to_string()
         } else {
-            let search = self
-                .search_capabilities(capability, dcc_type, 10)
-                .await?;
+            let search = self.search_capabilities(capability, dcc_type, 10).await?;
             search
                 .get("hits")
                 .and_then(Value::as_array)
@@ -969,50 +969,6 @@ impl DccMcpAdapter {
             .pointer("/output/context")
             .unwrap_or(&result["context"]);
         Ok(json!({"status": context["status"], "canvas": context["canvas"]}))
-    }
-
-    pub async fn instance_skills(&self, id: &str) -> Result<Vec<Value>, AdapterError> {
-        let instances = self.live_instances().await?;
-        let app = live_instance_app(&instances, id)?;
-        let (_, short) = scoped_dcc_instance(&instances, app, id)?;
-        let prefix = format!("{app}.{short}.");
-        let catalog = self
-            .gateway_json(&self.base_url, reqwest::Method::GET, "/v1/skills", None)
-            .await?;
-        let actions = catalog["skills"]
-            .as_array()
-            .ok_or_else(|| AdapterError::Failed("DCC-MCP response has no skill list".into()))?;
-        let mut skills = std::collections::BTreeMap::<&str, (usize, usize)>::new();
-        for action in actions.iter().filter(|item| {
-            item["slug"]
-                .as_str()
-                .is_some_and(|slug| slug.starts_with(&prefix))
-        }) {
-            if let Some(name) = action["skill"].as_str() {
-                let counts = skills.entry(name).or_default();
-                counts.0 += 1;
-                counts.1 += usize::from(action["loaded"] == true);
-            }
-        }
-        Ok(skills.into_iter().map(|(name, (tool_count, loaded))| {
-            json!({"name":name,"loaded":loaded == tool_count,"tool_count":tool_count})
-        }).collect())
-    }
-
-    pub async fn activate_instance_skill(&self, id: &str, name: &str) -> Result<(), AdapterError> {
-        if !self
-            .instance_skills(id)
-            .await?
-            .iter()
-            .any(|skill| skill["name"] == name)
-        {
-            return Err(AdapterError::Unsupported(
-                "Skill is unavailable on the selected DCC instance".into(),
-            ));
-        }
-        let instances = self.live_instances().await?;
-        let app = live_instance_app(&instances, id)?;
-        self.load_gateway_skill(&self.base_url, id, app, name).await
     }
 
     async fn recheck_host(

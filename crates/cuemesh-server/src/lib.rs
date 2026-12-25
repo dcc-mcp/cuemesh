@@ -1429,9 +1429,10 @@ impl IntoResponse for ServerError {
             }
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ReconciliationRequired(_) | Self::Conflict(_) | Self::DccTargetChanged => {
-                StatusCode::CONFLICT
-            }
+            Self::ReconciliationRequired(_)
+            | Self::Conflict(_)
+            | Self::DccTargetChanged
+            | Self::Adapter(AdapterError::TargetChanged(_)) => StatusCode::CONFLICT,
             Self::ModelApi { code, .. } => match *code {
                 "needs_token" | "auth_failed" | "model_not_found" => StatusCode::BAD_REQUEST,
                 "rate_limited" | "upstream_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
@@ -1448,7 +1449,10 @@ impl IntoResponse for ServerError {
             }
         };
         let mut body = json!({ "error": self.to_string() });
-        if let Self::DccTargetChanged = &self {
+        if matches!(
+            &self,
+            Self::DccTargetChanged | Self::Adapter(AdapterError::TargetChanged(_))
+        ) {
             body["code"] = json!("dcc_target_changed");
         }
         if let Self::Persist(PersistError::HandoffReturned { handoff_id, reason }) = &self {
@@ -3868,6 +3872,7 @@ pub(crate) fn prompt_context(context: &Value) -> Value {
     let fields: &[&str] = match context["kind"].as_str() {
         Some("dcc") => &[
             "gateway_session",
+            "requested_dcc_skill",
             "file",
             "file_state",
             "scene",

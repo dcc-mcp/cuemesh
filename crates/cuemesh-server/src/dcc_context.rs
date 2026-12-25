@@ -83,6 +83,51 @@ pub(super) async fn instances(State(state): State<AppState>) -> Result<Json<Valu
     Ok(Json(json!({ "instances": views })))
 }
 
+/// A turn may name a loaded capability. It cannot use the field to load or grant tools.
+pub(super) async fn confirm_turn_skill(
+    state: &AppState,
+    context: Option<&Value>,
+) -> Result<(), ServerError> {
+    let Some(ctx) = context else { return Ok(()) };
+    let Some(value) = ctx.pointer("/attrs/requested_dcc_skill") else {
+        return Ok(());
+    };
+    let invalid = || {
+        ServerError::InvalidRequest(
+            "A DCC skill requires its exact live host and a confirmed load".into(),
+        )
+    };
+    let skill = value
+        .as_str()
+        .filter(|name| {
+            (1..=cuemesh_adapters::MAX_DCC_SKILL_NAME_LEN).contains(&name.len())
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        })
+        .ok_or_else(invalid)?;
+    let app = ctx["app"].as_str().ok_or_else(invalid)?;
+    let id = ctx["attrs"]["gateway_session"]
+        .as_str()
+        .ok_or_else(invalid)?;
+    let pid = requested_pid(ctx.pointer("/attrs/pid"))?.ok_or_else(invalid)?;
+    if ctx["kind"] != "dcc" || ctx["attrs"]["dcc_lock"] != id {
+        return Err(invalid());
+    }
+    match state
+        .dcc_mcp_adapter
+        .confirm_instance_skill(app, id, pid, skill)
+        .await
+    {
+        Ok(()) => Ok(()),
+        // Unloaded and foreign skills are admission errors; stale targets return 409; gateway failures are upstream.
+        Err(AdapterError::Unsupported(_)) => Err(invalid()),
+        Err(AdapterError::TargetChanged(_)) => Err(ServerError::DccTargetChanged),
+        Err(error) => Err(ServerError::Adapter(error)),
+    }
+}
+
 /// Reconfirm the exact process before allowing an operation that was waiting for review.
 pub(super) async fn verify_run_host(
     state: &AppState,
@@ -213,7 +258,7 @@ pub(super) async fn capture(
     ) {
         (Some(id), None, None) if !id.is_empty() => Selector::Instance(id),
         (None, Some(app), Some(pid))
-            if matches!(app, "maya" | "blender" | "3dsmax" | "unreal") && pid != 0 =>
+            if matches!(app, "maya" | "blender" | "3dsmax" | "unreal" | "houdini") && pid != 0 =>
         {
             Selector::Host { app, pid }
         }

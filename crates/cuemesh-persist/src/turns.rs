@@ -213,6 +213,113 @@ pub(super) fn enqueue(
     enqueue_in(transaction, task, idempotency, admission, handoff, None)
 }
 
+fn is_timestamp_after(candidate: &str, baseline: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate),
+        chrono::DateTime::parse_from_rfc3339(baseline),
+    ) {
+        (Ok(candidate), Ok(baseline)) => candidate > baseline,
+        _ => candidate > baseline,
+    }
+}
+
+fn has_fresh_start_after(
+    connection: &Connection,
+    session_id: &str,
+    created_at: &str,
+) -> Result<bool, PersistError> {
+    let mut stmt = connection.prepare(
+        "SELECT created_at FROM events WHERE session_id=?1 AND event_type='session.fresh_start'",
+    )?;
+    for row in stmt.query_map(params![session_id], |row| row.get::<String>(0))? {
+        if is_timestamp_after(&row?, created_at) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve an existing receipt inside the admission write reservation, replaying
+/// its run and session provenance only when the submitted goal, parent lineage,
+/// options and schedule all match. A fingerprint mismatch is a 409, never a new
+/// run, even when the live DCC check could not complete.
+pub(super) fn replay(
+    connection: &mut Connection,
+    task: &TaskRecord,
+    key: &str,
+    fingerprint: &str,
+    admission: &crate::goals::Admission,
+    harness_id: Option<String>,
+    default_model: Option<String>,
+) -> Result<Option<(TaskRecord, Option<provenance::SessionProvenance>)>, PersistError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = transaction
+        .query_row(
+            "SELECT task_id, fingerprint FROM prompt_requests WHERE session_id=?1 AND key=?2",
+            params![task.session_id, key],
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .optional()?;
+    let Some((id, previous)) = receipt else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    // The submitted content, options, context, schedule and explicit goal are
+    // covered by the fingerprint computed on the normal admission path.
+    if previous != fingerprint {
+        return Err(PersistError::Conflict(
+            "idempotency key already used for a different run",
+        ));
+    }
+    if let Some((parent, policy)) = admission.parent.as_ref() {
+        crate::lineage::link_in(&transaction, &id, parent, policy, &task.created_at)?;
+    }
+    let existing = task_by_id(&transaction, &id)?.ok_or(PersistError::NotFound(id))?;
+    let session_id = existing.session_id.clone().unwrap_or_default();
+    let (_, stored) = read_settings(&transaction, &provenance::provenance_key(&session_id))?;
+    if let Some(bound) = provenance::extract_binding(&stored) {
+        transaction.commit()?;
+        return Ok(Some((existing, Some(bound))));
+    }
+    // An explicit Start Fresh reset clears session provenance so the next new
+    // turn captures post-reset settings; replaying a pre-reset receipt must not
+    // resurrect the pre-reset binding.
+    if has_fresh_start_after(&transaction, &session_id, &existing.created_at)? {
+        transaction.commit()?;
+        return Ok(Some((existing, None)));
+    }
+    // The receipt carries the original task's immutable configuration. Bind the
+    // session's write-once provenance to it if the first request failed after
+    // committing, so a later turn cannot capture its own settings instead.
+    let options = existing
+        .options_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let text_option = |field: &str| {
+        options
+            .as_ref()
+            .and_then(|options| options.get(field))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let binding = provenance::SessionProvenance {
+        schema_version: provenance::PROVENANCE_SCHEMA_VERSION,
+        session_id,
+        agent_id: existing.agent_id.clone(),
+        harness_id,
+        model: text_option("model")
+            .or_else(|| default_model.filter(|value| !value.trim().is_empty())),
+        effort: text_option("effort"),
+        permission_mode: text_option("permission_mode"),
+        project_dir: existing.execution_dir.clone(),
+        bound_at: existing.created_at.clone(),
+    };
+    provenance::bind_in(&transaction, &existing, &binding)?;
+    transaction.commit()?;
+    Ok(Some((existing, Some(binding))))
+}
+
 pub(super) fn remember_event(
     connection: &Connection,
     channel: &str,
