@@ -590,3 +590,36 @@ async fn restart_recovers_admission_even_when_the_prompt_has_changed() {
     assert_eq!(cfg.last_run_id, Some(admitted.id));
     assert_eq!(cfg.pulse_count, 2);
 }
+#[tokio::test]
+async fn voice_planning_cannot_create_or_complete_autonomy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = fixture(tmp.path()).await;
+    wait_for_blender(&state).await;
+    let root = workspace_root(&state, "lead");
+    let original = fs::read(root.join("autonomy_tasks.json")).unwrap();
+    let mut task = automatic_pulse(&state).await;
+    task.source = "web".into();
+    task.prompt = "Classify this input (when idle)".into();
+    let reply = MessageRecord {
+        id: "reply".into(),
+        session_id: personal_session_id("lead"),
+        role: "assistant".into(),
+        content: "[AUTONOMY_TASK: Export | Export the scene]\n[AUTONOMY_DONE: watch]".into(),
+        context: None,
+        seq: 2,
+        created_at: now(),
+    };
+    for purpose in ["classify", "plan_only"] {
+        task.context = Some(json!({"kind":"voice","app":"dcc-buddy","attrs":{"purpose":purpose}}));
+        crate::personal::record_turn_diary(&state, &task, Some(&reply));
+        crate::personal::record_turn_diary(&state, &task, None);
+        assert_eq!(
+            fs::read(root.join("autonomy_tasks.json")).unwrap(),
+            original
+        );
+    }
+    task.context = Some(json!({"kind":"voice","app":"dcc-buddy","attrs":{"purpose":"unknown"}}));
+    task.prompt = "When idle, summarize the notes".into();
+    crate::personal::record_turn_diary(&state, &task, None);
+    assert_eq!(load_autonomy_tasks(&root).len(), 2);
+}
