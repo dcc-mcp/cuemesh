@@ -13,7 +13,7 @@
 //!   (`system/init.permissionMode`).
 
 use super::*;
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 
 pub(crate) const CODEX_SANDBOX_MODES: &[&str] =
     &["read-only", "workspace-write", "danger-full-access"];
@@ -169,6 +169,14 @@ impl NormalizedPolicy {
             && self.approval_policy.is_none()
             && self.model.is_none()
             && self.effort.is_none()
+    }
+
+    pub(crate) fn has_codex_permission_readback(&self) -> bool {
+        self.sandbox.is_some() || self.approval_policy.is_some()
+    }
+
+    pub(crate) fn has_claude_permission_readback(&self) -> bool {
+        self.permission_mode.is_some()
     }
 }
 
@@ -1080,18 +1088,37 @@ pub(crate) async fn record_policy_failure(
     Ok(())
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct GetPolicyQuery {
+    #[serde(default)]
+    pub(super) account_id: Option<String>,
+}
+
 /// `GET /api/v1/sessions/{id}/policy`
 pub(super) async fn get_policy_handler(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path(id): Path<String>,
+    Query(query): Query<GetPolicyQuery>,
 ) -> Result<Json<Value>, ServerError> {
-    let session = ensure_session(&state, &id).await?;
-    let directory = custom_agents::for_agent(&state, &session.agent_id).await?;
+    let target = if let Some(aid) = query
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+        crate::owner_approval_scope(&state, Some(aid)).await?
+    } else {
+        state.clone()
+    };
+    let session = ensure_session(&target, &id).await?;
+    let directory = custom_agents::for_agent(&target, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let provider = PolicyProvider::for_agent(agent);
-    let (_, stored) = load_record(state.store.as_ref(), &session.id).await?;
+    let (_, stored) = load_record(target.store.as_ref(), &session.id).await?;
     if let Some(ref record) = stored {
-        if record.account_id != state.scope.account_id {
+        if record.account_id != target.scope.account_id {
             return Err(ServerError::Forbidden);
         }
     }
@@ -1103,7 +1130,7 @@ pub(super) async fn get_policy_handler(
     match stored {
         Some(record) => Ok(Json(json!({
             "session_id": session.id,
-            "account_id": state.scope.account_id,
+            "account_id": target.scope.account_id,
             "provider": provider.as_str(),
             "revision": record.revision,
             "sync_state": record.sync_state.as_str(),
@@ -1122,7 +1149,7 @@ pub(super) async fn get_policy_handler(
         }))),
         None => Ok(Json(json!({
             "session_id": session.id,
-            "account_id": state.scope.account_id,
+            "account_id": target.scope.account_id,
             "provider": provider.as_str(),
             "revision": 0,
             "sync_state": default_state.as_str(),
@@ -1281,6 +1308,12 @@ pub(super) async fn revoke_policy_handler(
     let directory = custom_agents::for_agent(&target, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let provider = PolicyProvider::for_agent(agent);
+    if !provider.supports_native_readback() {
+        return Err(ServerError::InvalidRequest(format!(
+            "Managed policy revocation is unsupported on provider '{}' (no re-confirmation path)",
+            provider.as_str()
+        )));
+    }
     let (settings_rev, existing) = load_record(target.store.as_ref(), &session.id).await?;
     if let Some(ref record) = existing {
         if record.account_id != target.scope.account_id {

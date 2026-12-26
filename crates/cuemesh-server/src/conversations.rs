@@ -382,6 +382,31 @@ pub(super) async fn enqueue_admitted_turn(
 ) -> Result<TaskRecord, ServerError> {
     let key = request.key;
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    if let Err(err) = runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        &session.id,
+        &state.scope.account_id,
+    )
+    .await
+    {
+        if let Some(key) = key {
+            if let Some((task, _)) = state
+                .store
+                .replay_task(
+                    &prepared.task,
+                    key,
+                    &prepared.fingerprint,
+                    admission,
+                    prepared.provenance.harness_id.clone(),
+                    prepared.provenance.model.clone(),
+                )
+                .await?
+            {
+                return Ok(task);
+            }
+        }
+        return Err(err);
+    }
     if let Err(error) = dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await
     {
         // A concurrent or reconnect retry can reach the live skill check after
@@ -460,6 +485,35 @@ impl PreparedTurn {
             fingerprint,
             mut provenance,
         } = self;
+        if let Some(sid) = task.session_id.as_deref() {
+            if let Err(err) = runtime_policy::ensure_session_not_revoked(
+                state.store.as_ref(),
+                sid,
+                &state.scope.account_id,
+            )
+            .await
+            {
+                if let Some(key) = key {
+                    if let Some((replayed, _)) = state
+                        .store
+                        .replay_task(
+                            &task,
+                            key,
+                            &fingerprint,
+                            admission,
+                            provenance.harness_id.clone(),
+                            provenance.model.clone(),
+                        )
+                        .await?
+                    {
+                        provenance.bound_at = replayed.created_at.clone();
+                        provenance.project_dir = replayed.execution_dir.clone();
+                        return Ok((replayed, provenance, false));
+                    }
+                }
+                return Err(err);
+            }
+        }
         let idempotency = key.map(|key| (key, fingerprint.as_str()));
         let (task, created) = if admission.goal.is_some() || admission.parent.is_some() {
             state
@@ -554,12 +608,16 @@ async fn encode_turn(
             "run requires an open session and 1 to 10 attempts".into(),
         ));
     }
-    runtime_policy::ensure_session_not_revoked(
-        state.store.as_ref(),
-        &session.id,
-        &state.scope.account_id,
-    )
-    .await?;
+    // Non-idempotent requests fail closed immediately; idempotent retries defer
+    // revocation check until replay_task has had a chance to return an existing run receipt.
+    if request.key.is_none() {
+        runtime_policy::ensure_session_not_revoked(
+            state.store.as_ref(),
+            &session.id,
+            &state.scope.account_id,
+        )
+        .await?;
+    }
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
@@ -979,7 +1037,9 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);
                 }
-                ServerError::ProviderTurnFailed(_) => {
+                ServerError::ProviderTurnFailed(_)
+                | ServerError::Conflict(_)
+                | ServerError::Forbidden => {
                     task.last_error = Some(error_text);
                     task.status = "failed".into();
                     task.completed_at = Some(timestamp);

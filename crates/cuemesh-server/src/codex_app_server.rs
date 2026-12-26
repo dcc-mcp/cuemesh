@@ -755,6 +755,7 @@ pub(super) async fn prompt(
     sink: DeltaSink<'_>,
     user: &MessageRecord,
     warm: Option<(&WarmSessions, &str)>,
+    pre_resolved_policy: Option<runtime_policy::EffectivePolicyPlan>,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
     let run_opts = sink
@@ -794,15 +795,20 @@ pub(super) async fn prompt(
     )
     .await?;
     let is_resume_turn = target_resume_id.is_some();
-    let policy_plan = runtime_policy::resolve_codex_turn_policy(
-        sink.store,
-        &session_id_owned,
-        account_id,
-        entry,
-        run_opts.as_ref(),
-        is_resume_turn,
-    )
-    .await?;
+    let policy_plan = match pre_resolved_policy {
+        Some(plan) => plan,
+        None => {
+            runtime_policy::resolve_codex_turn_policy(
+                sink.store,
+                &session_id_owned,
+                account_id,
+                entry,
+                run_opts.as_ref(),
+                is_resume_turn,
+            )
+            .await?
+        }
+    };
     let explicit_sandbox = policy_plan
         .explicit_sandbox
         .then(|| policy_plan.expected_sandbox.as_deref())
@@ -1083,21 +1089,26 @@ pub(super) async fn prompt(
             .is_none()
         && entry.extra.get("sandbox").is_none()
         && entry.extra.get("approval_policy").is_none();
-    let synced_policy = runtime_policy::record_native_readback(
-        sink.store,
-        &session_id_owned,
-        account_id,
-        runtime_policy::PolicyProvider::CodexAppServer,
-        policy_plan.revision,
-        Some(&sink.task.id),
-        verified_policy.clone(),
-        false,
-        persist_native_default,
-    )
-    .await
-    .ok()
-    .flatten();
-    let policy_readback_committed = synced_policy.is_some();
+    let has_authoritative_policy = verified_policy.has_codex_permission_readback();
+    let synced_policy = if has_authoritative_policy {
+        runtime_policy::record_native_readback(
+            sink.store,
+            &session_id_owned,
+            account_id,
+            runtime_policy::PolicyProvider::CodexAppServer,
+            policy_plan.revision,
+            Some(&sink.task.id),
+            verified_policy.clone(),
+            false,
+            persist_native_default,
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let policy_readback_committed = has_authoritative_policy && synced_policy.is_some();
     let effective_policy_rev = synced_policy
         .as_ref()
         .map(|r| r.revision)
@@ -1117,7 +1128,7 @@ pub(super) async fn prompt(
             "thread_id": &thread_id,
             "turn_id": &turn_id,
             "resumed": was_resumed,
-            "sync_state": "effective",
+            "sync_state": if has_authoritative_policy { "effective" } else { "unverified" },
         });
         if let Some(rev) = effective_policy_rev {
             accepted["policy_revision"] = json!(rev);
@@ -2505,6 +2516,7 @@ mod image_tests {
             },
             &user,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2899,6 +2911,7 @@ mod image_tests {
             },
             &user,
             Some((&pool, "work")),
+            None,
         )
         .await
         .unwrap_err();
@@ -3107,6 +3120,7 @@ for raw in sys.stdin:
             },
             &user,
             Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+            None,
         )
         .await
         .unwrap();
@@ -3180,6 +3194,7 @@ for raw in sys.stdin:
             },
             &user2,
             Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+            None,
         )
         .await
         .unwrap_err();

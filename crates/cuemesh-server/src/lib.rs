@@ -3082,27 +3082,30 @@ async fn prompt_acp_session(
     }
     let tool_output_store = state.tool_output_store().ok();
     let receipt_base_url = format!("http://{}", state.bind);
-    let resolved_session_sandbox = if codex_app_server::matches(entrypoint) {
-        runtime_policy::resolve_codex_turn_policy(
-            state.store.as_ref(),
-            session_id,
-            &state.scope.account_id,
-            entrypoint,
-            task.options_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
-                .as_ref(),
-            resolved_external_resume.is_some(),
+    let codex_policy_plan = if codex_app_server::matches(entrypoint) {
+        Some(
+            runtime_policy::resolve_codex_turn_policy(
+                state.store.as_ref(),
+                session_id,
+                &state.scope.account_id,
+                entrypoint,
+                task.options_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
+                    .as_ref(),
+                resolved_external_resume.is_some(),
+            )
+            .await?,
         )
-        .await?
-        .expected_sandbox
     } else {
         None
     };
     let receipt_node = command_receipts::execution_node_for_turn_with_sandbox(
         entrypoint,
         task.options_json.as_deref(),
-        resolved_session_sandbox.as_deref(),
+        codex_policy_plan
+            .as_ref()
+            .and_then(|p| p.expected_sandbox.as_deref()),
     );
     let receipt_sink = command_receipts::ReceiptSink {
         store: tool_output_store.as_ref(),
@@ -3162,6 +3165,7 @@ async fn prompt_acp_session(
             sink,
             user,
             Some((&state.codex_warm, state.scope.account_id.as_str())),
+            codex_policy_plan,
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
@@ -5393,23 +5397,29 @@ async fn claude_cli_send_prompt(
                         };
                         if let Some(sink) = delta_sink {
                             if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
-                                let synced = runtime_policy::record_native_readback(
-                                    sink.store,
-                                    cuemesh_sid,
-                                    account_id,
-                                    runtime_policy::PolicyProvider::ClaudeCli,
-                                    effective_policy_revision,
-                                    Some(&sink.task.id),
-                                    verified_policy.clone(),
-                                    false,
-                                    persist_native_default,
-                                )
-                                .await
-                                .ok()
-                                .flatten();
+                                let has_authoritative_policy =
+                                    verified_policy.has_claude_permission_readback();
+                                let synced = if has_authoritative_policy {
+                                    runtime_policy::record_native_readback(
+                                        sink.store,
+                                        cuemesh_sid,
+                                        account_id,
+                                        runtime_policy::PolicyProvider::ClaudeCli,
+                                        effective_policy_revision,
+                                        Some(&sink.task.id),
+                                        verified_policy.clone(),
+                                        false,
+                                        persist_native_default,
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                };
                                 if let Some(rec) = synced {
                                     effective_policy_revision = Some(rec.revision);
-                                    policy_readback_committed = true;
+                                    policy_readback_committed = has_authoritative_policy;
                                 }
                                 let mut accepted = json!({
                                     "run_id": sink.task.id,
@@ -5418,7 +5428,7 @@ async fn claude_cli_send_prompt(
                                     "session_id": &native_session_id,
                                     "model": response.get("model").cloned().unwrap_or(Value::Null),
                                     "resumed": resume_session_id.is_some(),
-                                    "sync_state": "effective",
+                                    "sync_state": if has_authoritative_policy { "effective" } else { "unverified" },
                                 });
                                 if let Some(rev) = effective_policy_revision {
                                     accepted["policy_revision"] = json!(rev);

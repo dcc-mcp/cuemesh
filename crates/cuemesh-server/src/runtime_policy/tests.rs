@@ -32,6 +32,7 @@ fn build_app_state(dir: &std::path::Path, yaml: &str) -> (AppState, Arc<SqliteSt
         Some(OWNER_TOKEN.to_owned()),
     )
     .unwrap();
+    state.accounts.set_base_dir(dir.join("accounts"));
     (state, store)
 }
 
@@ -348,6 +349,7 @@ agents:
         },
         &user_a,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
     )
     .await
     .unwrap();
@@ -421,6 +423,7 @@ agents:
         },
         &user_b,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
     )
     .await
     .unwrap();
@@ -483,6 +486,7 @@ agents:
         },
         &user_c,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
     )
     .await
     .unwrap();
@@ -552,6 +556,7 @@ agents:
         },
         &user_d,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
     )
     .await
     .unwrap_err();
@@ -1226,47 +1231,104 @@ agents:
     assert_eq!(reloaded.configured.as_ref().unwrap().approval_policy, None);
     assert_eq!(reloaded.last_error, None);
 
-    // P1-3: Revocation blocks an already-queued model-api turn at work_attempt dispatch boundary.
+    // P1-3 (second round): Non-managed providers reject revoke with 400 (no permanent lock),
+    // while revocation on managed providers blocks queued turns terminally at work_attempt & execute_task.
     let s_model = new_session("model-agent");
     store.upsert_session(&s_model).await.unwrap();
-    let at = now();
-    let model_task: TaskRecord = serde_json::from_value(json!({
-        "id": "queued_model_before_revoke",
-        "agent_id": "model-agent",
-        "session_id": s_model.id,
-        "source": "web",
-        "kind": "prompt",
-        "prompt": "must not run after revoke",
-        "status": "queued",
-        "attempts": 0,
-        "max_attempts": 1,
-        "run_after": at,
-        "created_at": at,
-        "updated_at": at,
-    }))
-    .unwrap();
-    store.enqueue_task(&model_task, None).await.unwrap();
-    let claimed_model = store
-        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
-        .await
-        .unwrap()
-        .unwrap();
-    let (st, _) = send_json(
+    let (st, bad_revoke) = send_json(
         &app,
         Method::POST,
         &format!("/api/v1/sessions/{}/policy/revoke", s_model.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "reason": "Unsupported revoke" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "model-api revoke must 400: {bad_revoke}"
+    );
+
+    // Enqueue a managed codex turn with an idempotency key, then revoke.
+    let at = now();
+    let s_rev = new_session("codex-agent");
+    store.upsert_session(&s_rev).await.unwrap();
+    let idem_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/sessions/{}/runs", s_rev.id))
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "idem-before-revoke")
+        .body(Body::from(
+            json!({ "content": "queued before revoke", "max_attempts": 3 }).to_string(),
+        ))
+        .unwrap();
+    let idem_resp = app.clone().oneshot(idem_req).await.unwrap();
+    assert_eq!(idem_resp.status(), StatusCode::ACCEPTED);
+    let idem_body: Value =
+        serde_json::from_slice(&to_bytes(idem_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    let orig_run_id = idem_body["id"].as_str().unwrap().to_owned();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", s_rev.id),
         Some(OWNER_TOKEN),
         Some(json!({ "expected_revision": 0, "reason": "Stop queued turn" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let err = conversations::work_attempt(&state, &claimed_model)
+
+    // P2-2: Replaying the existing idempotency key returns the original receipt while a new key returns 409.
+    let replay_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/sessions/{}/runs", s_rev.id))
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "idem-before-revoke")
+        .body(Body::from(
+            json!({ "content": "queued before revoke", "max_attempts": 3 }).to_string(),
+        ))
+        .unwrap();
+    let replay_resp = app.clone().oneshot(replay_req).await.unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::ACCEPTED);
+    let replay_body: Value = serde_json::from_slice(
+        &to_bytes(replay_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay_body["id"], orig_run_id);
+
+    let new_key_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/sessions/{}/runs", s_rev.id))
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "idem-after-revoke")
+        .body(Body::from(
+            json!({ "content": "new turn after revoke" }).to_string(),
+        ))
+        .unwrap();
+    let new_key_resp = app.clone().oneshot(new_key_req).await.unwrap();
+    assert_eq!(new_key_resp.status(), StatusCode::CONFLICT);
+
+    // P2-1: Claiming and executing the revoked task fails terminally (never retry_wait).
+    let claim_at = timestamp_after_seconds(1);
+    let claimed_rev = store
+        .claim_next_task(&claim_at, &timestamp_after_seconds(120), "worker")
         .await
-        .unwrap_err();
-    assert!(
-        matches!(err, ServerError::Conflict(_)),
-        "expected Conflict at work_attempt dispatch gate, got {err:?}"
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_rev.id, orig_run_id);
+    conversations::execute_task(&state, claimed_rev.clone()).await;
+    let settled = store.get_task(&orig_run_id).await.unwrap().unwrap();
+    assert_eq!(
+        settled.status, "failed",
+        "revoked task must fail terminally, not retry_wait"
     );
+    assert!(settled.completed_at.is_some());
 
     // P1-4: Stale readback (including expected_revision: None) must never adopt or verify a newer PUT.
     let s_cas = new_session("codex-agent");
@@ -1476,6 +1538,53 @@ agents:
     .await;
     assert_eq!(st, StatusCode::OK, "owner iso revoke failed: {iso_rev}");
     assert_eq!(iso_rev["revoked"], true);
+
+    // P1-1: Account registry stayed isolated inside the temp directory.
+    assert!(
+        dir.path().join("accounts").join("accounts.json").exists(),
+        "test accounts.json must live inside temp dir"
+    );
+
+    // P1-2: Owner reads isolated account session policy via ?account_id=iso-acct;
+    // isolated token cannot pass another account_id.
+    let (st, iso_get) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy?account_id=iso-acct", s_iso.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner iso GET failed: {iso_get}");
+    assert_eq!(iso_get["account_id"], "iso-acct");
+    assert_eq!(iso_get["revision"], 2);
+    assert_eq!(iso_get["revoked"], true);
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy?account_id=default", s_iso.id),
+        Some(&iso_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // P1-4: Empty permission readbacks never synthesize Effective / proven_callable.
+    let empty_codex = verify_codex_readback(
+        &Value::Null,
+        &Value::Null,
+        &json!("gpt-5.4"),
+        &Value::Null,
+        None,
+        false,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!empty_codex.has_codex_permission_readback());
+    let empty_claude =
+        verify_claude_readback(None, Some(&json!("claude-sonnet-4-5")), None, false).unwrap();
+    assert!(!empty_claude.has_claude_permission_readback());
 
     // P2-1: Command receipt execution node respects resolved session sandbox.
     assert_eq!(
