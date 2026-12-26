@@ -258,9 +258,17 @@ def codex_worker():
         if method == 'initialize':
             print(json.dumps({'id': mid, 'result': {}}), flush=True)
         elif method == 'thread/start':
-            instructions = msg.get('params', {}).get('developerInstructions') or ''
+            params = msg.get('params') or {}
+            instructions = params.get('developerInstructions') or ''
             assert 'create_schedule' in instructions, f'missing automation note: {instructions!r}'
-            print(json.dumps({'id': mid, 'result': {'thread': {'id': 'th_1'}}}), flush=True)
+            print(json.dumps({
+                'id': mid,
+                'result': {
+                    'thread': {'id': 'th_1'},
+                    'sandbox': params.get('sandbox') or 'read-only',
+                    'approvalPolicy': params.get('approvalPolicy') or 'on-request',
+                }
+            }), flush=True)
         elif method == 'turn/start':
             print(json.dumps({'id': mid, 'result': {'turn': {'id': 'tu_1'}}}), flush=True)
             assert mcp_url, f'expected cuemesh_automation MCP URL in argv: {sys.argv}'
