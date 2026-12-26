@@ -231,6 +231,7 @@ pub(crate) struct SessionPolicyRecord {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EffectivePolicyPlan {
     pub(crate) revision: Option<u64>,
+    pub(crate) is_resume: bool,
     pub(crate) expected_sandbox: Option<String>,
     pub(crate) expected_approval_policy: Option<String>,
     pub(crate) expected_claude_mode: Option<String>,
@@ -803,6 +804,25 @@ pub(crate) async fn ensure_session_not_revoked(
     Ok(existing)
 }
 
+/// Re-validate immediately before provider dispatch that the session has not
+/// been revoked and that the policy revision still matches the resolved plan.
+pub(crate) async fn validate_plan_for_dispatch(
+    store: &dyn Store,
+    session_id: &str,
+    account_id: &str,
+    plan: &EffectivePolicyPlan,
+) -> Result<(), ServerError> {
+    let current = ensure_session_not_revoked(store, session_id, account_id).await?;
+    let current_rev = current.as_ref().map(|r| r.revision);
+    if current_rev != plan.revision {
+        return Err(ServerError::Conflict(format!(
+            "Session policy revision changed before dispatch (expected {:?}, current {:?}); retry with updated policy",
+            plan.revision, current_rev
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the Codex execution policy plan for a turn, merging explicit
 /// per-turn `RunOptions`, saved session policy, manifest defaults, and
 /// fail-closed fallbacks (`read-only` / `on-request`).
@@ -857,6 +877,7 @@ pub(crate) async fn resolve_codex_turn_policy(
 
     Ok(EffectivePolicyPlan {
         revision: saved.as_ref().map(|r| r.revision),
+        is_resume,
         expected_sandbox,
         expected_approval_policy,
         expected_claude_mode: None,
@@ -895,6 +916,7 @@ pub(crate) async fn resolve_claude_turn_policy(
 
     Ok(EffectivePolicyPlan {
         revision: saved.as_ref().map(|r| r.revision),
+        is_resume: false,
         expected_sandbox: None,
         expected_approval_policy: None,
         expected_claude_mode,

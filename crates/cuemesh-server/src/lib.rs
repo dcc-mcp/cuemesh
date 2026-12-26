@@ -5428,7 +5428,7 @@ async fn claude_cli_send_prompt(
                                     "session_id": &native_session_id,
                                     "model": response.get("model").cloned().unwrap_or(Value::Null),
                                     "resumed": resume_session_id.is_some(),
-                                    "sync_state": if has_authoritative_policy { "effective" } else { "unverified" },
+                                    "sync_state": if policy_readback_committed { "effective" } else { "unverified" },
                                 });
                                 if let Some(rev) = effective_policy_revision {
                                     accepted["policy_revision"] = json!(rev);

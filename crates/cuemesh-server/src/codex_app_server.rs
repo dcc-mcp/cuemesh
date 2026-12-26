@@ -796,7 +796,28 @@ pub(super) async fn prompt(
     .await?;
     let is_resume_turn = target_resume_id.is_some();
     let policy_plan = match pre_resolved_policy {
-        Some(plan) => plan,
+        Some(plan) => {
+            runtime_policy::validate_plan_for_dispatch(
+                sink.store,
+                &session_id_owned,
+                account_id,
+                &plan,
+            )
+            .await?;
+            if plan.is_resume == is_resume_turn {
+                plan
+            } else {
+                runtime_policy::resolve_codex_turn_policy(
+                    sink.store,
+                    &session_id_owned,
+                    account_id,
+                    entry,
+                    run_opts.as_ref(),
+                    is_resume_turn,
+                )
+                .await?
+            }
+        }
         None => {
             runtime_policy::resolve_codex_turn_policy(
                 sink.store,
@@ -1051,6 +1072,17 @@ pub(super) async fn prompt(
     let turn_rpc_id = next_rpc_id;
     next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
     // An ephemeral thread without a turn is preflight, not a submitted prompt.
+    if let Err(err) = runtime_policy::validate_plan_for_dispatch(
+        sink.store,
+        &session_id_owned,
+        account_id,
+        &policy_plan,
+    )
+    .await
+    {
+        process.terminate().await;
+        return Err(err);
+    }
     sink.mark_dispatch(user).await?;
     let turn = match exchange(&mut process, turn_rpc_id, "turn/start", turn_params).await {
         Ok(turn) => turn,
@@ -1128,7 +1160,7 @@ pub(super) async fn prompt(
             "thread_id": &thread_id,
             "turn_id": &turn_id,
             "resumed": was_resumed,
-            "sync_state": if has_authoritative_policy { "effective" } else { "unverified" },
+            "sync_state": if policy_readback_committed { "effective" } else { "unverified" },
         });
         if let Some(rev) = effective_policy_rev {
             accepted["policy_revision"] = json!(rev);

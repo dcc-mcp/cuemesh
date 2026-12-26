@@ -565,6 +565,120 @@ agents:
         err.to_string().contains("broadened"),
         "expected broadening rejection, got {err}"
     );
+
+    // Case D2: A fresh Codex thread given a resumed-turn pre-resolved plan with None
+    // expectations must re-resolve fresh-thread defaults and still reject broadened readback.
+    let session_d2 = new_session("codex-agent");
+    store.upsert_session(&session_d2).await.unwrap();
+    let mut task_d2: TaskRecord = serde_json::from_value(json!({
+        "id": "codex-policy-run-d2",
+        "agent_id": "codex-agent",
+        "session_id": session_d2.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "fresh with stale resume plan",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_d2, None).await.unwrap();
+    task_d2 = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_d2 =
+        conversations::message_record(&session_d2.id, "user", "fresh with stale resume plan");
+    assert!(store
+        .prepare_prompt_attempt(&task_d2, &user_d2)
+        .await
+        .unwrap());
+    let resume_plan = EffectivePolicyPlan {
+        revision: None,
+        is_resume: true,
+        expected_sandbox: None,
+        expected_approval_policy: None,
+        expected_claude_mode: None,
+        explicit_sandbox: false,
+        explicit_approval_policy: false,
+        explicit_claude_mode: false,
+    };
+    let err_d2 = codex_app_server::prompt(
+        None,
+        None,
+        &entry_broaden,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "fresh with stale resume plan"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task_d2,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_d2,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        Some(resume_plan),
+    )
+    .await
+    .unwrap_err();
+    pool.close_all().await;
+    assert!(
+        err_d2.to_string().contains("broadened"),
+        "fresh thread must re-resolve defaults and reject broadened readback, got {err_d2}"
+    );
+
+    // Case D3: Pre-resolved policy plan is rejected if the session is revoked before prompt runs.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", session_d2.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 1, "reason": "Revoke after plan resolution" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let stale_fresh_plan = EffectivePolicyPlan {
+        revision: Some(1),
+        is_resume: false,
+        expected_sandbox: Some("read-only".into()),
+        expected_approval_policy: Some("on-request".into()),
+        expected_claude_mode: None,
+        explicit_sandbox: false,
+        explicit_approval_policy: false,
+        explicit_claude_mode: false,
+    };
+    let err_d3 = codex_app_server::prompt(
+        None,
+        None,
+        &entry_broaden,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "revoked pre-resolved plan"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task_d2,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_d2,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        Some(stale_fresh_plan),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_d3, ServerError::Conflict(_)),
+        "revoked session must reject pre-resolved plan with Conflict, got {err_d3}"
+    );
     let (_, read_d) = send_json(
         &app,
         Method::GET,
@@ -1376,6 +1490,58 @@ agents:
         "revoked task must fail terminally, not retry_wait"
     );
     assert!(settled.completed_at.is_some());
+
+    // Internal task with remaining retry budget must also fail terminally on revocation
+    // rather than falling through to ordinary retry_wait handling.
+    let s_rev_retry = new_session("codex-agent");
+    store.upsert_session(&s_rev_retry).await.unwrap();
+    let retry_task: TaskRecord = serde_json::from_value(json!({
+        "id": "revoked-retry-budget-task",
+        "agent_id": "codex-agent",
+        "session_id": s_rev_retry.id,
+        "source": "internal",
+        "kind": "prompt",
+        "prompt": "queued internal task with retries",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 3,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&retry_task, None).await.unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", s_rev_retry.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "reason": "Stop retry-capable turn" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let claimed_retry = store
+        .claim_next_task(&timestamp_after_seconds(2), &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_retry.id, "revoked-retry-budget-task");
+    assert!(
+        claimed_retry.attempts < claimed_retry.max_attempts,
+        "test task must retain retry attempts before execution"
+    );
+    conversations::execute_task(&state, claimed_retry).await;
+    let settled_retry = store
+        .get_task("revoked-retry-budget-task")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        settled_retry.status, "failed",
+        "revoked retry-capable task must fail terminally, not retry_wait"
+    );
+    assert!(settled_retry.completed_at.is_some());
+    assert!(settled_retry.attempts < settled_retry.max_attempts);
 
     // P1-4: Stale readback (including expected_revision: None) must never adopt or verify a newer PUT.
     let s_cas = new_session("codex-agent");
