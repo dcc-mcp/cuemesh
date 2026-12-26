@@ -20,17 +20,6 @@ const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
 const EFFORT: &[&str] = &[
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
-const PERMISSION_MODES: &[&str] = &[
-    "auto",
-    "approval",
-    "default",
-    "acceptEdits",
-    "plan",
-    "bypassPermissions",
-    "read-only",
-    "workspace-write",
-    "danger-full-access",
-];
 
 fn allowed_models(
     entrypoint: &cuemesh_manifest::Entrypoint,
@@ -192,11 +181,10 @@ impl RunOptions {
             return Ok(None);
         }
         if let Some(mode) = self.permission_mode.as_deref() {
-            if !PERMISSION_MODES.contains(&mode) {
-                return Err(ServerError::InvalidRequest(format!(
-                    "Unsupported permission_mode '{mode}'"
-                )));
-            }
+            runtime_policy::validate_run_permission_mode(
+                runtime_policy::PolicyProvider::ModelApi,
+                mode,
+            )?;
         }
         if let Some(model) = self.model.as_deref() {
             if model.is_empty()
@@ -269,11 +257,10 @@ impl RunOptions {
             return Ok(None);
         }
         if let Some(mode) = self.permission_mode.as_deref() {
-            if !PERMISSION_MODES.contains(&mode) {
-                return Err(ServerError::InvalidRequest(format!(
-                    "Unsupported permission_mode '{mode}'"
-                )));
-            }
+            runtime_policy::validate_run_permission_mode(
+                runtime_policy::PolicyProvider::for_entrypoint(entrypoint),
+                mode,
+            )?;
         }
         let has_model_or_effort_opts = self.model.is_some()
             || self.effort.is_some()
@@ -373,31 +360,12 @@ impl RunOptions {
     }
 
     pub(super) fn claude_permission_mode(&self) -> Option<&'static str> {
-        match self.permission_mode.as_deref()? {
-            "auto" | "danger-full-access" | "bypassPermissions" => Some("bypassPermissions"),
-            "approval" | "default" => Some("default"),
-            "workspace-write" | "acceptEdits" => Some("acceptEdits"),
-            "read-only" | "plan" => Some("plan"),
-            _ => None,
-        }
+        runtime_policy::validate_claude_permission_mode(self.permission_mode.as_deref()?).ok()
     }
 
     pub(super) fn codex_sandbox_mode(&self) -> Option<&'static str> {
-        match self.permission_mode.as_deref()? {
-            "read-only" | "plan" => Some("read-only"),
-            "approval" | "workspace-write" | "acceptEdits" | "default" => Some("workspace-write"),
-            "auto" | "danger-full-access" | "bypassPermissions" => Some("danger-full-access"),
-            _ => None,
-        }
-    }
-
-    pub(super) fn codex_approval_policy(&self) -> Option<&'static str> {
-        match self.permission_mode.as_deref()? {
-            "auto" | "danger-full-access" | "bypassPermissions" => Some("never"),
-            "approval" | "workspace-write" | "acceptEdits" | "default" | "read-only" | "plan" => {
-                Some("on-request")
-            }
-            _ => None,
-        }
+        runtime_policy::map_codex_permission_mode(self.permission_mode.as_deref()?)
+            .ok()
+            .map(|(sandbox, _)| sandbox)
     }
 }

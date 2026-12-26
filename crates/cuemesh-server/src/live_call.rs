@@ -3103,6 +3103,7 @@ async fn submit_live_input(
                         "approvalId": pending.approval_id,
                         "runId": pending.run_id,
                         "decision": "approved",
+                        "decided_by": actor,
                         "optionId": opt_id,
                         "risk": risk.as_str(),
                         "rawTranscript": text,

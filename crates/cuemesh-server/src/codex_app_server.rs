@@ -755,6 +755,7 @@ pub(super) async fn prompt(
     sink: DeltaSink<'_>,
     user: &MessageRecord,
     warm: Option<(&WarmSessions, &str)>,
+    pre_resolved_policy: Option<runtime_policy::EffectivePolicyPlan>,
 ) -> Result<String, ServerError> {
     let input = turn_input(blocks)?;
     let run_opts = sink
@@ -762,16 +763,6 @@ pub(super) async fn prompt(
         .options_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok());
-    let explicit_sandbox = run_opts
-        .as_ref()
-        .and_then(|opts| opts.codex_sandbox_mode())
-        .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str));
-    let sandbox_mode = explicit_sandbox.unwrap_or("read-only");
-    let explicit_approval_policy = run_opts
-        .as_ref()
-        .and_then(|opts| opts.codex_approval_policy())
-        .or_else(|| entry.extra.get("approval_policy").and_then(Value::as_str));
-    let approval_policy = explicit_approval_policy.unwrap_or("never");
     let effective_cwd = sink
         .task
         .execution_dir
@@ -803,6 +794,58 @@ pub(super) async fn prompt(
         sink.task,
     )
     .await?;
+    let is_resume_turn = target_resume_id.is_some();
+    let policy_plan = match pre_resolved_policy {
+        Some(plan) => {
+            runtime_policy::validate_plan_for_dispatch(
+                sink.store,
+                &session_id_owned,
+                account_id,
+                &plan,
+            )
+            .await?;
+            if plan.is_resume == is_resume_turn {
+                plan
+            } else {
+                runtime_policy::resolve_codex_turn_policy(
+                    sink.store,
+                    &session_id_owned,
+                    account_id,
+                    entry,
+                    run_opts.as_ref(),
+                    is_resume_turn,
+                )
+                .await?
+            }
+        }
+        None => {
+            runtime_policy::resolve_codex_turn_policy(
+                sink.store,
+                &session_id_owned,
+                account_id,
+                entry,
+                run_opts.as_ref(),
+                is_resume_turn,
+            )
+            .await?
+        }
+    };
+    let explicit_sandbox = policy_plan
+        .explicit_sandbox
+        .then(|| policy_plan.expected_sandbox.as_deref())
+        .flatten();
+    let sandbox_mode = policy_plan
+        .expected_sandbox
+        .as_deref()
+        .unwrap_or(runtime_policy::CODEX_DEFAULT_SANDBOX);
+    let explicit_approval_policy = policy_plan
+        .explicit_approval_policy
+        .then(|| policy_plan.expected_approval_policy.as_deref())
+        .flatten();
+    let approval_policy = policy_plan
+        .expected_approval_policy
+        .as_deref()
+        .unwrap_or(runtime_policy::CODEX_DEFAULT_APPROVAL_POLICY);
 
     let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
     let contract_hash = compute_contract_hash(
@@ -961,6 +1004,56 @@ pub(super) async fn prompt(
         )
     };
 
+    let verify_sandbox = !was_resumed || policy_plan.explicit_sandbox;
+    let verify_approval = !was_resumed || policy_plan.explicit_approval_policy;
+    let verified_policy = match runtime_policy::verify_codex_readback(
+        &thread_sandbox,
+        &thread_approval,
+        &thread_model,
+        &thread_effort,
+        policy_plan.expected_sandbox.as_deref(),
+        verify_sandbox,
+        policy_plan.expected_approval_policy.as_deref(),
+        verify_approval,
+    ) {
+        Ok(policy) => policy,
+        Err((sync_state, reason)) => {
+            process.terminate().await;
+            let _ = runtime_policy::record_policy_failure(
+                sink.store,
+                &session_id_owned,
+                account_id,
+                runtime_policy::PolicyProvider::CodexAppServer,
+                policy_plan.revision,
+                Some(&sink.task.id),
+                sync_state,
+                &reason,
+                None,
+            )
+            .await;
+            if !session_id_owned.is_empty() {
+                let ev = event(
+                    &session_id_owned,
+                    "prompt.policy.rejected",
+                    json!({
+                        "run_id": sink.task.id,
+                        "attempt": sink.task.attempts,
+                        "provider": "codex-app-server",
+                        "sync_state": sync_state.as_str(),
+                        "policy_revision": policy_plan.revision,
+                        "expected_sandbox": &policy_plan.expected_sandbox,
+                        "expected_approval_policy": &policy_plan.expected_approval_policy,
+                        "actual_sandbox": &thread_sandbox,
+                        "actual_approval_policy": &thread_approval,
+                        "reason": &reason,
+                    }),
+                );
+                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+            }
+            return Err(ServerError::InvalidRequest(reason));
+        }
+    };
+
     let mut turn_params = json!({
         "threadId": &thread_id,
         "input": input,
@@ -979,6 +1072,17 @@ pub(super) async fn prompt(
     let turn_rpc_id = next_rpc_id;
     next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
     // An ephemeral thread without a turn is preflight, not a submitted prompt.
+    if let Err(err) = runtime_policy::validate_plan_for_dispatch(
+        sink.store,
+        &session_id_owned,
+        account_id,
+        &policy_plan,
+    )
+    .await
+    {
+        process.terminate().await;
+        return Err(err);
+    }
     sink.mark_dispatch(user).await?;
     let turn = match exchange(&mut process, turn_rpc_id, "turn/start", turn_params).await {
         Ok(turn) => turn,
@@ -1010,7 +1114,38 @@ pub(super) async fn prompt(
             return Err(invalid_response());
         }
     };
-    if thread_model.is_string() || was_resumed {
+    let persist_native_default = was_resumed
+        && run_opts
+            .as_ref()
+            .and_then(|o| o.permission_mode.as_deref())
+            .is_none()
+        && entry.extra.get("sandbox").is_none()
+        && entry.extra.get("approval_policy").is_none();
+    let has_authoritative_policy = verified_policy.has_codex_permission_readback();
+    let synced_policy = if has_authoritative_policy {
+        runtime_policy::record_native_readback(
+            sink.store,
+            &session_id_owned,
+            account_id,
+            runtime_policy::PolicyProvider::CodexAppServer,
+            policy_plan.revision,
+            Some(&sink.task.id),
+            verified_policy.clone(),
+            false,
+            persist_native_default,
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let policy_readback_committed = has_authoritative_policy && synced_policy.is_some();
+    let effective_policy_rev = synced_policy
+        .as_ref()
+        .map(|r| r.revision)
+        .or(policy_plan.revision);
+    if thread_model.is_string() || was_resumed || synced_policy.is_some() {
         let session = sink
             .task
             .session_id
@@ -1025,14 +1160,22 @@ pub(super) async fn prompt(
             "thread_id": &thread_id,
             "turn_id": &turn_id,
             "resumed": was_resumed,
+            "sync_state": if policy_readback_committed { "effective" } else { "unverified" },
         });
+        if let Some(rev) = effective_policy_rev {
+            accepted["policy_revision"] = json!(rev);
+        }
         if !thread_cwd.is_null() {
             accepted["cwd"] = thread_cwd.clone();
         }
-        if !thread_sandbox.is_null() {
+        if let Some(ref sb) = verified_policy.sandbox {
+            accepted["sandbox"] = json!(sb);
+        } else if !thread_sandbox.is_null() {
             accepted["sandbox"] = thread_sandbox.clone();
         }
-        if !thread_approval.is_null() {
+        if let Some(ref ap) = verified_policy.approval_policy {
+            accepted["approval_policy"] = json!(ap);
+        } else if !thread_approval.is_null() {
             accepted["approval_policy"] = thread_approval.clone();
         }
         let receipt = event(session, "prompt.options.accepted", accepted);
@@ -1323,6 +1466,20 @@ pub(super) async fn prompt(
                         }
                         let status = event["turn"]["status"].as_str().unwrap_or("failed");
                         if status == "completed" {
+                            if policy_readback_committed {
+                                let _ = runtime_policy::record_native_readback(
+                                    sink.store,
+                                    &session_id_owned,
+                                    account_id,
+                                    runtime_policy::PolicyProvider::CodexAppServer,
+                                    effective_policy_rev,
+                                    Some(&sink.task.id),
+                                    verified_policy.clone(),
+                                    true,
+                                    persist_native_default,
+                                )
+                                .await;
+                            }
                             return Ok(output);
                         }
                         let turn_err = event["turn"]["error"]["message"]
@@ -2391,6 +2548,7 @@ mod image_tests {
             },
             &user,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2785,6 +2943,7 @@ mod image_tests {
             },
             &user,
             Some((&pool, "work")),
+            None,
         )
         .await
         .unwrap_err();
@@ -2993,6 +3152,7 @@ for raw in sys.stdin:
             },
             &user,
             Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+            None,
         )
         .await
         .unwrap();
@@ -3066,6 +3226,7 @@ for raw in sys.stdin:
             },
             &user2,
             Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+            None,
         )
         .await
         .unwrap_err();
