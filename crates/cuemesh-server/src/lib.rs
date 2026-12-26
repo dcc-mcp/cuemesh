@@ -78,6 +78,7 @@ mod tool_activity;
 mod tool_output_preview;
 mod turn_admission;
 mod turn_timeouts;
+mod user_schedules;
 mod web_chat;
 mod work;
 mod work_trackers;
@@ -159,6 +160,8 @@ pub struct AppState {
     wecom_connections: Arc<Mutex<HashMap<String, WecomConnection>>>,
     personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
+    user_schedule_notify: Arc<Notify>,
+    schedule_events_tx: tokio::sync::broadcast::Sender<Value>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     // Shared across account scopes. A queued writer prevents new claims while
     // already claimed tasks keep their read permits through durable completion.
@@ -542,6 +545,8 @@ impl AppState {
             wecom_connections: Arc::new(Mutex::new(HashMap::new())),
             personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
+            user_schedule_notify: Arc::new(Notify::new()),
+            schedule_events_tx: tokio::sync::broadcast::channel(128).0,
             scheduler_health: Default::default(),
             scheduler_gate: Default::default(),
             sync,
@@ -928,6 +933,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/api/v1/scheduler", get(scheduler::get))
+        .route(
+            "/api/v1/schedules",
+            get(user_schedules::list_schedules).post(user_schedules::create_schedule),
+        )
+        .route("/api/v1/schedules/events", get(user_schedules::events))
+        .route(
+            "/api/v1/schedules/{id}",
+            axum::routing::delete(user_schedules::delete_schedule),
+        )
+        .route(
+            "/api/v1/schedules/{id}/fire",
+            post(user_schedules::fire_schedule),
+        )
         .route("/api/v1/bots", get(bots::list))
         .route("/api/v1/bots/{id}", get(bots::get).put(bots::save))
         .route("/api/v1/bots/{id}/runs", post(bots::start))
@@ -1187,6 +1205,7 @@ where
     scheduler::Health::configure(&state).await;
     let sync_handle = sync::spawn(&state);
     let scheduler_handle = scheduler::start(&state, stopping.clone());
+    let _user_schedules_handle = user_schedules::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
     personal::wecom::start_personal_wecom_connectors(&state);
     personal::wechat::start_personal_wechat_connectors(&state);
