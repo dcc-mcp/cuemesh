@@ -21,6 +21,9 @@ fn cron_field_matches(field: &str, value: u32) -> bool {
     }
     for part in f.split(',') {
         let part = part.trim();
+        if part == "*" {
+            return true;
+        }
         if let Some(step_str) = part.strip_prefix("*/") {
             if let Ok(step) = step_str.parse::<u32>() {
                 if step > 0 && value % step == 0 {
