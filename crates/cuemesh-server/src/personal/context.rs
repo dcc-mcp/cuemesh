@@ -409,6 +409,26 @@ fn extract_bracket_directives(text: &str, tag: &str) -> Vec<String> {
     out
 }
 
+// The session endpoint assigns the source. The client hint is an opt-out
+// from inferred work only. It never confers authority or changes run policy.
+fn is_voice_planning(task: &TaskRecord) -> bool {
+    let Some(ctx) = &task.context else {
+        return false;
+    };
+    task.source == "web"
+        && ctx["kind"] == "voice"
+        && ctx["app"] == "dcc-buddy"
+        && matches!(
+            ctx["attrs"]["purpose"].as_str(),
+            Some("classify" | "plan_only")
+        )
+        && task
+            .options_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|opts| opts["permission_mode"] == "read-only")
+}
+
 fn is_automatic_check_in(task: &TaskRecord) -> bool {
     task.source == "proactive"
         && task.context.as_ref().is_some_and(|ctx| {
@@ -491,12 +511,14 @@ pub fn record_turn_diary(
         }
     }
 
+    let infer_work = !is_voice_planning(task);
     let mut created_autonomy_in_turn = false;
     if let Some(out_msg) = assistant_output {
         for fact in extract_bracket_directives(&out_msg.content, "MEMORY_REMEMBER") {
             let _ = append_memory_fact(&root, &fact, &format!("auto:{}", task.source), None);
         }
-
+    }
+    if let Some(out_msg) = assistant_output.filter(|_| infer_work) {
         let new_task_specs = extract_bracket_directives(&out_msg.content, "AUTONOMY_TASK");
         let done_task_specs = extract_bracket_directives(&out_msg.content, "AUTONOMY_DONE");
         if !new_task_specs.is_empty() || !done_task_specs.is_empty() || task.source == "autonomy" {
@@ -588,7 +610,8 @@ pub fn record_turn_diary(
         }
     }
 
-    if !created_autonomy_in_turn
+    if infer_work
+        && !created_autonomy_in_turn
         && !matches!(task.source.as_str(), "proactive" | "autonomy" | "schedule")
     {
         let prompt_low = task.prompt.to_lowercase();
