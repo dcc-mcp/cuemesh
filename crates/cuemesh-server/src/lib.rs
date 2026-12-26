@@ -4692,12 +4692,10 @@ elif mode == "error_list":
         .await
         .unwrap();
         assert_eq!(resp.0["cuemeshText"], "continued ok");
-        let after_stale = codex_app_server::load_external_thread_binding_state(
-            store.as_ref(),
-            &stale_session.id,
-        )
-        .await
-        .unwrap();
+        let after_stale =
+            codex_app_server::load_external_thread_binding_state(store.as_ref(), &stale_session.id)
+                .await
+                .unwrap();
         assert_eq!(after_stale.generation, 2);
         assert_eq!(after_stale.thread_id, None);
         assert!(after_stale.reset_at.is_some());
