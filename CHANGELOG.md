@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.18.0](https://github.com/dcc-mcp/cuemesh/compare/v0.17.0...v0.18.0) (2026-12-26)
+
+
+### Features
+
+* **federation:** wire Claude native resume and tighten resume parity guards ([e9ff5d1](https://github.com/dcc-mcp/cuemesh/commit/e9ff5d1403d38ae8ef92e7bf015c0be569192099))
+* **federation:** wire Claude native resume and tighten resume parity guards ([b2238c5](https://github.com/dcc-mcp/cuemesh/commit/b2238c51d9a895a60506448803980b3ed5d590da))
+* **live:** add liveVideoV1 negotiation contract and fixtures ([57d86e5](https://github.com/dcc-mcp/cuemesh/commit/57d86e5bb34b4d73bb24a23dc5d0f77ab6532ba2))
+* **live:** add liveVideoV1 negotiation contract and fixtures ([54a806a](https://github.com/dcc-mcp/cuemesh/commit/54a806a39e6ba9df87032aeaeb4f4c378cb72cf8)), closes [#197](https://github.com/dcc-mcp/cuemesh/issues/197)
+* **mesh:** pin execution nodes and enforce human approvals ([3cd1d32](https://github.com/dcc-mcp/cuemesh/commit/3cd1d328480587a9107bd0a02b282136d0d27f74))
+* **mesh:** pin execution nodes and enforce human approvals ([e7ecea1](https://github.com/dcc-mcp/cuemesh/commit/e7ecea1cd5393037057fc32c03a15ae59608c33e))
+* **policy:** verify bidirectional runtime permission and approval sync ([294707f](https://github.com/dcc-mcp/cuemesh/commit/294707fa3f941e39c034f8a208f0320eec2f5cd0))
+* **policy:** verify bidirectional runtime permission and approval sync ([7e35f7d](https://github.com/dcc-mcp/cuemesh/commit/7e35f7dfeaf920c77bb851f0d2121ecdc8476597))
+* **runtime:** prefer task-scoped Git worktrees for repository runs ([df36009](https://github.com/dcc-mcp/cuemesh/commit/df360093d5c73f34b7607b4e32b243113d0412f8))
+* **runtime:** prefer task-scoped Git worktrees for repository runs ([e8a72c1](https://github.com/dcc-mcp/cuemesh/commit/e8a72c19681690b14722f53cc31a7015de6eaab2))
+* **scheduler:** add explicit ordered runtime fallback for runs ([#196](https://github.com/dcc-mcp/cuemesh/issues/196)) ([65495e6](https://github.com/dcc-mcp/cuemesh/commit/65495e64ca590774063cc21e6c79ee56962cdeb5))
+* **server:** expose structured command execution receipts ([804a494](https://github.com/dcc-mcp/cuemesh/commit/804a494814ccdb7942fe9765b6109478352b40b6))
+* **server:** expose structured command execution receipts ([ffa2a12](https://github.com/dcc-mcp/cuemesh/commit/ffa2a12398fbb4a7e45f878cbed2f20f675f15e3))
+
+
+### Bug Fixes
+
+* **approvals:** gate voice decisions and scope runtime approvals ([6617bb0](https://github.com/dcc-mcp/cuemesh/commit/6617bb08743f70ab0ab3655c173b3a78e98b3735))
+* **approvals:** isolate test accounts and allow owner cross-scope decisions ([334707e](https://github.com/dcc-mcp/cuemesh/commit/334707e4016922c250884c0e55b729d1fac36a99))
+* **approvals:** normalize HTTP decision status and scope approval listing ([73451e9](https://github.com/dcc-mcp/cuemesh/commit/73451e914540631345f083864175cfd75c8f90c8))
+* **federation:** guard post-turn binding refresh with conditional generation write ([6a89a35](https://github.com/dcc-mcp/cuemesh/commit/6a89a35418fda82e770f4d63ecb057d0d50d3988))
+* **federation:** preserve native resume cwd and enforce mismatch guards across runtimes ([0c9c0db](https://github.com/dcc-mcp/cuemesh/commit/0c9c0db55889e706c2f60557db8b68b7bd20453e))
+* **live:** serialize video state transitions and refine capability matching ([fa23f80](https://github.com/dcc-mcp/cuemesh/commit/fa23f80ccc8252904d809e6e3e802d3437ae687a))
+* **mesh:** enforce owner approvals and worker node contracts ([b29fbd0](https://github.com/dcc-mcp/cuemesh/commit/b29fbd06683f17c03c3c808c1653cdd00fd867dc))
+* **policy:** clear imported native policy on Start Fresh and format tests ([00a36f7](https://github.com/dcc-mcp/cuemesh/commit/00a36f7df441544602f481a0112ab5db8cae9cf8))
+* **policy:** enforce revocation gate inside prepare_turn for keyed callers ([e57b194](https://github.com/dcc-mcp/cuemesh/commit/e57b1941f147ee6d59ae27ba18d35084350e8fdf))
+* **policy:** harden readback CAS, revocation gate, snapshot replace, and fixtures ([ab1f88d](https://github.com/dcc-mcp/cuemesh/commit/ab1f88d62fa10cf5bd1f328b48cdc871f70a0bf9))
+* **policy:** isolate test accounts, close revoke/readback edge cases, avoid TOCTOU ([1b3d750](https://github.com/dcc-mcp/cuemesh/commit/1b3d75009219c95545a299fc214480ccaf14bc8c))
+* **policy:** revalidate pre-resolved plans before codex dispatch and commit state ([4bf6541](https://github.com/dcc-mcp/cuemesh/commit/4bf6541cdd1dd35c36969f4e077f4af0fec2adac))
+* **relay:** pin inferred execution target before remote dispatch ([f7c30c6](https://github.com/dcc-mcp/cuemesh/commit/f7c30c6cc6db0790c49bfb104b2bf4123fd3f3b6))
+* **runtime:** bind worktree cwd in memory and recheck base on reclaim ([04be5c7](https://github.com/dcc-mcp/cuemesh/commit/04be5c74624e5f89df4a4824f5cacf4255ab3c7f))
+* **runtime:** enforce replay contracts on receipt fallback ([f7395e9](https://github.com/dcc-mcp/cuemesh/commit/f7395e9362b8a49d66caae50e9c1be942042c0c7))
+* **runtime:** enforce worktree cwd, branch exclusion, and fallback handling ([0c0c2dd](https://github.com/dcc-mcp/cuemesh/commit/0c0c2ddcaaf5250668b288b6cc2db8c74c09374e))
+* **runtime:** keep admission contracts on idempotent replay ([753b9c1](https://github.com/dcc-mcp/cuemesh/commit/753b9c1f0957920dac726f35b0de247ead5ccef8))
+* **runtime:** map stale DCC skill targets to 409 and tighten replay provenance ([317f0c9](https://github.com/dcc-mcp/cuemesh/commit/317f0c94997db32b4d1b898febd65d2d0796bff8))
+* **runtime:** preserve goal and fingerprint checks on idempotent replay ([5be0ee2](https://github.com/dcc-mcp/cuemesh/commit/5be0ee2708d50232028098120eba9e8fbe274bca))
+* **runtime:** resolve idempotency receipts before live DCC skill checks ([e85ffbc](https://github.com/dcc-mcp/cuemesh/commit/e85ffbc47ad1696420e2cd7a3940203f0ba03996))
+* **runtime:** restore goal replay and provenance on receipt fallback ([e32cc36](https://github.com/dcc-mcp/cuemesh/commit/e32cc3608952b9ccda4d1f7b651a0412bb0475ca))
+* **server:** exclude marked read-only voice planning from autonomy inference ([327968a](https://github.com/dcc-mcp/cuemesh/commit/327968af6de8fd62c5e6f59059fa2a27784d197a))
+* **server:** exclude read-only voice planning from autonomous task inference ([914c671](https://github.com/dcc-mcp/cuemesh/commit/914c6711736134f8924efa2e64befcd91ddc57bd))
+* **server:** finalize open command receipts on execution errors and sanitize metadata ([5c5027a](https://github.com/dcc-mcp/cuemesh/commit/5c5027a1f74c1e6e1b9be8817659f829aed8bce7))
+* **server:** harden command receipt pagination, timeouts, ordering, and formatting ([a774d6f](https://github.com/dcc-mcp/cuemesh/commit/a774d6fd57c53fba791f9ce25a198b9e9e66cc55))
+* **server:** pass sanitized context into encode_turn ([5cca44e](https://github.com/dcc-mcp/cuemesh/commit/5cca44e1e0d792529dc50f7a7fafa233ff37c814))
+* **server:** resolve PR review findings on command receipts and secret redaction ([7b3e3d4](https://github.com/dcc-mcp/cuemesh/commit/7b3e3d4fdb1a1225077fb3e6fd989ef63548c8ed))
+* verify DCC skill state on the selected live instance ([b045a0f](https://github.com/dcc-mcp/cuemesh/commit/b045a0f7b375b9b7b7822c80c59e0b3366cd63a9))
+* verify DCC skill state on the selected live instance ([35f3019](https://github.com/dcc-mcp/cuemesh/commit/35f301945f81022eae2855dd0533e1008a2b9927))
+* **voice:** propagate caller principal into server transcript pump ([ecb88bc](https://github.com/dcc-mcp/cuemesh/commit/ecb88bcf1a7f9b1ea3947ca2bb130ee1306dfca1))
+* **voice:** record owner actor on barge-in approval cancellation ([0647c6b](https://github.com/dcc-mcp/cuemesh/commit/0647c6bbe971db8133730391a8792dad95e3c47d))
+
 ## [0.17.0](https://github.com/dcc-mcp/cuemesh/compare/v0.16.0...v0.17.0) (2026-12-25)
 
 
