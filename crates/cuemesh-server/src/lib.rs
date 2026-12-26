@@ -2914,6 +2914,17 @@ async fn prompt_acp_session(
     let agent_id = &task.agent_id;
     let directory = custom_agents::for_agent(state, agent_id).await?;
     let agent = directory.agent(agent_id)?;
+    let agent_backend =
+        external_sessions::detect_agent_backend(agent).unwrap_or_else(|| "acp".to_string());
+    let (resolved_external_resume, resolved_binding_gen) =
+        codex_app_server::authorize_external_resume_for_backend(
+            state.store.as_ref(),
+            session_id,
+            state.scope.account_id.as_str(),
+            &agent_backend,
+            task,
+        )
+        .await?;
     if model_api::is_model_api_agent(agent) {
         return model_api::execute_prompt(state, &directory, agent, task, session_id, user).await;
     }
@@ -2926,6 +2937,7 @@ async fn prompt_acp_session(
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
     let native_pi = pi_rpc::matches(entrypoint);
+    let claude_has_native_resume = is_claude_cli(entrypoint) && resolved_external_resume.is_some();
     let upstream = if native_codex || native_pi {
         None
     } else {
@@ -2936,12 +2948,13 @@ async fn prompt_acp_session(
         )
     };
     let opening = runtime.first_prompt();
-    let include_history = is_claude_cli(entrypoint)
-        || if native_pi {
-            !pi_rpc::has_saved_session(state, &runtime_key).await
-        } else {
-            opening
-        };
+    let include_history = if is_claude_cli(entrypoint) {
+        !claude_has_native_resume
+    } else if native_pi {
+        !pi_rpc::has_saved_session(state, &runtime_key).await
+    } else {
+        opening
+    };
 
     let mut prompt = if include_history {
         let messages = state.store.list_messages(session_id).await?;
@@ -3135,6 +3148,7 @@ async fn prompt_acp_session(
         },
         Some(sink),
         Some(&runtime_key),
+        Some((resolved_external_resume, resolved_binding_gen)),
     )
     .await?;
     // Claude's wrapper synthesizes end_turn. Only its native result can
@@ -3439,7 +3453,7 @@ async fn acp_request(
     Path(id): Path<String>,
     Json(request): Json<AcpRequest>,
 ) -> Result<Json<Value>, ServerError> {
-    acp_request_inner(&state, &id, request, None, None).await
+    acp_request_inner(&state, &id, request, None, None, None).await
 }
 
 async fn acp_request_inner(
@@ -3448,6 +3462,7 @@ async fn acp_request_inner(
     request: AcpRequest,
     delta_sink: Option<DeltaSink<'_>>,
     scope: Option<&str>,
+    pre_resolved_resume: Option<(Option<String>, u64)>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;
     let agent = directory.agent(id)?;
@@ -3547,6 +3562,7 @@ async fn acp_request_inner(
             run_options.as_ref(),
             request,
             delta_sink,
+            pre_resolved_resume,
         )
         .await;
     }
@@ -3821,6 +3837,25 @@ async fn acp_request_inner(
     Ok(Json(response))
 }
 
+fn resolve_claude_cli_cwd(task: Option<&TaskRecord>) -> Option<String> {
+    let task = task?;
+    let is_valid_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty() && std::path::Path::new(trimmed).is_dir()).then(|| trimmed.to_owned())
+    };
+    if let Some(project_dir) = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume/project_dir"))
+        .and_then(Value::as_str)
+        .and_then(is_valid_dir)
+    {
+        return Some(project_dir);
+    }
+    task.execution_dir.as_deref().and_then(is_valid_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn claude_cli_request(
     state: &AppState,
     entrypoint: &cuemesh_manifest::Entrypoint,
@@ -3830,6 +3865,7 @@ async fn claude_cli_request(
     run_options: Option<&run_options::RunOptions>,
     request: AcpRequest,
     delta_sink: Option<DeltaSink<'_>>,
+    pre_resolved_resume: Option<(Option<String>, u64)>,
 ) -> Result<Json<Value>, ServerError> {
     let request_id = if request.id.is_null() {
         json!(1)
@@ -3850,16 +3886,27 @@ async fn claude_cli_request(
         "session/prompt" => {
             let prompt = claude_cli_blocks(&request.params)?;
             let call_lineage = extract_call_lineage(delta_sink);
-            let cwd = state
-                .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
-                .await;
-            let mut process = spawn_agent_process(
+            let is_owner_account = state.scope.account_id == accounts::DEFAULT_ACCOUNT_ID;
+            let (resume_session_id, binding_gen_before) = match pre_resolved_resume {
+                Some((target, gen_val)) => (target, Some(gen_val)),
+                None => (None, None),
+            };
+            let cwd = match resolve_claude_cli_cwd(delta_sink.map(|sink| sink.task)) {
+                Some(dir) => Some(dir),
+                None => {
+                    state
+                        .task_cwd(delta_sink.map(|sink| sink.task), None, entrypoint)
+                        .await
+                }
+            };
+            let mut process = spawn_agent_process_with_resume(
                 entrypoint,
                 instructions,
                 mcp_config.map(|cfg| (cfg, strict_mcp)),
                 run_options,
                 call_lineage.as_ref(),
                 cwd.as_deref(),
+                resume_session_id.as_deref(),
             )
             .await?;
             // The CLI is running now: stage the dispatch immediately before the
@@ -3869,13 +3916,43 @@ async fn claude_cli_request(
             }
             let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
                 .with_request_timeout(request.timeout_ms);
-            let output = claude_cli_send_prompt(&mut process, &prompt, limits, delta_sink).await?;
+            let output = claude_cli_send_prompt(
+                &mut process,
+                &prompt,
+                limits,
+                delta_sink,
+                resume_session_id.as_deref(),
+            )
+            .await?;
+            if let (Some(sink), Some(before_gen), Some(sid)) =
+                (delta_sink, binding_gen_before, output.session_id.as_deref())
+            {
+                if resume_session_id.is_some() && is_owner_account {
+                    if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                        if let Err(err) =
+                            codex_app_server::save_external_session_binding_if_generation(
+                                sink.store,
+                                cuemesh_sid,
+                                "claude-code",
+                                sid,
+                                before_gen,
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "CueMesh failed to refresh Claude external session binding for session {cuemesh_sid}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
             Ok(Json(json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": { "stopReason": "end_turn" },
                 "cuemeshText": output.text,
                 "cuemeshUsage": output.usage,
+                "cuemeshSessionId": output.session_id,
             })))
         }
         method => Err(ServerError::InvalidRequest(format!(
@@ -4072,6 +4149,27 @@ async fn spawn_agent_process(
     call_lineage: Option<&(u32, Vec<String>)>,
     cwd: Option<&str>,
 ) -> Result<AcpProcess, ServerError> {
+    spawn_agent_process_with_resume(
+        entrypoint,
+        instructions,
+        mcp_config,
+        run_options,
+        call_lineage,
+        cwd,
+        None,
+    )
+    .await
+}
+
+async fn spawn_agent_process_with_resume(
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    instructions: Option<&str>,
+    mcp_config: Option<(&str, bool)>,
+    run_options: Option<&run_options::RunOptions>,
+    call_lineage: Option<&(u32, Vec<String>)>,
+    cwd: Option<&str>,
+    resume_session_id: Option<&str>,
+) -> Result<AcpProcess, ServerError> {
     let command = entrypoint
         .command
         .as_ref()
@@ -4115,7 +4213,9 @@ async fn spawn_agent_process(
             "stream-json",
             "--include-partial-messages",
         ]);
-        if entrypoint
+        if let Some(resume_id) = resume_session_id {
+            process.args(["--resume", resume_id]);
+        } else if entrypoint
             .extra
             .get("no_session_persistence")
             .and_then(Value::as_bool)
@@ -4231,6 +4331,7 @@ fn claude_cli_blocks(params: &Value) -> Result<Vec<Value>, ServerError> {
 struct ClaudePromptOutput {
     text: String,
     usage: Value,
+    session_id: Option<String>,
 }
 
 fn claude_acknowledges_input(result: &Value, id: &str) -> bool {
@@ -4267,11 +4368,547 @@ mod claude_steer_tests {
     }
 }
 
+#[cfg(test)]
+mod claude_resume_tests {
+    use super::*;
+    use cuemesh_persist::SqliteStore;
+    use tempfile::tempdir;
+
+    fn resolve_test_python() -> String {
+        for candidate in ["python3", "python"] {
+            if std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+            {
+                return candidate.to_owned();
+            }
+        }
+        panic!("python3 or python is required for mock Claude CLI tests");
+    }
+
+    fn write_mock_claude(dir: &std::path::Path) -> std::path::PathBuf {
+        let script = dir.join("mock_claude.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+capture = os.environ["MOCK_CAPTURE"]
+mode = os.environ.get("MOCK_MODE", "ok")
+line = sys.stdin.readline()
+with open(capture, "w", encoding="utf-8") as fh:
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": line}, fh)
+if mode == "ok":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-native-42",
+        "model": "claude-sonnet-4-5",
+        "cwd": os.getcwd(),
+        "permissionMode": "default"
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "result": "continued ok",
+        "session_id": "claude-native-42",
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    }), flush=True)
+elif mode == "mismatch_init":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-other-99",
+        "model": "claude-sonnet-4-5"
+    }), flush=True)
+elif mode == "mismatch_result":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "claude-native-42",
+        "model": "claude-sonnet-4-5"
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "result": "wrong sid",
+        "session_id": "claude-other-99"
+    }), flush=True)
+elif mode == "error_list":
+    print(json.dumps({
+        "type": "result",
+        "is_error": True,
+        "startup_failure_reason": "resume_target_not_found",
+        "errors": ["No conversation found with session ID: claude-missing"]
+    }), flush=True)
+"#,
+        )
+        .unwrap();
+        script
+    }
+
+    fn build_state_with_agents(
+        dir: &std::path::Path,
+        agents: Value,
+    ) -> (AppState, Arc<SqliteStore>) {
+        let manifest = json!({
+            "apiVersion": "cuemesh.dev/v1",
+            "kind": "Team",
+            "metadata": { "name": "local" },
+            "agents": agents
+        });
+        std::fs::write(
+            dir.join("team.cuemesh.yaml"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let directory = Directory::new(cuemesh_manifest::ManifestSet::load(dir).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        let state =
+            AppState::new(directory, store.clone(), "local", "127.0.0.1:7474", None).unwrap();
+        (state, store)
+    }
+
+    async fn claim_task(
+        store: &SqliteStore,
+        session_id: &str,
+        agent_id: &str,
+        id: &str,
+        prompt: &str,
+        exec_dir: Option<&std::path::Path>,
+        context: Option<Value>,
+    ) -> (TaskRecord, MessageRecord) {
+        let at = now();
+        let mut raw = json!({
+            "id": id,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "source": "web",
+            "kind": "prompt",
+            "prompt": prompt,
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+        });
+        if let Some(d) = exec_dir {
+            raw["execution_dir"] = json!(d);
+        }
+        if let Some(ctx) = context {
+            raw["context"] = ctx;
+        }
+        let task: TaskRecord = serde_json::from_value(raw).unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        let claimed = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = conversations::message_record(session_id, "user", prompt);
+        assert!(store.prepare_prompt_attempt(&claimed, &user).await.unwrap());
+        (claimed, user)
+    }
+
+    #[tokio::test]
+    async fn claude_cli_resume_uses_project_dir_emits_accepted_and_persists_binding() {
+        let dir = tempdir().unwrap();
+        let default_ws = dir.path().join("default-ws");
+        let project_dir = dir.path().join("project-a");
+        std::fs::create_dir_all(&default_ws).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let capture = dir.path().join("claude_capture.json");
+        let script = write_mock_claude(dir.path());
+        let python = resolve_test_python();
+
+        let (state, store) = build_state_with_agents(
+            dir.path(),
+            json!([{
+                "id": "claude-agent",
+                "type": "generic",
+                "entrypoints": {
+                    "acp": {
+                        "command": [python, script],
+                        "cwd": default_ws,
+                        "protocol": "claude-cli",
+                        "env": {
+                            "MOCK_CAPTURE": capture,
+                            "MOCK_MODE": "ok"
+                        }
+                    }
+                },
+                "capabilities": { "sessions": "supported", "acp": "supported" }
+            }]),
+        );
+        store.migrate().await.unwrap();
+        let session = new_session("claude-agent");
+        store.upsert_session(&session).await.unwrap();
+        // Prior message must NOT be re-injected on native Claude resume.
+        let prior = conversations::message_record(&session.id, "assistant", "prior-history-secret");
+        store.append_message(&prior).await.unwrap();
+        let (task, user) = claim_task(
+            &store,
+            &session.id,
+            "claude-agent",
+            "claude-resume-ok",
+            "follow up",
+            Some(&default_ws),
+            Some(json!({
+                "kind": "runtime",
+                "app": "claude-code",
+                "external_resume": {
+                    "source": "claude-code",
+                    "external_id": "claude-native-42",
+                    "project_dir": project_dir
+                }
+            })),
+        )
+        .await;
+        let mut media = images::publication::Turn::default();
+        let (output, _) = prompt_acp_session(&state, &task, &session.id, &user, &mut media)
+            .await
+            .unwrap();
+        assert_eq!(output.as_deref(), Some("continued ok"));
+
+        let captured: Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+        let argv: Vec<String> = serde_json::from_value(captured["argv"].clone()).unwrap();
+        let resume_pos = argv
+            .iter()
+            .position(|a| a == "--resume")
+            .expect("--resume flag");
+        assert_eq!(
+            argv.get(resume_pos + 1).map(String::as_str),
+            Some("claude-native-42")
+        );
+        assert!(
+            !argv.iter().any(|a| a == "--no-session-persistence"),
+            "native resume must omit --no-session-persistence: {argv:?}"
+        );
+        let actual_cwd = captured["cwd"].as_str().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(actual_cwd).unwrap(),
+            std::fs::canonicalize(&project_dir).unwrap(),
+            "Claude CLI must spawn in external_resume.project_dir, not default workspace"
+        );
+        let stdin_raw = captured["stdin"].as_str().unwrap();
+        assert!(
+            !stdin_raw.contains("prior-history-secret"),
+            "native resume must not re-inject prior history into stdin: {stdin_raw}"
+        );
+
+        let events = store.list_events(&session.id, 0).await.unwrap();
+        let accepted = events
+            .iter()
+            .find(|ev| ev.event_type == "prompt.options.accepted")
+            .expect("prompt.options.accepted event");
+        let payload = &accepted.data;
+        assert_eq!(payload["provider"], "claude-cli");
+        assert_eq!(payload["session_id"], "claude-native-42");
+        assert_eq!(payload["model"], "claude-sonnet-4-5");
+        assert_eq!(payload["permission_mode"], "default");
+        assert_eq!(payload["resumed"], true);
+        assert!(payload.get("cwd").is_some());
+
+        let binding =
+            codex_app_server::load_external_thread_binding_state(store.as_ref(), &session.id)
+                .await
+                .unwrap();
+        assert_eq!(binding.source.as_deref(), Some("claude-code"));
+        assert_eq!(binding.thread_id.as_deref(), Some("claude-native-42"));
+        assert_eq!(binding.generation, 1);
+
+        // Resetting a session (Start Fresh) while a stale pre-reset generation is passed
+        // must still return the confirmed output without resurrecting the cleared binding.
+        let stale_session = new_session("claude-agent");
+        store.upsert_session(&stale_session).await.unwrap();
+        let saved_gen = codex_app_server::save_external_session_binding(
+            store.as_ref(),
+            &stale_session.id,
+            "claude-code",
+            "claude-native-42",
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_gen, 1);
+        let reset_gen =
+            codex_app_server::clear_external_thread_binding(store.as_ref(), &stale_session.id)
+                .await
+                .unwrap();
+        assert_eq!(reset_gen, 2);
+        let (stale_task, _stale_user) = claim_task(
+            &store,
+            &stale_session.id,
+            "claude-agent",
+            "claude-resume-stale-gen",
+            "follow up",
+            Some(&project_dir),
+            Some(json!({
+                "kind": "runtime",
+                "app": "claude-code",
+                "external_resume": {
+                    "source": "claude-code",
+                    "external_id": "claude-native-42",
+                    "project_dir": project_dir
+                }
+            })),
+        )
+        .await;
+        let stale_dir = custom_agents::for_agent(&state, "claude-agent")
+            .await
+            .unwrap();
+        let stale_agent = stale_dir.agent("claude-agent").unwrap();
+        let stale_ep = stale_agent.entrypoints.get("acp").unwrap();
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = stream_privacy::Stream::default();
+        let stale_media = images::publication::Turn::default();
+        let stale_sink = DeltaSink {
+            store: store.as_ref(),
+            task: &stale_task,
+            approvals: &approvals,
+            media: Some(&stale_media),
+            privacy: &privacy,
+            receipts: None,
+        };
+        let resp = claude_cli_request(
+            &state,
+            stale_ep,
+            None,
+            None,
+            true,
+            None,
+            AcpRequest {
+                method: "session/prompt".into(),
+                params: json!({
+                    "sessionId": "synth",
+                    "prompt": [{"type": "text", "text": "follow up"}]
+                }),
+                id: json!("stale-1"),
+                timeout_ms: None,
+            },
+            Some(stale_sink),
+            Some((Some("claude-native-42".into()), saved_gen)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.0["cuemeshText"], "continued ok");
+        let after_stale =
+            codex_app_server::load_external_thread_binding_state(store.as_ref(), &stale_session.id)
+                .await
+                .unwrap();
+        assert_eq!(after_stale.generation, 2);
+        assert_eq!(after_stale.thread_id, None);
+        assert!(after_stale.reset_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn claude_cli_resume_rejects_mismatched_session_id_and_extracts_errors_array() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let capture = dir.path().join("claude_capture.json");
+        let script = write_mock_claude(dir.path());
+        let python = resolve_test_python();
+
+        for (mode, expected_substr) in [
+            ("mismatch_init", "unexpected session_id"),
+            ("mismatch_result", "unexpected session_id"),
+            (
+                "error_list",
+                "No conversation found with session ID: claude-missing",
+            ),
+        ] {
+            let (state, store) = build_state_with_agents(
+                dir.path(),
+                json!([{
+                    "id": "claude-agent",
+                    "type": "generic",
+                    "entrypoints": {
+                        "acp": {
+                            "command": [python, script],
+                            "cwd": ws,
+                            "protocol": "claude-cli",
+                            "env": {
+                                "MOCK_CAPTURE": capture,
+                                "MOCK_MODE": mode
+                            }
+                        }
+                    },
+                    "capabilities": { "sessions": "supported", "acp": "supported" }
+                }]),
+            );
+            store.migrate().await.unwrap();
+            let session = new_session("claude-agent");
+            store.upsert_session(&session).await.unwrap();
+            let (task, user) = claim_task(
+                &store,
+                &session.id,
+                "claude-agent",
+                &format!("claude-{mode}"),
+                "follow up",
+                Some(&ws),
+                Some(json!({
+                    "kind": "runtime",
+                    "app": "claude-code",
+                    "external_resume": {
+                        "source": "claude-code",
+                        "external_id": "claude-native-42"
+                    }
+                })),
+            )
+            .await;
+            let mut media = images::publication::Turn::default();
+            let err = prompt_acp_session(&state, &task, &session.id, &user, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_substr),
+                "mode={mode}: expected '{expected_substr}' in '{err}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_acp_session_rejects_provider_mismatch_for_model_api_pi_and_acp() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let (state, store) = build_state_with_agents(
+            dir.path(),
+            json!([
+                {
+                    "id": "api-agent",
+                    "type": "model-api",
+                    "entrypoints": {
+                        "model": {
+                            "protocol": "responses",
+                            "base_url": "http://127.0.0.1:9999",
+                            "model": "demo-model"
+                        }
+                    },
+                    "capabilities": { "sessions": "supported" }
+                },
+                {
+                    "id": "pi-agent",
+                    "type": "generic",
+                    "entrypoints": {
+                        "acp": {
+                            "command": ["unused-pi"],
+                            "cwd": ws,
+                            "protocol": "pi-rpc"
+                        }
+                    },
+                    "capabilities": { "sessions": "supported", "acp": "supported" }
+                },
+                {
+                    "id": "generic-acp-agent",
+                    "type": "generic",
+                    "entrypoints": {
+                        "acp": {
+                            "command": ["unused-acp"],
+                            "cwd": ws
+                        }
+                    },
+                    "capabilities": { "sessions": "supported", "acp": "supported" }
+                }
+            ]),
+        );
+        store.migrate().await.unwrap();
+        let mut media = images::publication::Turn::default();
+
+        for (agent_id, spoofed_source) in [
+            ("api-agent", "model-api"),
+            ("pi-agent", "pi-rpc"),
+            ("generic-acp-agent", "acp"),
+        ] {
+            // 1. Explicit external_resume from codex is rejected.
+            let s1 = new_session(agent_id);
+            store.upsert_session(&s1).await.unwrap();
+            let (t1, u1) = claim_task(
+                &store,
+                &s1.id,
+                agent_id,
+                &format!("{agent_id}-ext-mismatch"),
+                "hi",
+                Some(&ws),
+                Some(json!({
+                    "kind": "runtime",
+                    "app": "codex",
+                    "external_resume": { "source": "codex", "external_id": "thr-1" }
+                })),
+            )
+            .await;
+            let err1 = prompt_acp_session(&state, &t1, &s1.id, &u1, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err1.to_string().contains("provider mismatch"),
+                "{agent_id} explicit mismatch: {err1}"
+            );
+
+            // 2. Spoofed source matching a non-native-resume backend is also rejected.
+            let s2 = new_session(agent_id);
+            store.upsert_session(&s2).await.unwrap();
+            let (t2, u2) = claim_task(
+                &store,
+                &s2.id,
+                agent_id,
+                &format!("{agent_id}-spoof"),
+                "hi",
+                Some(&ws),
+                Some(json!({
+                    "kind": "runtime",
+                    "app": spoofed_source,
+                    "external_resume": { "source": spoofed_source, "external_id": "fake-1" }
+                })),
+            )
+            .await;
+            let err2 = prompt_acp_session(&state, &t2, &s2.id, &u2, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err2.to_string().contains("provider mismatch"),
+                "{agent_id} spoofed source: {err2}"
+            );
+
+            // 3. Persisted codex binding on the session is rejected when routed to another runtime.
+            let s3 = new_session(agent_id);
+            store.upsert_session(&s3).await.unwrap();
+            codex_app_server::save_external_session_binding(
+                store.as_ref(),
+                &s3.id,
+                "codex",
+                "thr-bound-1",
+            )
+            .await
+            .unwrap();
+            let (t3, u3) = claim_task(
+                &store,
+                &s3.id,
+                agent_id,
+                &format!("{agent_id}-bound-mismatch"),
+                "hi",
+                Some(&ws),
+                None,
+            )
+            .await;
+            let err3 = prompt_acp_session(&state, &t3, &s3.id, &u3, &mut media)
+                .await
+                .unwrap_err();
+            assert!(
+                err3.to_string().contains("provider mismatch"),
+                "{agent_id} persisted binding mismatch: {err3}"
+            );
+        }
+    }
+}
+
 async fn claude_cli_send_prompt(
     process: &mut AcpProcess,
     prompt: &[Value],
     limits: turn_timeouts::TurnLimits,
     delta_sink: Option<DeltaSink<'_>>,
+    resume_session_id: Option<&str>,
 ) -> Result<ClaudePromptOutput, ServerError> {
     let request = json!({
         "type": "user",
@@ -4302,6 +4939,7 @@ async fn claude_cli_send_prompt(
         let loop_future = async move {
             let mut subturn_text = String::new();
             let mut model = None;
+            let mut native_session_id: Option<String> = resume_session_id.map(str::to_owned);
             let mut streamed = false;
             let mut streamed_thinking = false;
             let mut active_tool_ids: Vec<String> = Vec::new();
@@ -4618,7 +5256,50 @@ async fn claude_cli_send_prompt(
                         .get("subtype")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
+                    if subtype == "init" {
+                        if let Some(sid) = response
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(expected_sid) = resume_session_id {
+                                if sid != expected_sid {
+                                    return Err(ServerError::InvalidRequest(format!(
+                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
+                                    )));
+                                }
+                            }
+                            native_session_id = Some(sid.to_owned());
+                        }
+                        if let Some(actual_model) = response
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            model = Some(actual_model.to_owned());
+                        }
+                        if let Some(sink) = delta_sink {
+                            if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                                let mut accepted = json!({
+                                    "run_id": sink.task.id,
+                                    "attempt": sink.task.attempts,
+                                    "provider": "claude-cli",
+                                    "session_id": &native_session_id,
+                                    "model": response.get("model").cloned().unwrap_or(Value::Null),
+                                    "resumed": resume_session_id.is_some(),
+                                });
+                                if let Some(init_cwd) = response.get("cwd") {
+                                    accepted["cwd"] = init_cwd.clone();
+                                }
+                                if let Some(perm) = response.get("permissionMode") {
+                                    accepted["permission_mode"] = perm.clone();
+                                }
+                                let ev = event(cuemesh_sid, "prompt.options.accepted", accepted);
+                                let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                            }
+                        }
+                    } else if matches!(subtype, "compact_boundary" | "microcompact_boundary") {
                         if let Some(sink) = delta_sink {
                             if let Some(sid) = sink.task.session_id.as_deref() {
                                 let ev = event(
@@ -4670,6 +5351,14 @@ async fn claude_cli_send_prompt(
                     let message = response
                         .get("result")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            response
+                                .get("errors")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                        })
                         .unwrap_or("Claude CLI returned an error");
                     if let Some(sink) = delta_sink {
                         return Err(sink.provider_failure("claude-cli", message).await);
@@ -4709,6 +5398,21 @@ async fn claude_cli_send_prompt(
                     .and_then(Value::as_f64)
                     .filter(|cost| cost.is_finite() && *cost >= 0.0)
                     .map(|cost| (cost * 1_000_000.0).round() as i64);
+                if let Some(result_sid) = response
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(expected_sid) = resume_session_id {
+                        if result_sid != expected_sid {
+                            return Err(ServerError::InvalidRequest(format!(
+                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
+                            )));
+                        }
+                    }
+                    native_session_id = Some(result_sid.to_owned());
+                }
                 return Ok(ClaudePromptOutput {
                     text,
                     usage: json!({
@@ -4719,6 +5423,7 @@ async fn claude_cli_send_prompt(
                         "cost_micros": cost_micros,
                         "model": model
                     }),
+                    session_id: native_session_id,
                 });
             }
         };
