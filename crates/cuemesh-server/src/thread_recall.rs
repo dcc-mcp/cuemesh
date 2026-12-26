@@ -420,6 +420,12 @@ pub(super) async fn reset_session_handler(
     conversations::discard_upstream(&state, &session.agent_id, &id, None).await;
     super::codex_app_server::clear_external_thread_binding(state.store.as_ref(), &id).await?;
     super::session_provenance::clear_provenance_on_reset(&state, &id).await?;
+    super::runtime_policy::clear_native_imported_policy_on_reset(
+        state.store.as_ref(),
+        &id,
+        &state.scope.account_id,
+    )
+    .await?;
     let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, &note).await;
 
     let reset_at = now();

@@ -1028,6 +1028,96 @@ pub(crate) async fn record_native_readback(
     Ok(None)
 }
 
+/// Clear a passively imported native policy (`desired.is_none()` and not revoked)
+/// when the operator triggers Start Fresh, so a new thread starts from the
+/// fail-closed default instead of silently inheriting the discarded thread's
+/// elevated permissions. Explicit owner `PUT` policies and revoked states are
+/// preserved untouched.
+pub(crate) async fn clear_native_imported_policy_on_reset(
+    store: &dyn Store,
+    session_id: &str,
+    account_id: &str,
+) -> Result<bool, ServerError> {
+    if session_id.is_empty() {
+        return Ok(false);
+    }
+    for attempt in 0..3 {
+        let (settings_rev, existing) = load_record(store, session_id).await?;
+        let Some(current) = existing else {
+            return Ok(false);
+        };
+        if !account_id.is_empty() && current.account_id != account_id {
+            return Err(ServerError::Forbidden);
+        }
+        if current.revoked
+            || matches!(current.sync_state, PolicySyncState::Revoked)
+            || current.desired.is_some()
+        {
+            return Ok(false);
+        }
+        let default_state = if current.provider.supports_native_readback() {
+            PolicySyncState::Declared
+        } else {
+            PolicySyncState::Unsupported
+        };
+        if current.configured.is_none()
+            && current.effective.is_none()
+            && !current.proven_callable
+            && current.verified_at.is_none()
+            && current.sync_state == default_state
+        {
+            return Ok(false);
+        }
+        let next_rev = current.revision.saturating_add(1);
+        let timestamp = now();
+        let receipt = PolicyReceipt {
+            receipt_id: new_receipt_id(),
+            revision: next_rev,
+            provider: current.provider.as_str().to_owned(),
+            sync_state: default_state,
+            source: "session_reset".into(),
+            actor: current.last_actor.clone(),
+            run_id: None,
+            requested: None,
+            effective: None,
+            reason: Some("Cleared imported native policy on Start Fresh".into()),
+            recorded_at: timestamp.clone(),
+        };
+        let record = SessionPolicyRecord {
+            revision: next_rev,
+            session_id: current.session_id,
+            account_id: current.account_id,
+            provider: current.provider,
+            sync_state: default_state,
+            desired: None,
+            configured: None,
+            effective: None,
+            proven_callable: false,
+            revoked: false,
+            last_actor: current.last_actor,
+            last_source: Some("session_reset".into()),
+            last_receipt: Some(receipt.clone()),
+            last_error: None,
+            updated_at: timestamp,
+            verified_at: None,
+        };
+        match save_record(store, session_id, settings_rev, &record).await {
+            Ok(()) => {
+                let ev = event(
+                    session_id,
+                    "session.policy.reset",
+                    serde_json::to_value(&receipt).unwrap_or(Value::Null),
+                );
+                let _ = store.append_event(&ev).await;
+                return Ok(true);
+            }
+            Err(ServerError::Conflict(_)) if attempt < 2 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
 /// Record a rejected or drifted policy observation without overwriting a newer
 /// revision written concurrently.
 #[allow(clippy::too_many_arguments)]

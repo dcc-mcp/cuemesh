@@ -1521,7 +1521,11 @@ agents:
     .await;
     assert_eq!(st, StatusCode::OK);
     let claimed_retry = store
-        .claim_next_task(&timestamp_after_seconds(2), &timestamp_after_seconds(120), "worker")
+        .claim_next_task(
+            &timestamp_after_seconds(2),
+            &timestamp_after_seconds(120),
+            "worker",
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1863,4 +1867,219 @@ agents:
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_model}");
+}
+
+#[tokio::test]
+async fn start_fresh_clears_imported_native_policy_but_preserves_owner_and_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: policy-reset-test
+agents:
+  - id: codex-agent
+    entrypoints:
+      acp:
+        command: ["codex", "app-server"]
+        protocol: codex-app-server
+"#;
+    let (state, store) = build_app_state(dir.path(), yaml);
+    store.migrate().await.unwrap();
+    let app = router(state.clone());
+    let at = now();
+    let codex_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": ["codex", "app-server"],
+        "protocol": "codex-app-server"
+    }))
+    .unwrap();
+    let new_session = |id: &str| SessionRecord {
+        id: id.into(),
+        agent_id: "codex-agent".into(),
+        status: "open".into(),
+        created_at: at.clone(),
+        updated_at: at.clone(),
+        closed_at: None,
+    };
+
+    // 1. Resuming a permissive external Codex thread imports its policy into
+    //    `configured` with `desired: None`. Start Fresh must clear it so the
+    //    next fresh thread returns to fail-closed `read-only` / `on-request`.
+    let s_imported = new_session("ses_reset_imported");
+    store.upsert_session(&s_imported).await.unwrap();
+    let imported = record_native_readback(
+        store.as_ref(),
+        &s_imported.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::CodexAppServer,
+        None,
+        Some("resume-permissive"),
+        NormalizedPolicy {
+            permission_mode: Some("danger-full-access".into()),
+            sandbox: Some("danger-full-access".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        true,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(imported.desired.is_none());
+    assert_eq!(
+        imported.configured.as_ref().unwrap().sandbox.as_deref(),
+        Some("danger-full-access")
+    );
+    let before_reset = resolve_codex_turn_policy(
+        store.as_ref(),
+        &s_imported.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        &codex_entry,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        before_reset.expected_sandbox.as_deref(),
+        Some("danger-full-access")
+    );
+    assert_eq!(
+        before_reset.expected_approval_policy.as_deref(),
+        Some("never")
+    );
+
+    let (st, reset_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/reset", s_imported.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reset failed: {reset_body}");
+    let (_, after_reset) = load_record(store.as_ref(), &s_imported.id).await.unwrap();
+    let after_reset = after_reset.unwrap();
+    assert_eq!(after_reset.revision, imported.revision + 1);
+    assert_eq!(after_reset.sync_state, PolicySyncState::Declared);
+    assert!(after_reset.desired.is_none());
+    assert!(after_reset.configured.is_none());
+    assert!(after_reset.effective.is_none());
+    assert!(!after_reset.proven_callable);
+    assert!(!after_reset.revoked);
+    assert!(after_reset.verified_at.is_none());
+
+    // A stale readback from the discarded thread must fail CAS and cannot re-import.
+    let stale = record_native_readback(
+        store.as_ref(),
+        &s_imported.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::CodexAppServer,
+        Some(imported.revision),
+        Some("stale-resume"),
+        NormalizedPolicy {
+            permission_mode: Some("danger-full-access".into()),
+            sandbox: Some("danger-full-access".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(stale.is_none());
+
+    let after_plan = resolve_codex_turn_policy(
+        store.as_ref(),
+        &s_imported.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        &codex_entry,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_plan.expected_sandbox.as_deref(), Some("read-only"));
+    assert_eq!(
+        after_plan.expected_approval_policy.as_deref(),
+        Some("on-request")
+    );
+    assert!(!after_plan.explicit_sandbox);
+    assert!(!after_plan.explicit_approval_policy);
+
+    // Repeating Start Fresh is an idempotent no-op (no unnecessary revision bump).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/reset", s_imported.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, after_second_reset) = load_record(store.as_ref(), &s_imported.id).await.unwrap();
+    assert_eq!(after_second_reset.unwrap().revision, after_reset.revision);
+
+    // 2. Explicit owner PUT policy (`desired.is_some()`) must survive Start Fresh.
+    let s_owner = new_session("ses_reset_owner_put");
+    store.upsert_session(&s_owner).await.unwrap();
+    let (st, put_body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_owner.id),
+        Some(OWNER_TOKEN),
+        Some(json!({
+            "expected_revision": 0,
+            "sandbox": "workspace-write",
+            "approval_policy": "on-request"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT failed: {put_body}");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/reset", s_owner.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, owner_after) = load_record(store.as_ref(), &s_owner.id).await.unwrap();
+    let owner_after = owner_after.unwrap();
+    assert_eq!(owner_after.revision, 1);
+    assert!(owner_after.desired.is_some());
+    assert_eq!(
+        owner_after.configured.as_ref().unwrap().sandbox.as_deref(),
+        Some("workspace-write")
+    );
+
+    // 3. Revoked state (even with `desired: None`) must survive Start Fresh.
+    let s_revoked = new_session("ses_reset_revoked");
+    store.upsert_session(&s_revoked).await.unwrap();
+    let (st, rev_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", s_revoked.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "reason": "Keep revoked across reset" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "revoke failed: {rev_body}");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/reset", s_revoked.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, rev_after) = load_record(store.as_ref(), &s_revoked.id).await.unwrap();
+    let rev_after = rev_after.unwrap();
+    assert_eq!(rev_after.revision, 1);
+    assert!(rev_after.revoked);
+    assert_eq!(rev_after.sync_state, PolicySyncState::Revoked);
 }
