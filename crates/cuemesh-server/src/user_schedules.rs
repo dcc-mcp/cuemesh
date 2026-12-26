@@ -254,9 +254,9 @@ fn build_schedule(
     }
 
     let kind = req.kind.unwrap_or_default();
-    let requires_confirm = req
-        .requires_confirm
-        .unwrap_or(matches!(kind, ScheduleKind::Execute));
+    // A caller-provided flag carries no user grant for a future action.
+    let requires_confirm =
+        matches!(kind, ScheduleKind::Execute) || req.requires_confirm.unwrap_or(false);
     let one_shot = req.one_shot.unwrap_or(cron.is_none());
     let title = req
         .title
@@ -486,6 +486,11 @@ pub(crate) async fn fire_schedule(
         let Some(target) = items.iter_mut().find(|item| item.id == id) else {
             return Err(ServerError::NotFound(id));
         };
+        if !target.enabled || target.status != ScheduleStatus::Pending {
+            return Err(ServerError::InvalidRequest(
+                "schedule is not pending".into(),
+            ));
+        }
         target.last_fired_at = Some(now());
         target.fire_count = target.fire_count.saturating_add(1);
         if target.one_shot {
@@ -569,6 +574,23 @@ pub(crate) async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_cannot_waive_delayed_execution_confirmation() {
+        for flag in [None, Some(false), Some(true)] {
+            let mut req: CreateUserScheduleRequest = serde_json::from_value(json!({
+                "kind": "execute", "prompt": "test only", "delay_seconds": 5
+            }))
+            .unwrap();
+            req.requires_confirm = flag;
+            assert!(build_schedule(req, Utc::now()).unwrap().requires_confirm);
+        }
+        let req = serde_json::from_value(json!({
+            "kind":"remind", "prompt":"test only", "delay_seconds":5, "requires_confirm":false
+        }))
+        .unwrap();
+        assert!(!build_schedule(req, Utc::now()).unwrap().requires_confirm);
+    }
 
     #[test]
     fn create_one_shot_delay_fires_and_marks_fired() {
