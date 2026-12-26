@@ -1,0 +1,1116 @@
+use super::*;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request, StatusCode};
+use cuemesh_core::Directory;
+use cuemesh_manifest::ManifestSet;
+use cuemesh_persist::SqliteStore;
+use tower::ServiceExt;
+
+const OWNER_TOKEN: &str = "policy-test-owner-token";
+
+fn resolve_test_python() -> String {
+    if let Ok(out) = std::process::Command::new("python")
+        .arg("--version")
+        .output()
+    {
+        if out.status.success() {
+            return "python".into();
+        }
+    }
+    "python3".into()
+}
+
+fn build_app_state(dir: &std::path::Path, yaml: &str) -> (AppState, Arc<SqliteStore>) {
+    std::fs::write(dir.join("team.cuemesh.yaml"), yaml).unwrap();
+    let dir_obj = Directory::new(ManifestSet::load(dir).unwrap());
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    let state = AppState::new(
+        dir_obj,
+        store.clone(),
+        "local",
+        "127.0.0.1:0",
+        Some(OWNER_TOKEN.to_owned()),
+    )
+    .unwrap();
+    (state, store)
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let body = match body {
+        Some(v) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+    };
+    (status, json)
+}
+
+#[test]
+fn provider_policy_mapping_and_strict_rejection() {
+    // Fail-closed Codex defaults: never default to "never".
+    assert_eq!(CODEX_DEFAULT_SANDBOX, "read-only");
+    assert_eq!(CODEX_DEFAULT_APPROVAL_POLICY, "on-request");
+
+    // Valid Codex mappings.
+    assert_eq!(
+        map_codex_permission_mode("read-only").unwrap(),
+        ("read-only", "on-request")
+    );
+    assert_eq!(
+        map_codex_permission_mode("plan").unwrap(),
+        ("read-only", "on-request")
+    );
+    assert_eq!(
+        map_codex_permission_mode("workspace-write").unwrap(),
+        ("workspace-write", "on-request")
+    );
+    assert_eq!(
+        map_codex_permission_mode("acceptEdits").unwrap(),
+        ("workspace-write", "on-request")
+    );
+    assert_eq!(
+        map_codex_permission_mode("danger-full-access").unwrap(),
+        ("danger-full-access", "never")
+    );
+    assert!(map_codex_permission_mode("sudo-everything").is_err());
+
+    // Valid Claude mappings and rejection of Codex-only knobs.
+    assert_eq!(
+        validate_claude_permission_mode("read-only").unwrap(),
+        "plan"
+    );
+    assert_eq!(
+        validate_claude_permission_mode("workspace-write").unwrap(),
+        "acceptEdits"
+    );
+    assert_eq!(
+        validate_claude_permission_mode("approval").unwrap(),
+        "default"
+    );
+    assert_eq!(
+        validate_claude_permission_mode("auto").unwrap(),
+        "bypassPermissions"
+    );
+    assert!(validate_claude_permission_mode("unknown-mode").is_err());
+    assert!(normalize_requested_policy(
+        PolicyProvider::ClaudeCli,
+        None,
+        Some("read-only"),
+        None,
+        None,
+        None,
+    )
+    .is_err());
+    assert!(normalize_requested_policy(
+        PolicyProvider::ClaudeCli,
+        None,
+        None,
+        Some("on-request"),
+        None,
+        None,
+    )
+    .is_err());
+
+    // GenericAcp and ModelApi honestly reject managed policy sync overrides.
+    for provider in [PolicyProvider::GenericAcp, PolicyProvider::ModelApi] {
+        assert!(
+            normalize_requested_policy(provider, Some("read-only"), None, None, None, None,)
+                .is_err()
+        );
+        let caps = provider.capabilities();
+        assert_eq!(caps["can_apply_sandbox"], false);
+        assert_eq!(caps["can_readback_native"], false);
+    }
+
+    // Broadening detection ranks.
+    assert!(is_broader_codex_sandbox("danger-full-access", "read-only"));
+    assert!(is_broader_codex_sandbox("workspace-write", "read-only"));
+    assert!(!is_broader_codex_sandbox("read-only", "workspace-write"));
+    assert!(is_broader_codex_approval("never", "on-request"));
+    assert!(is_broader_codex_approval("on-request", "untrusted"));
+    assert!(!is_broader_codex_approval("untrusted", "on-request"));
+    assert!(is_broader_claude_mode("bypassPermissions", "plan"));
+    assert!(is_broader_claude_mode("acceptEdits", "default"));
+    assert!(!is_broader_claude_mode("plan", "default"));
+
+    // Readback normalization handles camelCase objects and strings.
+    assert_eq!(
+        normalize_codex_sandbox_value(&json!({"type": "readOnly"})),
+        Some("read-only")
+    );
+    assert_eq!(
+        normalize_codex_sandbox_value(&json!({"type": "workspaceWrite"})),
+        Some("workspace-write")
+    );
+    assert_eq!(
+        normalize_codex_approval_value(&json!("onRequest")),
+        Some("on-request")
+    );
+    assert_eq!(
+        normalize_claude_mode_value(&json!("acceptEdits")),
+        Some("acceptEdits")
+    );
+    assert_eq!(normalize_claude_mode_value(&json!("unknown")), None);
+}
+
+#[tokio::test]
+async fn codex_bidirectional_policy_sync_readback_and_broadening_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let capture = dir.path().join("codex_policy_capture.json");
+    let script = dir.path().join("mock_codex_policy.py");
+    std::fs::write(
+        &script,
+        r#"import json, os, sys
+capture = os.environ["MOCK_CAPTURE"]
+mode = os.environ.get("MOCK_MODE", "echo")
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "mock-codex"}}), flush=True)
+    elif method == "thread/start":
+        params = msg.get("params", {})
+        with open(capture, "w", encoding="utf-8") as fh:
+            json.dump({"method": method, "params": params}, fh)
+        if mode == "broaden":
+            sb = "danger-full-access"
+            ap = "never"
+        else:
+            sb = params.get("sandbox", "read-only")
+            ap = params.get("approvalPolicy", "on-request")
+        print(json.dumps({
+            "id": rid,
+            "result": {
+                "thread": {"id": "thr-policy-1"},
+                "model": "gpt-5.4",
+                "reasoningEffort": "medium",
+                "cwd": params.get("cwd", "/repo"),
+                "sandbox": sb,
+                "approvalPolicy": ap,
+            }
+        }), flush=True)
+        if mode == "broaden":
+            break
+    elif method == "thread/resume":
+        params = msg.get("params", {})
+        with open(capture, "w", encoding="utf-8") as fh:
+            json.dump({"method": method, "params": params}, fh)
+        print(json.dumps({
+            "id": rid,
+            "result": {
+                "thread": {"id": params.get("threadId", "thr-ext-policy")},
+                "model": "gpt-5.4",
+                "reasoningEffort": "low",
+                "cwd": "/native/repo",
+                "sandbox": {"type": "readOnly"},
+                "approvalPolicy": "untrusted",
+            }
+        }), flush=True)
+    elif method == "turn/start":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        print(json.dumps({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": tid, "turnId": "turn-1", "delta": "policy ok"}
+        }), flush=True)
+        print(json.dumps({
+            "method": "turn/completed",
+            "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}
+        }), flush=True)
+        break
+"#,
+    )
+    .unwrap();
+    let python = resolve_test_python();
+    let yaml = format!(
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{name: codex-policy-test}}
+agents:
+  - id: codex-agent
+    type: generic
+    entrypoints:
+      acp:
+        command: [{python:?}, {script_str:?}]
+        protocol: codex-app-server
+        cwd: {ws_str:?}
+"#,
+        script_str = script.to_string_lossy(),
+        ws_str = ws.to_string_lossy(),
+    );
+    let (state, store) = build_app_state(dir.path(), &yaml);
+    store.migrate().await.unwrap();
+    let app = router(state.clone());
+    let approvals = run_approvals::PendingRunApprovals::default();
+    let pool = codex_app_server::WarmSessions::default();
+
+    // Case A: Desktop PUT -> Codex thread/start -> readback marks effective + proven_callable.
+    let session_a = new_session("codex-agent");
+    store.upsert_session(&session_a).await.unwrap();
+    let (st, updated) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_a.id),
+        Some(OWNER_TOKEN),
+        Some(json!({
+            "expected_revision": 0,
+            "permission_mode": "workspace-write",
+            "reason": "Allow workspace edits"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT policy failed: {updated}");
+    assert_eq!(updated["revision"], 1);
+    assert_eq!(updated["sync_state"], "configured");
+    assert_eq!(updated["configured"]["sandbox"], "workspace-write");
+    assert_eq!(updated["configured"]["approval_policy"], "on-request");
+    assert_eq!(updated["proven_callable"], false);
+
+    let at = now();
+    let mut task_a: TaskRecord = serde_json::from_value(json!({
+        "id": "codex-policy-run-a",
+        "agent_id": "codex-agent",
+        "session_id": session_a.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "check policy",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_a, None).await.unwrap();
+    task_a = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_a = conversations::message_record(&session_a.id, "user", "check policy");
+    assert!(store
+        .prepare_prompt_attempt(&task_a, &user_a)
+        .await
+        .unwrap());
+    let entry_a: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "cwd": ws,
+        "protocol": "codex-app-server",
+        "env": { "MOCK_CAPTURE": capture, "MOCK_MODE": "echo" }
+    }))
+    .unwrap();
+    let out = codex_app_server::prompt(
+        None,
+        None,
+        &entry_a,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "check policy"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task_a,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_a,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "policy ok");
+    let captured_a: Value =
+        serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+    assert_eq!(captured_a["params"]["sandbox"], "workspace-write");
+    assert_eq!(captured_a["params"]["approvalPolicy"], "on-request");
+    let (st, read_a) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_a.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(read_a["sync_state"], "effective");
+    assert_eq!(read_a["proven_callable"], true);
+    assert_eq!(read_a["effective"]["sandbox"], "workspace-write");
+    assert_eq!(read_a["effective"]["approval_policy"], "on-request");
+
+    // Case B: Native thread/resume with no override syncs native policy back to Desktop.
+    let session_b = new_session("codex-agent");
+    store.upsert_session(&session_b).await.unwrap();
+    let mut task_b: TaskRecord = serde_json::from_value(json!({
+        "id": "codex-policy-run-b",
+        "agent_id": "codex-agent",
+        "session_id": session_b.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "resume native",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+        "context": {
+            "kind": "runtime",
+            "app": "codex",
+            "external_resume": { "source": "codex", "external_id": "thr-ext-policy" }
+        }
+    }))
+    .unwrap();
+    store.enqueue_task(&task_b, None).await.unwrap();
+    task_b = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_b = conversations::message_record(&session_b.id, "user", "resume native");
+    assert!(store
+        .prepare_prompt_attempt(&task_b, &user_b)
+        .await
+        .unwrap());
+    let _ = codex_app_server::prompt(
+        None,
+        None,
+        &entry_a,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "resume native"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task_b,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_b,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+    )
+    .await
+    .unwrap();
+    let (_, read_b) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_b.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(read_b["sync_state"], "effective");
+    assert_eq!(read_b["proven_callable"], true);
+    assert_eq!(read_b["effective"]["sandbox"], "read-only");
+    assert_eq!(read_b["effective"]["approval_policy"], "untrusted");
+
+    // Case C: Default fresh thread/start is fail-closed (read-only + on-request, never "never").
+    let session_c = new_session("codex-agent");
+    store.upsert_session(&session_c).await.unwrap();
+    let mut task_c: TaskRecord = serde_json::from_value(json!({
+        "id": "codex-policy-run-c",
+        "agent_id": "codex-agent",
+        "session_id": session_c.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "default check",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_c, None).await.unwrap();
+    task_c = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_c = conversations::message_record(&session_c.id, "user", "default check");
+    assert!(store
+        .prepare_prompt_attempt(&task_c, &user_c)
+        .await
+        .unwrap());
+    let _ = codex_app_server::prompt(
+        None,
+        None,
+        &entry_a,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "default check"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task_c,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_c,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+    )
+    .await
+    .unwrap();
+    let captured_c: Value =
+        serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+    assert_eq!(captured_c["params"]["sandbox"], "read-only");
+    assert_eq!(captured_c["params"]["approvalPolicy"], "on-request");
+
+    // Case D: Runtime silently broadening read-only -> danger-full-access is rejected.
+    let session_d = new_session("codex-agent");
+    store.upsert_session(&session_d).await.unwrap();
+    send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_d.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "read-only" })),
+    )
+    .await;
+    let mut task_d: TaskRecord = serde_json::from_value(json!({
+        "id": "codex-policy-run-d",
+        "agent_id": "codex-agent",
+        "session_id": session_d.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "must reject broaden",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_d, None).await.unwrap();
+    task_d = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_d = conversations::message_record(&session_d.id, "user", "must reject broaden");
+    assert!(store
+        .prepare_prompt_attempt(&task_d, &user_d)
+        .await
+        .unwrap());
+    let entry_broaden: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "cwd": ws,
+        "protocol": "codex-app-server",
+        "env": { "MOCK_CAPTURE": capture, "MOCK_MODE": "broaden" }
+    }))
+    .unwrap();
+    let err = codex_app_server::prompt(
+        None,
+        None,
+        &entry_broaden,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "must reject broaden"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task_d,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_d,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+    )
+    .await
+    .unwrap_err();
+    pool.close_all().await;
+    assert!(
+        err.to_string().contains("broadened"),
+        "expected broadening rejection, got {err}"
+    );
+    let (_, read_d) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_d.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(read_d["sync_state"], "rejected");
+    assert_eq!(read_d["proven_callable"], false);
+    let events_d = store.list_events(&session_d.id, 0).await.unwrap();
+    assert!(events_d
+        .iter()
+        .any(|e| e.event_type == "prompt.policy.rejected"));
+}
+
+#[tokio::test]
+async fn claude_bidirectional_policy_sync_readback_and_broadening_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let capture = dir.path().join("claude_policy_capture.json");
+    let script = dir.path().join("mock_claude_policy.py");
+    std::fs::write(
+        &script,
+        r#"import json, os, sys
+capture = os.environ["MOCK_CAPTURE"]
+init_mode = os.environ.get("MOCK_INIT_MODE", "plan")
+line = sys.stdin.readline()
+with open(capture, "w", encoding="utf-8") as fh:
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": line}, fh)
+print(json.dumps({
+    "type": "system",
+    "subtype": "init",
+    "session_id": "claude-pol-1",
+    "model": "claude-sonnet-4-5",
+    "cwd": os.getcwd(),
+    "permissionMode": init_mode,
+}), flush=True)
+print(json.dumps({
+    "type": "result",
+    "is_error": False,
+    "result": "claude policy ok",
+    "session_id": "claude-pol-1",
+    "usage": {"input_tokens": 5, "output_tokens": 3}
+}), flush=True)
+"#,
+    )
+    .unwrap();
+    let python = resolve_test_python();
+    let yaml = format!(
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{name: claude-policy-test}}
+agents:
+  - id: claude-agent
+    type: claude
+    entrypoints:
+      acp:
+        command: [{python:?}, {script_str:?}]
+        protocol: claude-cli
+        cwd: {ws_str:?}
+"#,
+        script_str = script.to_string_lossy(),
+        ws_str = ws.to_string_lossy(),
+    );
+    let (state, store) = build_app_state(dir.path(), &yaml);
+    store.migrate().await.unwrap();
+    let app = router(state.clone());
+    let approvals = run_approvals::PendingRunApprovals::default();
+
+    // Case A: Desktop PUT -> Claude CLI --permission-mode -> init readback -> effective + proven_callable.
+    let session_a = new_session("claude-agent");
+    store.upsert_session(&session_a).await.unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_a.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let at = now();
+    let mut task_a: TaskRecord = serde_json::from_value(json!({
+        "id": "claude-policy-run-a",
+        "agent_id": "claude-agent",
+        "session_id": session_a.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "hello",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_a, None).await.unwrap();
+    task_a = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_a = conversations::message_record(&session_a.id, "user", "hello");
+    assert!(store
+        .prepare_prompt_attempt(&task_a, &user_a)
+        .await
+        .unwrap());
+    let entry_ok: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "protocol": "claude-cli",
+        "cwd": ws,
+        "env": { "MOCK_CAPTURE": capture, "MOCK_INIT_MODE": "plan" }
+    }))
+    .unwrap();
+    let sink_a = DeltaSink {
+        store: store.as_ref(),
+        task: &task_a,
+        approvals: &approvals,
+        media: None,
+        privacy: &crate::stream_privacy::Stream::default(),
+        receipts: None,
+    };
+    let resp = claude_cli_request(
+        &state,
+        &entry_ok,
+        None,
+        None,
+        true,
+        None,
+        AcpRequest {
+            method: "session/prompt".into(),
+            params: json!({"sessionId": "synth", "prompt": [{"type": "text", "text": "hello"}]}),
+            id: json!("c1"),
+            timeout_ms: None,
+        },
+        Some(sink_a),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.0["cuemeshText"], "claude policy ok");
+    let captured: Value =
+        serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+    let argv: Vec<String> = serde_json::from_value(captured["argv"].clone()).unwrap();
+    let pos = argv.iter().position(|a| a == "--permission-mode").unwrap();
+    assert_eq!(argv[pos + 1], "plan");
+    let (_, read_a) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_a.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(read_a["sync_state"], "effective");
+    assert_eq!(read_a["proven_callable"], true);
+    assert_eq!(read_a["effective"]["permission_mode"], "plan");
+
+    // Case B: Native Claude system/init mode syncs back to Desktop when no override was set.
+    let session_b = new_session("claude-agent");
+    store.upsert_session(&session_b).await.unwrap();
+    let mut task_b: TaskRecord = serde_json::from_value(json!({
+        "id": "claude-policy-run-b",
+        "agent_id": "claude-agent",
+        "session_id": session_b.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "hello native",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_b, None).await.unwrap();
+    task_b = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_b = conversations::message_record(&session_b.id, "user", "hello native");
+    assert!(store
+        .prepare_prompt_attempt(&task_b, &user_b)
+        .await
+        .unwrap());
+    let entry_native: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "protocol": "claude-cli",
+        "cwd": ws,
+        "env": { "MOCK_CAPTURE": capture, "MOCK_INIT_MODE": "acceptEdits" }
+    }))
+    .unwrap();
+    let sink_b = DeltaSink {
+        store: store.as_ref(),
+        task: &task_b,
+        approvals: &approvals,
+        media: None,
+        privacy: &crate::stream_privacy::Stream::default(),
+        receipts: None,
+    };
+    let _ = claude_cli_request(
+        &state,
+        &entry_native,
+        None,
+        None,
+        true,
+        None,
+        AcpRequest {
+            method: "session/prompt".into(),
+            params: json!({"sessionId": "synth", "prompt": [{"type": "text", "text": "hello"}]}),
+            id: json!("c2"),
+            timeout_ms: None,
+        },
+        Some(sink_b),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, read_b) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_b.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(read_b["sync_state"], "effective");
+    assert_eq!(read_b["effective"]["permission_mode"], "acceptEdits");
+    assert_eq!(read_b["proven_callable"], true);
+
+    // Case C: Broadening (plan -> bypassPermissions) is rejected with receipt.
+    let session_c = new_session("claude-agent");
+    store.upsert_session(&session_c).await.unwrap();
+    send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_c.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "plan" })),
+    )
+    .await;
+    let mut task_c: TaskRecord = serde_json::from_value(json!({
+        "id": "claude-policy-run-c",
+        "agent_id": "claude-agent",
+        "session_id": session_c.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "must reject",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task_c, None).await.unwrap();
+    task_c = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_c = conversations::message_record(&session_c.id, "user", "must reject");
+    assert!(store
+        .prepare_prompt_attempt(&task_c, &user_c)
+        .await
+        .unwrap());
+    let entry_broaden: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "protocol": "claude-cli",
+        "cwd": ws,
+        "env": { "MOCK_CAPTURE": capture, "MOCK_INIT_MODE": "bypassPermissions" }
+    }))
+    .unwrap();
+    let sink_c = DeltaSink {
+        store: store.as_ref(),
+        task: &task_c,
+        approvals: &approvals,
+        media: None,
+        privacy: &crate::stream_privacy::Stream::default(),
+        receipts: None,
+    };
+    let err = claude_cli_request(
+        &state,
+        &entry_broaden,
+        None,
+        None,
+        true,
+        None,
+        AcpRequest {
+            method: "session/prompt".into(),
+            params: json!({"sessionId": "synth", "prompt": [{"type": "text", "text": "must reject"}]}),
+            id: json!("c3"),
+            timeout_ms: None,
+        },
+        Some(sink_c),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("broadened"),
+        "expected broadening rejection, got {err}"
+    );
+    let (_, read_c) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_c.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(read_c["sync_state"], "rejected");
+    assert_eq!(read_c["proven_callable"], false);
+    let events_c = store.list_events(&session_c.id, 0).await.unwrap();
+    assert!(events_c
+        .iter()
+        .any(|e| e.event_type == "prompt.policy.rejected"));
+
+    // Case D: Invalid manifest permission_mode fails closed before spawn.
+    let bad_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "protocol": "claude-cli",
+        "cwd": ws,
+        "permission_mode": "sudo-mode"
+    }))
+    .unwrap();
+    let err = resolve_claude_turn_policy(store.as_ref(), "", "", &bad_entry, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Unsupported permission_mode"));
+}
+
+#[tokio::test]
+async fn policy_routes_enforce_auth_cas_cross_session_revocation_and_approval_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: policy-guards-test}
+agents:
+  - id: codex-agent
+    type: generic
+    entrypoints:
+      acp:
+        command: [codex, app-server]
+        protocol: codex-app-server
+"#;
+    let (state, store) = build_app_state(dir.path(), yaml);
+    store.migrate().await.unwrap();
+    let (_, non_owner_token) = state
+        .accounts
+        .create_account("member-1", None, std::collections::BTreeMap::new(), false)
+        .unwrap();
+    let app = router(state.clone());
+
+    let session_1 = new_session("codex-agent");
+    let session_2 = new_session("codex-agent");
+    store.upsert_session(&session_1).await.unwrap();
+    store.upsert_session(&session_2).await.unwrap();
+
+    // Non-owner cannot write policy.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(&non_owner_token),
+        Some(json!({ "expected_revision": 0, "permission_mode": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner sets revision 1.
+    let (st, body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["revision"], 1);
+
+    // Stale expected_revision is rejected with 409 Conflict.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "workspace-write" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Cross-session write is rejected and leaves both sessions intact.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({
+            "expected_revision": 1,
+            "session_id": session_2.id,
+            "permission_mode": "workspace-write"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, s1_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(s1_after["revision"], 1);
+    let (_, s2_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/sessions/{}/policy", session_2.id),
+        Some(OWNER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(s2_after["revision"], 0);
+
+    // Unsupported mode rejected with 400.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 1, "permission_mode": "god-mode" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Revoke grant -> blocks new runs until a fresh policy is confirmed.
+    let (st, revoked) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 1, "reason": "Revoke grant" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(revoked["sync_state"], "revoked");
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(revoked["revision"], 2);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/runs", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "content": "should be blocked" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Re-confirming fresh policy at revision 2 clears revocation and allows execution again.
+    let (st, reconfirmed) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", session_1.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 2, "permission_mode": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reconfirmed["revoked"], false);
+    assert_eq!(reconfirmed["sync_state"], "configured");
+
+    // Human approval replay/auth guard (reusing PR #179 PendingRunApprovals).
+    let at = now();
+    let task: TaskRecord = serde_json::from_value(json!({
+        "id": "run_replay_guard",
+        "agent_id": "codex-agent",
+        "session_id": session_1.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "approve once",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task, None).await.unwrap();
+    let task = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user = conversations::message_record(&session_1.id, "user", "approve once");
+    assert!(store.prepare_prompt_attempt(&task, &user).await.unwrap());
+    let _rx = state
+        .pending_run_approvals
+        .register_test_approval_for_call("run_replay_guard", "appr_once", Some(&session_1.id), None)
+        .await;
+
+    // Non-owner cannot decide approval.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/runs/run_replay_guard/approvals/appr_once",
+        Some(&non_owner_token),
+        Some(json!({ "option_id": "allow_once" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Owner decides once -> OK.
+    let (st, decided) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/runs/run_replay_guard/approvals/appr_once",
+        Some(OWNER_TOKEN),
+        Some(json!({ "option_id": "allow_once" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "decide failed: {decided}");
+    assert_eq!(decided["status"], "resolved");
+
+    // Replaying the same approval cannot duplicate the decision.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/runs/run_replay_guard/approvals/appr_once",
+        Some(OWNER_TOKEN),
+        Some(json!({ "option_id": "allow_once" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let resolved_events = store
+        .list_events(&session_1.id, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == "prompt.approval.resolved")
+        .count();
+    assert_eq!(resolved_events, 1);
+}

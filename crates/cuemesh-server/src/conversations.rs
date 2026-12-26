@@ -554,6 +554,12 @@ async fn encode_turn(
             "run requires an open session and 1 to 10 attempts".into(),
         ));
     }
+    runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        &session.id,
+        &state.scope.account_id,
+    )
+    .await?;
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
