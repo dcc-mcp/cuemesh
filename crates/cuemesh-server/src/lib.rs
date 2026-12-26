@@ -161,7 +161,6 @@ pub struct AppState {
     personal_connectors: Arc<personal::connectors::Connectors>,
     scheduler_notify: Arc<Notify>,
     user_schedule_notify: Arc<Notify>,
-    schedule_events_tx: tokio::sync::broadcast::Sender<Value>,
     scheduler_health: Arc<Mutex<scheduler::Health>>,
     // Shared across account scopes. A queued writer prevents new claims while
     // already claimed tasks keep their read permits through durable completion.
@@ -546,7 +545,6 @@ impl AppState {
             personal_connectors: Arc::default(),
             scheduler_notify: Arc::new(Notify::new()),
             user_schedule_notify: Arc::new(Notify::new()),
-            schedule_events_tx: tokio::sync::broadcast::channel(128).0,
             scheduler_health: Default::default(),
             scheduler_gate: Default::default(),
             sync,
@@ -1205,7 +1203,7 @@ where
     scheduler::Health::configure(&state).await;
     let sync_handle = sync::spawn(&state);
     let scheduler_handle = scheduler::start(&state, stopping.clone());
-    let _user_schedules_handle = user_schedules::start(&state, stopping.clone());
+    let user_schedules_handle = user_schedules::start(&state, stopping.clone());
     let wecom_handles = start_wecom_connectors(&state);
     personal::wecom::start_personal_wecom_connectors(&state);
     personal::wechat::start_personal_wechat_connectors(&state);
@@ -1244,6 +1242,7 @@ where
     }
     state_for_shutdown.personal_connectors.shutdown();
     scheduler_handle.shutdown().await;
+    user_schedules_handle.shutdown().await;
     state_for_shutdown.live_calls.stop_all().await;
     state_for_shutdown.accounts.stop_all_live_calls().await;
     state_for_shutdown.codex_warm.close_all().await;

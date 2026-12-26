@@ -100,6 +100,8 @@ pub struct AccountScope {
     pub artifact_dir_override: Option<PathBuf>,
     pub artifact_store_cache: Arc<OnceLock<artifacts::store::ArtifactStore>>,
     pub artifact_events_tx: tokio::sync::broadcast::Sender<Value>,
+    pub schedule_events_tx: tokio::sync::broadcast::Sender<Value>,
+    pub(crate) user_schedule_lock: Arc<tokio::sync::Mutex<()>>,
     pub artifact_runtime_txs:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Value>>>>,
     pub(crate) acp_sessions: Arc<Mutex<HashMap<AcpSessionKey, Arc<Mutex<AcpProcess>>>>>,
@@ -134,6 +136,7 @@ pub struct AccountScope {
 impl AccountScope {
     pub(crate) fn new_root(store: Arc<dyn Store>, master_key: Uuid, account_id: &str) -> Arc<Self> {
         let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
+        let (schedule_events_tx, _) = tokio::sync::broadcast::channel(128);
         Arc::new(Self {
             account_id: account_id.to_string(),
             store,
@@ -141,6 +144,8 @@ impl AccountScope {
             artifact_dir_override: None,
             artifact_store_cache: Arc::new(OnceLock::new()),
             artifact_events_tx,
+            schedule_events_tx,
+            user_schedule_lock: Arc::new(tokio::sync::Mutex::new(())),
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -605,6 +610,7 @@ impl AccountRegistry {
         let store: Arc<dyn Store> = Arc::new(relational);
 
         let (artifact_events_tx, _) = tokio::sync::broadcast::channel(128);
+        let (schedule_events_tx, _) = tokio::sync::broadcast::channel(128);
         let scope = Arc::new(AccountScope {
             account_id: account_id.to_string(),
             store,
@@ -612,6 +618,8 @@ impl AccountRegistry {
             artifact_dir_override: Some(artifact_dir),
             artifact_store_cache: Arc::new(OnceLock::new()),
             artifact_events_tx,
+            schedule_events_tx,
+            user_schedule_lock: Arc::new(tokio::sync::Mutex::new(())),
             artifact_runtime_txs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             acp_agent_capabilities: Arc::new(std::sync::RwLock::new(HashMap::new())),

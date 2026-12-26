@@ -4,14 +4,13 @@
 //! schedules survive restarts across `dcc-skydive`, desktop, and CLI clients.
 //! Events are broadcast over SSE on `GET /api/v1/schedules/events`.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::Path as AxumPath;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
@@ -22,6 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::accounts::ScopedState;
 use crate::personal::scheduler::matches_cron_5field;
 use crate::personal::workspace::personal_base_dir;
 use crate::{now, AppState, ServerError};
@@ -29,17 +29,6 @@ use crate::{now, AppState, ServerError};
 const MAX_DELAY_SECONDS: u64 = 31_536_000;
 const MAX_STORED_SCHEDULES: usize = 50;
 const MAX_TITLE_CHARS: usize = 48;
-
-static FILE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-static TRACKED_FILES: OnceLock<StdMutex<HashMap<String, PathBuf>>> = OnceLock::new();
-
-fn file_lock() -> &'static tokio::sync::Mutex<()> {
-    FILE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-fn tracked_files() -> &'static StdMutex<HashMap<String, PathBuf>> {
-    TRACKED_FILES.get_or_init(|| StdMutex::new(HashMap::new()))
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +94,23 @@ pub struct CreateUserScheduleRequest {
     pub one_shot: Option<bool>,
 }
 
+pub(crate) struct UserSchedulesHandle {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UserSchedulesHandle {
+    pub(crate) async fn shutdown(self) {
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_millis(1500), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
+    }
+}
+
 fn sanitize_id(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -132,18 +138,18 @@ fn schedules_file_path(state: &AppState) -> PathBuf {
     root.join(format!("{}.json", sanitize_id(&state.account_id)))
 }
 
-fn register_file(account_id: &str, path: PathBuf) {
-    let mut guard = tracked_files()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.insert(account_id.to_string(), path);
-}
-
-fn load_from_path(path: &Path) -> Vec<UserSchedule> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+fn load_from_path(path: &Path) -> Result<Vec<UserSchedule>, ServerError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(ServerError::Unavailable(format!(
+                "read user schedules file: {err}"
+            )));
+        }
     };
-    serde_json::from_str::<Vec<UserSchedule>>(&raw).unwrap_or_default()
+    serde_json::from_str::<Vec<UserSchedule>>(&raw)
+        .map_err(|err| ServerError::Unavailable(format!("parse user schedules file: {err}")))
 }
 
 fn save_to_path(path: &Path, items: &[UserSchedule]) -> Result<(), ServerError> {
@@ -155,12 +161,16 @@ fn save_to_path(path: &Path, items: &[UserSchedule]) -> Result<(), ServerError> 
     let data = serde_json::to_vec_pretty(items)?;
     fs::write(&tmp, data)
         .map_err(|e| ServerError::Unavailable(format!("write user schedules tmp: {e}")))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| ServerError::Unavailable(format!("rename user schedules file: {e}")))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ServerError::Unavailable(format!(
+            "rename user schedules file: {err}"
+        )));
+    }
     Ok(())
 }
 
-fn sort_and_cap(items: &mut Vec<UserSchedule>) {
+fn sort_schedules(items: &mut [UserSchedule]) {
     items.sort_by(|a, b| {
         let rank = |s: ScheduleStatus| match s {
             ScheduleStatus::Pending => 0u8,
@@ -185,9 +195,54 @@ fn sort_and_cap(items: &mut Vec<UserSchedule>) {
             tb.cmp(ta)
         }
     });
-    if items.len() > MAX_STORED_SCHEDULES {
-        items.truncate(MAX_STORED_SCHEDULES);
+}
+
+/// Evict oldest terminal records when at capacity; never silently drop pending items.
+fn trim_terminal_to_cap(items: &mut Vec<UserSchedule>) {
+    while items.len() > MAX_STORED_SCHEDULES {
+        let evict_idx = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.status != ScheduleStatus::Pending)
+            .min_by(|(_, a), (_, b)| {
+                let ta = a.last_fired_at.as_deref().unwrap_or(&a.created_at);
+                let tb = b.last_fired_at.as_deref().unwrap_or(&b.created_at);
+                ta.cmp(tb)
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = evict_idx else {
+            break;
+        };
+        items.remove(idx);
     }
+}
+
+fn insert_with_cap(items: &mut Vec<UserSchedule>, item: UserSchedule) -> Result<(), ServerError> {
+    if items.len() >= MAX_STORED_SCHEDULES {
+        // Free room by evicting the oldest terminal record(s); refuse if all slots are pending.
+        let evict_needed = items.len() + 1 - MAX_STORED_SCHEDULES;
+        for _ in 0..evict_needed {
+            let evict_idx = items
+                .iter()
+                .enumerate()
+                .filter(|(_, existing)| existing.status != ScheduleStatus::Pending)
+                .min_by(|(_, a), (_, b)| {
+                    let ta = a.last_fired_at.as_deref().unwrap_or(&a.created_at);
+                    let tb = b.last_fired_at.as_deref().unwrap_or(&b.created_at);
+                    ta.cmp(tb)
+                })
+                .map(|(idx, _)| idx);
+            let Some(idx) = evict_idx else {
+                return Err(ServerError::Conflict(format!(
+                    "maximum of {MAX_STORED_SCHEDULES} pending schedules reached"
+                )));
+            };
+            items.remove(idx);
+        }
+    }
+    items.insert(0, item);
+    sort_schedules(items);
+    Ok(())
 }
 
 fn default_title(prompt: &str) -> String {
@@ -226,6 +281,17 @@ fn build_schedule(
         }
     }
 
+    let raw_run_at = req
+        .run_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if req.delay_seconds.is_some() && raw_run_at.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "provide either delay_seconds or run_at, not both".into(),
+        ));
+    }
+
     let run_at = if let Some(delay) = req.delay_seconds {
         if delay == 0 || delay > MAX_DELAY_SECONDS {
             return Err(ServerError::InvalidRequest(format!(
@@ -233,12 +299,7 @@ fn build_schedule(
             )));
         }
         Some((now_utc + chrono::Duration::seconds(delay as i64)).to_rfc3339())
-    } else if let Some(raw_at) = req
-        .run_at
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    } else if let Some(raw_at) = raw_run_at {
         let parsed = DateTime::parse_from_rfc3339(raw_at).map_err(|_| {
             ServerError::InvalidRequest("run_at must be a valid RFC3339 timestamp".into())
         })?;
@@ -253,10 +314,16 @@ fn build_schedule(
         ));
     }
 
+    if cron.is_none() && req.one_shot == Some(false) {
+        return Err(ServerError::InvalidRequest(
+            "one_shot cannot be false without a cron expression".into(),
+        ));
+    }
+
     let kind = req.kind.unwrap_or_default();
-    let requires_confirm = req
-        .requires_confirm
-        .unwrap_or(matches!(kind, ScheduleKind::Execute));
+    // A caller-provided flag carries no user grant for a future action.
+    let requires_confirm =
+        matches!(kind, ScheduleKind::Execute) || req.requires_confirm.unwrap_or(false);
     let one_shot = req.one_shot.unwrap_or(cron.is_none());
     let title = req
         .title
@@ -291,9 +358,9 @@ fn build_schedule(
     })
 }
 
-fn emit_event(state: &AppState, account_id: &str, event: &str, payload: Value) {
+fn emit_event(state: &AppState, event: &str, payload: Value) {
     let mut envelope = json!({
-        "account_id": account_id,
+        "account_id": state.account_id,
         "event": event,
     });
     if let (Some(dst), Some(src)) = (envelope.as_object_mut(), payload.as_object()) {
@@ -332,46 +399,60 @@ fn due_schedules(
         }
         item.last_fired_at = Some(now());
         item.fire_count = item.fire_count.saturating_add(1);
-        if item.one_shot {
+        if item.one_shot || (due_by_time && item.cron.is_none()) {
             item.status = ScheduleStatus::Fired;
             item.enabled = false;
+        } else if due_by_time {
+            // Consume the initial run_at trigger so recurring cron schedules never storm.
+            item.run_at = None;
         }
         fired.push(item.clone());
     }
     fired
 }
 
-async fn tick_path(state: &AppState, account_id: &str, path: &Path) {
+async fn tick_scope(state: &AppState) {
+    let path = schedules_file_path(state);
     let fired = {
-        let _guard = file_lock().lock().await;
-        let mut items = load_from_path(path);
+        let _guard = state.user_schedule_lock.lock().await;
+        let mut items = match load_from_path(&path) {
+            Ok(items) => items,
+            Err(err) => {
+                eprintln!(
+                    "CueMesh user schedule tick skipped for account {}: {err}",
+                    state.account_id
+                );
+                return;
+            }
+        };
         if items.is_empty() {
             return;
         }
         let fired = due_schedules(&mut items, Utc::now(), Local::now());
         if !fired.is_empty() {
-            sort_and_cap(&mut items);
-            let _ = save_to_path(path, &items);
+            sort_schedules(&mut items);
+            trim_terminal_to_cap(&mut items);
+            if let Err(err) = save_to_path(&path, &items) {
+                eprintln!(
+                    "CueMesh failed to persist fired user schedules for account {}; suppressing events until saved: {err}",
+                    state.account_id
+                );
+                return;
+            }
         }
         fired
     };
     for item in fired {
-        emit_event(
-            state,
-            account_id,
-            "schedule.fired",
-            json!({ "schedule": item }),
-        );
+        emit_event(state, "schedule.fired", json!({ "schedule": item }));
     }
 }
 
 pub(crate) fn start(
     state: &AppState,
     mut stopping: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
+) -> UserSchedulesHandle {
     let state = state.clone();
-    register_file(&state.account_id, schedules_file_path(&state));
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -387,52 +468,58 @@ pub(crate) fn start(
             if *stopping.borrow() {
                 break;
             }
-            let targets: Vec<(String, PathBuf)> = {
-                let guard = tracked_files()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-            };
-            for (account_id, path) in targets {
-                tick_path(&state, &account_id, &path).await;
+            tick_scope(&state).await;
+            for account_id in state.accounts.active_account_ids() {
+                if *stopping.borrow() {
+                    break;
+                }
+                if account_id == state.account_id {
+                    continue;
+                }
+                let scoped = tokio::select! {
+                    _ = stopping.wait_for(|s| *s) => break,
+                    res = state.for_account_id(&account_id) => res,
+                };
+                match scoped {
+                    Ok(scoped) => tick_scope(&scoped).await,
+                    Err(ServerError::Unauthorized) => continue,
+                    Err(err) => {
+                        eprintln!(
+                            "CueMesh failed to resolve account scope {account_id} for user schedule tick: {err}"
+                        );
+                    }
+                }
             }
         }
-    })
+    });
+    UserSchedulesHandle { task }
 }
 
 pub(crate) async fn list_schedules(
-    State(state): State<AppState>,
+    ScopedState(state): ScopedState,
 ) -> Result<Json<Value>, ServerError> {
     let path = schedules_file_path(&state);
-    register_file(&state.account_id, path.clone());
-    let _guard = file_lock().lock().await;
-    let mut items = load_from_path(&path);
-    sort_and_cap(&mut items);
+    let _guard = state.user_schedule_lock.lock().await;
+    let mut items = load_from_path(&path)?;
+    sort_schedules(&mut items);
     Ok(Json(json!({ "schedules": items })))
 }
 
 pub(crate) async fn create_schedule(
-    State(state): State<AppState>,
+    ScopedState(state): ScopedState,
     Json(req): Json<CreateUserScheduleRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let item = build_schedule(req, Utc::now())?;
     let path = schedules_file_path(&state);
-    register_file(&state.account_id, path.clone());
     let items = {
-        let _guard = file_lock().lock().await;
-        let mut items = load_from_path(&path);
-        items.insert(0, item.clone());
-        sort_and_cap(&mut items);
+        let _guard = state.user_schedule_lock.lock().await;
+        let mut items = load_from_path(&path)?;
+        insert_with_cap(&mut items, item.clone())?;
         save_to_path(&path, &items)?;
         items
     };
     state.user_schedule_notify.notify_one();
-    emit_event(
-        &state,
-        &state.account_id,
-        "schedule.created",
-        json!({ "schedule": item }),
-    );
+    emit_event(&state, "schedule.created", json!({ "schedule": item }));
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -444,29 +531,24 @@ pub(crate) async fn create_schedule(
 }
 
 pub(crate) async fn delete_schedule(
-    State(state): State<AppState>,
+    ScopedState(state): ScopedState,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ServerError> {
     let path = schedules_file_path(&state);
-    register_file(&state.account_id, path.clone());
     let items = {
-        let _guard = file_lock().lock().await;
-        let mut items = load_from_path(&path);
+        let _guard = state.user_schedule_lock.lock().await;
+        let mut items = load_from_path(&path)?;
         let Some(target) = items.iter_mut().find(|item| item.id == id) else {
             return Err(ServerError::NotFound(id));
         };
         target.status = ScheduleStatus::Cancelled;
         target.enabled = false;
-        sort_and_cap(&mut items);
+        sort_schedules(&mut items);
+        trim_terminal_to_cap(&mut items);
         save_to_path(&path, &items)?;
         items
     };
-    emit_event(
-        &state,
-        &state.account_id,
-        "schedule.cancelled",
-        json!({ "id": id }),
-    );
+    emit_event(&state, "schedule.cancelled", json!({ "id": id }));
     Ok(Json(json!({
         "ok": true,
         "id": id,
@@ -475,34 +557,34 @@ pub(crate) async fn delete_schedule(
 }
 
 pub(crate) async fn fire_schedule(
-    State(state): State<AppState>,
+    ScopedState(state): ScopedState,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ServerError> {
     let path = schedules_file_path(&state);
-    register_file(&state.account_id, path.clone());
     let fired = {
-        let _guard = file_lock().lock().await;
-        let mut items = load_from_path(&path);
+        let _guard = state.user_schedule_lock.lock().await;
+        let mut items = load_from_path(&path)?;
         let Some(target) = items.iter_mut().find(|item| item.id == id) else {
             return Err(ServerError::NotFound(id));
         };
+        if !target.enabled || target.status != ScheduleStatus::Pending {
+            return Err(ServerError::InvalidRequest(
+                "schedule is not pending".into(),
+            ));
+        }
         target.last_fired_at = Some(now());
         target.fire_count = target.fire_count.saturating_add(1);
-        if target.one_shot {
+        if target.one_shot || target.cron.is_none() {
             target.status = ScheduleStatus::Fired;
             target.enabled = false;
         }
         let cloned = target.clone();
-        sort_and_cap(&mut items);
+        sort_schedules(&mut items);
+        trim_terminal_to_cap(&mut items);
         save_to_path(&path, &items)?;
         cloned
     };
-    emit_event(
-        &state,
-        &state.account_id,
-        "schedule.fired",
-        json!({ "schedule": fired }),
-    );
+    emit_event(&state, "schedule.fired", json!({ "schedule": fired }));
     Ok(Json(json!({
         "ok": true,
         "schedule": fired,
@@ -510,19 +592,19 @@ pub(crate) async fn fire_schedule(
 }
 
 pub(crate) async fn events(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    ScopedState(state): ScopedState,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     let path = schedules_file_path(&state);
-    register_file(&state.account_id, path.clone());
     let account_id = state.account_id.clone();
+    // Subscribe before loading the snapshot so concurrent mutations are not missed.
     let mut rx = state.schedule_events_tx.subscribe();
-    let (tx, out) = mpsc::channel(32);
     let snapshot = {
-        let _guard = file_lock().lock().await;
-        let mut items = load_from_path(&path);
-        sort_and_cap(&mut items);
+        let _guard = state.user_schedule_lock.lock().await;
+        let mut items = load_from_path(&path)?;
+        sort_schedules(&mut items);
         items
     };
+    let (tx, out) = mpsc::channel(32);
     tokio::spawn(async move {
         let init_data = json!({ "schedules": snapshot }).to_string();
         if tx
@@ -562,13 +644,91 @@ pub(crate) async fn events(
             }
         }
     });
-    Sse::new(tokio_stream::wrappers::ReceiverStream::new(out))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Ok(Sse::new(tokio_stream::wrappers::ReceiverStream::new(out))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request};
+    use chrono::Timelike;
+    use cuemesh_persist::Store;
+    use futures_util::StreamExt;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    async fn test_app_state(root: &Path) -> AppState {
+        let db = root.join("cuemesh.db");
+        let relational = cuemesh_persist::RelationalStore::open(&db).unwrap();
+        relational.migrate().await.unwrap();
+        let store: Arc<dyn crate::Store> = Arc::new(relational);
+        let manifest_dir = root.join("manifests");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::write(
+            manifest_dir.join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: test-schedules
+agents:
+  - id: muse
+    type: model-api
+    name: Muse
+    model: muse-wonder-1.0
+    entrypoints:
+      model:
+        base_url: https://api.example.invalid/v1
+        token_env: CUEMESH_TEST_MODEL_KEY
+        protocol: responses
+    capabilities:
+      sessions: supported
+"#,
+        )
+        .unwrap();
+        let set = cuemesh_manifest::ManifestSet::load(&manifest_dir).unwrap();
+        let directory = cuemesh_core::Directory::new(set);
+        AppState::new(
+            directory,
+            store,
+            "local",
+            "127.0.0.1:0",
+            Some("owner-token".into()),
+        )
+        .unwrap()
+        .with_personal_directory(root.join("personal"))
+        .with_accounts_directory(root.join("accounts"))
+    }
+
+    async fn json_response(resp: axum::response::Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    #[test]
+    fn caller_cannot_waive_delayed_execution_confirmation() {
+        for flag in [None, Some(false), Some(true)] {
+            let mut req: CreateUserScheduleRequest = serde_json::from_value(json!({
+                "kind": "execute", "prompt": "test only", "delay_seconds": 5
+            }))
+            .unwrap();
+            req.requires_confirm = flag;
+            assert!(build_schedule(req, Utc::now()).unwrap().requires_confirm);
+        }
+        let req = serde_json::from_value(json!({
+            "kind": "remind", "prompt": "test only", "delay_seconds": 5, "requires_confirm": false
+        }))
+        .unwrap();
+        assert!(!build_schedule(req, Utc::now()).unwrap().requires_confirm);
+    }
 
     #[test]
     fn create_one_shot_delay_fires_and_marks_fired() {
@@ -635,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_timing_and_invalid_cron() {
+    fn rejects_empty_timing_invalid_cron_and_non_cron_recurring() {
         let t0 = Utc::now();
         let no_time = CreateUserScheduleRequest {
             title: None,
@@ -675,5 +835,487 @@ mod tests {
             one_shot: None,
         };
         assert!(build_schedule(blank_prompt, t0).is_err());
+
+        let recurring_delay = CreateUserScheduleRequest {
+            title: None,
+            kind: None,
+            prompt: "Storm check".into(),
+            target_app: None,
+            requires_confirm: None,
+            delay_seconds: Some(5),
+            run_at: None,
+            cron: None,
+            one_shot: Some(false),
+        };
+        assert!(build_schedule(recurring_delay, t0).is_err());
+
+        let recurring_run_at = CreateUserScheduleRequest {
+            title: None,
+            kind: None,
+            prompt: "Storm check".into(),
+            target_app: None,
+            requires_confirm: None,
+            delay_seconds: None,
+            run_at: Some((t0 + chrono::Duration::seconds(5)).to_rfc3339()),
+            cron: None,
+            one_shot: Some(false),
+        };
+        assert!(build_schedule(recurring_run_at, t0).is_err());
+
+        let both_times = CreateUserScheduleRequest {
+            title: None,
+            kind: None,
+            prompt: "Ambiguous".into(),
+            target_app: None,
+            requires_confirm: None,
+            delay_seconds: Some(5),
+            run_at: Some((t0 + chrono::Duration::seconds(10)).to_rfc3339()),
+            cron: None,
+            one_shot: None,
+        };
+        assert!(build_schedule(both_times, t0).is_err());
+    }
+
+    #[test]
+    fn cron_dedupes_within_minute_and_consumes_initial_run_at() {
+        let t0 = Utc::now();
+        let mut req = CreateUserScheduleRequest {
+            title: None,
+            kind: Some(ScheduleKind::Remind),
+            prompt: "Recurring".into(),
+            target_app: None,
+            requires_confirm: None,
+            delay_seconds: None,
+            run_at: Some((t0 - chrono::Duration::seconds(5)).to_rfc3339()),
+            cron: Some("* * * * *".into()),
+            one_shot: Some(false),
+        };
+        let mut item = build_schedule(req.clone(), t0).unwrap();
+        let local_now = Local::now();
+        let fired = due_schedules(std::slice::from_mut(&mut item), t0, local_now);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(item.status, ScheduleStatus::Pending);
+        assert!(item.run_at.is_none());
+        assert_eq!(item.fire_count, 1);
+
+        // Same minute must not refire.
+        assert!(due_schedules(
+            std::slice::from_mut(&mut item),
+            t0 + chrono::Duration::seconds(1),
+            local_now
+        )
+        .is_empty());
+
+        // Next minute fires once more.
+        let next_minute = local_now + chrono::Duration::minutes(1);
+        let fired_next = due_schedules(
+            std::slice::from_mut(&mut item),
+            t0 + chrono::Duration::minutes(1),
+            next_minute,
+        );
+        assert_eq!(fired_next.len(), 1);
+        assert_eq!(item.fire_count, 2);
+
+        // Legacy record with one_shot=false and no cron must transition to Fired instead of storming.
+        req.cron = None;
+        req.one_shot = Some(true);
+        let mut legacy = build_schedule(req, t0).unwrap();
+        legacy.one_shot = false;
+        let fired_legacy = due_schedules(std::slice::from_mut(&mut legacy), t0, local_now);
+        assert_eq!(fired_legacy.len(), 1);
+        assert_eq!(legacy.status, ScheduleStatus::Fired);
+        assert!(!legacy.enabled);
+        assert!(due_schedules(
+            std::slice::from_mut(&mut legacy),
+            t0 + chrono::Duration::seconds(1),
+            local_now
+        )
+        .is_empty());
+        assert!(local_now.second() < 60);
+    }
+
+    #[test]
+    fn load_from_path_distinguishes_not_found_from_corrupt_json() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert!(load_from_path(&missing).unwrap().is_empty());
+
+        let corrupt = dir.path().join("corrupt.json");
+        fs::write(&corrupt, "{ not valid json").unwrap();
+        assert!(load_from_path(&corrupt).is_err());
+    }
+
+    #[test]
+    fn insert_with_cap_evicts_terminal_and_refuses_when_all_pending() {
+        let t0 = Utc::now();
+        let mut items = Vec::new();
+        for i in 0..MAX_STORED_SCHEDULES {
+            let mut s = build_schedule(
+                CreateUserScheduleRequest {
+                    title: Some(format!("p-{i}")),
+                    kind: None,
+                    prompt: format!("prompt-{i}"),
+                    target_app: None,
+                    requires_confirm: None,
+                    delay_seconds: Some((i as u64) + 10),
+                    run_at: None,
+                    cron: None,
+                    one_shot: None,
+                },
+                t0,
+            )
+            .unwrap();
+            if i == 0 {
+                s.status = ScheduleStatus::Cancelled;
+                s.enabled = false;
+            }
+            items.push(s);
+        }
+        let newcomer = build_schedule(
+            CreateUserScheduleRequest {
+                title: Some("newcomer".into()),
+                kind: None,
+                prompt: "keep me".into(),
+                target_app: None,
+                requires_confirm: None,
+                delay_seconds: Some(9999),
+                run_at: None,
+                cron: None,
+                one_shot: None,
+            },
+            t0,
+        )
+        .unwrap();
+        let newcomer_id = newcomer.id.clone();
+        insert_with_cap(&mut items, newcomer).unwrap();
+        assert_eq!(items.len(), MAX_STORED_SCHEDULES);
+        assert!(items.iter().any(|s| s.id == newcomer_id));
+        assert!(items.iter().all(|s| s.status == ScheduleStatus::Pending));
+
+        let overflow = build_schedule(
+            CreateUserScheduleRequest {
+                title: Some("overflow".into()),
+                kind: None,
+                prompt: "should fail".into(),
+                target_app: None,
+                requires_confirm: None,
+                delay_seconds: Some(99999),
+                run_at: None,
+                cron: None,
+                one_shot: None,
+            },
+            t0,
+        )
+        .unwrap();
+        assert!(matches!(
+            insert_with_cap(&mut items, overflow),
+            Err(ServerError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_multi_account_isolation_fire_guards_and_sse() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path()).await;
+        let (_, alice_token) = state
+            .accounts
+            .create_account("alice", None, BTreeMap::new(), false)
+            .unwrap();
+        let router = crate::router(state.clone());
+
+        // Owner creates a schedule (with execute + requires_confirm=false coerced to true).
+        let create_owner = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/schedules")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "kind": "execute",
+                    "prompt": "Owner action",
+                    "delay_seconds": 300,
+                    "requires_confirm": false
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let (status, owner_body) =
+            json_response(router.clone().oneshot(create_owner).await.unwrap()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let owner_id = owner_body["schedule"]["id"].as_str().unwrap().to_string();
+        assert_eq!(owner_body["schedule"]["requires_confirm"], json!(true));
+
+        // Alice must see an empty list, not owner's schedule.
+        let list_alice = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules")
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, alice_list) =
+            json_response(router.clone().oneshot(list_alice).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(alice_list["schedules"].as_array().unwrap().len(), 0);
+
+        // Alice cannot cancel or fire owner's schedule.
+        let delete_cross = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/schedules/{owner_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(router.clone().oneshot(delete_cross).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let fire_cross = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/schedules/{owner_id}/fire"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(router.clone().oneshot(fire_cross).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Alice's SSE stream only receives Alice's events, never owner's.
+        let alice_scope = state.for_account_id("alice").await.unwrap();
+        let mut alice_rx = alice_scope.schedule_events_tx.subscribe();
+        let create_owner_2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/schedules")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "kind": "remind", "prompt": "Owner private", "delay_seconds": 60 })
+                    .to_string(),
+            ))
+            .unwrap();
+        let (status, _) =
+            json_response(router.clone().oneshot(create_owner_2).await.unwrap()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(alice_rx.try_recv().is_err());
+
+        // Owner fires the schedule once -> OK; firing again -> 400.
+        let fire_ok = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/schedules/{owner_id}/fire"))
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, fired_body) =
+            json_response(router.clone().oneshot(fire_ok).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fired_body["schedule"]["status"], json!("fired"));
+
+        let fire_again = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/schedules/{owner_id}/fire"))
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(router.clone().oneshot(fire_again).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Owner cancels a new schedule -> firing it returns 400.
+        let create_cancel = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/schedules")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "kind": "remind", "prompt": "Cancel me", "delay_seconds": 60 }).to_string(),
+            ))
+            .unwrap();
+        let (status, cancel_body) =
+            json_response(router.clone().oneshot(create_cancel).await.unwrap()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let cancel_id = cancel_body["schedule"]["id"].as_str().unwrap().to_string();
+
+        let do_cancel = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/schedules/{cancel_id}"))
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(router.clone().oneshot(do_cancel).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let fire_cancelled = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/schedules/{cancel_id}/fire"))
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) =
+            json_response(router.clone().oneshot(fire_cancelled).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Corrupting the file makes list fail instead of returning empty.
+        let owner_file = schedules_file_path(&state);
+        fs::write(&owner_file, "{corrupt").unwrap();
+        let list_corrupt = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(router.clone().oneshot(list_corrupt).await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // SSE endpoint returns 200 for scoped caller and rejects unauthenticated requests.
+        let sse_unauth = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules/events")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(sse_unauth).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let sse_alice = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules/events")
+            .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(sse_alice).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn background_ticker_fires_persisted_active_account_after_restart() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path()).await;
+        let (_, alice_token) = state
+            .accounts
+            .create_account("alice", None, BTreeMap::new(), false)
+            .unwrap();
+        let alice_scope = state.for_account_id("alice").await.unwrap();
+        let alice_path = schedules_file_path(&alice_scope);
+        let due_item = build_schedule(
+            CreateUserScheduleRequest {
+                title: Some("Restarted".into()),
+                kind: Some(ScheduleKind::Remind),
+                prompt: "Fire after restart".into(),
+                target_app: None,
+                requires_confirm: None,
+                delay_seconds: None,
+                run_at: Some((Utc::now() - chrono::Duration::seconds(5)).to_rfc3339()),
+                cron: None,
+                one_shot: None,
+            },
+            Utc::now() - chrono::Duration::seconds(10),
+        )
+        .unwrap();
+        save_to_path(&alice_path, &[due_item]).unwrap();
+        assert!(!alice_token.is_empty());
+
+        // Simulate a fresh server instance reading persisted accounts + schedule files.
+        let restarted = test_app_state(dir.path()).await;
+        let alice_restarted = restarted.for_account_id("alice").await.unwrap();
+        let mut rx = alice_restarted.schedule_events_tx.subscribe();
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let handle = start(&restarted, stopping);
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("alice schedule event should fire")
+            .expect("broadcast ok");
+        assert_eq!(event["event"], json!("schedule.fired"));
+        assert_eq!(event["account_id"], json!("alice"));
+        let _ = stop.send(true);
+        handle.shutdown().await;
+
+        let reloaded = load_from_path(&alice_path).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].status, ScheduleStatus::Fired);
+        assert_eq!(reloaded[0].fire_count, 1);
+    }
+
+    #[tokio::test]
+    async fn tick_scope_suppresses_event_when_save_fails() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path()).await;
+        let path = schedules_file_path(&state);
+        let due_item = build_schedule(
+            CreateUserScheduleRequest {
+                title: Some("Readonly".into()),
+                kind: Some(ScheduleKind::Remind),
+                prompt: "Do not emit without save".into(),
+                target_app: None,
+                requires_confirm: None,
+                delay_seconds: None,
+                run_at: Some((Utc::now() - chrono::Duration::seconds(5)).to_rfc3339()),
+                cron: None,
+                one_shot: None,
+            },
+            Utc::now() - chrono::Duration::seconds(10),
+        )
+        .unwrap();
+        save_to_path(&path, &[due_item]).unwrap();
+        // Make temp path a directory so save_to_path fails deterministically across platforms.
+        fs::create_dir_all(path.with_extension("json.tmp")).unwrap();
+        let mut rx = state.schedule_events_tx.subscribe();
+        tick_scope(&state).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_endpoint_delivers_snapshot_and_live_created_event() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path()).await;
+        let router = crate::router(state.clone());
+
+        let sse_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules/events")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(sse_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first_text = String::from_utf8_lossy(&first);
+        assert!(first_text.contains("schedule.snapshot"));
+
+        let create_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/schedules")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "kind": "remind", "prompt": "Live SSE", "delay_seconds": 120 }).to_string(),
+            ))
+            .unwrap();
+        let (status, _) = json_response(router.oneshot(create_req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second_text = String::from_utf8_lossy(&second);
+        assert!(second_text.contains("schedule.created"));
+        assert!(second_text.contains("Live SSE"));
+    }
+
+    #[tokio::test]
+    async fn direct_unscoped_handler_call_fails_closed() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path()).await;
+        let router = axum::Router::new()
+            .route("/api/v1/schedules", axum::routing::get(list_schedules))
+            .with_state(state);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = json_response(router.oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
