@@ -555,6 +555,32 @@ pub(super) async fn prepare_turn(
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    if let Err(err) = runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        &session.id,
+        &state.scope.account_id,
+    )
+    .await
+    {
+        if let Some(key) = request.key {
+            if state
+                .store
+                .replay_task(
+                    &prepared.task,
+                    key,
+                    &prepared.fingerprint,
+                    admission,
+                    prepared.provenance.harness_id.clone(),
+                    prepared.provenance.model.clone(),
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(prepared);
+            }
+        }
+        return Err(err);
+    }
     dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await?;
     Ok(prepared)
 }

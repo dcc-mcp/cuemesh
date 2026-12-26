@@ -1314,6 +1314,53 @@ agents:
     let new_key_resp = app.clone().oneshot(new_key_req).await.unwrap();
     assert_eq!(new_key_resp.status(), StatusCode::CONFLICT);
 
+    // Direct prepare_turn callers (gateway/reply/handoff/superagent) must also reject
+    // a new idempotency key on a revoked session, while still permitting replay of an
+    // existing matching key before side effects run.
+    let admission = cuemesh_persist::Admission::default();
+    let blocked_prepared = conversations::prepare_turn(
+        &state,
+        &s_rev,
+        TurnRequest {
+            content: "new turn after revoke",
+            source: "gateway",
+            options: run_options::RunOptions::default(),
+            context: None,
+            max_attempts: 1,
+            run_after: None,
+            thread_id: None,
+            key: Some("idem-prepare-after-revoke"),
+            runtime_fallback: None,
+        },
+        &admission,
+    )
+    .await;
+    assert!(
+        matches!(blocked_prepared, Err(ServerError::Conflict(_))),
+        "prepare_turn with new idempotency key on revoked session must return Conflict"
+    );
+    let replay_prepared = conversations::prepare_turn(
+        &state,
+        &s_rev,
+        TurnRequest {
+            content: "queued before revoke",
+            source: "web",
+            options: run_options::RunOptions::default(),
+            context: None,
+            max_attempts: 1,
+            run_after: None,
+            thread_id: None,
+            key: Some("idem-before-revoke"),
+            runtime_fallback: None,
+        },
+        &admission,
+    )
+    .await;
+    assert!(
+        replay_prepared.is_ok(),
+        "prepare_turn with existing matching idempotency key must allow replay"
+    );
+
     // P2-1: Claiming and executing the revoked task fails terminally (never retry_wait).
     let claim_at = timestamp_after_seconds(1);
     let claimed_rev = store
