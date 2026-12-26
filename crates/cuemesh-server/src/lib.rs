@@ -3082,8 +3082,28 @@ async fn prompt_acp_session(
     }
     let tool_output_store = state.tool_output_store().ok();
     let receipt_base_url = format!("http://{}", state.bind);
-    let receipt_node =
-        command_receipts::execution_node_for_turn(entrypoint, task.options_json.as_deref());
+    let resolved_session_sandbox = if codex_app_server::matches(entrypoint) {
+        runtime_policy::resolve_codex_turn_policy(
+            state.store.as_ref(),
+            session_id,
+            &state.scope.account_id,
+            entrypoint,
+            task.options_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
+                .as_ref(),
+            resolved_external_resume.is_some(),
+        )
+        .await?
+        .expected_sandbox
+    } else {
+        None
+    };
+    let receipt_node = command_receipts::execution_node_for_turn_with_sandbox(
+        entrypoint,
+        task.options_json.as_deref(),
+        resolved_session_sandbox.as_deref(),
+    );
     let receipt_sink = command_receipts::ReceiptSink {
         store: tool_output_store.as_ref(),
         base_url: &receipt_base_url,
@@ -3949,6 +3969,10 @@ async fn claude_cli_request(
             }
             let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
                 .with_request_timeout(request.timeout_ms);
+            let persist_native_default = run_options
+                .and_then(|opts| opts.permission_mode.as_deref())
+                .is_none()
+                && entrypoint.extra.get("permission_mode").is_none();
             let output = claude_cli_send_prompt(
                 &mut process,
                 &prompt,
@@ -3957,6 +3981,7 @@ async fn claude_cli_request(
                 resume_session_id.as_deref(),
                 &policy_plan,
                 &state.scope.account_id,
+                persist_native_default,
             )
             .await?;
             if let (Some(sink), Some(before_gen), Some(sid)) =
@@ -4947,9 +4972,11 @@ async fn claude_cli_send_prompt(
     resume_session_id: Option<&str>,
     policy_plan: &runtime_policy::EffectivePolicyPlan,
     account_id: &str,
+    persist_native_default: bool,
 ) -> Result<ClaudePromptOutput, ServerError> {
     let mut verified_claude_policy: Option<runtime_policy::NormalizedPolicy> = None;
     let mut effective_policy_revision: Option<u64> = policy_plan.revision;
+    let mut policy_readback_committed = false;
     let request = json!({
         "type": "user",
         "message": { "role": "user", "content": prompt },
@@ -5327,6 +5354,7 @@ async fn claude_cli_send_prompt(
                         ) {
                             Ok(policy) => policy,
                             Err((sync_state, reason)) => {
+                                process.terminate().await;
                                 if let Some(sink) = delta_sink {
                                     let cuemesh_sid = sink.task.session_id.as_deref().unwrap_or("");
                                     let _ = runtime_policy::record_policy_failure(
@@ -5374,12 +5402,14 @@ async fn claude_cli_send_prompt(
                                     Some(&sink.task.id),
                                     verified_policy.clone(),
                                     false,
+                                    persist_native_default,
                                 )
                                 .await
                                 .ok()
                                 .flatten();
                                 if let Some(rec) = synced {
                                     effective_policy_revision = Some(rec.revision);
+                                    policy_readback_committed = true;
                                 }
                                 let mut accepted = json!({
                                     "run_id": sink.task.id,
@@ -5520,21 +5550,67 @@ async fn claude_cli_send_prompt(
                     }
                     native_session_id = Some(result_sid.to_owned());
                 }
-                if let (Some(sink), Some(verified_policy)) =
-                    (delta_sink, verified_claude_policy.take())
-                {
-                    if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
-                        let _ = runtime_policy::record_native_readback(
+                if verified_claude_policy.is_none() && policy_plan.explicit_claude_mode {
+                    let expected = policy_plan
+                        .expected_claude_mode
+                        .as_deref()
+                        .unwrap_or("unknown");
+                    let reason = format!(
+                        "Claude CLI completed without system/init permissionMode readback (expected '{expected}')"
+                    );
+                    process.terminate().await;
+                    if let Some(sink) = delta_sink {
+                        let cuemesh_sid = sink.task.session_id.as_deref().unwrap_or("");
+                        let _ = runtime_policy::record_policy_failure(
                             sink.store,
                             cuemesh_sid,
                             account_id,
                             runtime_policy::PolicyProvider::ClaudeCli,
-                            effective_policy_revision,
+                            policy_plan.revision,
                             Some(&sink.task.id),
-                            verified_policy,
-                            true,
+                            runtime_policy::PolicySyncState::Drift,
+                            &reason,
+                            None,
                         )
                         .await;
+                        if !cuemesh_sid.is_empty() {
+                            let ev = event(
+                                cuemesh_sid,
+                                "prompt.policy.rejected",
+                                json!({
+                                    "run_id": sink.task.id,
+                                    "attempt": sink.task.attempts,
+                                    "provider": "claude-cli",
+                                    "sync_state": "drift",
+                                    "policy_revision": policy_plan.revision,
+                                    "expected_permission_mode": &policy_plan.expected_claude_mode,
+                                    "actual_permission_mode": Value::Null,
+                                    "reason": &reason,
+                                }),
+                            );
+                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
+                        }
+                    }
+                    return Err(ServerError::InvalidRequest(reason));
+                }
+                if let (Some(sink), Some(verified_policy)) =
+                    (delta_sink, verified_claude_policy.take())
+                {
+                    if policy_readback_committed {
+                        if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
+                            let _ = runtime_policy::record_native_readback(
+                                sink.store,
+                                cuemesh_sid,
+                                account_id,
+                                runtime_policy::PolicyProvider::ClaudeCli,
+                                effective_policy_revision,
+                                Some(&sink.task.id),
+                                verified_policy,
+                                true,
+                                persist_native_default,
+                            )
+                            .await;
+                        }
                     }
                 }
                 return Ok(ClaudePromptOutput {

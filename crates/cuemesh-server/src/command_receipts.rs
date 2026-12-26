@@ -249,6 +249,16 @@ pub(crate) fn execution_node_for_turn(
     entry: &Entrypoint,
     options_json: Option<&str>,
 ) -> ExecutionNode {
+    execution_node_for_turn_with_sandbox(entry, options_json, None)
+}
+
+/// Derive the execution node using an already-resolved session sandbox policy
+/// when available so command receipts match the actual runtime sandbox.
+pub(crate) fn execution_node_for_turn_with_sandbox(
+    entry: &Entrypoint,
+    options_json: Option<&str>,
+    resolved_sandbox: Option<&str>,
+) -> ExecutionNode {
     if entry.extra.contains_key("execution_node") || entry.endpoint.is_some() {
         return execution_node_for_entrypoint(entry);
     }
@@ -257,6 +267,7 @@ pub(crate) fn execution_node_for_turn(
             .and_then(|raw| serde_json::from_str::<crate::run_options::RunOptions>(raw).ok())
             .and_then(|opts| opts.codex_sandbox_mode());
         let sandbox = run_sandbox
+            .or(resolved_sandbox)
             .or_else(|| entry.extra.get("sandbox").and_then(Value::as_str))
             .unwrap_or("read-only")
             .trim();

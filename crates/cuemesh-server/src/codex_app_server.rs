@@ -1076,6 +1076,13 @@ pub(super) async fn prompt(
             return Err(invalid_response());
         }
     };
+    let persist_native_default = was_resumed
+        && run_opts
+            .as_ref()
+            .and_then(|o| o.permission_mode.as_deref())
+            .is_none()
+        && entry.extra.get("sandbox").is_none()
+        && entry.extra.get("approval_policy").is_none();
     let synced_policy = runtime_policy::record_native_readback(
         sink.store,
         &session_id_owned,
@@ -1085,10 +1092,12 @@ pub(super) async fn prompt(
         Some(&sink.task.id),
         verified_policy.clone(),
         false,
+        persist_native_default,
     )
     .await
     .ok()
     .flatten();
+    let policy_readback_committed = synced_policy.is_some();
     let effective_policy_rev = synced_policy
         .as_ref()
         .map(|r| r.revision)
@@ -1414,17 +1423,20 @@ pub(super) async fn prompt(
                         }
                         let status = event["turn"]["status"].as_str().unwrap_or("failed");
                         if status == "completed" {
-                            let _ = runtime_policy::record_native_readback(
-                                sink.store,
-                                &session_id_owned,
-                                account_id,
-                                runtime_policy::PolicyProvider::CodexAppServer,
-                                effective_policy_rev,
-                                Some(&sink.task.id),
-                                verified_policy.clone(),
-                                true,
-                            )
-                            .await;
+                            if policy_readback_committed {
+                                let _ = runtime_policy::record_native_readback(
+                                    sink.store,
+                                    &session_id_owned,
+                                    account_id,
+                                    runtime_policy::PolicyProvider::CodexAppServer,
+                                    effective_policy_rev,
+                                    Some(&sink.task.id),
+                                    verified_policy.clone(),
+                                    true,
+                                    persist_native_default,
+                                )
+                                .await;
+                            }
                             return Ok(output);
                         }
                         let turn_err = event["turn"]["error"]["message"]

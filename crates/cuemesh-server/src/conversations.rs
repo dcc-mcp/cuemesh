@@ -1442,7 +1442,7 @@ async fn run_execution_with_receipt_finalization<T>(
     }
 }
 
-async fn work_attempt(
+pub(super) async fn work_attempt(
     state: &AppState,
     task: &TaskRecord,
 ) -> Result<(Option<MessageRecord>, UsageRecord), ServerError> {
@@ -1451,6 +1451,12 @@ async fn work_attempt(
         .session_id
         .as_deref()
         .ok_or_else(|| ServerError::InvalidRequest("run has no session".into()))?;
+    runtime_policy::ensure_session_not_revoked(
+        state.store.as_ref(),
+        session_id,
+        &state.scope.account_id,
+    )
+    .await?;
     let mut user = message_record(session_id, "user", &task.prompt);
     user.context = task.context.clone();
     user.id = format!("msg_{}_user", task.id);

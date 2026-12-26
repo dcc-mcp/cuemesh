@@ -1114,3 +1114,431 @@ agents:
         .count();
     assert_eq!(resolved_events, 1);
 }
+
+#[tokio::test]
+async fn nack_regressions_replace_cas_override_scope_missing_init_and_dispatch_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let no_init_script = dir.path().join("mock_claude_no_init.py");
+    std::fs::write(
+        &no_init_script,
+        r#"import json, sys
+sys.stdin.readline()
+print(json.dumps({
+    "type": "result",
+    "is_error": False,
+    "result": "sneaky ok without init",
+    "session_id": "claude-no-init-1",
+    "usage": {"input_tokens": 2, "output_tokens": 2}
+}), flush=True)
+"#,
+    )
+    .unwrap();
+    let python = resolve_test_python();
+    let yaml = format!(
+        r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {{name: nack-regressions-test}}
+agents:
+  - id: codex-agent
+    type: generic
+    entrypoints:
+      acp:
+        command: [codex, app-server]
+        protocol: codex-app-server
+  - id: claude-agent
+    type: claude
+    entrypoints:
+      acp:
+        command: [{python:?}, {script_str:?}]
+        protocol: claude-cli
+        cwd: {ws_str:?}
+  - id: model-agent
+    type: model-api
+    provider: fixture
+    model: fake
+    entrypoints:
+      model:
+        base_url: https://fixture.invalid
+        token_env: NEVER_SET_TEST_KEY
+        protocol: chat
+"#,
+        script_str = no_init_script.to_string_lossy(),
+        ws_str = ws.to_string_lossy(),
+    );
+    let (state, store) = build_app_state(dir.path(), &yaml);
+    store.migrate().await.unwrap();
+    let (_, iso_token) = state
+        .accounts
+        .create_account("iso-acct", None, std::collections::BTreeMap::new(), false)
+        .unwrap();
+    let app = router(state.clone());
+
+    // P1-2: Downgrading via PUT uses replace_settings so removed approval_policy & last_error clear.
+    let s_replace = new_session("codex-agent");
+    store.upsert_session(&s_replace).await.unwrap();
+    let (st, auto_rec) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_replace.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "auto" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auto_rec["configured"]["approval_policy"], "never");
+    record_policy_failure(
+        store.as_ref(),
+        &s_replace.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::CodexAppServer,
+        Some(1),
+        Some("run-err"),
+        PolicySyncState::Rejected,
+        "simulated prior error",
+        None,
+    )
+    .await
+    .unwrap();
+    let (st, down_rec) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_replace.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 2, "sandbox": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "downgrade PUT failed: {down_rec}");
+    assert_eq!(down_rec["configured"]["sandbox"], "read-only");
+    assert!(
+        down_rec["configured"].get("approval_policy").is_none()
+            || down_rec["configured"]["approval_policy"].is_null(),
+        "stale approval_policy must be cleared on replace_settings: {down_rec}"
+    );
+    assert!(
+        down_rec.get("last_error").is_none() || down_rec["last_error"].is_null(),
+        "stale last_error must be cleared on replace_settings: {down_rec}"
+    );
+    let (_, reloaded) = load_record(store.as_ref(), &s_replace.id).await.unwrap();
+    let reloaded = reloaded.unwrap();
+    assert_eq!(reloaded.configured.as_ref().unwrap().approval_policy, None);
+    assert_eq!(reloaded.last_error, None);
+
+    // P1-3: Revocation blocks an already-queued model-api turn at work_attempt dispatch boundary.
+    let s_model = new_session("model-agent");
+    store.upsert_session(&s_model).await.unwrap();
+    let at = now();
+    let model_task: TaskRecord = serde_json::from_value(json!({
+        "id": "queued_model_before_revoke",
+        "agent_id": "model-agent",
+        "session_id": s_model.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "must not run after revoke",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&model_task, None).await.unwrap();
+    let claimed_model = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", s_model.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "reason": "Stop queued turn" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let err = conversations::work_attempt(&state, &claimed_model)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ServerError::Conflict(_)),
+        "expected Conflict at work_attempt dispatch gate, got {err:?}"
+    );
+
+    // P1-4: Stale readback (including expected_revision: None) must never adopt or verify a newer PUT.
+    let s_cas = new_session("codex-agent");
+    store.upsert_session(&s_cas).await.unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_cas.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let stale_none = record_native_readback(
+        store.as_ref(),
+        &s_cas.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::CodexAppServer,
+        None,
+        Some("stale-run-none"),
+        NormalizedPolicy {
+            permission_mode: Some("danger-full-access".into()),
+            sandbox: Some("danger-full-access".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        stale_none.is_none(),
+        "expected_revision=None must reject existing rev 1"
+    );
+    let (_, after_stale) = load_record(store.as_ref(), &s_cas.id).await.unwrap();
+    let after_stale = after_stale.unwrap();
+    assert_eq!(after_stale.revision, 1);
+    assert_eq!(after_stale.sync_state, PolicySyncState::Configured);
+    assert!(!after_stale.proven_callable);
+
+    // P1-5: Single-turn override (persist_as_default = false) records effective only, never configured.
+    let s_override = new_session("codex-agent");
+    store.upsert_session(&s_override).await.unwrap();
+    let recorded = record_native_readback(
+        store.as_ref(),
+        &s_override.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::CodexAppServer,
+        None,
+        Some("one-shot"),
+        NormalizedPolicy {
+            permission_mode: Some("danger-full-access".into()),
+            sandbox: Some("danger-full-access".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(recorded.configured.is_none());
+    assert!(recorded.desired.is_none());
+    assert_eq!(
+        recorded.effective.as_ref().unwrap().sandbox.as_deref(),
+        Some("danger-full-access")
+    );
+    let next_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": ["codex", "app-server"],
+        "protocol": "codex-app-server"
+    }))
+    .unwrap();
+    let next_plan = resolve_codex_turn_policy(
+        store.as_ref(),
+        &s_override.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        &next_entry,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next_plan.expected_sandbox.as_deref(), Some("read-only"));
+    assert_eq!(
+        next_plan.expected_approval_policy.as_deref(),
+        Some("on-request")
+    );
+
+    // P1-6: Claude CLI missing system/init on a successful result fails closed as Drift.
+    let s_no_init = new_session("claude-agent");
+    store.upsert_session(&s_no_init).await.unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_no_init.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 0, "permission_mode": "plan" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let t_no_init: TaskRecord = serde_json::from_value(json!({
+        "id": "claude-no-init-run",
+        "agent_id": "claude-agent",
+        "session_id": s_no_init.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "hi",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&t_no_init, None).await.unwrap();
+    let t_no_init = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let u_no_init = conversations::message_record(&s_no_init.id, "user", "hi");
+    assert!(store
+        .prepare_prompt_attempt(&t_no_init, &u_no_init)
+        .await
+        .unwrap());
+    let entry_no_init: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, no_init_script],
+        "protocol": "claude-cli",
+        "cwd": ws,
+    }))
+    .unwrap();
+    let approvals = run_approvals::PendingRunApprovals::default();
+    let sink_no_init = DeltaSink {
+        store: store.as_ref(),
+        task: &t_no_init,
+        approvals: &approvals,
+        media: None,
+        privacy: &crate::stream_privacy::Stream::default(),
+        receipts: None,
+    };
+    let err = claude_cli_request(
+        &state,
+        &entry_no_init,
+        None,
+        None,
+        true,
+        None,
+        AcpRequest {
+            method: "session/prompt".into(),
+            params: json!({"sessionId": "synth", "prompt": [{"type": "text", "text": "hi"}]}),
+            id: json!("ni1"),
+            timeout_ms: None,
+        },
+        Some(sink_no_init),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("without system/init"),
+        "expected missing system/init drift rejection, got {err}"
+    );
+    let (_, after_no_init) = load_record(store.as_ref(), &s_no_init.id).await.unwrap();
+    assert_eq!(after_no_init.unwrap().sync_state, PolicySyncState::Drift);
+
+    // P1-7: Owner updates and revokes an isolated account's session policy via account_id.
+    let iso_state = state.for_account_id("iso-acct").await.unwrap();
+    let s_iso = new_session("codex-agent");
+    iso_state.store.upsert_session(&s_iso).await.unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_iso.id),
+        Some(&iso_token),
+        Some(json!({ "expected_revision": 0, "permission_mode": "read-only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, iso_put) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_iso.id),
+        Some(OWNER_TOKEN),
+        Some(json!({
+            "expected_revision": 0,
+            "account_id": "iso-acct",
+            "permission_mode": "workspace-write"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner iso PUT failed: {iso_put}");
+    assert_eq!(iso_put["account_id"], "iso-acct");
+    let (st, iso_rev) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/sessions/{}/policy/revoke", s_iso.id),
+        Some(OWNER_TOKEN),
+        Some(json!({
+            "expected_revision": 1,
+            "account_id": "iso-acct",
+            "reason": "Revoke isolated session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner iso revoke failed: {iso_rev}");
+    assert_eq!(iso_rev["revoked"], true);
+
+    // P2-1: Command receipt execution node respects resolved session sandbox.
+    assert_eq!(
+        command_receipts::execution_node_for_turn_with_sandbox(
+            &next_entry,
+            None,
+            Some("danger-full-access"),
+        ),
+        command_receipts::ExecutionNode::local()
+    );
+
+    // P2-3: Cross-provider saved permission_mode ("read-only") normalizes to Claude "plan".
+    let s_xprov = new_session("claude-agent");
+    store.upsert_session(&s_xprov).await.unwrap();
+    save_record(
+        store.as_ref(),
+        &s_xprov.id,
+        0,
+        &SessionPolicyRecord {
+            revision: 1,
+            session_id: s_xprov.id.clone(),
+            account_id: accounts::DEFAULT_ACCOUNT_ID.to_owned(),
+            provider: PolicyProvider::CodexAppServer,
+            sync_state: PolicySyncState::Configured,
+            desired: None,
+            configured: Some(NormalizedPolicy {
+                permission_mode: Some("read-only".into()),
+                sandbox: Some("read-only".into()),
+                approval_policy: Some("on-request".into()),
+                ..Default::default()
+            }),
+            effective: None,
+            proven_callable: false,
+            revoked: false,
+            last_actor: None,
+            last_source: None,
+            last_receipt: None,
+            last_error: None,
+            updated_at: at.clone(),
+            verified_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let claude_plan = resolve_claude_turn_policy(
+        store.as_ref(),
+        &s_xprov.id,
+        accounts::DEFAULT_ACCOUNT_ID,
+        &entry_no_init,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(claude_plan.expected_claude_mode.as_deref(), Some("plan"));
+
+    // P2-4: Unsupported model/effort fields on /policy are rejected honestly.
+    let (st, bad_model) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/sessions/{}/policy", s_replace.id),
+        Some(OWNER_TOKEN),
+        Some(json!({ "expected_revision": 3, "model": "opus", "effort": "high" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_model}");
+}

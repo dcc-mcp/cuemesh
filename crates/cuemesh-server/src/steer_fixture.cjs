@@ -17,6 +17,7 @@ createInterface({input:process.stdin}).on('line', line => {
     if (!started) {
       started = true
       busy = true
+      send({type:'system',subtype:'init',session_id:'claude-steer',cwd:process.cwd(),permissionMode:'default'})
       send({type:'assistant',message:{content:[{type:'tool_use',name:'Read',id:'tool'}]}})
       setTimeout(() => {
         busy = false
@@ -35,7 +36,17 @@ createInterface({input:process.stdin}).on('line', line => {
   }
   if (method === 'initialize' || method === 'config/read') return send({id,result:{}})
   if (method === 'initialized') return
-  if (method === 'thread/start') return send({id,result:{thread:{id:'thread'}}})
+  if (method === 'thread/start') {
+    const params = msg.params || {}
+    return send({
+      id,
+      result: {
+        thread: {id:'thread'},
+        sandbox: params.sandbox ?? 'read-only',
+        approvalPolicy: params.approvalPolicy ?? 'on-request',
+      }
+    })
+  }
   if (method === 'turn/start') {
     assert(!started)
     started = true

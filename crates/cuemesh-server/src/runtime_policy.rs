@@ -238,6 +238,8 @@ pub(super) struct UpdatePolicyRequest {
     #[serde(default)]
     pub(super) session_id: Option<String>,
     #[serde(default)]
+    pub(super) account_id: Option<String>,
+    #[serde(default)]
     pub(super) permission_mode: Option<String>,
     #[serde(default)]
     pub(super) sandbox: Option<String>,
@@ -257,6 +259,8 @@ pub(super) struct RevokePolicyRequest {
     pub(super) expected_revision: u64,
     #[serde(default)]
     pub(super) session_id: Option<String>,
+    #[serde(default)]
+    pub(super) account_id: Option<String>,
     #[serde(default)]
     pub(super) reason: Option<String>,
 }
@@ -445,20 +449,11 @@ pub(crate) fn normalize_requested_policy(
     let model_clean = clean_opt(model);
     let effort_clean = clean_opt(effort);
 
-    if let Some(ref m) = model_clean {
-        if m.starts_with('-') || m.len() > 128 || m.chars().any(char::is_control) {
-            return Err(ServerError::InvalidRequest(format!("Invalid model '{m}'")));
-        }
-    }
-    if let Some(ref e) = effort_clean {
-        if !matches!(
-            e.as_str(),
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-        ) {
-            return Err(ServerError::InvalidRequest(format!(
-                "Unsupported effort '{e}'"
-            )));
-        }
+    if model_clean.is_some() || effort_clean.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "Model and effort synchronization is not yet supported on /policy; configure them via /acp-options or per-turn run options"
+                .into(),
+        ));
     }
 
     let desired = NormalizedPolicy {
@@ -760,7 +755,7 @@ async fn save_record(
     record: &SessionPolicyRecord,
 ) -> Result<(), ServerError> {
     match store
-        .merge_settings(
+        .replace_settings(
             &policy_key(session_id),
             settings_rev,
             json!({ "policy": serde_json::to_value(record)? }),
@@ -883,9 +878,11 @@ pub(crate) async fn resolve_claude_turn_policy(
         None => None,
     };
 
-    let expected_claude_mode = run_mode
-        .or_else(|| saved_cfg.and_then(|c| c.permission_mode.clone()))
-        .or(entry_mode);
+    let saved_mode = match saved_cfg.and_then(|c| c.permission_mode.as_deref()) {
+        Some(raw) => Some(validate_claude_permission_mode(raw)?.to_owned()),
+        None => None,
+    };
+    let expected_claude_mode = run_mode.or(saved_mode).or(entry_mode);
     let explicit_claude_mode = expected_claude_mode.is_some();
 
     Ok(EffectivePolicyPlan {
@@ -900,7 +897,13 @@ pub(crate) async fn resolve_claude_turn_policy(
 }
 
 /// Persist an authoritative native readback from Codex or Claude CLI using CAS,
-/// refusing to overwrite a newer concurrent policy revision.
+/// strictly matching `expected_revision` (including `None` vs `Some(_)`) so a
+/// stale turn can never borrow or mutate a newer concurrent policy revision.
+///
+/// When no policy record exists yet, `persist_as_default` controls whether the
+/// observed native policy becomes the session's persistent `configured` default
+/// (true only for un-overridden native resume/init imports; false for single-turn
+/// `RunOptions` overrides so they never silently elevate subsequent turns).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_native_readback(
     store: &dyn Store,
@@ -911,6 +914,7 @@ pub(crate) async fn record_native_readback(
     run_id: Option<&str>,
     effective: NormalizedPolicy,
     proven_callable: bool,
+    persist_as_default: bool,
 ) -> Result<Option<SessionPolicyRecord>, ServerError> {
     if session_id.is_empty() {
         return Ok(None);
@@ -922,14 +926,14 @@ pub(crate) async fn record_native_readback(
             if !account_id.is_empty() && current.account_id != account_id {
                 return Err(ServerError::Forbidden);
             }
-            if let Some(exp_rev) = expected_revision {
-                if current.revision != exp_rev {
-                    return Ok(Some(current.clone()));
-                }
-            }
             if current.revoked {
-                return Ok(Some(current.clone()));
+                return Ok(None);
             }
+        }
+        // Strict revision comparison: never let an old turn (including one that
+        // started with `expected_revision == None`) adopt or verify a newer record.
+        if existing.as_ref().map(|r| r.revision) != expected_revision {
+            return Ok(None);
         }
         let next_rev = existing
             .as_ref()
@@ -947,6 +951,11 @@ pub(crate) async fn record_native_readback(
             reason: None,
             recorded_at: timestamp.clone(),
         };
+        let (desired, configured) = match &existing {
+            Some(current) => (current.desired.clone(), current.configured.clone()),
+            None if persist_as_default => (None, Some(effective.clone())),
+            None => (None, None),
+        };
         let record = SessionPolicyRecord {
             revision: next_rev,
             session_id: session_id.to_owned(),
@@ -960,14 +969,8 @@ pub(crate) async fn record_native_readback(
             },
             provider,
             sync_state: PolicySyncState::Effective,
-            desired: existing
-                .as_ref()
-                .and_then(|r| r.desired.clone())
-                .or_else(|| Some(effective.clone())),
-            configured: existing
-                .as_ref()
-                .and_then(|r| r.configured.clone())
-                .or_else(|| Some(effective.clone())),
+            desired,
+            configured,
             effective: Some(effective.clone()),
             proven_callable,
             revoked: false,
@@ -1018,11 +1021,9 @@ pub(crate) async fn record_policy_failure(
         if !account_id.is_empty() && current.account_id != account_id {
             return Ok(());
         }
-        if let Some(exp_rev) = expected_revision {
-            if current.revision != exp_rev {
-                return Ok(());
-            }
-        }
+    }
+    if existing.as_ref().map(|r| r.revision) != expected_revision {
+        return Ok(());
     }
     let next_rev = existing
         .as_ref()
@@ -1149,6 +1150,7 @@ pub(super) async fn update_policy_handler(
     Json(input): Json<UpdatePolicyRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
     if let Some(ref body_sid) = input.session_id {
         if body_sid.trim() != id {
             return Err(ServerError::InvalidRequest(format!(
@@ -1156,11 +1158,11 @@ pub(super) async fn update_policy_handler(
             )));
         }
     }
-    let session = ensure_session(&state, &id).await?;
+    let session = ensure_session(&target, &id).await?;
     if session.status != "open" {
         return Err(ServerError::InvalidRequest("Session is closed".into()));
     }
-    let directory = custom_agents::for_agent(&state, &session.agent_id).await?;
+    let directory = custom_agents::for_agent(&target, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let provider = PolicyProvider::for_agent(agent);
     let (desired, configured) = normalize_requested_policy(
@@ -1173,14 +1175,14 @@ pub(super) async fn update_policy_handler(
     )?;
     if desired.is_empty() {
         return Err(ServerError::InvalidRequest(
-            "At least one policy field (permission_mode, sandbox, approval_policy, model, effort) is required"
+            "At least one policy field (permission_mode, sandbox, approval_policy) is required"
                 .into(),
         ));
     }
 
-    let (settings_rev, existing) = load_record(state.store.as_ref(), &session.id).await?;
+    let (settings_rev, existing) = load_record(target.store.as_ref(), &session.id).await?;
     if let Some(ref record) = existing {
-        if record.account_id != state.scope.account_id {
+        if record.account_id != target.scope.account_id {
             return Err(ServerError::Forbidden);
         }
     }
@@ -1219,7 +1221,7 @@ pub(super) async fn update_policy_handler(
     let record = SessionPolicyRecord {
         revision: next_rev,
         session_id: session.id.clone(),
-        account_id: state.scope.account_id.clone(),
+        account_id: target.scope.account_id.clone(),
         provider,
         sync_state,
         desired: Some(desired),
@@ -1234,13 +1236,13 @@ pub(super) async fn update_policy_handler(
         updated_at: timestamp,
         verified_at: None,
     };
-    save_record(state.store.as_ref(), &session.id, settings_rev, &record).await?;
+    save_record(target.store.as_ref(), &session.id, settings_rev, &record).await?;
     let ev = event(
         &session.id,
         "session.policy.updated",
         serde_json::to_value(&receipt).unwrap_or(Value::Null),
     );
-    let _ = state.store.append_event(&ev).await;
+    let _ = target.store.append_event(&ev).await;
     Ok(Json(json!({
         "session_id": record.session_id,
         "account_id": record.account_id,
@@ -1267,6 +1269,7 @@ pub(super) async fn revoke_policy_handler(
     Json(input): Json<RevokePolicyRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let actor = crate::artifacts::mcp_provider::require_human_approval_actor(Some(&principal))?;
+    let target = crate::owner_approval_scope(&state, input.account_id.as_deref()).await?;
     if let Some(ref body_sid) = input.session_id {
         if body_sid.trim() != id {
             return Err(ServerError::InvalidRequest(format!(
@@ -1274,13 +1277,13 @@ pub(super) async fn revoke_policy_handler(
             )));
         }
     }
-    let session = ensure_session(&state, &id).await?;
-    let directory = custom_agents::for_agent(&state, &session.agent_id).await?;
+    let session = ensure_session(&target, &id).await?;
+    let directory = custom_agents::for_agent(&target, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let provider = PolicyProvider::for_agent(agent);
-    let (settings_rev, existing) = load_record(state.store.as_ref(), &session.id).await?;
+    let (settings_rev, existing) = load_record(target.store.as_ref(), &session.id).await?;
     if let Some(ref record) = existing {
-        if record.account_id != state.scope.account_id {
+        if record.account_id != target.scope.account_id {
             return Err(ServerError::Forbidden);
         }
     }
@@ -1316,7 +1319,7 @@ pub(super) async fn revoke_policy_handler(
     let record = SessionPolicyRecord {
         revision: next_rev,
         session_id: session.id.clone(),
-        account_id: state.scope.account_id.clone(),
+        account_id: target.scope.account_id.clone(),
         provider,
         sync_state: PolicySyncState::Revoked,
         desired: existing.as_ref().and_then(|r| r.desired.clone()),
@@ -1331,13 +1334,13 @@ pub(super) async fn revoke_policy_handler(
         updated_at: timestamp,
         verified_at: None,
     };
-    save_record(state.store.as_ref(), &session.id, settings_rev, &record).await?;
+    save_record(target.store.as_ref(), &session.id, settings_rev, &record).await?;
     let ev = event(
         &session.id,
         "session.policy.revoked",
         serde_json::to_value(&receipt).unwrap_or(Value::Null),
     );
-    let _ = state.store.append_event(&ev).await;
+    let _ = target.store.append_event(&ev).await;
     Ok(Json(json!({
         "session_id": record.session_id,
         "account_id": record.account_id,
