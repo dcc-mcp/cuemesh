@@ -591,6 +591,13 @@ pub(crate) async fn fire_schedule(
     })))
 }
 
+async fn load_snapshot(state: &AppState, path: &Path) -> Result<Vec<UserSchedule>, ServerError> {
+    let _guard = state.user_schedule_lock.lock().await;
+    let mut items = load_from_path(path)?;
+    sort_schedules(&mut items);
+    Ok(items)
+}
+
 pub(crate) async fn events(
     ScopedState(state): ScopedState,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
@@ -598,13 +605,9 @@ pub(crate) async fn events(
     let account_id = state.account_id.clone();
     // Subscribe before loading the snapshot so concurrent mutations are not missed.
     let mut rx = state.schedule_events_tx.subscribe();
-    let snapshot = {
-        let _guard = state.user_schedule_lock.lock().await;
-        let mut items = load_from_path(&path)?;
-        sort_schedules(&mut items);
-        items
-    };
+    let snapshot = load_snapshot(&state, &path).await?;
     let (tx, out) = mpsc::channel(32);
+    let state_for_task = state.clone();
     tokio::spawn(async move {
         let init_data = json!({ "schedules": snapshot }).to_string();
         if tx
@@ -638,7 +641,22 @@ pub(crate) async fn events(
                             return;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Resynchronize from persisted state after dropped events; close on read failure.
+                        let Ok(snapshot) = load_snapshot(&state_for_task, &path).await else {
+                            return;
+                        };
+                        let resync_data = json!({ "schedules": snapshot }).to_string();
+                        if tx
+                            .send(Ok(Event::default()
+                                .event("schedule.snapshot")
+                                .data(resync_data)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
@@ -1317,5 +1335,87 @@ agents:
             .unwrap();
         let (status, _) = json_response(router.oneshot(req).await.unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn cron_list_wildcard_member_matches() {
+        let t0 = Utc::now();
+        let local_now = Local::now();
+        for expr in ["*,* * * * *", "*,5 * * * *", "* * * * *"] {
+            let req = CreateUserScheduleRequest {
+                title: None,
+                kind: Some(ScheduleKind::Remind),
+                prompt: "Wildcard list".into(),
+                target_app: None,
+                requires_confirm: None,
+                delay_seconds: None,
+                run_at: None,
+                cron: Some(expr.into()),
+                one_shot: Some(false),
+            };
+            let mut item = build_schedule(req, t0).unwrap();
+            let fired = due_schedules(std::slice::from_mut(&mut item), t0, local_now);
+            assert_eq!(fired.len(), 1, "expected cron {expr:?} to fire");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_resynchronizes_snapshot_after_broadcast_lag() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path()).await;
+        let router = crate::router(state.clone());
+
+        let sse_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schedules/events")
+            .header(header::AUTHORIZATION, "Bearer owner-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(sse_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("schedule.snapshot"));
+
+        // Persist a schedule, then overflow the 128-slot broadcast channel so the subscriber lags.
+        let persisted = build_schedule(
+            CreateUserScheduleRequest {
+                title: Some("After lag".into()),
+                kind: Some(ScheduleKind::Remind),
+                prompt: "Recovered via snapshot".into(),
+                target_app: None,
+                requires_confirm: None,
+                delay_seconds: Some(300),
+                run_at: None,
+                cron: None,
+                one_shot: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        save_to_path(&schedules_file_path(&state), &[persisted]).unwrap();
+        for i in 0..200 {
+            emit_event(&state, "schedule.created", json!({ "seq": i }));
+        }
+
+        let mut saw_resync = false;
+        for _ in 0..64 {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("schedule.snapshot") && text.contains("Recovered via snapshot") {
+                saw_resync = true;
+                break;
+            }
+        }
+        assert!(saw_resync, "expected SSE snapshot resync after lag");
     }
 }
