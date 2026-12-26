@@ -30,6 +30,9 @@ struct WarmCodexEntry {
     thread_id: String,
     thread_model: Value,
     thread_effort: Value,
+    thread_cwd: Value,
+    thread_sandbox: Value,
+    thread_approval: Value,
     contract_hash: String,
     next_rpc_id: u32,
     last_used: Instant,
@@ -430,6 +433,60 @@ pub(super) async fn save_external_session_binding(
     Ok(next_gen)
 }
 
+/// Conditionally persist an external session binding using a single read and
+/// same-revision `merge_settings` write. Returns `Ok(false)` without error
+/// when the generation has advanced (e.g. concurrent Start Fresh reset), when
+/// the stored `(source, thread_id)` already matches, or when `merge_settings`
+/// encounters a `StaleRevision` conflict.
+pub(super) async fn save_external_session_binding_if_generation(
+    store: &dyn cuemesh_persist::Store,
+    session_id: &str,
+    source: &str,
+    thread_id: &str,
+    expected_gen: u64,
+) -> Result<bool, ServerError> {
+    let source = source.trim();
+    let thread_id = thread_id.trim();
+    if session_id.is_empty() || source.is_empty() || thread_id.is_empty() {
+        return Ok(false);
+    }
+    let key = external_binding_key(session_id);
+    let (revision, stored) = store.settings(&key).await?;
+    let current_gen = stored
+        .get("generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if current_gen != expected_gen {
+        return Ok(false);
+    }
+    let stored_source = stored.get("source").and_then(Value::as_str).map(str::trim);
+    let stored_tid = stored
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if stored_source == Some(source) && stored_tid == Some(thread_id) {
+        return Ok(false);
+    }
+    match store
+        .merge_settings(
+            &key,
+            revision,
+            json!({
+                "source": source,
+                "thread_id": thread_id,
+                "generation": current_gen.saturating_add(1),
+                "reset_at": Value::Null,
+                "updated_at": now(),
+            }),
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(cuemesh_persist::PersistError::StaleRevision) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[cfg(test)]
 pub(super) async fn save_external_thread_binding(
     store: &dyn cuemesh_persist::Store,
@@ -811,9 +868,9 @@ pub(super) async fn prompt(
             reused.thread_id,
             reused.thread_model,
             reused.thread_effort,
-            Value::Null,
-            Value::Null,
-            Value::Null,
+            reused.thread_cwd,
+            reused.thread_sandbox,
+            reused.thread_approval,
             target_resume_id.is_some(),
             reused.next_rpc_id,
         )
@@ -877,11 +934,18 @@ pub(super) async fn prompt(
             }
         }
         if resumed && is_owner_account && !session_id_owned.is_empty() {
-            let latest = load_external_thread_binding_state(sink.store, &session_id_owned).await?;
-            // Only persist the binding if no Start Fresh / reset advanced the generation
-            // while `thread/resume` was in flight.
-            if latest.generation == binding_gen_before {
-                save_external_session_binding(sink.store, &session_id_owned, "codex", &tid).await?;
+            if let Err(err) = save_external_session_binding_if_generation(
+                sink.store,
+                &session_id_owned,
+                "codex",
+                &tid,
+                binding_gen_before,
+            )
+            .await
+            {
+                eprintln!(
+                    "CueMesh failed to refresh Codex external session binding for session {session_id_owned}: {err}"
+                );
             }
         }
         (
@@ -963,13 +1027,13 @@ pub(super) async fn prompt(
             "resumed": was_resumed,
         });
         if !thread_cwd.is_null() {
-            accepted["cwd"] = thread_cwd;
+            accepted["cwd"] = thread_cwd.clone();
         }
         if !thread_sandbox.is_null() {
-            accepted["sandbox"] = thread_sandbox;
+            accepted["sandbox"] = thread_sandbox.clone();
         }
         if !thread_approval.is_null() {
-            accepted["approval_policy"] = thread_approval;
+            accepted["approval_policy"] = thread_approval.clone();
         }
         let receipt = event(session, "prompt.options.accepted", accepted);
         if !sink.store.append_prompt_delta(sink.task, &receipt).await? {
@@ -1322,6 +1386,9 @@ pub(super) async fn prompt(
                         thread_id,
                         thread_model,
                         thread_effort,
+                        thread_cwd,
+                        thread_sandbox,
+                        thread_approval,
                         contract_hash,
                         next_rpc_id,
                         last_used: Instant::now(),
@@ -2153,6 +2220,9 @@ mod warm_steer_tests {
                     thread_id: "thread".into(),
                     thread_model: Value::Null,
                     thread_effort: Value::Null,
+                    thread_cwd: Value::Null,
+                    thread_sandbox: Value::Null,
+                    thread_approval: Value::Null,
                     contract_hash: "contract".into(),
                     next_rpc_id: 4,
                     last_used: Instant::now(),
@@ -3003,6 +3073,75 @@ for raw in sys.stdin:
         assert!(
             err.to_string().contains("unexpected thread_id"),
             "expected mismatched thread_id rejection, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_binding_save_skips_noop_and_blocks_stale_generation_after_reset() {
+        let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let session = new_session("codex-agent");
+        store.upsert_session(&session).await.unwrap();
+
+        // Initial conditional save persists binding and increments generation from 0 -> 1.
+        assert!(save_external_session_binding_if_generation(
+            &store,
+            &session.id,
+            "claude-code",
+            "claude-native-1",
+            0,
+        )
+        .await
+        .unwrap());
+        let state_after_save = load_external_thread_binding_state(&store, &session.id)
+            .await
+            .unwrap();
+        assert_eq!(state_after_save.generation, 1);
+        assert_eq!(state_after_save.source.as_deref(), Some("claude-code"));
+        assert_eq!(
+            state_after_save.thread_id.as_deref(),
+            Some("claude-native-1")
+        );
+
+        // No-op refresh with matching (source, thread_id) and expected_gen skips write cleanly.
+        assert!(!save_external_session_binding_if_generation(
+            &store,
+            &session.id,
+            "claude-code",
+            "claude-native-1",
+            1,
+        )
+        .await
+        .unwrap());
+        let state_after_noop = load_external_thread_binding_state(&store, &session.id)
+            .await
+            .unwrap();
+        assert_eq!(state_after_noop.generation, 1);
+
+        // Simulate concurrent Start Fresh reset advancing generation (1 -> 2) and setting reset_at.
+        let reset_gen = clear_external_thread_binding(&store, &session.id)
+            .await
+            .unwrap();
+        assert_eq!(reset_gen, 2);
+
+        // In-flight turn carrying pre-reset expected_gen=1 must NOT resurrect the cleared binding.
+        assert!(!save_external_session_binding_if_generation(
+            &store,
+            &session.id,
+            "claude-code",
+            "claude-native-1",
+            1,
+        )
+        .await
+        .unwrap());
+        let state_after_stale = load_external_thread_binding_state(&store, &session.id)
+            .await
+            .unwrap();
+        assert_eq!(state_after_stale.generation, 2);
+        assert_eq!(state_after_stale.thread_id, None);
+        assert!(
+            state_after_stale.reset_at.is_some(),
+            "reset_at must stay intact when stale conditional save is skipped"
         );
     }
 }

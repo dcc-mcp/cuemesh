@@ -3929,21 +3929,19 @@ async fn claude_cli_request(
             {
                 if resume_session_id.is_some() && is_owner_account {
                     if let Some(cuemesh_sid) = sink.task.session_id.as_deref() {
-                        if !cuemesh_sid.is_empty() {
-                            let latest = codex_app_server::load_external_thread_binding_state(
+                        if let Err(err) =
+                            codex_app_server::save_external_session_binding_if_generation(
                                 sink.store,
                                 cuemesh_sid,
+                                "claude-code",
+                                sid,
+                                before_gen,
                             )
-                            .await?;
-                            if latest.generation == before_gen {
-                                codex_app_server::save_external_session_binding(
-                                    sink.store,
-                                    cuemesh_sid,
-                                    "claude-code",
-                                    sid,
-                                )
-                                .await?;
-                            }
+                            .await
+                        {
+                            eprintln!(
+                                "CueMesh failed to refresh Claude external session binding for session {cuemesh_sid}: {err}"
+                            );
                         }
                     }
                 }
@@ -4618,6 +4616,91 @@ elif mode == "error_list":
                 .unwrap();
         assert_eq!(binding.source.as_deref(), Some("claude-code"));
         assert_eq!(binding.thread_id.as_deref(), Some("claude-native-42"));
+        assert_eq!(binding.generation, 1);
+
+        // Resetting a session (Start Fresh) while a stale pre-reset generation is passed
+        // must still return the confirmed output without resurrecting the cleared binding.
+        let stale_session = new_session("claude-agent");
+        store.upsert_session(&stale_session).await.unwrap();
+        let saved_gen = codex_app_server::save_external_session_binding(
+            store.as_ref(),
+            &stale_session.id,
+            "claude-code",
+            "claude-native-42",
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_gen, 1);
+        let reset_gen =
+            codex_app_server::clear_external_thread_binding(store.as_ref(), &stale_session.id)
+                .await
+                .unwrap();
+        assert_eq!(reset_gen, 2);
+        let (stale_task, _stale_user) = claim_task(
+            &store,
+            &stale_session.id,
+            "claude-agent",
+            "claude-resume-stale-gen",
+            "follow up",
+            Some(&project_dir),
+            Some(json!({
+                "kind": "runtime",
+                "app": "claude-code",
+                "external_resume": {
+                    "source": "claude-code",
+                    "external_id": "claude-native-42",
+                    "project_dir": project_dir
+                }
+            })),
+        )
+        .await;
+        let stale_dir = custom_agents::for_agent(&state, "claude-agent")
+            .await
+            .unwrap();
+        let stale_agent = stale_dir.agent("claude-agent").unwrap();
+        let stale_ep = stale_agent.entrypoints.get("acp").unwrap();
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let privacy = stream_privacy::Stream::default();
+        let stale_media = images::publication::Turn::default();
+        let stale_sink = DeltaSink {
+            store: store.as_ref(),
+            task: &stale_task,
+            approvals: &approvals,
+            media: Some(&stale_media),
+            privacy: &privacy,
+            receipts: None,
+        };
+        let resp = claude_cli_request(
+            &state,
+            stale_ep,
+            None,
+            None,
+            true,
+            None,
+            AcpRequest {
+                method: "session/prompt".into(),
+                params: json!({
+                    "sessionId": "synth",
+                    "prompt": [{"type": "text", "text": "follow up"}]
+                }),
+                id: json!("stale-1"),
+                timeout_ms: None,
+            },
+            Some(stale_sink),
+            Some((Some("claude-native-42".into()), saved_gen)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.0["cuemeshText"], "continued ok");
+        let after_stale = codex_app_server::load_external_thread_binding_state(
+            store.as_ref(),
+            &stale_session.id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_stale.generation, 2);
+        assert_eq!(after_stale.thread_id, None);
+        assert!(after_stale.reset_at.is_some());
     }
 
     #[tokio::test]

@@ -69,8 +69,9 @@ the plan (`200 OK`, `"planned_only": true`) without creating a session or run.
   via `claude --resume`). CueMesh persists the source-tagged, owner-scoped thread binding on
   the CueMesh session so follow-up turns restore the same native session even after
   warm-process eviction, omits unmodified `cwd`/`sandbox`/`approvalPolicy`/`model`/`effort`
-  overrides so native defaults are preserved, and rejects provider mismatches explicitly
-  instead of silently forking.
+  overrides so native defaults are preserved (except when an agent profile configures a
+  default model or an explicit worktree/`cwd` override is bound), and rejects provider
+  mismatches explicitly instead of silently forking.
 - **Cross-Engine / Digest-Backed Fork (`mode: "fork"`, `bidirectional: false`)**:
   Triggered automatically whenever the resolved agent uses a different engine/model or the
   source provider does not wire native resume execution (unless `mode: "resume"` is
@@ -91,7 +92,7 @@ the plan (`200 OK`, `"planned_only": true`) without creating a session or run.
 | Parameter fidelity & readback | `thread/resume` returns effective `model`, `reasoningEffort`, `cwd`, `sandbox`, `approvalPolicy`; emitted via `prompt.options.accepted` | `system/init` returns effective `session_id`, `model`, `cwd`, `permissionMode`; emitted via `prompt.options.accepted` | Unmodified parameters are omitted on resume |
 | Mid-turn steering & cancel | `turn/steer` + `turn/interrupt` | `priority: "next"` user frame on stdin + process termination | Scoped to active turn/session |
 | Tool results / diffs / approvals | Streamed tool receipts, diffs, and interactive approval RPCs | Streamed `tool_use`/`tool_result` receipts and `--permission-mode` / `--permission-prompts` | Approvals remain owner-scoped |
-| Reconnect idempotency | `Idempotency-Key` continuation ledger + SQLite `enqueue_task` fingerprint + SSE `seq` cursor | Same | Replayed requests return existing session & run without re-executing |
+| Reconnect idempotency | `Idempotency-Key` continuation ledger + SQLite `enqueue_task` fingerprint + SSE `seq` cursor | Same | Replayed requests return existing session & run when ledger commit succeeds; if a post-enqueue ledger write fails, a retry may create a new session and run |
 | Known gaps | `localAudio` / realtime notifications exist in upstream schema but are out of scope for this slice | No separate read-only session-list daemon RPC; `session_id` verified against `system/init` & `result`; auto-discovered `claude-code` keeps `--tools ""` by default | `cursor` stays unregistered until a verified storage contract exists |
 
 ## HTTP & MCP Surfaces
