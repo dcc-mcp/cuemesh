@@ -2650,7 +2650,7 @@ fn normalize_backend_name(raw: &str) -> String {
     norm
 }
 
-fn detect_agent_backend(agent: &cuemesh_manifest::AgentManifest) -> Option<String> {
+pub(super) fn detect_agent_backend(agent: &cuemesh_manifest::AgentManifest) -> Option<String> {
     if model_api::is_model_api_agent(agent) {
         return Some("model-api".to_string());
     }

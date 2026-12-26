@@ -574,6 +574,83 @@ pub(super) fn resolve_authorized_binding_for_provider(
     ))
 }
 
+pub(super) async fn authorize_external_resume_for_backend(
+    store: &dyn cuemesh_persist::Store,
+    session_id: &str,
+    account_id: &str,
+    backend: &str,
+    task: &TaskRecord,
+) -> Result<(Option<String>, u64), ServerError> {
+    let is_owner = account_id == accounts::DEFAULT_ACCOUNT_ID;
+    let has_external_resume = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume"))
+        .is_some_and(|v| !v.is_null());
+    if has_external_resume && !is_owner {
+        return Err(ServerError::Forbidden);
+    }
+    let explicit_resume_id = requested_external_resume_id(backend, task.context.as_ref())?;
+    if explicit_resume_id.is_some() && !matches!(backend, "codex" | "claude-code") {
+        return Err(ServerError::InvalidRequest(format!(
+            "provider mismatch: runtime '{backend}' does not support native external session resume; refusing silent fork"
+        )));
+    }
+    let explicit_binding_gen = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume/binding_generation"))
+        .and_then(Value::as_u64);
+    let binding_state = if is_owner && !session_id.is_empty() {
+        load_external_thread_binding_state(store, session_id).await?
+    } else {
+        ExternalThreadBindingState::default()
+    };
+    let target = resolve_authorized_binding_for_provider(
+        backend,
+        explicit_resume_id,
+        explicit_binding_gen,
+        &task.created_at,
+        &binding_state,
+    )?;
+    Ok((target, binding_state.generation))
+}
+
+fn same_dir_path(a: &str, b: &str) -> bool {
+    std::path::Path::new(a)
+        .components()
+        .eq(std::path::Path::new(b).components())
+}
+
+/// Return an explicit `cwd` override for `thread/resume`, or `None` when
+/// `task.execution_dir` is absent, equals the runtime's default `entrypoint`
+/// workspace, or matches the source session's recorded `project_dir`.
+fn resume_cwd_override(entry: &cuemesh_manifest::Entrypoint, task: &TaskRecord) -> Option<String> {
+    let task_dir = task
+        .execution_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())?;
+    if let Some(default_cwd) = entrypoint_cwd(entry) {
+        if same_dir_path(&default_cwd, task_dir) {
+            return None;
+        }
+    }
+    if let Some(source_project_dir) = task
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/external_resume/project_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if same_dir_path(source_project_dir, task_dir) {
+            return None;
+        }
+    }
+    Some(task_dir.to_owned())
+}
+
 fn build_thread_resume_params(
     resume_id: &str,
     explicit_cwd: Option<&str>,
@@ -638,7 +715,7 @@ pub(super) async fn prompt(
         .and_then(|opts| opts.codex_approval_policy())
         .or_else(|| entry.extra.get("approval_policy").and_then(Value::as_str));
     let approval_policy = explicit_approval_policy.unwrap_or("never");
-    let explicit_cwd = sink
+    let effective_cwd = sink
         .task
         .execution_dir
         .as_deref()
@@ -646,7 +723,7 @@ pub(super) async fn prompt(
         .filter(|dir| !dir.is_empty() && std::path::Path::new(dir).is_dir())
         .map(str::to_owned)
         .or_else(|| entrypoint_cwd(entry));
-    let effective_cwd = explicit_cwd.clone();
+    let explicit_resume_cwd = resume_cwd_override(entry, sink.task);
     let (effective_model, effective_effort, enforce_selection_model, enforce_selection_effort) =
         resolve_effective_model_and_effort(selection, run_opts.as_ref(), agent_default_model);
 
@@ -659,37 +736,16 @@ pub(super) async fn prompt(
     }
 
     let session_id_owned = sink.task.session_id.clone().unwrap_or_default();
-    let is_owner_account = warm
-        .map(|(_, account_id)| account_id == accounts::DEFAULT_ACCOUNT_ID)
-        .unwrap_or(false);
-    let has_external_resume = sink
-        .task
-        .context
-        .as_ref()
-        .and_then(|ctx| ctx.pointer("/external_resume"))
-        .is_some_and(|v| !v.is_null());
-    if has_external_resume && !is_owner_account {
-        return Err(ServerError::Forbidden);
-    }
-    let explicit_resume_id = requested_codex_resume_id(sink.task.context.as_ref())?;
-    let explicit_binding_gen = sink
-        .task
-        .context
-        .as_ref()
-        .and_then(|ctx| ctx.pointer("/external_resume/binding_generation"))
-        .and_then(Value::as_u64);
-    let binding_state = if is_owner_account && !session_id_owned.is_empty() {
-        load_external_thread_binding_state(sink.store, &session_id_owned).await?
-    } else {
-        ExternalThreadBindingState::default()
-    };
-    let target_resume_id = resolve_authorized_binding_for_provider(
+    let account_id = warm.map(|(_, account_id)| account_id).unwrap_or("");
+    let is_owner_account = account_id == accounts::DEFAULT_ACCOUNT_ID;
+    let (target_resume_id, binding_gen_before) = authorize_external_resume_for_backend(
+        sink.store,
+        &session_id_owned,
+        account_id,
         "codex",
-        explicit_resume_id,
-        explicit_binding_gen,
-        &sink.task.created_at,
-        &binding_state,
-    )?;
+        sink.task,
+    )
+    .await?;
 
     let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
     let contract_hash = compute_contract_hash(
@@ -767,7 +823,7 @@ pub(super) async fn prompt(
         let thread = if let Some(resume_id) = target_resume_id.as_deref() {
             let resume_params = build_thread_resume_params(
                 resume_id,
-                explicit_cwd.as_deref(),
+                explicit_resume_cwd.as_deref(),
                 explicit_sandbox,
                 explicit_approval_policy,
                 instructions,
@@ -792,6 +848,14 @@ pub(super) async fn prompt(
             .as_str()
             .ok_or_else(invalid_response)?
             .to_owned();
+        if let Some(expected_tid) = target_resume_id.as_deref() {
+            if tid != expected_tid {
+                proc.terminate().await;
+                return Err(ServerError::InvalidRequest(format!(
+                    "Codex resumed unexpected thread_id '{tid}' (expected '{expected_tid}')"
+                )));
+            }
+        }
         if enforce_selection_model {
             if let Some(sel) = selection {
                 if thread["model"] != sel.model {
@@ -816,7 +880,7 @@ pub(super) async fn prompt(
             let latest = load_external_thread_binding_state(sink.store, &session_id_owned).await?;
             // Only persist the binding if no Start Fresh / reset advanced the generation
             // while `thread/resume` was in flight.
-            if latest.generation == binding_state.generation {
+            if latest.generation == binding_gen_before {
                 save_external_session_binding(sink.store, &session_id_owned, "codex", &tid).await?;
             }
         }
@@ -2657,6 +2721,288 @@ mod image_tests {
         assert!(
             matches!(err, ServerError::Forbidden),
             "expected Forbidden for isolated account external resume, got {err:?}"
+        );
+    }
+
+    fn resolve_test_python() -> String {
+        for candidate in ["python3", "python"] {
+            if std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+            {
+                return candidate.to_owned();
+            }
+        }
+        panic!("python3 or python is required for mock codex app-server tests");
+    }
+
+    #[test]
+    fn resume_cwd_override_omits_default_and_source_project_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_ws = dir.path().join("default-ws");
+        let project_dir = dir.path().join("project-a");
+        let override_dir = dir.path().join("worktree-b");
+        std::fs::create_dir_all(&default_ws).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&override_dir).unwrap();
+
+        let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": ["codex", "app-server"],
+            "cwd": default_ws,
+            "local_runtime_default": true
+        }))
+        .unwrap();
+        let at = now();
+        let make_task = |exec_dir: Option<&std::path::Path>,
+                         source_dir: Option<&std::path::Path>| {
+            let mut value = json!({
+                "id": "resume-cwd-task",
+                "agent_id": "codex",
+                "session_id": "sess-1",
+                "source": "web",
+                "kind": "prompt",
+                "prompt": "hi",
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": at,
+                "created_at": at,
+                "updated_at": at,
+            });
+            if let Some(d) = exec_dir {
+                value["execution_dir"] = json!(d);
+            }
+            if let Some(s) = source_dir {
+                value["context"] = json!({
+                    "kind": "runtime",
+                    "app": "codex",
+                    "external_resume": {
+                        "source": "codex",
+                        "external_id": "thr-1",
+                        "project_dir": s
+                    }
+                });
+            }
+            serde_json::from_value::<TaskRecord>(value).unwrap()
+        };
+
+        assert_eq!(resume_cwd_override(&entry, &make_task(None, None)), None);
+        assert_eq!(
+            resume_cwd_override(&entry, &make_task(Some(&default_ws), None)),
+            None
+        );
+        assert_eq!(
+            resume_cwd_override(&entry, &make_task(Some(&project_dir), Some(&project_dir))),
+            None
+        );
+        assert_eq!(
+            resume_cwd_override(&entry, &make_task(Some(&override_dir), Some(&project_dir))),
+            Some(override_dir.to_string_lossy().into_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_prompt_omits_default_entrypoint_cwd_and_rejects_mismatched_resume_thread_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_ws = dir.path().join("default-ws");
+        std::fs::create_dir_all(&default_ws).unwrap();
+        let capture = dir.path().join("resume_params.json");
+        let script = dir.path().join("mock_codex.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+capture = os.environ["MOCK_CAPTURE"]
+return_tid = os.environ.get("MOCK_RETURN_TID", "thr-ext-1")
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "mock-codex"}}), flush=True)
+    elif method == "thread/resume":
+        with open(capture, "w", encoding="utf-8") as fh:
+            json.dump(msg.get("params", {}), fh)
+        print(json.dumps({
+            "id": rid,
+            "result": {
+                "thread": {"id": return_tid},
+                "model": "gpt-5.4",
+                "reasoningEffort": "medium",
+                "cwd": "/native/repo",
+                "sandbox": {"type": "readOnly"},
+                "approvalPolicy": "never"
+            }
+        }), flush=True)
+    elif method == "turn/start":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        print(json.dumps({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": tid, "turnId": "turn-1", "delta": "resumed ok"}
+        }), flush=True)
+        print(json.dumps({
+            "method": "turn/completed",
+            "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}
+        }), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+
+        let python = resolve_test_python();
+        let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let pool = WarmSessions::default();
+
+        // 1. Default auto-discovered entrypoint cwd copied into task.execution_dir must be omitted
+        //    from `thread/resume` params so Codex preserves its native thread cwd.
+        let session = new_session("codex-agent");
+        store.upsert_session(&session).await.unwrap();
+        let at = now();
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": "codex-resume-ok",
+            "agent_id": "codex-agent",
+            "session_id": session.id,
+            "source": "web",
+            "kind": "prompt",
+            "prompt": "continue",
+            "execution_dir": default_ws,
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+            "context": {
+                "kind": "runtime",
+                "app": "codex",
+                "external_resume": {
+                    "source": "codex",
+                    "external_id": "thr-ext-1"
+                }
+            }
+        }))
+        .unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        task = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = conversations::message_record(&session.id, "user", "continue");
+        assert!(store.prepare_prompt_attempt(&task, &user).await.unwrap());
+        let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": [python, script],
+            "cwd": default_ws,
+            "local_runtime_default": true,
+            "env": {
+                "MOCK_CAPTURE": capture,
+                "MOCK_RETURN_TID": "thr-ext-1"
+            }
+        }))
+        .unwrap();
+        let output = prompt(
+            None,
+            None,
+            &entry,
+            None,
+            &[],
+            &json!([{"type": "text", "text": "continue"}]),
+            DeltaSink {
+                store: &store,
+                task: &task,
+                approvals: &approvals,
+                media: None,
+                privacy: &crate::stream_privacy::Stream::default(),
+                receipts: None,
+            },
+            &user,
+            Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        )
+        .await
+        .unwrap();
+        pool.close_all().await;
+        assert_eq!(output, "resumed ok");
+        let captured: Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+        assert_eq!(captured["threadId"], "thr-ext-1");
+        assert!(
+            captured.get("cwd").is_none(),
+            "default workspace cwd must not overwrite native thread cwd on thread/resume: {captured}"
+        );
+
+        // 2. A mismatched thread.id returned by `thread/resume` must be rejected.
+        let session2 = new_session("codex-agent");
+        store.upsert_session(&session2).await.unwrap();
+        let mut task2: TaskRecord = serde_json::from_value(json!({
+            "id": "codex-resume-mismatch",
+            "agent_id": "codex-agent",
+            "session_id": session2.id,
+            "source": "web",
+            "kind": "prompt",
+            "prompt": "continue",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+            "context": {
+                "kind": "runtime",
+                "app": "codex",
+                "external_resume": {
+                    "source": "codex",
+                    "external_id": "thr-expected"
+                }
+            }
+        }))
+        .unwrap();
+        store.enqueue_task(&task2, None).await.unwrap();
+        task2 = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user2 = conversations::message_record(&session2.id, "user", "continue");
+        assert!(store.prepare_prompt_attempt(&task2, &user2).await.unwrap());
+        let entry2: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": [python, script],
+            "cwd": default_ws,
+            "env": {
+                "MOCK_CAPTURE": capture,
+                "MOCK_RETURN_TID": "thr-wrong"
+            }
+        }))
+        .unwrap();
+        let err = prompt(
+            None,
+            None,
+            &entry2,
+            None,
+            &[],
+            &json!([{"type": "text", "text": "continue"}]),
+            DeltaSink {
+                store: &store,
+                task: &task2,
+                approvals: &approvals,
+                media: None,
+                privacy: &crate::stream_privacy::Stream::default(),
+                receipts: None,
+            },
+            &user2,
+            Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        )
+        .await
+        .unwrap_err();
+        pool.close_all().await;
+        assert!(
+            err.to_string().contains("unexpected thread_id"),
+            "expected mismatched thread_id rejection, got {err}"
         );
     }
 }

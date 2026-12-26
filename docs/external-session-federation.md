@@ -92,7 +92,7 @@ the plan (`200 OK`, `"planned_only": true`) without creating a session or run.
 | Mid-turn steering & cancel | `turn/steer` + `turn/interrupt` | `priority: "next"` user frame on stdin + process termination | Scoped to active turn/session |
 | Tool results / diffs / approvals | Streamed tool receipts, diffs, and interactive approval RPCs | Streamed `tool_use`/`tool_result` receipts and `--permission-mode` / `--permission-prompts` | Approvals remain owner-scoped |
 | Reconnect idempotency | `Idempotency-Key` continuation ledger + SQLite `enqueue_task` fingerprint + SSE `seq` cursor | Same | Replayed requests return existing session & run without re-executing |
-| Known gaps | `localAudio` / realtime notifications exist in upstream schema but are out of scope for this slice | No separate read-only session-list daemon RPC; `session_id` verified against `system/init` & `result` | `cursor` stays unregistered until a verified storage contract exists |
+| Known gaps | `localAudio` / realtime notifications exist in upstream schema but are out of scope for this slice | No separate read-only session-list daemon RPC; `session_id` verified against `system/init` & `result`; auto-discovered `claude-code` keeps `--tools ""` by default | `cursor` stays unregistered until a verified storage contract exists |
 
 ## HTTP & MCP Surfaces
 
