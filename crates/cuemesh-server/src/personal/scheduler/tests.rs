@@ -705,6 +705,11 @@ async fn automatic_silent_schedule_enqueues_with_silent_notification_and_ignores
     )
     .await
     .unwrap();
-    let reloaded = state.store.get_task(&silent_task.id).await.unwrap().unwrap();
+    let reloaded = state
+        .store
+        .get_task(&silent_task.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reloaded.notification.as_deref(), Some("silent"));
 }

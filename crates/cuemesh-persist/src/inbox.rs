@@ -224,7 +224,12 @@ mod tests {
             let read_through = if i % 3 == 0 { i } else { 0 };
             let archived = i64::from(i % 5 == 0);
             statement
-                .execute(params![format!("conversation:s{i}"), i, read_through, archived])
+                .execute(params![
+                    format!("conversation:s{i}"),
+                    i,
+                    read_through,
+                    archived
+                ])
                 .unwrap();
         }
     }
@@ -404,14 +409,16 @@ mod tests {
         // Also add a pending approval item so pending_approvals is exercised.
         {
             let connection = store.connection().unwrap();
-            connection.execute(
-                "INSERT INTO inbox_items
+            connection
+                .execute(
+                    "INSERT INTO inbox_items
                     (id, kind, source, title, preview, updated_at, target,
                      activity_revision, revision, read_through, archived, pending)
                  VALUES ('approval:del', 'approval', 'approval', 't', 'p',
                          '2026-01-01T00:00:00Z', '{}', 100, 100, 100, 0, 1)",
-                params![],
-            ).unwrap();
+                    params![],
+                )
+                .unwrap();
         }
         let (live, rebuilt) = live_and_rebuilt(&store);
         assert_eq!(live, rebuilt);
@@ -419,8 +426,18 @@ mod tests {
 
         {
             let connection = store.connection().unwrap();
-            connection.execute("DELETE FROM inbox_items WHERE id = 'approval:del'", params![]).unwrap();
-            connection.execute("DELETE FROM inbox_items WHERE id = 'conversation:s1'", params![]).unwrap();
+            connection
+                .execute(
+                    "DELETE FROM inbox_items WHERE id = 'approval:del'",
+                    params![],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "DELETE FROM inbox_items WHERE id = 'conversation:s1'",
+                    params![],
+                )
+                .unwrap();
         }
         let (live, rebuilt) = live_and_rebuilt(&store);
         assert_eq!(live, rebuilt);
@@ -438,8 +455,9 @@ mod tests {
             let connection = store.connection().unwrap();
             // Simulate the upsert path used by inbox_conversation: a conflict
             // update that refreshes an existing active unread item.
-            connection.execute(
-                "INSERT INTO inbox_items
+            connection
+                .execute(
+                    "INSERT INTO inbox_items
                     (id, kind, source, title, preview, updated_at, target,
                      activity_revision, revision, read_through, archived, pending)
                  VALUES ('conversation:s1', 'conversation', 'import', 't2', 'p2',
@@ -449,8 +467,9 @@ mod tests {
                     updated_at=excluded.updated_at, target=excluded.target,
                     activity_revision=excluded.activity_revision,
                     revision=excluded.revision, archived=0",
-                params![],
-            ).unwrap();
+                    params![],
+                )
+                .unwrap();
         }
         let (live, rebuilt) = live_and_rebuilt(&store);
         assert_eq!(live, rebuilt);
@@ -572,10 +591,7 @@ mod tests {
             .await
             .unwrap());
         assert!(store.inbox_item("run_outcome:run_silent_ok").await.is_err());
-        assert_eq!(
-            store.inbox_changes(0).await.unwrap().len(),
-            changes_before
-        );
+        assert_eq!(store.inbox_changes(0).await.unwrap().len(), changes_before);
         let conv_after = store.inbox_item("conversation:s-sched").await.unwrap();
         assert_eq!(conv_after["archived"], true);
         assert_eq!(conv_after["pinned"], true);

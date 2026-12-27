@@ -444,7 +444,10 @@ fn case_only_rename_updates_prose_and_keeps_exact_target() {
     let old = vec!["Nova".to_string()];
     let text = "Nova leads. NOVA already runs. `Nova` is code.\n";
     let rewritten = replace_self_name_in_prose(text, &old, "NOVA");
-    assert_eq!(rewritten, "NOVA leads. NOVA already runs. `Nova` is code.\n");
+    assert_eq!(
+        rewritten,
+        "NOVA leads. NOVA already runs. `Nova` is code.\n"
+    );
 }
 
 #[test]
@@ -469,13 +472,7 @@ fn remember_dedup_keeps_generated_identity_fact() {
     // Use a substring that actually occurs in the generated Chinese fact so
     // this exercises the substring-deduplication path. Without the generated-
     // record exemption, `append_memory_fact` would delete that fact here.
-    append_memory_fact(
-        &dir,
-        "全局智能体名称统一为「Studio Buddy」",
-        "maya",
-        None,
-    )
-    .unwrap();
+    append_memory_fact(&dir, "全局智能体名称统一为「Studio Buddy」", "maya", None).unwrap();
     let after = fs::read_to_string(dir.join("MEMORY.md")).unwrap();
     assert_eq!(
         after.matches("[cuemesh-generated-name]").count(),
@@ -489,7 +486,11 @@ fn remember_dedup_keeps_generated_identity_fact() {
 fn identity_insert_archives_displaced_fact_within_budget() {
     let (_tmp, dir) = test_workspace("budget_insert");
     // Fill MEMORY.md with exactly the line budget, no generated fact yet.
-    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    let mut lines = vec![
+        "# MEMORY.md".to_string(),
+        "".to_string(),
+        "## Facts".to_string(),
+    ];
     for i in 0..(MEMORY_MAX_LINES - 3) {
         lines.push(format!("- 2026-12-01 · [maya] Routine fact {i}"));
     }
@@ -517,7 +518,11 @@ fn ordinary_fact_mentioning_identity_is_evictable_but_generated_fact_is_not() {
     // A user-authored fact whose text mentions [identity] must still be a
     // normal eviction candidate; only the generated record is exempt.
     let fact = "- 2026-12-01 · [maya] Keep the [identity] label next to the global companion name.";
-    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    let mut lines = vec![
+        "# MEMORY.md".to_string(),
+        "".to_string(),
+        "## Facts".to_string(),
+    ];
     lines.push(fact.to_string());
     for i in 0..(MEMORY_MAX_LINES + 5) {
         lines.push(format!("- 2026-12-01 · [maya] Routine fact {i}"));
@@ -641,7 +646,11 @@ fn unreadable_archive_is_not_replaced_by_identity_insert() {
     let (_tmp, dir) = test_workspace("archive_preserve");
     // Fill to budget so the identity fact displaces a dated fact and the
     // archive must be appended to.
-    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    let mut lines = vec![
+        "# MEMORY.md".to_string(),
+        "".to_string(),
+        "## Facts".to_string(),
+    ];
     for i in 0..(MEMORY_MAX_LINES - 3) {
         lines.push(format!("- 2026-12-0{} · [maya] Fact {i}", (i % 9) + 1));
     }
@@ -653,7 +662,11 @@ fn unreadable_archive_is_not_replaced_by_identity_insert() {
         "an unreadable archive must fail the insert rather than be replaced"
     );
     let archive = fs::read(dir.join("memory").join("archive.md")).unwrap();
-    assert_eq!(archive, [0xFF, 0xFE], "the original archive bytes must remain");
+    assert_eq!(
+        archive,
+        [0xFF, 0xFE],
+        "the original archive bytes must remain"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -679,7 +692,11 @@ fn identity_insert_keeps_undated_file_within_budget_and_archives_displaced_fact(
     let (_tmp, dir) = test_workspace("over_budget");
     // 200 undated bullets: identity insertion must archive one displaced
     // bullet rather than commit an over-budget file or drop a fact silently.
-    let mut lines = vec!["# MEMORY.md".to_string(), "".to_string(), "## Facts".to_string()];
+    let mut lines = vec![
+        "# MEMORY.md".to_string(),
+        "".to_string(),
+        "## Facts".to_string(),
+    ];
     for i in 0..(MEMORY_MAX_LINES - 3) {
         lines.push(format!("- note {i}"));
     }
@@ -734,7 +751,10 @@ async fn http_schedule_api_persists_preserves_and_reverts_notification_mode() {
     )
     .await
     .unwrap();
-    let id = created.0["schedules"][0]["id"].as_str().unwrap().to_string();
+    let id = created.0["schedules"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(created.0["schedules"][0].get("notification").is_none());
 
     // Explicit silent persists.
@@ -763,12 +783,10 @@ async fn http_schedule_api_persists_preserves_and_reverts_notification_mode() {
     assert_eq!(preserved.0["schedules"][0]["notification"], "silent");
 
     // Manual "run now" uses source=schedule but MUST NOT apply silent mode.
-    let manual = run_personal_schedule_now(
-        State(state.clone()),
-        Path(("lead".to_string(), id.clone())),
-    )
-    .await
-    .unwrap();
+    let manual =
+        run_personal_schedule_now(State(state.clone()), Path(("lead".to_string(), id.clone())))
+            .await
+            .unwrap();
     let manual_run_id = manual.0["run_id"].as_str().unwrap();
     let manual_task = state.store.get_task(manual_run_id).await.unwrap().unwrap();
     assert_eq!(manual_task.source, "schedule");
