@@ -3984,15 +3984,26 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
         let home = tmp.path().join("home");
         let codex_dir = home.join(".codex").join("sessions").join("2026");
         fs::create_dir_all(&codex_dir).unwrap();
+        let codex_meta = serde_json::to_string(&json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "thr-1",
+                "cwd": repo_dir.to_string_lossy(),
+                "git": { "branch": "main" }
+            }
+        }))
+        .unwrap();
         fs::write(
             codex_dir.join("rollout-thr-1.jsonl"),
-            concat!(
-                "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thr-1\",\"cwd\":\"/repo\",\"git\":{\"branch\":\"main\"}}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Inspect UV layout\"}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Checked UV shells\"}}\n"
+            format!(
+                "{codex_meta}\n{}\n{}\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"Inspect UV layout"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"Checked UV shells"}}"#
             ),
         )
         .unwrap();
@@ -4439,23 +4450,40 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
         let home = tmp.path().join("home");
         let codex_dir = home.join(".codex/sessions/2026");
         let claude_dir = home.join(".claude/projects/repo");
         fs::create_dir_all(&codex_dir).unwrap();
         fs::create_dir_all(&claude_dir).unwrap();
         let codex_file = codex_dir.join("rollout-codex-1.jsonl");
-        let codex_raw = concat!(
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-1\",\"cwd\":\"/repo\"}}\n",
-            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Hello codex\"}}\n"
+        let codex_meta = serde_json::to_string(&json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "codex-1",
+                "cwd": repo_dir.to_string_lossy()
+            }
+        }))
+        .unwrap();
+        let codex_raw = format!(
+            "{codex_meta}\n{}\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"Hello codex"}}"#
         );
-        fs::write(&codex_file, codex_raw).unwrap();
+        fs::write(&codex_file, &codex_raw).unwrap();
         let claude_file = claude_dir.join("claude-uuid-42.jsonl");
-        let claude_raw = concat!(
-            "{\"type\":\"user\",\"sessionId\":\"claude-uuid-42\",\"cwd\":\"/repo\",\"message\":{\"content\":\"Hello claude\"}}\n",
-            "{\"type\":\"assistant\",\"sessionId\":\"claude-uuid-42\",\"message\":{\"content\":\"Hi there\",\"model\":\"claude-sonnet\"}}\n"
+        let claude_user = serde_json::to_string(&json!({
+            "type": "user",
+            "sessionId": "claude-uuid-42",
+            "cwd": repo_dir.to_string_lossy(),
+            "message": { "content": "Hello claude" }
+        }))
+        .unwrap();
+        let claude_raw = format!(
+            "{claude_user}\n{}\n",
+            r#"{"type":"assistant","sessionId":"claude-uuid-42","message":{"content":"Hi there","model":"claude-sonnet"}}"#
         );
-        fs::write(&claude_file, claude_raw).unwrap();
+        fs::write(&claude_file, &claude_raw).unwrap();
 
         let reg = ExternalProviderRegistry::default_registry();
         let codex_sum = sample_summary("codex", "Codex", true);
