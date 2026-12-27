@@ -346,6 +346,7 @@ pub async fn execute_local_mesh_request(
                 lease_owner: None,
                 lease_generation: 0,
                 waiting_reason: None,
+                notification: None,
                 last_error: None,
                 created_at: ts.clone(),
                 updated_at: ts,

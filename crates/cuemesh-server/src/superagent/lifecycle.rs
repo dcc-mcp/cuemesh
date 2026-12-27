@@ -318,6 +318,7 @@ async fn prepare_retry(
                 max_attempts: 1,
                 run_after: None,
                 runtime_fallback: None,
+                notification: None,
             },
             0,
         )
@@ -472,6 +473,7 @@ agents:
             lease_owner: None,
             lease_generation: 1,
             waiting_reason: None,
+            notification: None,
             last_error: Some("boom".into()),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),

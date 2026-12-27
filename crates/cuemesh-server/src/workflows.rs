@@ -390,6 +390,7 @@ pub(super) fn make_task(
         lease_owner: None,
         lease_generation: 0,
         waiting_reason: None,
+        notification: None,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,
@@ -444,6 +445,7 @@ async fn prompt_child(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: inherited_fallback,
+            notification: None,
         },
         &cuemesh_persist::Admission {
             goal: None,

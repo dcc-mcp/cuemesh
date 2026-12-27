@@ -623,3 +623,88 @@ async fn voice_planning_cannot_create_or_complete_autonomy() {
     crate::personal::record_turn_diary(&state, &task, None);
     assert_eq!(load_autonomy_tasks(&root).len(), 2);
 }
+
+#[tokio::test]
+async fn automatic_silent_schedule_enqueues_with_silent_notification_and_ignores_later_edits() {
+    use crate::personal::autonomy_api::save_personal_schedule;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state = fixture(tmp.path()).await;
+    if let Some(mtx) = LAST_PERSONAL_TICK_MS.get() {
+        mtx.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&state.account_id);
+    }
+
+    // Create one explicit silent schedule and one default (omitted) schedule firing every minute.
+    let saved_silent = save_personal_schedule(
+        State(state.clone()),
+        Path("lead".into()),
+        Json(
+            serde_json::from_value(json!({
+                "name": "silent-patrol",
+                "schedule_expr": "* * * * *",
+                "prompt": "check silent",
+                "notification": "silent"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let silent_id = saved_silent.0["schedules"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    save_personal_schedule(
+        State(state.clone()),
+        Path("lead".into()),
+        Json(
+            serde_json::from_value(json!({
+                "name": "default-patrol",
+                "schedule_expr": "* * * * *",
+                "prompt": "check default"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    tick_scheduler_for(&state).await;
+
+    let tasks = state.store.list_tasks().await.unwrap();
+    let silent_task = tasks
+        .iter()
+        .find(|t| t.prompt.contains("silent-patrol"))
+        .expect("silent schedule dispatched");
+    let default_task = tasks
+        .iter()
+        .find(|t| t.prompt.contains("default-patrol"))
+        .expect("default schedule dispatched");
+    assert_eq!(silent_task.source, "schedule");
+    assert_eq!(silent_task.notification.as_deref(), Some("silent"));
+    assert_eq!(default_task.source, "schedule");
+    assert_eq!(default_task.notification, None);
+
+    // Changing the schedule config after enqueue must not mutate the in-flight run.
+    save_personal_schedule(
+        State(state.clone()),
+        Path("lead".into()),
+        Json(
+            serde_json::from_value(json!({
+                "id": silent_id,
+                "name": "silent-patrol",
+                "schedule_expr": "* * * * *",
+                "prompt": "check silent",
+                "notification": "always"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let reloaded = state.store.get_task(&silent_task.id).await.unwrap().unwrap();
+    assert_eq!(reloaded.notification.as_deref(), Some("silent"));
+}

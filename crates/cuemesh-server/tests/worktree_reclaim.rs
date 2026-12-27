@@ -141,6 +141,7 @@ impl Fixture {
         let timestamp = now();
         let task = TaskRecord {
             waiting_reason: None,
+            notification: None,
             id: id.to_owned(),
             session_id: None,
             agent_id: "fixture-agent".into(),

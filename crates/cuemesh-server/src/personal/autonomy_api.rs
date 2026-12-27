@@ -42,6 +42,8 @@ pub(crate) struct SavePersonalScheduleRequest {
         deserialize_with = "crate::runtime_fallback::deserialize_tri_state_policy"
     )]
     runtime_fallback: Option<Option<runtime_fallback::FallbackPolicy>>,
+    #[serde(default)]
+    notification: Option<ScheduleNotification>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -110,6 +112,9 @@ pub(crate) async fn save_personal_schedule(
         if let Some(updated_fallback) = normalized_fallback.take() {
             existing.runtime_fallback = updated_fallback;
         }
+        if req.notification.is_some() {
+            existing.notification = req.notification;
+        }
         existing.enabled = req.enabled;
     } else {
         items.insert(
@@ -123,6 +128,7 @@ pub(crate) async fn save_personal_schedule(
                 timezone,
                 ignore_rate_limit_hold: req.ignore_rate_limit_hold,
                 runtime_fallback: normalized_fallback.flatten(),
+                notification: req.notification,
                 enabled: req.enabled,
                 created_at: now(),
                 last_run_at: None,
@@ -187,6 +193,7 @@ pub(crate) async fn run_personal_schedule_now(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: fallback,
+            notification: None,
         },
     )
     .await?;

@@ -228,7 +228,9 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     // Simulate a pre-0.15.1 database at user_version = 2 prior to waiting_reason.
     let raw = Connection::open(&path).unwrap();
     raw.execute_batch(
-        "ALTER TABLE tasks DROP COLUMN waiting_reason;
+        "DROP TRIGGER IF EXISTS inbox_conversation;
+         DROP TRIGGER IF EXISTS inbox_run_outcome;
+         ALTER TABLE tasks DROP COLUMN waiting_reason;
          PRAGMA user_version = 2;",
     )
     .unwrap();
@@ -244,11 +246,77 @@ async fn sqlite_upgrades_existing_v2_database_to_add_waiting_reason() {
     let upgraded = SqliteStore::open(&path).unwrap();
     upgraded.migrate().await.unwrap();
     let raw = Connection::open(&path).unwrap();
-    assert_eq!(number(&raw, "PRAGMA user_version"), 3);
+    assert_eq!(number(&raw, "PRAGMA user_version"), 4);
     assert_eq!(
         number(
             &raw,
             "SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'waiting_reason'"
+        ),
+        1
+    );
+    assert_eq!(
+        number(
+            &raw,
+            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'notification'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_existing_v3_database_for_silent_schedule_and_runtime_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        store.migrate().await.unwrap();
+    }
+    // Simulate a pre-v4 database: remove tasks.notification, remove the new triggers,
+    // seed one unresolved and one resolved runtime approval event, and drop user_version to 3.
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER IF EXISTS inbox_conversation;
+         DROP TRIGGER IF EXISTS inbox_run_outcome;
+         DROP TRIGGER IF EXISTS inbox_runtime_approval_insert;
+         DROP TRIGGER IF EXISTS inbox_runtime_approval_resolve;
+         DROP TRIGGER IF EXISTS inbox_runtime_approval_terminal;
+         ALTER TABLE tasks DROP COLUMN notification;
+         INSERT INTO sessions(id, agent_id, status, created_at, updated_at)
+             VALUES ('s-upg', 'agent-1', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+         INSERT INTO tasks(id, session_id, agent_id, kind, source, prompt, status, attempts, max_attempts, run_after, created_at, updated_at)
+             VALUES ('run_open', 's-upg', 'agent-1', 'prompt', 'schedule', 'check', 'running', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+         INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
+             VALUES ('ev_req_open', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_open\",\"title\":\"Approve deploy\",\"detail\":\"Confirm\"}', 1, '2026-01-01T00:00:01Z');
+         INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
+             VALUES ('ev_req_done', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_done\",\"title\":\"Old prompt\"}', 2, '2026-01-01T00:00:02Z');
+         INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
+             VALUES ('ev_res_done', 's-upg', 'prompt.approval.resolved', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_done\",\"option_id\":\"allow\"}', 3, '2026-01-01T00:00:03Z');
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(raw);
+
+    let upgraded = SqliteStore::open(&path).unwrap();
+    upgraded.migrate().await.unwrap();
+    let item = upgraded
+        .inbox_item("runtime_approval:run_open:appr_open")
+        .await
+        .unwrap();
+    assert_eq!(item["kind"], "approval");
+    assert_eq!(item["pending"], true);
+    assert_eq!(item["target"]["run_id"], "run_open");
+    assert_eq!(item["target"]["approval_id"], "appr_open");
+    assert!(upgraded
+        .inbox_item("runtime_approval:run_open:appr_done")
+        .await
+        .is_err());
+
+    let raw = Connection::open(&path).unwrap();
+    assert_eq!(number(&raw, "PRAGMA user_version"), 4);
+    assert_eq!(
+        number(
+            &raw,
+            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'notification'"
         ),
         1
     );

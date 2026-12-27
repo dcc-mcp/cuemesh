@@ -1476,7 +1476,7 @@ impl Store for RelationalStore {
     async fn upsert_task(&self, task: &TaskRecord) -> Result<(), PersistError> {
         let connection = self.connection()?;
         connection.execute(
-            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason"),
+            &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, agent_id=excluded.agent_id, kind=excluded.kind, source=excluded.source, thread_id=excluded.thread_id, worker_id=excluded.worker_id, execution_dir=excluded.execution_dir, prompt=excluded.prompt, status=excluded.status, attempts=excluded.attempts, max_attempts=excluded.max_attempts, run_after=excluded.run_after, lease_until=excluded.lease_until, lease_owner=excluded.lease_owner, last_error=excluded.last_error, updated_at=excluded.updated_at, completed_at=excluded.completed_at, options_json=excluded.options_json, context_json=excluded.context_json, waiting_reason=excluded.waiting_reason, notification=excluded.notification"),
             params![
                 task.id,
                 task.session_id,
@@ -1500,6 +1500,7 @@ impl Store for RelationalStore {
                 task.options_json,
                 task.context,
                 task.waiting_reason,
+                task.notification,
             ],
         )?;
         Ok(())
@@ -2385,6 +2386,7 @@ fn task_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<TaskRecord> {
         context: row.get(20)?,
         lease_generation: row.get(21)?,
         waiting_reason: row.get(22)?,
+        notification: row.get(23)?,
     })
 }
 
@@ -2822,6 +2824,7 @@ mod tests {
                 lease_owner: None,
                 lease_generation: 0,
                 waiting_reason: None,
+                notification: None,
                 last_error: None,
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -2906,6 +2909,7 @@ mod tests {
             lease_owner: None,
             lease_generation: 0,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: start.into(),
             updated_at: start.into(),
@@ -3070,6 +3074,7 @@ mod tests {
                 lease_owner: None,
                 lease_generation: 0,
                 waiting_reason: None,
+                notification: None,
                 last_error: None,
                 created_at: created_at.into(),
                 updated_at: at.into(),
@@ -3215,6 +3220,7 @@ mod tests {
                         created_at: start.into(),
                         updated_at: start.into(),
                         waiting_reason: None,
+                        notification: None,
                         completed_at: None,
                         lease_until: None,
                         lease_owner: None,
@@ -3417,6 +3423,7 @@ mod tests {
             lease_owner: None,
             lease_generation: 0,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: at.into(),
             updated_at: at.into(),
@@ -3550,6 +3557,7 @@ mod tests {
             lease_owner: None,
             lease_generation: 0,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: at.into(),
             updated_at: at.into(),

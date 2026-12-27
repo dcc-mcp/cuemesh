@@ -71,6 +71,27 @@ pub struct ContextAssemblyReceipt {
     pub idle_compacted: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleNotification {
+    #[default]
+    Always,
+    Silent,
+}
+
+impl ScheduleNotification {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Silent => "silent",
+        }
+    }
+
+    pub fn is_silent(self) -> bool {
+        matches!(self, Self::Silent)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersonalScheduleItem {
     pub id: String,
@@ -97,6 +118,9 @@ pub struct PersonalScheduleItem {
         deserialize_with = "crate::runtime_fallback::deserialize_optional_runtimes"
     )]
     pub runtime_fallback: Option<Vec<String>>,
+    /// Notification behavior for clean successful automatic runs (`always` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<ScheduleNotification>,
     pub enabled: bool,
     pub created_at: String,
     pub last_run_at: Option<String>,

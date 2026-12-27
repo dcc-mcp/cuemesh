@@ -53,6 +53,7 @@ async fn insert_running_task(state: &AppState, run_id: &str) {
             lease_generation: 0,
             last_error: None,
             waiting_reason: None,
+            notification: None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
             completed_at: None,

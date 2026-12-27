@@ -1440,6 +1440,7 @@ pub(crate) async fn delegate_internal(
                     max_attempts: 1,
                     run_after: None,
                     runtime_fallback: worker_fallback,
+                    notification: None,
                 },
                 req.budget.max_runs.unwrap_or(default_runs),
             )

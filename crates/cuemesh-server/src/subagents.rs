@@ -553,6 +553,7 @@ async fn spawn_managed_child(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: effective_fallback,
+            notification: None,
         },
         &admission,
     )
@@ -1455,6 +1456,7 @@ pub(crate) async fn send_subagent_followup(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: effective_fallback,
+            notification: None,
         },
         &cuemesh_persist::Admission {
             goal: None,

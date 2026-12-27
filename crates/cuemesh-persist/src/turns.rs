@@ -4,7 +4,7 @@ pub(super) const TASK_COLUMNS: &str =
     "id, session_id, agent_id, kind, source, thread_id, worker_id,
     execution_dir, prompt, status, attempts, max_attempts, run_after, lease_until, lease_owner,
     last_error, created_at, updated_at, completed_at, options_json, context_json, lease_generation,
-    waiting_reason";
+    waiting_reason, notification";
 
 const BLOCKED_BY_PREDECESSOR: &str =
     "blocked_by_uncertain_predecessor: not dispatched; inspect the previous run before submitting new work";
@@ -22,7 +22,7 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
     connection.execute(
         &format!(
             "INSERT INTO tasks({TASK_COLUMNS}) VALUES
-            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22)"
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0, ?22, ?23)"
         ),
         params![
             task.id,
@@ -46,7 +46,8 @@ pub(super) fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<
             task.completed_at,
             task.options_json,
             task.context,
-            task.waiting_reason
+            task.waiting_reason,
+            task.notification
         ],
     )?;
     Ok(())

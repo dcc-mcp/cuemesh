@@ -103,6 +103,7 @@ pub(super) async fn create_session_run(
             max_attempts: 1,
             run_after: request.run_after,
             runtime_fallback: request.runtime_fallback,
+            notification: None,
         },
         &admission,
     )
@@ -321,6 +322,7 @@ pub(super) fn prompt_request<'a>(
         max_attempts: 1,
         run_after: None,
         runtime_fallback: None,
+        notification: None,
     }
 }
 
@@ -335,6 +337,7 @@ pub(super) struct TurnRequest<'a> {
     pub max_attempts: i64,
     pub run_after: Option<String>,
     pub runtime_fallback: Option<runtime_fallback::FallbackPolicy>,
+    pub notification: Option<&'a str>,
 }
 
 /// Give every DCC turn a stable host key so the claim query can serialize
@@ -753,6 +756,13 @@ async fn encode_turn(
     if let Some(policy) = runtime_fallback::from_context(context.as_ref()) {
         input.push(json!({ "runtime_fallback": policy }));
     }
+    // Only automatic personal scheduled runs may request silent clean-success
+    // delivery; all other sources and arbitrary client contexts ignore this.
+    let notification = (request.source == "schedule" && request.notification == Some("silent"))
+        .then(|| "silent".to_string());
+    if let Some(mode) = &notification {
+        input.push(json!({ "notification": mode }));
+    }
     let fingerprint = digest(&json!(input));
     let task = TaskRecord {
         id: format!("run_{}", Uuid::new_v4().simple()),
@@ -774,6 +784,7 @@ async fn encode_turn(
         lease_owner: None,
         lease_generation: 0,
         waiting_reason: None,
+        notification,
         last_error: None,
         created_at: timestamp.clone(),
         updated_at: timestamp,

@@ -243,6 +243,10 @@ pub async fn tick_scheduler_for(state: &AppState) {
                                 max_attempts: 1,
                                 run_after: None,
                                 runtime_fallback: fallback,
+                                notification: sched
+                                    .notification
+                                    .filter(|n| n.is_silent())
+                                    .map(ScheduleNotification::as_str),
                             },
                         )
                         .await
@@ -495,6 +499,7 @@ pub(crate) async fn dispatch_autonomy_task_inner(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: None,
+            notification: None,
         },
     )
     .await?;
@@ -618,6 +623,7 @@ pub(crate) async fn dispatch_proactive_pulse_inner(
         max_attempts: 1,
         run_after: None,
         runtime_fallback: None,
+        notification: None,
     };
     let task = match enqueue_turn(state, &session, make_req(heartbeat_options)).await {
         Ok(task) => task,
@@ -723,6 +729,7 @@ pub(crate) async fn dispatch_script_watch_event(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: None,
+            notification: None,
         },
     )
     .await;

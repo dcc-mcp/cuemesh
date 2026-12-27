@@ -546,6 +546,10 @@ pub struct TaskRecord {
     /// Machine-readable reason a queued run cannot be dispatched yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<String>,
+    /// Server-assigned notification policy for automatic scheduled runs
+    /// (`"silent"` suppresses clean-success inbox/conversation notifications).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<String>,
     pub last_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,

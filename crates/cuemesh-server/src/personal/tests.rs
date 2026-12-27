@@ -699,3 +699,91 @@ fn identity_insert_keeps_undated_file_within_budget_and_archives_displaced_fact(
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn http_schedule_api_persists_preserves_and_reverts_notification_mode() {
+    use super::autonomy_api::{run_personal_schedule_now, save_personal_schedule};
+    use axum::extract::{Path, State};
+    use axum::Json;
+
+    let (_tmp, state) = pairing_test_state().await;
+    let path = || Path("lead".to_string());
+    let req = |value: serde_json::Value| {
+        Json(
+            serde_json::from_value::<super::autonomy_api::SavePersonalScheduleRequest>(value)
+                .unwrap(),
+        )
+    };
+
+    // Unknown/future notification values (such as on_condition) are rejected in batch 1.
+    assert!(
+        serde_json::from_value::<super::autonomy_api::SavePersonalScheduleRequest>(json!({
+            "name": "bad", "schedule_expr": "* * * * *", "prompt": "check",
+            "notification": "on_condition"
+        }))
+        .is_err()
+    );
+
+    // Omitting notification on create leaves it unset (defaults to always).
+    let created = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "name": "patrol", "schedule_expr": "* * * * *", "prompt": "check health"
+        })),
+    )
+    .await
+    .unwrap();
+    let id = created.0["schedules"][0]["id"].as_str().unwrap().to_string();
+    assert!(created.0["schedules"][0].get("notification").is_none());
+
+    // Explicit silent persists.
+    let silent = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "patrol", "schedule_expr": "* * * * *", "prompt": "check health",
+            "notification": "silent"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(silent.0["schedules"][0]["notification"], "silent");
+
+    // Editing without notification preserves silent.
+    let preserved = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "patrol renamed", "schedule_expr": "*/5 * * * *", "prompt": "check health"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preserved.0["schedules"][0]["notification"], "silent");
+
+    // Manual "run now" uses source=schedule but MUST NOT apply silent mode.
+    let manual = run_personal_schedule_now(
+        State(state.clone()),
+        Path(("lead".to_string(), id.clone())),
+    )
+    .await
+    .unwrap();
+    let manual_run_id = manual.0["run_id"].as_str().unwrap();
+    let manual_task = state.store.get_task(manual_run_id).await.unwrap().unwrap();
+    assert_eq!(manual_task.source, "schedule");
+    assert_eq!(manual_task.notification, None);
+
+    // Explicit always reverts silent.
+    let reverted = save_personal_schedule(
+        State(state.clone()),
+        path(),
+        req(json!({
+            "id": id, "name": "patrol renamed", "schedule_expr": "*/5 * * * *", "prompt": "check health",
+            "notification": "always"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reverted.0["schedules"][0]["notification"], "always");
+}

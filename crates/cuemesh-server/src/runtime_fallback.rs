@@ -571,6 +571,7 @@ mod tests {
             lease_owner: None,
             lease_generation: 1,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),

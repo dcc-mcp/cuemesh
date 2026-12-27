@@ -1445,6 +1445,7 @@ agents:
             thread_id: None,
             key: Some("idem-prepare-after-revoke"),
             runtime_fallback: None,
+            notification: None,
         },
         &admission,
     )
@@ -1466,6 +1467,7 @@ agents:
             thread_id: None,
             key: Some("idem-before-revoke"),
             runtime_fallback: None,
+            notification: None,
         },
         &admission,
     )

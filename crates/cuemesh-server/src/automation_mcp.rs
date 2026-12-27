@@ -614,6 +614,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         timezone,
         ignore_rate_limit_hold: request.ignore_rate_limit_hold,
         runtime_fallback,
+        notification: None,
         enabled: true,
         created_at: now(),
         last_run_at: None,

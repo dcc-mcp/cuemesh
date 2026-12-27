@@ -98,7 +98,8 @@ CREATE TRIGGER IF NOT EXISTS inbox_counters_delete AFTER DELETE ON inbox_items B
 END;
 CREATE VIEW IF NOT EXISTS inbox_next_revision AS
     SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM inbox_changes;
-CREATE TRIGGER IF NOT EXISTS inbox_conversation AFTER INSERT ON events
+DROP TRIGGER IF EXISTS inbox_conversation;
+CREATE TRIGGER inbox_conversation AFTER INSERT ON events
 WHEN NEW.event_type IN ('message.created', 'session.imported')
 BEGIN
     INSERT INTO inbox_items
@@ -118,14 +119,36 @@ BEGIN
             SELECT MAX(seq) FROM messages WHERE session_id = s.id))
         OR (NEW.event_type = 'message.created' AND m.id = json_extract(NEW.data_json, '$.message_id')
             AND t.source <> 'provider-check'
-            AND (m.role = 'assistant' OR t.source IN ('feishu', 'wecom', 'bridge')))
+            AND (m.role = 'assistant' OR t.source IN ('feishu', 'wecom', 'bridge'))
+            AND NOT (
+                COALESCE(t.source, '') = 'schedule'
+                AND COALESCE(t.notification, '') = 'silent'
+                AND m.role = 'assistant'
+                AND t.waiting_reason IS NULL
+                AND t.last_error IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM approvals a WHERE a.run_id = t.id AND a.status = 'pending'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM events req
+                    WHERE req.event_type = 'prompt.approval.requested'
+                      AND json_extract(req.data_json, '$.run_id') = t.id
+                      AND NOT EXISTS (
+                          SELECT 1 FROM events res
+                          WHERE res.event_type = 'prompt.approval.resolved'
+                            AND json_extract(res.data_json, '$.run_id') = t.id
+                            AND json_extract(res.data_json, '$.approval_id') = json_extract(req.data_json, '$.approval_id')
+                      )
+                )
+            ))
     )
     ON CONFLICT(id) DO UPDATE SET
         source=excluded.source, preview=excluded.preview, updated_at=excluded.updated_at,
         target=excluded.target, activity_revision=excluded.activity_revision,
         revision=excluded.revision, archived=0;
 END;
-CREATE TRIGGER IF NOT EXISTS inbox_run_outcome AFTER INSERT ON events
+DROP TRIGGER IF EXISTS inbox_run_outcome;
+CREATE TRIGGER inbox_run_outcome AFTER INSERT ON events
 WHEN NEW.event_type IN ('prompt.completed', 'prompt.failed', 'channel.reply.failed')
 BEGIN
     INSERT INTO inbox_items
@@ -144,7 +167,30 @@ BEGIN
     WHERE s.id = NEW.session_id AND (
         NEW.event_type = 'channel.reply.failed'
         OR (t.source <> 'provider-check'
-            AND (NEW.event_type = 'prompt.failed' OR t.source NOT IN ('web', 'feishu', 'wecom', 'bridge', 'ag-ui', 'a2a')))
+            AND (NEW.event_type = 'prompt.failed'
+                OR (t.source NOT IN ('web', 'feishu', 'wecom', 'bridge', 'ag-ui', 'a2a')
+                    AND NOT (
+                        COALESCE(t.source, '') = 'schedule'
+                        AND COALESCE(t.notification, '') = 'silent'
+                        AND t.status = 'completed'
+                        AND t.completed_at IS NOT NULL
+                        AND t.waiting_reason IS NULL
+                        AND t.last_error IS NULL
+                        AND NOT EXISTS (
+                            SELECT 1 FROM approvals a WHERE a.run_id = t.id AND a.status = 'pending'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM events req
+                            WHERE req.event_type = 'prompt.approval.requested'
+                              AND json_extract(req.data_json, '$.run_id') = t.id
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM events res
+                                  WHERE res.event_type = 'prompt.approval.resolved'
+                                    AND json_extract(res.data_json, '$.run_id') = t.id
+                                    AND json_extract(res.data_json, '$.approval_id') = json_extract(req.data_json, '$.approval_id')
+                              )
+                        )
+                    ))))
     )
     ON CONFLICT(id) DO NOTHING;
 END;
@@ -180,4 +226,73 @@ BEGIN
         activity_revision=(SELECT n FROM inbox_next_revision),
         revision=(SELECT n FROM inbox_next_revision)
     WHERE id = 'approval:' || NEW.id;
+END;
+DROP TRIGGER IF EXISTS inbox_runtime_approval_insert;
+CREATE TRIGGER inbox_runtime_approval_insert AFTER INSERT ON events
+WHEN NEW.event_type = 'prompt.approval.requested'
+ AND json_extract(NEW.data_json, '$.run_id') IS NOT NULL
+ AND json_extract(NEW.data_json, '$.approval_id') IS NOT NULL
+BEGIN
+    INSERT INTO inbox_items
+        (id, kind, agent_id, source, title, preview, updated_at, target, activity_revision, revision, pending)
+    SELECT
+        'runtime_approval:' || json_extract(NEW.data_json, '$.run_id') || ':' || json_extract(NEW.data_json, '$.approval_id'),
+        'approval',
+        s.agent_id,
+        'runtime_approval',
+        COALESCE(NULLIF(json_extract(NEW.data_json, '$.title'), ''), 'Input requested'),
+        substr(COALESCE(json_extract(NEW.data_json, '$.detail'), json_extract(NEW.data_json, '$.title'), ''), 1, 240),
+        NEW.created_at,
+        json_object(
+            'approval_id', json_extract(NEW.data_json, '$.approval_id'),
+            'run_id', json_extract(NEW.data_json, '$.run_id'),
+            'session_id', NEW.session_id,
+            'runtime_approval', json('true')
+        ),
+        n, n,
+        CASE WHEN EXISTS (
+            SELECT 1 FROM events res
+            WHERE res.event_type = 'prompt.approval.resolved'
+              AND json_extract(res.data_json, '$.run_id') = json_extract(NEW.data_json, '$.run_id')
+              AND json_extract(res.data_json, '$.approval_id') = json_extract(NEW.data_json, '$.approval_id')
+        ) THEN 0 ELSE 1 END
+    FROM sessions s
+    CROSS JOIN inbox_next_revision
+    WHERE s.id = NEW.session_id
+      AND NOT EXISTS (
+          SELECT 1 FROM tasks t
+          WHERE t.id = json_extract(NEW.data_json, '$.run_id')
+            AND t.status IN ('failed', 'cancelled')
+      )
+    ON CONFLICT(id) DO NOTHING;
+END;
+DROP TRIGGER IF EXISTS inbox_runtime_approval_resolve;
+CREATE TRIGGER inbox_runtime_approval_resolve AFTER INSERT ON events
+WHEN NEW.event_type = 'prompt.approval.resolved'
+ AND json_extract(NEW.data_json, '$.run_id') IS NOT NULL
+ AND json_extract(NEW.data_json, '$.approval_id') IS NOT NULL
+BEGIN
+    UPDATE inbox_items SET
+        title = CASE WHEN json_extract(NEW.data_json, '$.outcome') = 'expired'
+                     THEN 'Input expired' ELSE 'Input resolved' END,
+        pending = 0,
+        updated_at = NEW.created_at,
+        activity_revision = (SELECT n FROM inbox_next_revision),
+        revision = (SELECT n FROM inbox_next_revision)
+    WHERE id = 'runtime_approval:' || json_extract(NEW.data_json, '$.run_id') || ':' || json_extract(NEW.data_json, '$.approval_id')
+      AND pending = 1;
+END;
+DROP TRIGGER IF EXISTS inbox_runtime_approval_terminal;
+CREATE TRIGGER inbox_runtime_approval_terminal AFTER UPDATE OF status ON tasks
+WHEN NEW.status IN ('failed', 'cancelled') AND OLD.status <> NEW.status
+BEGIN
+    UPDATE inbox_items SET
+        title = 'Input expired',
+        pending = 0,
+        updated_at = NEW.updated_at,
+        activity_revision = (SELECT n FROM inbox_next_revision),
+        revision = (SELECT n FROM inbox_next_revision)
+    WHERE source = 'runtime_approval'
+      AND pending = 1
+      AND json_extract(target, '$.run_id') = NEW.id;
 END;

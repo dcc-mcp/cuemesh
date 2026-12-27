@@ -456,4 +456,266 @@ mod tests {
         assert_eq!(live, rebuilt);
         assert_eq!(live, before); // item stayed active-unread: no net change
     }
+
+    #[tokio::test]
+    async fn silent_scheduled_clean_success_suppresses_inbox_and_preserves_history() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let ts = "2026-06-01T00:00:00Z";
+        let session = SessionRecord {
+            id: "s-sched".into(),
+            agent_id: "agent-a".into(),
+            status: "open".into(),
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            closed_at: None,
+        };
+        store.upsert_session(&session).await.unwrap();
+
+        let make_task = |id: &str, source: &str, notification: Option<&str>| TaskRecord {
+            id: id.into(),
+            session_id: Some("s-sched".into()),
+            agent_id: "agent-a".into(),
+            kind: "prompt".into(),
+            source: source.into(),
+            thread_id: Some("s-sched".into()),
+            worker_id: None,
+            execution_dir: None,
+            prompt: format!("prompt for {id}"),
+            options_json: None,
+            context: None,
+            status: "queued".into(),
+            attempts: 0,
+            max_attempts: 1,
+            run_after: ts.into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 0,
+            waiting_reason: None,
+            notification: notification.map(str::to_owned),
+            last_error: None,
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            completed_at: None,
+        };
+
+        let finish_ok = |task: &TaskRecord, msg_id: &str, text: &str| {
+            let mut done = task.clone();
+            done.status = "completed".into();
+            done.attempts = 1;
+            done.completed_at = Some(ts.into());
+            let msg = MessageRecord {
+                id: msg_id.into(),
+                session_id: "s-sched".into(),
+                role: "assistant".into(),
+                content: text.into(),
+                seq: 0,
+                context: None,
+                created_at: ts.into(),
+            };
+            (done, msg)
+        };
+        let claim = |store: &SqliteStore, id: &str| {
+            let conn = store.connection().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status='running', attempts=1, lease_owner='w', lease_until='2099-01-01T00:00:00Z', lease_generation=1 WHERE id=?1",
+                params![id],
+            )
+            .unwrap();
+        };
+
+        // Seed an existing archived + pinned conversation so we can verify silent runs
+        // never reopen archived conversations, touch pinned state, or bump unread/changes.
+        let seed_task = make_task("run_seed", "web", None);
+        store.upsert_task(&seed_task).await.unwrap();
+        claim(&store, "run_seed");
+        let (mut seed_done, seed_msg) = finish_ok(&seed_task, "msg_seed", "Initial reply");
+        seed_done.lease_owner = Some("w".into());
+        seed_done.lease_generation = 1;
+        assert!(store
+            .finish_claimed_task(&seed_done, Some(&seed_msg), None)
+            .await
+            .unwrap());
+        let conv = store.inbox_item("conversation:s-sched").await.unwrap();
+        let conv = store
+            .edit_inbox(
+                "conversation:s-sched",
+                InboxEdit::Read(conv["activity_revision"].as_i64().unwrap()),
+            )
+            .await
+            .unwrap();
+        let conv = store
+            .edit_inbox(
+                "conversation:s-sched",
+                InboxEdit::Preferences {
+                    revision: conv["revision"].as_i64().unwrap(),
+                    pinned: Some(true),
+                    archived: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv["archived"], true);
+        assert_eq!(conv["pinned"], true);
+        assert_eq!(conv["unread"], false);
+        let changes_before = store.inbox_changes(0).await.unwrap().len();
+
+        // 1. Clean successful silent scheduled run: zero inbox churn, full history preserved.
+        let silent = make_task("run_silent_ok", "schedule", Some("silent"));
+        store.upsert_task(&silent).await.unwrap();
+        claim(&store, "run_silent_ok");
+        let (mut silent_done, silent_msg) = finish_ok(&silent, "msg_silent", "All healthy");
+        silent_done.lease_owner = Some("w".into());
+        silent_done.lease_generation = 1;
+        assert!(store
+            .finish_claimed_task(&silent_done, Some(&silent_msg), None)
+            .await
+            .unwrap());
+        assert!(store.inbox_item("run_outcome:run_silent_ok").await.is_err());
+        assert_eq!(
+            store.inbox_changes(0).await.unwrap().len(),
+            changes_before
+        );
+        let conv_after = store.inbox_item("conversation:s-sched").await.unwrap();
+        assert_eq!(conv_after["archived"], true);
+        assert_eq!(conv_after["pinned"], true);
+        assert_eq!(conv_after["unread"], false);
+        assert_eq!(conv_after["revision"], conv["revision"]);
+        // History and events are fully retained.
+        let stored_task = store.get_task("run_silent_ok").await.unwrap().unwrap();
+        assert_eq!(stored_task.status, "completed");
+        assert_eq!(stored_task.notification.as_deref(), Some("silent"));
+        let messages = store.list_messages("s-sched").await.unwrap();
+        assert!(messages.iter().any(|m| m.id == "msg_silent"));
+        let events = store.list_events("s-sched", 0).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.event_type == "prompt.completed" && e.data["run_id"] == "run_silent_ok"));
+
+        // 2. Manual/default scheduled run (`notification = None`) still notifies normally.
+        let normal_sched = make_task("run_sched_default", "schedule", None);
+        store.upsert_task(&normal_sched).await.unwrap();
+        claim(&store, "run_sched_default");
+        let (mut ns_done, ns_msg) = finish_ok(&normal_sched, "msg_sched_default", "Manual check");
+        ns_done.lease_owner = Some("w".into());
+        ns_done.lease_generation = 1;
+        assert!(store
+            .finish_claimed_task(&ns_done, Some(&ns_msg), None)
+            .await
+            .unwrap());
+        assert!(store
+            .inbox_item("run_outcome:run_sched_default")
+            .await
+            .is_ok());
+        let conv_reopened = store.inbox_item("conversation:s-sched").await.unwrap();
+        assert_eq!(conv_reopened["archived"], false);
+        assert_eq!(conv_reopened["unread"], true);
+
+        // 3. Silent scheduled failure still produces a `run_outcome` item.
+        let failed = make_task("run_silent_fail", "schedule", Some("silent"));
+        store.upsert_task(&failed).await.unwrap();
+        claim(&store, "run_silent_fail");
+        let mut failed_done = failed.clone();
+        failed_done.status = "failed".into();
+        failed_done.attempts = 1;
+        failed_done.lease_owner = Some("w".into());
+        failed_done.lease_generation = 1;
+        failed_done.last_error = Some("disk full".into());
+        failed_done.completed_at = Some(ts.into());
+        assert!(store
+            .finish_claimed_task(&failed_done, None, None)
+            .await
+            .unwrap());
+        let fail_item = store
+            .inbox_item("run_outcome:run_silent_fail")
+            .await
+            .unwrap();
+        assert_eq!(fail_item["title"], "Run failed");
+
+        // 4. Channel delivery failure always produces a `delivery_issue` item.
+        let delivery_evt = EventRecord {
+            id: "evt_delivery_fail".into(),
+            session_id: "s-sched".into(),
+            event_type: "channel.reply.failed".into(),
+            data: json!({"run_id": "run_silent_ok", "channel_id": "wecom", "error": "timeout"}),
+            seq: 0,
+            created_at: ts.into(),
+        };
+        store.append_event(&delivery_evt).await.unwrap();
+        let del_item = store
+            .inbox_item("delivery_issue:evt_delivery_fail")
+            .await
+            .unwrap();
+        assert_eq!(del_item["kind"], "delivery_issue");
+
+        // 5. Runtime approval request becomes immediately visible and idempotent on replay,
+        //    and resolving/expiring clears pending state without duplicates.
+        let running = make_task("run_rt_appr", "schedule", Some("silent"));
+        store.upsert_task(&running).await.unwrap();
+        let req_evt = EventRecord {
+            id: "evt_rt_req_1".into(),
+            session_id: "s-sched".into(),
+            event_type: "prompt.approval.requested".into(),
+            data: json!({"run_id": "run_rt_appr", "approval_id": "appr_rt_1", "title": "Confirm action", "detail": "Need input"}),
+            seq: 0,
+            created_at: ts.into(),
+        };
+        store.append_event(&req_evt).await.unwrap();
+        let rt_item = store
+            .inbox_item("runtime_approval:run_rt_appr:appr_rt_1")
+            .await
+            .unwrap();
+        assert_eq!(rt_item["kind"], "approval");
+        assert_eq!(rt_item["pending"], true);
+        assert_eq!(rt_item["target"]["run_id"], "run_rt_appr");
+        assert_eq!(live_counters(&store).1, 1);
+
+        // Replay of the same request does not duplicate or reopen.
+        let req_replay = EventRecord {
+            id: "evt_rt_req_1_replay".into(),
+            ..req_evt.clone()
+        };
+        store.append_event(&req_replay).await.unwrap();
+        assert_eq!(live_counters(&store).1, 1);
+
+        // Resolve clears pending.
+        let res_evt = EventRecord {
+            id: "evt_rt_res_1".into(),
+            session_id: "s-sched".into(),
+            event_type: "prompt.approval.resolved".into(),
+            data: json!({"run_id": "run_rt_appr", "approval_id": "appr_rt_1", "option_id": "allow"}),
+            seq: 0,
+            created_at: ts.into(),
+        };
+        store.append_event(&res_evt).await.unwrap();
+        let rt_resolved = store
+            .inbox_item("runtime_approval:run_rt_appr:appr_rt_1")
+            .await
+            .unwrap();
+        assert_eq!(rt_resolved["pending"], false);
+        assert_eq!(live_counters(&store).1, 0);
+
+        // Cancelling a run clears any still-pending runtime approval.
+        let cancel_run = make_task("run_rt_cancel", "schedule", Some("silent"));
+        store.upsert_task(&cancel_run).await.unwrap();
+        let req_cancel = EventRecord {
+            id: "evt_rt_req_cancel".into(),
+            session_id: "s-sched".into(),
+            event_type: "prompt.approval.requested".into(),
+            data: json!({"run_id": "run_rt_cancel", "approval_id": "appr_rt_c", "title": "Wait"}),
+            seq: 0,
+            created_at: ts.into(),
+        };
+        store.append_event(&req_cancel).await.unwrap();
+        assert_eq!(live_counters(&store).1, 1);
+        store.cancel_task("run_rt_cancel", ts).await.unwrap();
+        let rt_cancelled = store
+            .inbox_item("runtime_approval:run_rt_cancel:appr_rt_c")
+            .await
+            .unwrap();
+        assert_eq!(rt_cancelled["pending"], false);
+        assert_eq!(live_counters(&store).1, 0);
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+    }
 }

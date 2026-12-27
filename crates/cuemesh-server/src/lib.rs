@@ -2803,6 +2803,7 @@ async fn create_task(
             max_attempts: request.max_attempts,
             run_after: request.run_after,
             runtime_fallback: request.runtime_fallback,
+            notification: None,
         },
     )
     .await?;

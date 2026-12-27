@@ -429,6 +429,7 @@ async fn release_makes_run_after_due_for_claim_and_covers_disabled_setting_and_i
             lease_owner: None,
             lease_generation: 0,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: at.clone(),
             updated_at: at.clone(),

@@ -375,6 +375,7 @@ pub(crate) async fn start_personal_run(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: None,
+            notification: None,
         },
         &personal_admission(req.parent_run_id),
     )
@@ -617,6 +618,7 @@ pub(crate) async fn steer_personal_run(
             max_attempts: 1,
             run_after: None,
             runtime_fallback: None,
+            notification: None,
         },
         &personal_admission((!dispatch).then(|| run_id.clone())),
     )

@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("handoff_sender.sql"),
     include_str!("issues.sql"),
     include_str!("postgres/009_task_waiting_reason.sql"),
+    include_str!("postgres/010_schedule_notification.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 

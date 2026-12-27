@@ -10,6 +10,7 @@ const STEPS: &[Step] = &[
     baseline,
     subscription_migration::upgrade_sqlite,
     task_waiting_reason,
+    schedule_notification_and_runtime_approvals,
 ];
 
 fn version(connection: &rusqlite::Connection) -> Result<usize, PersistError> {
@@ -216,6 +217,7 @@ fn baseline(db: &Connection) -> Result<(), PersistError> {
         ("tasks", "options_json", "TEXT"),
         ("tasks", "context_json", "TEXT"),
         ("tasks", "waiting_reason", "TEXT"),
+        ("tasks", "notification", "TEXT"),
         ("messages", "context_json", "TEXT"),
     ] {
         ensure_column(connection, table, name, definition)?;
@@ -248,6 +250,12 @@ fn baseline(db: &Connection) -> Result<(), PersistError> {
 fn task_waiting_reason(db: &Connection) -> Result<(), PersistError> {
     let connection = db.sqlite().expect("SQLite migration");
     ensure_column(connection, "tasks", "waiting_reason", "TEXT")
+}
+
+fn schedule_notification_and_runtime_approvals(db: &Connection) -> Result<(), PersistError> {
+    let connection = db.sqlite().expect("SQLite migration");
+    ensure_column(connection, "tasks", "notification", "TEXT")?;
+    inbox::migrate(connection)
 }
 
 fn ensure_column(

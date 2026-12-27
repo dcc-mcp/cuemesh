@@ -352,6 +352,7 @@ mod tests {
             lease_owner: Some("test-owner".into()),
             lease_generation: 0,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: "2026-12-21T00:00:00Z".into(),
             updated_at: "2026-12-21T00:00:00Z".into(),

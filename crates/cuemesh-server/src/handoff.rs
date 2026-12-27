@@ -91,6 +91,7 @@ async fn dispatch(state: &AppState, session_id: &str) -> Result<(), ServerError>
             max_attempts: 1,
             run_after: None,
             runtime_fallback: None,
+            notification: None,
         },
         &Default::default(),
     )

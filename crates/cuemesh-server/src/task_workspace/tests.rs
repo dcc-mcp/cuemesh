@@ -141,6 +141,7 @@ agents:
             lease_owner: None,
             lease_generation: 1,
             waiting_reason: None,
+            notification: None,
             last_error: None,
             created_at: now(),
             updated_at: now(),
