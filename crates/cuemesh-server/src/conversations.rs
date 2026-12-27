@@ -690,28 +690,11 @@ async fn encode_turn(
                 .options
                 .encode_with_skills(entrypoint, &allowed_skills)?;
             // Bind task execution_dir to the session's configured worktree/project_dir,
-            // falling back to the agent's active registered project when present on disk.
-            let bound_project_dir =
-                super::load_session_threads_meta(state)
-                    .await
-                    .ok()
-                    .and_then(|(_, map)| {
-                        map.get(&session.id).and_then(|meta| {
-                            meta.get("worktree_path")
-                                .or_else(|| meta.get("project_dir"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
-                                .map(str::to_owned)
-                        })
-                    });
-            let bound_project_dir = match bound_project_dir {
-                Some(dir) => Some(dir),
-                None => {
-                    crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id)
-                        .await
-                }
-            };
+            // validating each candidate separately so a deleted worktree does not hide a
+            // valid project_dir. When falling back to the agent's active registered project,
+            // persist that binding on the session so later project switches do not redirect
+            // subsequent turns in this conversation.
+            let bound_project_dir = resolve_and_bind_session_project_dir(state, &session).await;
             let eff_model = request
                 .options
                 .model
@@ -997,6 +980,47 @@ pub(super) async fn await_output(
                 ));
             }
             _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+async fn resolve_and_bind_session_project_dir(
+    state: &AppState,
+    session: &SessionRecord,
+) -> Option<String> {
+    let valid_dir = |meta: &Value, key: &str| {
+        meta.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+            .map(str::to_owned)
+    };
+    let bound_project_dir =
+        super::load_session_threads_meta(state)
+            .await
+            .ok()
+            .and_then(|(_, map)| {
+                map.get(&session.id).and_then(|meta| {
+                    valid_dir(meta, "worktree_path").or_else(|| valid_dir(meta, "project_dir"))
+                })
+            });
+    match bound_project_dir {
+        Some(dir) => Some(dir),
+        None => {
+            let active =
+                crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id).await;
+            if let Some(dir) = &active {
+                let _ = super::apply_session_meta_patch(
+                    state,
+                    session,
+                    super::UpdateSessionRequest {
+                        project_dir: Some(dir.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            }
+            active
         }
     }
 }
@@ -2095,6 +2119,83 @@ mod tests {
             assert_eq!(receipts[0].state, expected_state);
             assert_eq!(receipts[0].termination_reason, Some(expected_reason));
         }
+    }
+
+    #[tokio::test]
+    async fn session_project_binding_falls_back_past_deleted_worktree_and_pins_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        let deleted_wt = dir.path().join("deleted-wt");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let (tmp, state, _claim, session_id) = test_state_with_running_task("run_bind_test").await;
+        let session = state.store.get_session(&session_id).await.unwrap().unwrap();
+        let proj_a_str = proj_a.to_string_lossy().into_owned();
+        let proj_b_str = proj_b.to_string_lossy().into_owned();
+
+        // Deleted worktree_path must not hide a valid project_dir.
+        super::apply_session_meta_patch(
+            &state,
+            &session,
+            super::UpdateSessionRequest {
+                worktree_path: Some(deleted_wt.to_string_lossy().into_owned()),
+                project_dir: Some(proj_a_str.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let resolved = resolve_and_bind_session_project_dir(&state, &session).await;
+        assert_eq!(resolved.as_deref(), Some(proj_a_str.as_str()));
+
+        // A session without directory metadata pins the active registered project on first turn
+        // so later active-project switches do not redirect this session.
+        let mut state_with_ws = state.clone();
+        state_with_ws.accounts = std::sync::Arc::new(crate::accounts::AccountRegistry::new(
+            Some(tmp.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        state_with_ws
+            .accounts
+            .create_account("work", None, Default::default(), false)
+            .unwrap();
+        let isolated = state_with_ws.for_account_id("work").await.unwrap();
+        let fresh_session = new_session("buddy");
+        isolated.store.upsert_session(&fresh_session).await.unwrap();
+        let ws = crate::personal::workspace_root(&isolated, "buddy");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("projects.json"),
+            serde_json::to_string(&json!({
+                "active_project_id": "proj-a",
+                "projects": [
+                    { "id": "proj-a", "name": "A", "kind": "local_workspace", "path": proj_a_str, "source": "created" },
+                    { "id": "proj-b", "name": "B", "kind": "local_workspace", "path": proj_b_str, "source": "created" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let first = resolve_and_bind_session_project_dir(&isolated, &fresh_session).await;
+        assert_eq!(first.as_deref(), Some(proj_a_str.as_str()));
+
+        // Switch active project to B; fresh_session must stay bound to A.
+        std::fs::write(
+            ws.join("projects.json"),
+            serde_json::to_string(&json!({
+                "active_project_id": "proj-b",
+                "projects": [
+                    { "id": "proj-a", "name": "A", "kind": "local_workspace", "path": proj_a_str, "source": "created" },
+                    { "id": "proj-b", "name": "B", "kind": "local_workspace", "path": proj_b_str, "source": "created" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let second = resolve_and_bind_session_project_dir(&isolated, &fresh_session).await;
+        assert_eq!(second.as_deref(), Some(proj_a_str.as_str()));
     }
 }
 

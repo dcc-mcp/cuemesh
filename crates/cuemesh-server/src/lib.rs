@@ -370,8 +370,9 @@ impl AppState {
     }
 
     /// Resolve the effective working directory for an ACP runtime launch:
-    /// prefer the in-memory bound worktree cwd or persisted task worktree when
-    /// present, otherwise fall back to the entrypoint's configured cwd.
+    /// prefer the in-memory bound worktree cwd, persisted task worktree, or
+    /// validated task `execution_dir`, otherwise fall back to the entrypoint's
+    /// configured cwd.
     async fn task_cwd(
         &self,
         task: Option<&TaskRecord>,
@@ -384,6 +385,14 @@ impl AppState {
         if let Some(task) = task {
             if let Some(cwd) = task_workspace::load_cwd(self, task).await {
                 return Some(cwd);
+            }
+            if let Some(cwd) = task
+                .execution_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty() && std::path::Path::new(cwd).is_dir())
+            {
+                return Some(cwd.to_owned());
             }
         }
         entrypoint_cwd(entrypoint)

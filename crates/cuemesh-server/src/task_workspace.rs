@@ -439,6 +439,34 @@ pub(super) async fn prepare(
         runtime_capable(state, entrypoint).await
     };
     if !supported {
+        // Native runtimes (Codex app-server / Claude CLI) consume task.execution_dir
+        // directly instead of CueMesh-managed git worktrees. Allow unclassified
+        // non-coding conversations to run in their selected project directory while
+        // continuing to block coding tasks, registered-origin checks, and explicit
+        // repository_write requests.
+        if !coding
+            && !registered_origin
+            && explicit.is_none()
+            && (crate::codex_app_server::matches(entrypoint) || crate::is_claude_cli(entrypoint))
+        {
+            if let Some(cwd) = task
+                .execution_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+            {
+                details.insert("cwd".into(), json!(cwd));
+            }
+            let _ = record_mode(
+                state,
+                task,
+                MODE_FALLBACK,
+                Some("runtime does not support isolated worktrees"),
+                details,
+            )
+            .await;
+            return Ok(None);
+        }
         return handle_unavailable(
             state,
             task,

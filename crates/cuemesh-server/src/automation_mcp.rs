@@ -818,12 +818,14 @@ async fn get_workspace_environment_tool(scope: &Scope, args: Value) -> Result<Va
     }
     let active_project = {
         let _guard = projects_lock().lock().await;
-        let store = load_projects_store(&root)?;
-        store
-            .active_project_id
-            .as_deref()
-            .and_then(|id| store.projects.iter().find(|p| p.id == id))
-            .cloned()
+        match load_projects_store(&root) {
+            Ok(store) => store
+                .active_project_id
+                .as_deref()
+                .and_then(|id| store.projects.iter().find(|p| p.id == id))
+                .cloned(),
+            Err(_) => None,
+        }
     };
     Ok(json!({
         "cuemesh": {
@@ -1646,9 +1648,20 @@ fn slugify_project_name(name: &str) -> String {
     }
 }
 
+fn strip_windows_verbatim_str(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+    let stripped = strip_windows_verbatim_str(&raw);
+    if stripped.len() != raw.len() {
         std::path::PathBuf::from(stripped)
     } else {
         path
@@ -1733,7 +1746,7 @@ fn canonical_path_string(path: &std::path::Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    strip_windows_verbatim_str(&raw)
 }
 
 async fn collect_session_meta_projects(
@@ -1744,6 +1757,13 @@ async fn collect_session_meta_projects(
     if let Ok((_, meta_map)) = super::load_session_threads_meta(state).await {
         if let Some(map) = meta_map.as_object() {
             for meta in map.values() {
+                if meta
+                    .get("deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 if let Some(dir) = meta
                     .get("project_dir")
                     .and_then(Value::as_str)
@@ -1856,12 +1876,17 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     if !scope.active.load(Ordering::SeqCst) {
         return Err(invalid("Automation session has ended"));
     }
-    let name = request.name.trim();
-    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+    let raw_name = request.name.trim();
+    if raw_name.is_empty()
+        || raw_name.chars().count() > 128
+        || raw_name.chars().any(char::is_control)
+    {
         return Err(invalid(
             "Project name must be 1 to 128 printable characters",
         ));
     }
+    let redacted_name = redact_secrets(raw_name);
+    let name = redacted_name.trim();
     let on_collision = request.on_collision.as_deref().unwrap_or("error");
     if !matches!(on_collision, "error" | "reuse" | "suffix") {
         return Err(invalid(format!(
@@ -1932,6 +1957,9 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     };
 
     let _guard = projects_lock().lock().await;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
     let mut store = load_projects_store(&workspace)?;
 
     // Idempotent retry: same normalized name and same canonical path.
@@ -1956,6 +1984,8 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
 
     // Prevent duplicate project IDs when the same canonical path is registered under a different name.
     // On retry with on_collision='suffix', reuse the previously suffixed entry for the same path.
+    // When creating a new project whose slug collides with an existing directory (e.g. 'My App' vs 'My-App')
+    // and on_collision='suffix', fall through to the suffix loop to allocate '<name>-2'.
     if let Some(existing) = store
         .projects
         .iter()
@@ -1977,20 +2007,32 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                 "selected": store.active_project_id.as_deref() == Some(project.id.as_str()),
             }));
         }
-        return Err(invalid(format!(
-            "Project path is already registered as '{}' (id: {}, path: {})",
-            existing.name, existing.id, existing.path
-        )));
+        if !(on_collision == "suffix" && source == "created") {
+            return Err(invalid(format!(
+                "Project path is already registered as '{}' (id: {}, path: {})",
+                existing.name, existing.id, existing.path
+            )));
+        }
     }
 
-    // Handle name collision with a different path.
+    // Handle name collision (or created slug/path collision under on_collision='suffix').
     let mut final_name = target_name.clone();
     let mut final_path = target_path.clone();
-    if let Some(existing) = store
+    let colliding = store
         .projects
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(&target_name))
-    {
+        .or_else(|| {
+            (source == "created" && on_collision == "suffix")
+                .then(|| {
+                    store
+                        .projects
+                        .iter()
+                        .find(|p| paths_equal(&p.path, &target_path))
+                })
+                .flatten()
+        });
+    if let Some(existing) = colliding {
         match on_collision {
             "reuse" => {
                 let project = existing.clone();
@@ -2129,6 +2171,9 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
     }
     let workspace = workspace_root(&scope.state, &scope.agent);
     let _guard = projects_lock().lock().await;
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(invalid("Automation session has ended"));
+    }
     let mut store = load_projects_store(&workspace)?;
     let matches_request = |p: &RegisteredProject| {
         if let Some(id) = request
@@ -2162,6 +2207,9 @@ async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
         existing.clone()
     } else {
         let discovered = collect_session_meta_projects(&scope.state, &store.projects).await;
+        if !scope.active.load(Ordering::SeqCst) {
+            return Err(invalid("Automation session has ended"));
+        }
         let Some(found) = discovered.into_iter().find(|p| matches_request(p)) else {
             return Err(invalid(
                 "Project not found; provide a valid id, name, or path",
@@ -4144,6 +4192,166 @@ mod tests {
             std::fs::read_to_string(&store_file).unwrap(),
             "{not valid json"
         );
+
+        // Corrupted projects.json must degrade activeProject to null on get_workspace_environment.
+        let env_after_corrupt_resp = invoke(
+            &scope,
+            "tools/call",
+            json!({ "name": "get_workspace_environment", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(
+            env_after_corrupt_resp["isError"], false,
+            "{}",
+            env_after_corrupt_resp
+        );
+        let env_after_corrupt: Value = serde_json::from_str(
+            env_after_corrupt_resp["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env_after_corrupt["cuemesh"]["activeProject"], Value::Null);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_handles_unc_and_drive_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\project"),
+            r"\\server\share\project"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\workspace\project"),
+            r"C:\workspace\project"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str("/tmp/workspace/project"),
+            "/tmp/workspace/project"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_hardening_deleted_session_redaction_slug_suffix_and_lock_recheck() {
+        use crate::context_recall::tests::state;
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = state().await;
+        root.accounts = Arc::new(accounts::AccountRegistry::new(
+            Some(dir.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        root.accounts
+            .create_account("work", None, Default::default(), false)
+            .unwrap();
+        let isolated = root.for_account_id("work").await.unwrap();
+        let scope = Scope {
+            state: isolated.clone(),
+            agent: "buddy".into(),
+            run: "run_proj_harden".into(),
+            lease_generation: 1,
+            session_id: Some("sess-proj-harden".into()),
+            active: Arc::new(AtomicBool::new(true)),
+            session_meta: Arc::new(std::sync::Mutex::new(SessionMeta::default())),
+        };
+        let ws = workspace_root(&scope.state, &scope.agent);
+
+        // Deleted session project_dir must not be discovered by list_projects or select_project.
+        let deleted_dir = ws.join("deleted-session-proj");
+        std::fs::create_dir_all(&deleted_dir).unwrap();
+        let live_dir = ws.join("live-session-proj");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let (rev, _) = crate::load_session_threads_meta(&isolated).await.unwrap();
+        isolated
+            .store
+            .replace_settings(
+                crate::SESSION_THREADS_SETTINGS_KEY,
+                rev,
+                json!({
+                    "sess-deleted": {
+                        "deleted": true,
+                        "project_dir": deleted_dir.to_string_lossy()
+                    },
+                    "sess-live": {
+                        "deleted": false,
+                        "project_dir": live_dir.to_string_lossy()
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let listed = list_projects_tool(&scope, json!({})).await.unwrap();
+        let names: Vec<&str> = listed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(names.contains(&"live-session-proj"));
+        assert!(!names.contains(&"deleted-session-proj"));
+        assert!(
+            select_project_tool(&scope, json!({ "path": deleted_dir.to_string_lossy() }))
+                .await
+                .is_err()
+        );
+
+        // Secret-like tokens in project names must be redacted before persisting or echoing.
+        let secret = "supersecret123";
+        let redacted =
+            create_project_tool(&scope, json!({ "name": format!("Demo token={secret}") }))
+                .await
+                .unwrap();
+        let echoed_name = redacted["project"]["name"].as_str().unwrap();
+        assert!(
+            !echoed_name.contains(secret),
+            "secret leaked: {echoed_name}"
+        );
+        assert!(
+            echoed_name.contains("[REDACTED]"),
+            "expected redaction marker: {echoed_name}"
+        );
+        let raw_store = std::fs::read_to_string(projects_store_path(&ws)).unwrap();
+        assert!(
+            !raw_store.contains(secret),
+            "secret persisted in projects.json"
+        );
+
+        // Slug collision ('My App' vs 'My-App') under on_collision='suffix' must create 'My-App-2'.
+        let first = create_project_tool(&scope, json!({ "name": "My App" }))
+            .await
+            .unwrap();
+        assert_eq!(first["created"], true);
+        let second = create_project_tool(
+            &scope,
+            json!({ "name": "My-App", "on_collision": "suffix" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["created"], true);
+        assert_eq!(second["project"]["name"], "My-App-2");
+        assert_ne!(second["project"]["path"], first["project"]["path"]);
+        let second_retry = create_project_tool(
+            &scope,
+            json!({ "name": "My-App", "on_collision": "suffix" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second_retry["reused"], true);
+        assert_eq!(second_retry["project"]["id"], second["project"]["id"]);
+
+        // Revoking scope.active while waiting for projects_lock must prevent filesystem/store mutations.
+        let guard = projects_lock().lock().await;
+        let revoked_scope = scope.clone();
+        let active_flag = Arc::new(AtomicBool::new(true));
+        let mut revoked_scope = revoked_scope;
+        revoked_scope.active = active_flag.clone();
+        let handle = tokio::spawn(async move {
+            create_project_tool(&revoked_scope, json!({ "name": "AfterRevoke" })).await
+        });
+        tokio::task::yield_now().await;
+        active_flag.store(false, Ordering::SeqCst);
+        drop(guard);
+        let result = handle.await.unwrap();
+        assert!(result.is_err());
+        assert!(!ws.join("projects").join("afterrevoke").exists());
     }
 
     #[tokio::test]

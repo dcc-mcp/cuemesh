@@ -1319,3 +1319,50 @@ async fn artifact_reclaim_defers_when_post_completion_commit_advances_head() {
     assert!(cwd.join("post_completion.txt").exists());
     assert_clean(&f.repo);
 }
+
+#[tokio::test]
+async fn task_cwd_uses_execution_dir_when_no_worktree_bound() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint();
+    let selected = f._dir.path().join("selected-project");
+    fs::create_dir_all(&selected).unwrap();
+    let selected_str = selected.to_string_lossy().into_owned();
+
+    let mut task = f.task("run_exec_dir", "other");
+    task.execution_dir = Some(selected_str.clone());
+    let resolved = f.state.task_cwd(Some(&task), None, &entry).await;
+    assert_eq!(resolved.as_deref(), Some(selected_str.as_str()));
+}
+
+#[tokio::test]
+async fn native_runtime_allows_unclassified_git_project_but_blocks_explicit_write() {
+    let f = Fixture::open().await;
+    let mut native_entry = f.entrypoint();
+    native_entry.command = Some(vec!["claude".into()]);
+    native_entry
+        .extra
+        .insert("protocol".into(), json!("claude-cli"));
+
+    let mut unclassified = f.task("run_native_unclassified", "other");
+    unclassified.context = None;
+    unclassified.execution_dir = Some(f.repo.to_string_lossy().into_owned());
+    let res = task_workspace::prepare(&f.state, &unclassified, &native_entry)
+        .await
+        .expect("unclassified native runtime conversation should not be blocked by worktree prep");
+    assert_eq!(res, None);
+    assert_eq!(
+        f.mode("run_native_unclassified").await["mode"],
+        json!(MODE_FALLBACK)
+    );
+
+    let mut explicit_write = f.task("run_native_write", "repository_write");
+    explicit_write.execution_dir = Some(f.repo.to_string_lossy().into_owned());
+    let err = task_workspace::prepare(&f.state, &explicit_write, &native_entry)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServerError::Unavailable(_)));
+    assert_eq!(
+        f.mode("run_native_write").await["mode"],
+        json!(MODE_BLOCKED)
+    );
+}
