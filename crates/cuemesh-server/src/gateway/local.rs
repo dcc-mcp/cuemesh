@@ -270,7 +270,7 @@ async fn prompt(
     if session.status != "open" || session.agent_id != id {
         return Err(CONFLICT);
     }
-    let prepared = conversations::prepare_turn(
+    let mut prepared = conversations::prepare_turn(
         state,
         &session,
         conversations::TurnRequest {
@@ -288,6 +288,10 @@ async fn prompt(
     )
     .await
     .map_err(status)?;
+    prepared
+        .bind_project_if_pending(state, Some(&input.request_id), &Default::default())
+        .await
+        .map_err(status)?;
     // The regular enqueue_turn wrapper drops the created flag. Only the
     // caller that admitted the run may cancel it if the gateway future drops.
     let (task, created) = state

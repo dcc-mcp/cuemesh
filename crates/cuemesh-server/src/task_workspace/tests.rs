@@ -1335,6 +1335,40 @@ async fn task_cwd_uses_execution_dir_when_no_worktree_bound() {
 }
 
 #[tokio::test]
+async fn dcc_and_ui_tasks_block_when_explicit_project_dir_missing() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint();
+    let gone = f._dir.path().join("gone-dcc-ui-project");
+    let gone_str = gone.to_string_lossy().into_owned();
+
+    for kind in ["dcc", "ui"] {
+        let mut missing = f.task(&format!("run_{kind}_missing"), "other");
+        missing.context = Some(json!({ "kind": kind }));
+        missing.execution_dir = Some(gone_str.clone());
+        let err = task_workspace::prepare(&f.state, &missing, &entry)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServerError::Unavailable(_)));
+        assert_eq!(
+            f.mode(&format!("run_{kind}_missing")).await["mode"],
+            json!(MODE_BLOCKED)
+        );
+
+        let mut unbound = f.task(&format!("run_{kind}_unbound"), "other");
+        unbound.context = Some(json!({ "kind": kind }));
+        unbound.execution_dir = None;
+        let ok = task_workspace::prepare(&f.state, &unbound, &entry)
+            .await
+            .expect("unbound dcc/ui task should preserve default routing");
+        assert_eq!(ok, None);
+        assert_eq!(
+            f.mode(&format!("run_{kind}_unbound")).await["mode"],
+            json!(MODE_DEFAULT)
+        );
+    }
+}
+
+#[tokio::test]
 async fn non_git_selected_project_never_falls_back_to_entry_git_repo() {
     let f = Fixture::open().await;
     let entry = f.entrypoint(); // entry.cwd is Git repo B

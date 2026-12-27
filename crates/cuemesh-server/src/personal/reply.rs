@@ -63,11 +63,14 @@ impl ReplyLease {
         let session = super::lanes::ensure_personal_session(state, agent).await?;
         let key = format!("personal-{source}:{install}:{event}");
         let request = conversations::prompt_request(text, source, Some(&key));
-        let prepared =
+        let mut prepared =
             conversations::prepare_turn(state, &session, request, &Default::default()).await?;
         if !self.active() {
             return Ok(None);
         }
+        prepared
+            .bind_project_if_pending(state, Some(&key), &Default::default())
+            .await?;
         let Some(task) = state
             .store
             .enqueue_channel_task(

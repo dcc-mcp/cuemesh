@@ -488,7 +488,7 @@ impl PreparedTurn {
         ServerError,
     > {
         let Self {
-            task,
+            mut task,
             fingerprint,
             mut provenance,
             pending_project_bind,
@@ -522,6 +522,19 @@ impl PreparedTurn {
                 return Err(err);
             }
         }
+        // Bind the session's first project directory BEFORE enqueuing the task so
+        // no task ever becomes claimable while binding fails or disagrees with the
+        // winning concurrent selection.
+        apply_pending_project_bind(
+            state,
+            &mut task,
+            &mut provenance,
+            pending_project_bind,
+            key,
+            &fingerprint,
+            admission,
+        )
+        .await?;
         let idempotency = key.map(|key| (key, fingerprint.as_str()));
         let (task, created) = if admission.goal.is_some() || admission.parent.is_some() {
             state
@@ -533,24 +546,80 @@ impl PreparedTurn {
         };
         provenance.bound_at = task.created_at.clone();
         provenance.project_dir = task.execution_dir.clone();
-        // Only persist the session's first project binding after the task is newly
-        // created (not rejected by revocation/skill checks, not an idempotency replay).
-        if created {
-            if let Some(pending) = pending_project_bind {
-                if let Some(bound_dir) = bind_session_project_dir_if_unbound(
-                    state,
-                    &pending.session_id,
-                    pending.expected_revision,
-                    &pending.project_dir,
-                )
-                .await?
-                {
-                    provenance.project_dir = Some(bound_dir);
-                }
-            }
-        }
         Ok((task, provenance, created))
     }
+
+    /// Persist the session's first project binding before a caller enqueues the
+    /// prepared task directly (e.g. personal channel replies or local gateway).
+    /// Skips mutation on idempotency replays, propagates storage errors before
+    /// any task becomes claimable, and aligns `task.execution_dir` + `provenance`
+    /// with the winning directory on concurrent first-bind races.
+    pub(super) async fn bind_project_if_pending(
+        &mut self,
+        state: &AppState,
+        key: Option<&str>,
+        admission: &cuemesh_persist::Admission,
+    ) -> Result<(), ServerError> {
+        let pending = self.pending_project_bind.take();
+        apply_pending_project_bind(
+            state,
+            &mut self.task,
+            &mut self.provenance,
+            pending,
+            key,
+            &self.fingerprint,
+            admission,
+        )
+        .await
+    }
+}
+
+async fn apply_pending_project_bind(
+    state: &AppState,
+    task: &mut TaskRecord,
+    provenance: &mut super::session_provenance::SessionProvenance,
+    pending_project_bind: Option<PendingProjectBind>,
+    key: Option<&str>,
+    fingerprint: &str,
+    admission: &cuemesh_persist::Admission,
+) -> Result<(), ServerError> {
+    let Some(pending) = pending_project_bind else {
+        return Ok(());
+    };
+    if let Some(key) = key {
+        if state
+            .store
+            .replay_task(
+                task,
+                key,
+                fingerprint,
+                admission,
+                provenance.harness_id.clone(),
+                provenance.model.clone(),
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
+    if let Some(bound_dir) = bind_session_project_dir_if_unbound(
+        state,
+        &pending.session_id,
+        pending.expected_revision,
+        &pending.project_dir,
+    )
+    .await?
+    {
+        if !std::path::Path::new(&bound_dir).is_dir() {
+            return Err(ServerError::InvalidRequest(format!(
+                "bound project directory is unavailable: {bound_dir}"
+            )));
+        }
+        task.execution_dir = Some(bound_dir.clone());
+        provenance.project_dir = Some(bound_dir);
+    }
+    Ok(())
 }
 
 pub(super) struct PendingProjectBind {
@@ -2573,6 +2642,66 @@ mod tests {
                 .and_then(|m| m.get("project_dir"))
                 .and_then(Value::as_str),
             Some(proj_a_str.as_str())
+        );
+
+        // Concurrent first-bind before enqueue: prepare turn A on an unbound session,
+        // let B win the session binding before commit, then bind_project_if_pending
+        // must align task.execution_dir and provenance.project_dir with B (never A).
+        let race_session = new_session("agent_test");
+        isolated.store.upsert_session(&race_session).await.unwrap();
+        write_projects("proj-a");
+        let mut prepared_a = prepare_turn(
+            &isolated,
+            &race_session,
+            TurnRequest {
+                content: "race-a",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-race-a"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared_a.task.execution_dir.as_deref(),
+            Some(proj_a_str.as_str())
+        );
+        // Concurrent request binds B before prepared_a commits.
+        super::apply_session_meta_patch(
+            &isolated,
+            &race_session,
+            super::UpdateSessionRequest {
+                project_dir: Some(proj_b_str.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        prepared_a
+            .bind_project_if_pending(&isolated, Some("idem-race-a"), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared_a.task.execution_dir.as_deref(),
+            Some(proj_b_str.as_str())
+        );
+        assert_eq!(
+            prepared_a.provenance.project_dir.as_deref(),
+            Some(proj_b_str.as_str())
+        );
+        let (_, meta_after_race) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert_eq!(
+            meta_after_race
+                .get(&race_session.id)
+                .and_then(|m| m.get("project_dir"))
+                .and_then(Value::as_str),
+            Some(proj_b_str.as_str())
         );
     }
 }
