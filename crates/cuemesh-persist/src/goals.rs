@@ -200,7 +200,7 @@ pub(super) fn exceeded(
 }
 
 /// Everything about a goal that can be checked before touching the database.
-pub(super) fn check(objective: &str, limits: &GoalLimits) -> Result<(), PersistError> {
+pub fn check(objective: &str, limits: &GoalLimits) -> Result<(), PersistError> {
     validate(limits)?;
     if objective.chars().count() > 2000 {
         return Err(PersistError::InvalidInput(

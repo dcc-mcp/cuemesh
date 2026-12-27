@@ -21,6 +21,7 @@ pub use sync::{
     SyncRecord, SyncResult, SyncRole, SyncStatus, MAX_CHANGE_PAGE_BYTES,
 };
 
+pub use goals::check as check_goal;
 mod goals;
 mod handoff;
 pub use handoff::{Handoff, HandoffChange, HandoffRequest, NewHandoff, ReturnReason, WakeItem};

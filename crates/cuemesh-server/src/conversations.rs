@@ -492,6 +492,7 @@ impl PreparedTurn {
             fingerprint,
             mut provenance,
             pending_project_bind,
+            offline_project_dir,
         } = self;
         if let Some(sid) = task.session_id.as_deref() {
             if let Err(err) = runtime_policy::ensure_session_not_revoked(
@@ -522,6 +523,32 @@ impl PreparedTurn {
                 return Err(err);
             }
         }
+        // Check idempotency replay before failing on an offline bound directory so
+        // retries of already-accepted requests still recover their original receipt
+        // (and conflicting payloads still return 409).
+        if let Some(offline_dir) = offline_project_dir {
+            if let Some(key) = key {
+                if let Some((replayed, _)) = state
+                    .store
+                    .replay_task(
+                        &task,
+                        key,
+                        &fingerprint,
+                        admission,
+                        provenance.harness_id.clone(),
+                        provenance.model.clone(),
+                    )
+                    .await?
+                {
+                    provenance.bound_at = replayed.created_at.clone();
+                    provenance.project_dir = replayed.execution_dir.clone();
+                    return Ok((replayed, provenance, false));
+                }
+            }
+            return Err(ServerError::InvalidRequest(format!(
+                "bound project directory is unavailable: {offline_dir}"
+            )));
+        }
         // Bind the session's first project directory BEFORE enqueuing the task so
         // no task ever becomes claimable while binding fails or disagrees with the
         // winning concurrent selection.
@@ -550,16 +577,39 @@ impl PreparedTurn {
     }
 
     /// Persist the session's first project binding before a caller enqueues the
-    /// prepared task directly (e.g. personal channel replies or local gateway).
-    /// Skips mutation on idempotency replays, propagates storage errors before
-    /// any task becomes claimable, and aligns `task.execution_dir` + `provenance`
-    /// with the winning directory on concurrent first-bind races.
+    /// prepared task directly (e.g. personal channel replies, local gateway,
+    /// handoffs, external continuation, or superagent batches).
+    /// Skips mutation on idempotency replays, validates goal & directory before
+    /// writing, propagates errors before any task becomes claimable, and aligns
+    /// `task.execution_dir` + `provenance` with the winning concurrent bind.
     pub(super) async fn bind_project_if_pending(
         &mut self,
         state: &AppState,
         key: Option<&str>,
         admission: &cuemesh_persist::Admission,
     ) -> Result<(), ServerError> {
+        if let Some(offline_dir) = self.offline_project_dir.as_deref() {
+            if let Some(key) = key {
+                if state
+                    .store
+                    .replay_task(
+                        &self.task,
+                        key,
+                        &self.fingerprint,
+                        admission,
+                        self.provenance.harness_id.clone(),
+                        self.provenance.model.clone(),
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            }
+            return Err(ServerError::InvalidRequest(format!(
+                "bound project directory is unavailable: {offline_dir}"
+            )));
+        }
         let pending = self.pending_project_bind.take();
         apply_pending_project_bind(
             state,
@@ -603,6 +653,18 @@ async fn apply_pending_project_bind(
             return Ok(());
         }
     }
+    // Validate goal limits and directory existence BEFORE committing any session
+    // binding so a rejected goal (>2000 chars) or deleted directory never leaves
+    // a dangling binding on an unbound session.
+    if let Some((objective, limits)) = admission.goal.as_ref() {
+        cuemesh_persist::check_goal(objective, limits)?;
+    }
+    if !std::path::Path::new(&pending.project_dir).is_dir() {
+        return Err(ServerError::InvalidRequest(format!(
+            "bound project directory is unavailable: {}",
+            pending.project_dir
+        )));
+    }
     if let Some(bound_dir) = bind_session_project_dir_if_unbound(
         state,
         &pending.session_id,
@@ -633,6 +695,7 @@ pub(super) struct PreparedTurn {
     pub provenance: super::session_provenance::SessionProvenance,
     pub(super) fingerprint: String,
     pub(super) pending_project_bind: Option<PendingProjectBind>,
+    pub(super) offline_project_dir: Option<String>,
 }
 
 /// Strip scheduler-owned deferral and fallback provenance state from
@@ -754,6 +817,7 @@ async fn encode_turn(
         effective_effort,
         provenance_harness,
         pending_project_bind,
+        offline_project_dir,
     ) = if model_api::is_model_api_agent(agent) {
         let resolved = directory
             .team()
@@ -780,6 +844,7 @@ async fn encode_turn(
             eff_effort,
             Some("model-api".to_string()),
             None,
+            None,
         )
     } else {
         let entrypoint = agent
@@ -790,15 +855,13 @@ async fn encode_turn(
             .options
             .encode_with_skills(entrypoint, &allowed_skills)?;
         // Read-only resolution during prepare: never mutate session metadata before
-        // revocation, skill confirmation, and idempotency checks pass.
-        let (bound_project_dir, pending_bind) =
+        // revocation, skill confirmation, and idempotency checks pass. Defer offline
+        // refusal until after fingerprint computation and replay lookup so retries
+        // of already-accepted requests still recover their original receipt.
+        let (bound_project_dir, pending_bind, offline_dir) =
             match resolve_session_project_readonly(state, &session).await? {
-                SessionProjectResolution::Bound(dir) => (Some(dir), None),
-                SessionProjectResolution::BoundOffline(dir) => {
-                    return Err(ServerError::InvalidRequest(format!(
-                        "bound project directory is unavailable: {dir}"
-                    )));
-                }
+                SessionProjectResolution::Bound(dir) => (Some(dir), None, None),
+                SessionProjectResolution::BoundOffline(dir) => (None, None, Some(dir)),
                 SessionProjectResolution::Unbound {
                     revision,
                     candidate: Some(dir),
@@ -809,13 +872,14 @@ async fn encode_turn(
                         expected_revision: revision,
                         project_dir: dir,
                     }),
+                    None,
                 ),
                 // Keep execution_dir as None when no project is explicitly bound/selected so
                 // downstream workspace prep can distinguish selected projects from the
                 // entrypoint's default checkout.
                 SessionProjectResolution::Unbound {
                     candidate: None, ..
-                } => (None, None),
+                } => (None, None, None),
             };
         let eff_model = request
             .options
@@ -834,6 +898,7 @@ async fn encode_turn(
             eff_effort,
             Some("acp".to_string()),
             pending_bind,
+            offline_dir,
         )
     };
     let timestamp = now();
@@ -908,6 +973,7 @@ async fn encode_turn(
         fingerprint,
         provenance,
         pending_project_bind,
+        offline_project_dir,
     })
 }
 
@@ -2703,6 +2769,182 @@ mod tests {
                 .and_then(Value::as_str),
             Some(proj_b_str.as_str())
         );
+
+        // Overlong goal (>2000 chars) must fail BEFORE writing session binding or queueing a task.
+        let goal_session = new_session("agent_test");
+        isolated.store.upsert_session(&goal_session).await.unwrap();
+        let bad_goal_admission = cuemesh_persist::Admission {
+            goal: Some(("x".repeat(2001), Default::default())),
+            parent: None,
+        };
+        let err = enqueue_admitted_turn(
+            &isolated,
+            &goal_session,
+            TurnRequest {
+                content: "overlong-goal",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-bad-goal"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+            &bad_goal_admission,
+        )
+        .await;
+        assert!(err.is_err());
+        let (_, meta_bad_goal) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert!(
+            meta_bad_goal
+                .get(&goal_session.id)
+                .and_then(|m| m.get("project_dir"))
+                .is_none(),
+            "rejected overlong goal must not persist project_dir"
+        );
+
+        // Deleting the candidate dir between prepare and commit must fail without binding.
+        let ephemeral = dir.path().join("ephemeral-proj");
+        std::fs::create_dir_all(&ephemeral).unwrap();
+        let ephemeral_str = ephemeral.to_string_lossy().into_owned();
+        std::fs::write(
+            ws.join("projects.json"),
+            serde_json::to_string(&json!({
+                "active_project_id": "proj-eph",
+                "projects": [
+                    { "id": "proj-eph", "name": "Eph", "kind": "local_workspace", "path": ephemeral_str, "source": "created" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let eph_session = new_session("agent_test");
+        isolated.store.upsert_session(&eph_session).await.unwrap();
+        let mut prepared_eph = prepare_turn(
+            &isolated,
+            &eph_session,
+            TurnRequest {
+                content: "eph",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-eph"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&ephemeral).unwrap();
+        let err = prepared_eph
+            .bind_project_if_pending(&isolated, Some("idem-eph"), &Default::default())
+            .await;
+        assert!(err.is_err());
+        let (_, meta_eph) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert!(
+            meta_eph
+                .get(&eph_session.id)
+                .and_then(|m| m.get("project_dir"))
+                .is_none(),
+            "deleted dir between prepare and commit must not persist project_dir"
+        );
+
+        // Offline bound project: replay with same key+content recovers the original task;
+        // same key+different content conflicts; new request is rejected.
+        let off_dir = dir.path().join("goes-offline");
+        std::fs::create_dir_all(&off_dir).unwrap();
+        let off_str = off_dir.to_string_lossy().into_owned();
+        let off_session = new_session("agent_test");
+        isolated.store.upsert_session(&off_session).await.unwrap();
+        super::apply_session_meta_patch(
+            &isolated,
+            &off_session,
+            super::UpdateSessionRequest {
+                project_dir: Some(off_str),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let accepted = enqueue_turn(
+            &isolated,
+            &off_session,
+            TurnRequest {
+                content: "offline-replay-msg",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-offline"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&off_dir).unwrap();
+        let replayed = enqueue_turn(
+            &isolated,
+            &off_session,
+            TurnRequest {
+                content: "offline-replay-msg",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-offline"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed.id, accepted.id);
+        let conflict = enqueue_turn(
+            &isolated,
+            &off_session,
+            TurnRequest {
+                content: "different-content",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-offline"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            conflict,
+            Err(ServerError::Persist(
+                cuemesh_persist::PersistError::Conflict(_)
+            )) | Err(ServerError::Conflict(_))
+        ));
+        let new_req = enqueue_turn(
+            &isolated,
+            &off_session,
+            TurnRequest {
+                content: "brand-new",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-offline-new"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await;
+        assert!(matches!(new_req, Err(ServerError::InvalidRequest(_))));
     }
 }
 

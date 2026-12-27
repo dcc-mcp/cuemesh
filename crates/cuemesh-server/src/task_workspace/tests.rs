@@ -1417,17 +1417,61 @@ async fn native_runtime_allows_unclassified_git_project_but_blocks_explicit_writ
         json!(MODE_BLOCKED)
     );
 
-    // Unclassified with an explicitly selected valid Git project is allowed.
-    let mut unclassified = f.task("run_native_unclassified", "other");
-    unclassified.context = None;
-    unclassified.execution_dir = Some(f.repo.to_string_lossy().into_owned());
-    let res = task_workspace::prepare(&f.state, &unclassified, &native_entry)
+    // Unclassified with an explicitly selected valid Git project and read-only
+    // permission mode is allowed on both native runtimes; writable/default-write
+    // sessions stay blocked when outside registered_origin.
+    let mut unclassified_ro = f.task("run_native_unclassified_ro", "other");
+    unclassified_ro.context = None;
+    unclassified_ro.execution_dir = Some(f.repo.to_string_lossy().into_owned());
+    unclassified_ro.options_json = Some(json!({ "permission_mode": "read-only" }).to_string());
+    let res = task_workspace::prepare(&f.state, &unclassified_ro, &native_entry)
         .await
-        .expect("unclassified native runtime conversation should not be blocked by worktree prep");
+        .expect("read-only unclassified native runtime conversation should be allowed");
     assert_eq!(res, None);
     assert_eq!(
-        f.mode("run_native_unclassified").await["mode"],
+        f.mode("run_native_unclassified_ro").await["mode"],
         json!(MODE_FALLBACK)
+    );
+
+    let mut unclassified_writable = f.task("run_native_unclassified", "other");
+    unclassified_writable.context = None;
+    unclassified_writable.execution_dir = Some(f.repo.to_string_lossy().into_owned());
+    let err = task_workspace::prepare(&f.state, &unclassified_writable, &native_entry)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServerError::Unavailable(_)));
+    assert_eq!(
+        f.mode("run_native_unclassified").await["mode"],
+        json!(MODE_BLOCKED)
+    );
+
+    let mut codex_entry = f.entrypoint();
+    codex_entry.command = Some(vec!["codex".into()]);
+    codex_entry
+        .extra
+        .insert("protocol".into(), json!("codex-app-server"));
+    let mut codex_ro = f.task("run_codex_ro", "other");
+    codex_ro.context = None;
+    codex_ro.execution_dir = Some(f.repo.to_string_lossy().into_owned());
+    codex_ro.options_json = Some(json!({ "permission_mode": "plan" }).to_string());
+    assert_eq!(
+        task_workspace::prepare(&f.state, &codex_ro, &codex_entry)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.mode("run_codex_ro").await["mode"], json!(MODE_FALLBACK));
+
+    let mut codex_write = f.task("run_codex_write_default", "other");
+    codex_write.context = None;
+    codex_write.execution_dir = Some(f.repo.to_string_lossy().into_owned());
+    assert!(matches!(
+        task_workspace::prepare(&f.state, &codex_write, &codex_entry).await,
+        Err(ServerError::Unavailable(_))
+    ));
+    assert_eq!(
+        f.mode("run_codex_write_default").await["mode"],
+        json!(MODE_BLOCKED)
     );
 
     // Deleted execution_dir must be blocked instead of falling back to entry cwd.

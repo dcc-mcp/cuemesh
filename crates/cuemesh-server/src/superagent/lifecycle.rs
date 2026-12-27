@@ -38,7 +38,10 @@ impl Batch {
                 parent: None,
             },
         };
-        let prepared = prepare_turn(state, session, turn, &admission).await?;
+        let mut prepared = prepare_turn(state, session, turn, &admission).await?;
+        prepared
+            .bind_project_if_pending(state, None, &admission)
+            .await?;
         let task = prepared.task;
         record.root_run_id.get_or_insert_with(|| task.id.clone());
         record.child_run_ids.push(task.id.clone());

@@ -80,7 +80,7 @@ async fn dispatch(state: &AppState, session_id: &str) -> Result<(), ServerError>
             .collect::<Vec<_>>()))
     );
     let content = report_prompt(state, session_id, &items).await?;
-    let turn = conversations::prepare_turn(
+    let mut turn = conversations::prepare_turn(
         state,
         &session,
         conversations::TurnRequest {
@@ -97,6 +97,8 @@ async fn dispatch(state: &AppState, session_id: &str) -> Result<(), ServerError>
         &Default::default(),
     )
     .await?;
+    turn.bind_project_if_pending(state, Some(&key), &Default::default())
+        .await?;
     if state
         .store
         .admit_handoff_wake(&turn.task, &items, &key, &turn.fingerprint)

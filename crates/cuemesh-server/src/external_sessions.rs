@@ -3119,7 +3119,7 @@ async fn continue_session_in_home(
     }
 
     let admission = cuemesh_persist::Admission::default();
-    let prepared = match conversations::prepare_turn(
+    let mut prepared = match conversations::prepare_turn(
         state,
         &created_session,
         conversations::TurnRequest {
@@ -3143,6 +3143,13 @@ async fn continue_session_in_home(
             return Err(err);
         }
     };
+    if let Err(err) = prepared
+        .bind_project_if_pending(state, idempotency_key.as_deref(), &admission)
+        .await
+    {
+        hide_orphaned_session(state, &created_session.id).await;
+        return Err(err);
+    }
 
     let task_idempotency = idempotency_key
         .as_deref()

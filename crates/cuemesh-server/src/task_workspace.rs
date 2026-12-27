@@ -473,11 +473,20 @@ pub(super) async fn prepare(
         // Native runtimes (Codex app-server / Claude CLI) consume an explicitly
         // selected task.execution_dir directly instead of CueMesh-managed git
         // worktrees. Only allow unclassified non-coding conversations when a valid
-        // project directory is explicitly selected; coding tasks, registered-origin
-        // checks, and tasks without a selected project keep write protection.
+        // project directory is explicitly selected AND the effective permission
+        // mode is explicitly read-only; writable/default-write sessions keep
+        // worktree isolation protection even for unregistered Git repositories.
+        let explicitly_read_only = task
+            .options_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<crate::run_options::RunOptions>(raw).ok())
+            .and_then(|opts| opts.permission_mode)
+            .map(|mode| matches!(mode.trim(), "read-only" | "plan"))
+            .unwrap_or(false);
         if !coding
             && !registered_origin
             && explicit.is_none()
+            && explicitly_read_only
             && (crate::codex_app_server::matches(entrypoint) || crate::is_claude_cli(entrypoint))
         {
             if let Some(cwd) = explicit_exec_dir.filter(|dir| Path::new(dir).is_dir()) {
