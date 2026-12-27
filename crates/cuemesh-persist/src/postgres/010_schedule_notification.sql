@@ -129,7 +129,11 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1 FROM tasks t
           WHERE t.id = json_extract(NEW.data_json, '$.run_id')
-            AND t.status IN ('failed', 'cancelled')
+            AND t.status IN ('completed', 'failed', 'cancelled')
+      )
+      AND (
+          json_extract(NEW.data_json, '$.expires_at') IS NULL
+          OR NULLIF(json_extract(NEW.data_json, '$.expires_at'), '')::timestamptz > NOW()
       )
     ON CONFLICT(id) DO NOTHING;
     RETURN NEW;
@@ -165,21 +169,27 @@ CREATE TRIGGER inbox_runtime_approval_resolve AFTER INSERT ON events FOR EACH RO
 
 CREATE OR REPLACE FUNCTION cuemesh_inbox_runtime_approval_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE inbox_items SET
+    UPDATE inbox_items AS i SET
         title = 'Input expired',
         pending = 0,
         updated_at = NEW.updated_at,
-        activity_revision = (SELECT n FROM inbox_next_revision),
-        revision = (SELECT n FROM inbox_next_revision)
-    WHERE source = 'runtime_approval'
-      AND pending = 1
-      AND json_extract(target, '$.run_id') = NEW.id;
+        activity_revision = p.rev,
+        revision = p.rev
+    FROM (
+        SELECT id,
+               (SELECT n - 1 FROM inbox_next_revision) + ROW_NUMBER() OVER (ORDER BY updated_at, id) AS rev
+        FROM inbox_items
+        WHERE source = 'runtime_approval'
+          AND pending = 1
+          AND json_extract(target, '$.run_id') = NEW.id
+    ) AS p
+    WHERE i.id = p.id;
     RETURN NEW;
 END;
 $$;
 DROP TRIGGER IF EXISTS inbox_runtime_approval_terminal ON tasks;
 CREATE TRIGGER inbox_runtime_approval_terminal AFTER UPDATE OF status ON tasks FOR EACH ROW
-    WHEN (NEW.status IN ('failed', 'cancelled') AND OLD.status <> NEW.status)
+    WHEN (NEW.status IN ('completed', 'failed', 'cancelled') AND OLD.status <> NEW.status)
     EXECUTE FUNCTION cuemesh_inbox_runtime_approval_terminal();
 
 WITH candidates AS (
@@ -205,10 +215,14 @@ WITH candidates AS (
             AND json_extract(res.data_json,'$.run_id')=json_extract(req.data_json,'$.run_id')
             AND json_extract(res.data_json,'$.approval_id')=json_extract(req.data_json,'$.approval_id')
       )
-      AND NOT EXISTS (
+      AND EXISTS (
           SELECT 1 FROM tasks t
           WHERE t.id=json_extract(req.data_json,'$.run_id')
-            AND t.status IN ('failed','cancelled')
+            AND t.status NOT IN ('completed','failed','cancelled')
+      )
+      AND (
+          json_extract(req.data_json,'$.expires_at') IS NULL
+          OR NULLIF(json_extract(req.data_json,'$.expires_at'),'')::timestamptz > NOW()
       )
       AND NOT EXISTS (
           SELECT 1 FROM inbox_items

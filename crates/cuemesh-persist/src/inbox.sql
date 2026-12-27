@@ -262,7 +262,11 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1 FROM tasks t
           WHERE t.id = json_extract(NEW.data_json, '$.run_id')
-            AND t.status IN ('failed', 'cancelled')
+            AND t.status IN ('completed', 'failed', 'cancelled')
+      )
+      AND (
+          json_extract(NEW.data_json, '$.expires_at') IS NULL
+          OR julianday(json_extract(NEW.data_json, '$.expires_at')) > julianday('now')
       )
     ON CONFLICT(id) DO NOTHING;
 END;
@@ -284,15 +288,21 @@ BEGIN
 END;
 DROP TRIGGER IF EXISTS inbox_runtime_approval_terminal;
 CREATE TRIGGER inbox_runtime_approval_terminal AFTER UPDATE OF status ON tasks
-WHEN NEW.status IN ('failed', 'cancelled') AND OLD.status <> NEW.status
+WHEN NEW.status IN ('completed', 'failed', 'cancelled') AND OLD.status <> NEW.status
 BEGIN
     UPDATE inbox_items SET
         title = 'Input expired',
         pending = 0,
         updated_at = NEW.updated_at,
-        activity_revision = (SELECT n FROM inbox_next_revision),
-        revision = (SELECT n FROM inbox_next_revision)
-    WHERE source = 'runtime_approval'
-      AND pending = 1
-      AND json_extract(target, '$.run_id') = NEW.id;
+        activity_revision = pending_items.rev,
+        revision = pending_items.rev
+    FROM (
+        SELECT id,
+               (SELECT n - 1 FROM inbox_next_revision) + ROW_NUMBER() OVER (ORDER BY updated_at, id) AS rev
+        FROM inbox_items
+        WHERE source = 'runtime_approval'
+          AND pending = 1
+          AND json_extract(target, '$.run_id') = NEW.id
+    ) AS pending_items
+    WHERE inbox_items.id = pending_items.id;
 END;

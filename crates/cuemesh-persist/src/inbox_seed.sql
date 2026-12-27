@@ -36,10 +36,14 @@ WITH candidates AS MATERIALIZED (
             AND json_extract(res.data_json,'$.run_id')=json_extract(req.data_json,'$.run_id')
             AND json_extract(res.data_json,'$.approval_id')=json_extract(req.data_json,'$.approval_id')
       )
-      AND NOT EXISTS (
+      AND EXISTS (
           SELECT 1 FROM tasks t
           WHERE t.id=json_extract(req.data_json,'$.run_id')
-            AND t.status IN ('failed','cancelled')
+            AND t.status NOT IN ('completed','failed','cancelled')
+      )
+      AND (
+          json_extract(req.data_json,'$.expires_at') IS NULL
+          OR julianday(json_extract(req.data_json,'$.expires_at')) > julianday('now')
       )
       AND NOT EXISTS (
           SELECT 1 FROM inbox_items

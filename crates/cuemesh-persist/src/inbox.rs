@@ -734,4 +734,190 @@ mod tests {
         let (live, rebuilt) = live_and_rebuilt(&store);
         assert_eq!(live, rebuilt);
     }
+
+    #[tokio::test]
+    async fn terminal_task_clears_multiple_pending_runtime_approvals_with_distinct_seqs() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let ts = "2026-12-27T12:00:00Z";
+        store
+            .upsert_session(&SessionRecord {
+                id: "s-multi".into(),
+                agent_id: "agent-1".into(),
+                status: "open".into(),
+                created_at: ts.into(),
+                updated_at: ts.into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+
+        let make_run = |id: &str| TaskRecord {
+            id: id.into(),
+            session_id: Some("s-multi".into()),
+            agent_id: "agent-1".into(),
+            kind: "prompt".into(),
+            source: "schedule".into(),
+            thread_id: Some("s-multi".into()),
+            worker_id: None,
+            execution_dir: None,
+            prompt: "check".into(),
+            options_json: None,
+            context: None,
+            status: "running".into(),
+            attempts: 1,
+            max_attempts: 1,
+            run_after: ts.into(),
+            lease_until: None,
+            lease_owner: None,
+            lease_generation: 0,
+            waiting_reason: None,
+            notification: Some("silent".into()),
+            last_error: None,
+            created_at: ts.into(),
+            updated_at: ts.into(),
+            completed_at: None,
+        };
+
+        for (run_id, terminal_status) in [
+            ("run_multi_fail", "failed"),
+            ("run_multi_cancel", "cancelled"),
+            ("run_multi_complete", "completed"),
+        ] {
+            let run = make_run(run_id);
+            store.upsert_task(&run).await.unwrap();
+            for appr in ["appr_1", "appr_2"] {
+                store
+                    .append_event(&EventRecord {
+                        id: format!("evt_{run_id}_{appr}"),
+                        session_id: "s-multi".into(),
+                        event_type: "prompt.approval.requested".into(),
+                        data: json!({
+                            "run_id": run_id,
+                            "approval_id": appr,
+                            "title": format!("Confirm {appr}"),
+                        }),
+                        seq: 0,
+                        created_at: ts.into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(live_counters(&store).1, 2);
+
+            let max_seq_before: i64 = {
+                let conn = store.connection().unwrap();
+                conn.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM inbox_changes",
+                    params![],
+                    |r: &db::Row<'_, '_>| r.get(0),
+                )
+                .unwrap()
+            };
+
+            let updated = TaskRecord {
+                status: terminal_status.into(),
+                updated_at: "2026-12-27T12:01:00Z".into(),
+                ..run
+            };
+            store.upsert_task(&updated).await.unwrap();
+
+            let stored = store.get_task(run_id).await.unwrap().unwrap();
+            assert_eq!(stored.status, terminal_status);
+            for appr in ["appr_1", "appr_2"] {
+                let item = store
+                    .inbox_item(&format!("runtime_approval:{run_id}:{appr}"))
+                    .await
+                    .unwrap();
+                assert_eq!(item["pending"], false);
+            }
+            assert_eq!(live_counters(&store).1, 0);
+
+            let seqs_after: Vec<i64> = {
+                let conn = store.connection().unwrap();
+                let mut stmt = conn
+                    .prepare("SELECT seq FROM inbox_changes WHERE seq > ?1 ORDER BY seq")
+                    .unwrap();
+                stmt.query_map([max_seq_before], |r: &db::Row<'_, '_>| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(seqs_after.len(), 2);
+            assert_ne!(seqs_after[0], seqs_after[1]);
+        }
+
+        let (live, rebuilt) = live_and_rebuilt(&store);
+        assert_eq!(live, rebuilt);
+    }
+
+    #[tokio::test]
+    async fn expired_runtime_approval_event_is_not_inserted_as_pending() {
+        let store = SqliteStore::open_memory().unwrap();
+        store.migrate().await.unwrap();
+        let ts = "2026-12-27T12:00:00Z";
+        store
+            .upsert_session(&SessionRecord {
+                id: "s-exp".into(),
+                agent_id: "agent-1".into(),
+                status: "open".into(),
+                created_at: ts.into(),
+                updated_at: ts.into(),
+                closed_at: None,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_task(&TaskRecord {
+                id: "run_exp".into(),
+                session_id: Some("s-exp".into()),
+                agent_id: "agent-1".into(),
+                kind: "prompt".into(),
+                source: "schedule".into(),
+                thread_id: Some("s-exp".into()),
+                worker_id: None,
+                execution_dir: None,
+                prompt: "check".into(),
+                options_json: None,
+                context: None,
+                status: "running".into(),
+                attempts: 1,
+                max_attempts: 1,
+                run_after: ts.into(),
+                lease_until: None,
+                lease_owner: None,
+                lease_generation: 0,
+                waiting_reason: None,
+                notification: Some("silent".into()),
+                last_error: None,
+                created_at: ts.into(),
+                updated_at: ts.into(),
+                completed_at: None,
+            })
+            .await
+            .unwrap();
+
+        store
+            .append_event(&EventRecord {
+                id: "evt_exp".into(),
+                session_id: "s-exp".into(),
+                event_type: "prompt.approval.requested".into(),
+                data: json!({
+                    "run_id": "run_exp",
+                    "approval_id": "appr_exp",
+                    "title": "Expired request",
+                    "expires_at": "2020-01-01T00:00:00Z"
+                }),
+                seq: 0,
+                created_at: ts.into(),
+            })
+            .await
+            .unwrap();
+
+        assert!(store
+            .inbox_item("runtime_approval:run_exp:appr_exp")
+            .await
+            .is_err());
+        assert_eq!(live_counters(&store).1, 0);
+    }
 }

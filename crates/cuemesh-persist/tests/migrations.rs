@@ -285,12 +285,20 @@ async fn sqlite_upgrades_existing_v3_database_for_silent_schedule_and_runtime_ap
              VALUES ('s-upg', 'agent-1', 'open', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
          INSERT INTO tasks(id, session_id, agent_id, kind, source, prompt, status, attempts, max_attempts, run_after, created_at, updated_at)
              VALUES ('run_open', 's-upg', 'agent-1', 'prompt', 'schedule', 'check', 'running', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+         INSERT INTO tasks(id, session_id, agent_id, kind, source, prompt, status, attempts, max_attempts, run_after, created_at, updated_at)
+             VALUES ('run_completed', 's-upg', 'agent-1', 'prompt', 'schedule', 'check', 'completed', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
          INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
              VALUES ('ev_req_open', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_open\",\"title\":\"Approve deploy\",\"detail\":\"Confirm\"}', 1, '2026-01-01T00:00:01Z');
          INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
              VALUES ('ev_req_done', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_done\",\"title\":\"Old prompt\"}', 2, '2026-01-01T00:00:02Z');
          INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
              VALUES ('ev_res_done', 's-upg', 'prompt.approval.resolved', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_done\",\"option_id\":\"allow\"}', 3, '2026-01-01T00:00:03Z');
+         INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
+             VALUES ('ev_req_expired', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_open\",\"approval_id\":\"appr_expired\",\"title\":\"Expired prompt\",\"expires_at\":\"2020-01-01T00:00:00Z\"}', 4, '2026-01-01T00:00:04Z');
+         INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
+             VALUES ('ev_req_completed', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_completed\",\"approval_id\":\"appr_completed\",\"title\":\"Completed run prompt\"}', 5, '2026-01-01T00:00:05Z');
+         INSERT INTO events(id, session_id, event_type, data_json, seq, created_at)
+             VALUES ('ev_req_orphan', 's-upg', 'prompt.approval.requested', '{\"run_id\":\"run_missing\",\"approval_id\":\"appr_orphan\",\"title\":\"Missing run prompt\"}', 6, '2026-01-01T00:00:06Z');
          PRAGMA user_version = 3;",
     )
     .unwrap();
@@ -308,6 +316,18 @@ async fn sqlite_upgrades_existing_v3_database_for_silent_schedule_and_runtime_ap
     assert_eq!(item["target"]["approval_id"], "appr_open");
     assert!(upgraded
         .inbox_item("runtime_approval:run_open:appr_done")
+        .await
+        .is_err());
+    assert!(upgraded
+        .inbox_item("runtime_approval:run_open:appr_expired")
+        .await
+        .is_err());
+    assert!(upgraded
+        .inbox_item("runtime_approval:run_completed:appr_completed")
+        .await
+        .is_err());
+    assert!(upgraded
+        .inbox_item("runtime_approval:run_missing:appr_orphan")
         .await
         .is_err());
 
