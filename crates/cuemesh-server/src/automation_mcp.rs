@@ -2094,10 +2094,11 @@ async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, Server
                         .iter()
                         .any(|p| p.name.eq_ignore_ascii_case(&cand_name));
                     let path_taken = source == "created"
-                        && store
+                        && (store
                             .projects
                             .iter()
-                            .any(|p| paths_equal(&p.path, &cand_path));
+                            .any(|p| paths_equal(&p.path, &cand_path))
+                            || std::fs::symlink_metadata(&cand_path).is_ok());
                     if !name_taken && !path_taken {
                         final_name = cand_name;
                         final_path = cand_path;
@@ -4314,7 +4315,15 @@ mod tests {
             "secret persisted in projects.json"
         );
 
-        // Slug collision ('My App' vs 'My-App') under on_collision='suffix' must create 'My-App-2'.
+        // Unregistered directory occupying my-app-2 must be skipped in favor of My-App-3
+        // without touching the existing directory's files.
+        let occupied = ws.join("projects").join("my-app-2");
+        std::fs::create_dir_all(&occupied).unwrap();
+        let sentinel = occupied.join("keep.txt");
+        std::fs::write(&sentinel, "do-not-touch").unwrap();
+
+        // Slug collision ('My App' vs 'My-App') under on_collision='suffix' must skip occupied -2
+        // and create 'My-App-3'.
         let first = create_project_tool(&scope, json!({ "name": "My App" }))
             .await
             .unwrap();
@@ -4326,8 +4335,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(second["created"], true);
-        assert_eq!(second["project"]["name"], "My-App-2");
+        assert_eq!(second["project"]["name"], "My-App-3");
         assert_ne!(second["project"]["path"], first["project"]["path"]);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do-not-touch");
         let second_retry = create_project_tool(
             &scope,
             json!({ "name": "My-App", "on_collision": "suffix" }),
@@ -4339,9 +4349,8 @@ mod tests {
 
         // Revoking scope.active while waiting for projects_lock must prevent filesystem/store mutations.
         let guard = projects_lock().lock().await;
-        let revoked_scope = scope.clone();
         let active_flag = Arc::new(AtomicBool::new(true));
-        let mut revoked_scope = revoked_scope;
+        let mut revoked_scope = scope.clone();
         revoked_scope.active = active_flag.clone();
         let handle = tokio::spawn(async move {
             create_project_tool(&revoked_scope, json!({ "name": "AfterRevoke" })).await
@@ -4352,6 +4361,27 @@ mod tests {
         let result = handle.await.unwrap();
         assert!(result.is_err());
         assert!(!ws.join("projects").join("afterrevoke").exists());
+
+        // Revoking scope.active while select_project_tool waits on projects_lock must reject
+        // without changing active_project_id.
+        let active_before = load_projects_store(&ws).unwrap().active_project_id;
+        let guard = projects_lock().lock().await;
+        let active_flag = Arc::new(AtomicBool::new(true));
+        let mut revoked_select = scope.clone();
+        revoked_select.active = active_flag.clone();
+        let first_id = first["project"]["id"].as_str().unwrap().to_owned();
+        let handle = tokio::spawn(async move {
+            select_project_tool(&revoked_select, json!({ "id": first_id })).await
+        });
+        tokio::task::yield_now().await;
+        active_flag.store(false, Ordering::SeqCst);
+        drop(guard);
+        let result = handle.await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            load_projects_store(&ws).unwrap().active_project_id,
+            active_before
+        );
     }
 
     #[tokio::test]

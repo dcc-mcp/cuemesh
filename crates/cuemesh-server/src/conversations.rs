@@ -491,6 +491,7 @@ impl PreparedTurn {
             task,
             fingerprint,
             mut provenance,
+            pending_project_bind,
         } = self;
         if let Some(sid) = task.session_id.as_deref() {
             if let Err(err) = runtime_policy::ensure_session_not_revoked(
@@ -532,14 +533,37 @@ impl PreparedTurn {
         };
         provenance.bound_at = task.created_at.clone();
         provenance.project_dir = task.execution_dir.clone();
+        // Only persist the session's first project binding after the task is newly
+        // created (not rejected by revocation/skill checks, not an idempotency replay).
+        if created {
+            if let Some(pending) = pending_project_bind {
+                if let Some(bound_dir) = bind_session_project_dir_if_unbound(
+                    state,
+                    &pending.session_id,
+                    pending.expected_revision,
+                    &pending.project_dir,
+                )
+                .await?
+                {
+                    provenance.project_dir = Some(bound_dir);
+                }
+            }
+        }
         Ok((task, provenance, created))
     }
+}
+
+pub(super) struct PendingProjectBind {
+    session_id: String,
+    expected_revision: i64,
+    project_dir: String,
 }
 
 pub(super) struct PreparedTurn {
     pub task: TaskRecord,
     pub provenance: super::session_provenance::SessionProvenance,
     pub(super) fingerprint: String,
+    pub(super) pending_project_bind: Option<PendingProjectBind>,
 }
 
 /// Strip scheduler-owned deferral and fallback provenance state from
@@ -654,65 +678,95 @@ async fn encode_turn(
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
-    let (options_json, execution_dir, effective_model, effective_effort, provenance_harness) =
-        if model_api::is_model_api_agent(agent) {
-            let resolved = directory
-                .team()
-                .resolve_model_api(agent)
-                .map_err(ServerError::InvalidRequest)?;
-            let opts = request
-                .options
-                .encode_for_model_api(&resolved, &allowed_skills)?;
-            let eff_model = request
-                .options
-                .model
-                .clone()
-                .filter(|m| !m.trim().is_empty())
-                .or_else(|| resolved.model.clone());
-            let eff_effort = request
-                .options
-                .effort
-                .clone()
-                .filter(|e| !e.trim().is_empty());
-            (
-                opts,
-                None,
-                eff_model,
-                eff_effort,
-                Some("model-api".to_string()),
-            )
-        } else {
-            let entrypoint = agent
-                .entrypoints
-                .get("acp")
-                .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
-            let opts = request
-                .options
-                .encode_with_skills(entrypoint, &allowed_skills)?;
-            // Bind task execution_dir to the session's configured worktree/project_dir,
-            // validating each candidate separately so a deleted worktree does not hide a
-            // valid project_dir. When falling back to the agent's active registered project,
-            // persist that binding on the session so later project switches do not redirect
-            // subsequent turns in this conversation.
-            let bound_project_dir = resolve_and_bind_session_project_dir(state, &session).await;
-            let eff_model = request
-                .options
-                .model
-                .clone()
-                .filter(|m| !m.trim().is_empty());
-            let eff_effort = request
-                .options
-                .effort
-                .clone()
-                .filter(|e| !e.trim().is_empty());
-            (
-                opts,
-                bound_project_dir.or_else(|| entrypoint_cwd(entrypoint)),
-                eff_model,
-                eff_effort,
-                Some("acp".to_string()),
-            )
-        };
+    let (
+        options_json,
+        execution_dir,
+        effective_model,
+        effective_effort,
+        provenance_harness,
+        pending_project_bind,
+    ) = if model_api::is_model_api_agent(agent) {
+        let resolved = directory
+            .team()
+            .resolve_model_api(agent)
+            .map_err(ServerError::InvalidRequest)?;
+        let opts = request
+            .options
+            .encode_for_model_api(&resolved, &allowed_skills)?;
+        let eff_model = request
+            .options
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| resolved.model.clone());
+        let eff_effort = request
+            .options
+            .effort
+            .clone()
+            .filter(|e| !e.trim().is_empty());
+        (
+            opts,
+            None,
+            eff_model,
+            eff_effort,
+            Some("model-api".to_string()),
+            None,
+        )
+    } else {
+        let entrypoint = agent
+            .entrypoints
+            .get("acp")
+            .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
+        let opts = request
+            .options
+            .encode_with_skills(entrypoint, &allowed_skills)?;
+        // Read-only resolution during prepare: never mutate session metadata before
+        // revocation, skill confirmation, and idempotency checks pass.
+        let (bound_project_dir, pending_bind) =
+            match resolve_session_project_readonly(state, &session).await? {
+                SessionProjectResolution::Bound(dir) => (Some(dir), None),
+                SessionProjectResolution::BoundOffline(dir) => {
+                    return Err(ServerError::InvalidRequest(format!(
+                        "bound project directory is unavailable: {dir}"
+                    )));
+                }
+                SessionProjectResolution::Unbound {
+                    revision,
+                    candidate: Some(dir),
+                } => (
+                    Some(dir.clone()),
+                    Some(PendingProjectBind {
+                        session_id: session.id.clone(),
+                        expected_revision: revision,
+                        project_dir: dir,
+                    }),
+                ),
+                // Keep execution_dir as None when no project is explicitly bound/selected so
+                // downstream workspace prep can distinguish selected projects from the
+                // entrypoint's default checkout.
+                SessionProjectResolution::Unbound {
+                    candidate: None, ..
+                } => (None, None),
+            };
+        let eff_model = request
+            .options
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty());
+        let eff_effort = request
+            .options
+            .effort
+            .clone()
+            .filter(|e| !e.trim().is_empty());
+        (
+            opts,
+            bound_project_dir,
+            eff_model,
+            eff_effort,
+            Some("acp".to_string()),
+            pending_bind,
+        )
+    };
     let timestamp = now();
     let scheduled = request
         .run_after
@@ -784,6 +838,7 @@ async fn encode_turn(
         task,
         fingerprint,
         provenance,
+        pending_project_bind,
     })
 }
 
@@ -984,45 +1039,111 @@ pub(super) async fn await_output(
     }
 }
 
-async fn resolve_and_bind_session_project_dir(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionProjectResolution {
+    /// Session has a configured `worktree_path` or `project_dir` that exists on disk.
+    Bound(String),
+    /// Session has a configured `worktree_path`/`project_dir`, but none are currently
+    /// accessible on disk. Do not overwrite or fall back to the active project.
+    BoundOffline(String),
+    /// Session has no directory metadata configured yet; `revision` is the observed
+    /// settings revision for conditional CAS binding after task creation.
+    Unbound {
+        revision: i64,
+        candidate: Option<String>,
+    },
+}
+
+fn non_empty_meta_str(meta: &Value, key: &str) -> Option<String> {
+    meta.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn resolve_session_project_readonly(
     state: &AppState,
     session: &SessionRecord,
-) -> Option<String> {
-    let valid_dir = |meta: &Value, key: &str| {
-        meta.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
-            .map(str::to_owned)
-    };
-    let bound_project_dir =
-        super::load_session_threads_meta(state)
-            .await
-            .ok()
-            .and_then(|(_, map)| {
-                map.get(&session.id).and_then(|meta| {
-                    valid_dir(meta, "worktree_path").or_else(|| valid_dir(meta, "project_dir"))
-                })
-            });
-    match bound_project_dir {
-        Some(dir) => Some(dir),
-        None => {
-            let active =
-                crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id).await;
-            if let Some(dir) = &active {
-                let _ = super::apply_session_meta_patch(
-                    state,
-                    session,
-                    super::UpdateSessionRequest {
-                        project_dir: Some(dir.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            }
-            active
+) -> Result<SessionProjectResolution, ServerError> {
+    let (revision, map) = super::load_session_threads_meta(state).await?;
+    if let Some(meta) = map.get(&session.id) {
+        let wt = non_empty_meta_str(meta, "worktree_path");
+        let pd = non_empty_meta_str(meta, "project_dir");
+        if let Some(dir) = wt.as_deref().filter(|d| std::path::Path::new(d).is_dir()) {
+            return Ok(SessionProjectResolution::Bound(dir.to_owned()));
+        }
+        if let Some(dir) = pd.as_deref().filter(|d| std::path::Path::new(d).is_dir()) {
+            return Ok(SessionProjectResolution::Bound(dir.to_owned()));
+        }
+        if let Some(offline) = wt.or(pd) {
+            return Ok(SessionProjectResolution::BoundOffline(offline));
         }
     }
+    let active =
+        crate::automation_mcp::active_project_dir_for_agent(state, &session.agent_id).await;
+    Ok(SessionProjectResolution::Unbound {
+        revision,
+        candidate: active,
+    })
+}
+
+/// Conditionally persist `project_dir` on a session only if it is still unbound.
+/// Uses optimistic CAS against `expected_revision` and re-reads on `StaleRevision`
+/// so a concurrent project selection is never overwritten.
+async fn bind_session_project_dir_if_unbound(
+    state: &AppState,
+    session_id: &str,
+    expected_revision: i64,
+    project_dir: &str,
+) -> Result<Option<String>, ServerError> {
+    const MAX_ATTEMPTS: usize = 4;
+    let mut revision = expected_revision;
+    for attempt in 0..MAX_ATTEMPTS {
+        let (_, current_map) = if attempt == 0 {
+            (revision, Value::Null)
+        } else {
+            let (rev, map) = super::load_session_threads_meta(state).await?;
+            revision = rev;
+            (rev, map)
+        };
+        if attempt > 0 {
+            if let Some(meta) = current_map.get(session_id) {
+                if meta
+                    .get("deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                if let Some(existing) = non_empty_meta_str(meta, "worktree_path")
+                    .or_else(|| non_empty_meta_str(meta, "project_dir"))
+                {
+                    return Ok(Some(existing));
+                }
+            }
+        }
+        let mut entry = serde_json::Map::new();
+        entry.insert("project_dir".into(), json!(project_dir));
+        let mut patch = serde_json::Map::new();
+        patch.insert(session_id.to_owned(), Value::Object(entry));
+        match state
+            .store
+            .merge_settings(
+                super::SESSION_THREADS_SETTINGS_KEY,
+                revision,
+                Value::Object(patch),
+            )
+            .await
+        {
+            Ok(_) => return Ok(Some(project_dir.to_owned())),
+            Err(cuemesh_persist::PersistError::StaleRevision) if attempt + 1 < MAX_ATTEMPTS => {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(cuemesh_persist::PersistError::StaleRevision.into())
 }
 
 pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
@@ -2147,11 +2268,40 @@ mod tests {
         )
         .await
         .unwrap();
-        let resolved = resolve_and_bind_session_project_dir(&state, &session).await;
-        assert_eq!(resolved.as_deref(), Some(proj_a_str.as_str()));
+        let resolved = resolve_session_project_readonly(&state, &session)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved,
+            SessionProjectResolution::Bound(proj_a_str.clone())
+        );
 
-        // A session without directory metadata pins the active registered project on first turn
-        // so later active-project switches do not redirect this session.
+        // A session bound to a temporarily offline project must NOT be overwritten
+        // or redirected to the active project.
+        let offline_dir = dir.path().join("offline-proj");
+        let offline_str = offline_dir.to_string_lossy().into_owned();
+        super::apply_session_meta_patch(
+            &state,
+            &session,
+            super::UpdateSessionRequest {
+                worktree_path: Some(String::new()),
+                project_dir: Some(offline_str.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let offline = resolve_session_project_readonly(&state, &session)
+            .await
+            .unwrap();
+        assert_eq!(
+            offline,
+            SessionProjectResolution::BoundOffline(offline_str.clone())
+        );
+
+        // A session without directory metadata pins the active registered project only
+        // when committed after task creation, so later active-project switches do not
+        // redirect this session and read-only prepare never mutates metadata.
         let mut state_with_ws = state.clone();
         state_with_ws.accounts = std::sync::Arc::new(crate::accounts::AccountRegistry::new(
             Some(tmp.path().to_owned()),
@@ -2166,36 +2316,264 @@ mod tests {
         isolated.store.upsert_session(&fresh_session).await.unwrap();
         let ws = crate::personal::workspace_root(&isolated, "buddy");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(
-            ws.join("projects.json"),
-            serde_json::to_string(&json!({
-                "active_project_id": "proj-a",
-                "projects": [
-                    { "id": "proj-a", "name": "A", "kind": "local_workspace", "path": proj_a_str, "source": "created" },
-                    { "id": "proj-b", "name": "B", "kind": "local_workspace", "path": proj_b_str, "source": "created" }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let first = resolve_and_bind_session_project_dir(&isolated, &fresh_session).await;
-        assert_eq!(first.as_deref(), Some(proj_a_str.as_str()));
+        let write_projects = |active: &str| {
+            std::fs::write(
+                ws.join("projects.json"),
+                serde_json::to_string(&json!({
+                    "active_project_id": active,
+                    "projects": [
+                        { "id": "proj-a", "name": "A", "kind": "local_workspace", "path": proj_a_str, "source": "created" },
+                        { "id": "proj-b", "name": "B", "kind": "local_workspace", "path": proj_b_str, "source": "created" }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_projects("proj-a");
+
+        // Read-only resolution must not persist binding on its own.
+        let first = resolve_session_project_readonly(&isolated, &fresh_session)
+            .await
+            .unwrap();
+        let (rev_a, cand_a) = match first {
+            SessionProjectResolution::Unbound {
+                revision,
+                candidate: Some(c),
+            } => (revision, c),
+            other => panic!("expected Unbound(Some), got {other:?}"),
+        };
+        assert_eq!(cand_a, proj_a_str);
+        let (_, meta_after_readonly) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert!(meta_after_readonly.get(&fresh_session.id).is_none());
+
+        // Commit binding via CAS after task creation.
+        let bound =
+            bind_session_project_dir_if_unbound(&isolated, &fresh_session.id, rev_a, &cand_a)
+                .await
+                .unwrap();
+        assert_eq!(bound.as_deref(), Some(proj_a_str.as_str()));
 
         // Switch active project to B; fresh_session must stay bound to A.
+        write_projects("proj-b");
+        let second = resolve_session_project_readonly(&isolated, &fresh_session)
+            .await
+            .unwrap();
+        assert_eq!(second, SessionProjectResolution::Bound(proj_a_str.clone()));
+
+        // Concurrent selection race: observe unbound rev, another request binds A,
+        // our stale CAS attempt with B must keep A and never overwrite it.
+        let race_session = new_session("buddy");
+        isolated.store.upsert_session(&race_session).await.unwrap();
+        let observed_unbound = resolve_session_project_readonly(&isolated, &race_session)
+            .await
+            .unwrap();
+        let stale_rev = match observed_unbound {
+            SessionProjectResolution::Unbound { revision, .. } => revision,
+            other => panic!("expected Unbound, got {other:?}"),
+        };
+        super::apply_session_meta_patch(
+            &isolated,
+            &race_session,
+            super::UpdateSessionRequest {
+                project_dir: Some(proj_a_str.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let winner = bind_session_project_dir_if_unbound(
+            &isolated,
+            &race_session.id,
+            stale_rev,
+            &proj_b_str,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner.as_deref(), Some(proj_a_str.as_str()));
+        let (_, race_meta) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert_eq!(
+            race_meta
+                .get(&race_session.id)
+                .and_then(|m| m.get("project_dir"))
+                .and_then(Value::as_str),
+            Some(proj_a_str.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn session_project_binding_not_persisted_on_rejected_or_replayed_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let proj_a_str = proj_a.to_string_lossy().into_owned();
+        let proj_b_str = proj_b.to_string_lossy().into_owned();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifests = tmp.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
         std::fs::write(
-            ws.join("projects.json"),
+            manifests.join("cuemesh.json"),
             serde_json::to_string(&json!({
-                "active_project_id": "proj-b",
-                "projects": [
-                    { "id": "proj-a", "name": "A", "kind": "local_workspace", "path": proj_a_str, "source": "created" },
-                    { "id": "proj-b", "name": "B", "kind": "local_workspace", "path": proj_b_str, "source": "created" }
-                ]
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": { "name": "t" },
+                "agents": [{
+                    "id": "agent_test",
+                    "type": "generic",
+                    "entrypoints": { "acp": { "command": ["echo"] } }
+                }]
             }))
             .unwrap(),
         )
         .unwrap();
-        let second = resolve_and_bind_session_project_dir(&isolated, &fresh_session).await;
-        assert_eq!(second.as_deref(), Some(proj_a_str.as_str()));
+        let store = std::sync::Arc::new(cuemesh_persist::SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let mut state_with_ws = AppState::new(directory, store, "local", "127.0.0.1:0", None)
+            .unwrap()
+            .with_manifest_directory(manifests);
+        state_with_ws.accounts = std::sync::Arc::new(crate::accounts::AccountRegistry::new(
+            Some(tmp.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        state_with_ws
+            .accounts
+            .create_account("work2", None, Default::default(), false)
+            .unwrap();
+        let isolated = state_with_ws.for_account_id("work2").await.unwrap();
+        let ws = crate::personal::workspace_root(&isolated, "agent_test");
+        std::fs::create_dir_all(&ws).unwrap();
+        let write_projects = |active: &str| {
+            std::fs::write(
+                ws.join("projects.json"),
+                serde_json::to_string(&json!({
+                    "active_project_id": active,
+                    "projects": [
+                        { "id": "proj-a", "name": "A", "kind": "local_workspace", "path": proj_a_str, "source": "created" },
+                        { "id": "proj-b", "name": "B", "kind": "local_workspace", "path": proj_b_str, "source": "created" }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_projects("proj-a");
+
+        let session = new_session("agent_test");
+        isolated.store.upsert_session(&session).await.unwrap();
+
+        // A rejected turn (revoked session) must NOT bind project_dir.
+        let revoked_record = super::runtime_policy::SessionPolicyRecord {
+            revision: 1,
+            session_id: session.id.clone(),
+            account_id: isolated.scope.account_id.clone(),
+            provider: super::runtime_policy::PolicyProvider::GenericAcp,
+            sync_state: super::runtime_policy::PolicySyncState::Revoked,
+            desired: None,
+            configured: None,
+            effective: None,
+            proven_callable: false,
+            revoked: true,
+            last_actor: Some("test".into()),
+            last_source: Some("test".into()),
+            last_receipt: None,
+            last_error: Some("test-revoke".into()),
+            updated_at: now(),
+            verified_at: None,
+        };
+        isolated
+            .store
+            .replace_settings(
+                &super::runtime_policy::policy_key(&session.id),
+                0,
+                json!({ "policy": serde_json::to_value(&revoked_record).unwrap() }),
+            )
+            .await
+            .unwrap();
+        let err = enqueue_turn(
+            &isolated,
+            &session,
+            TurnRequest {
+                content: "blocked turn",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-revoked"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        let (_, meta_after_reject) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert!(
+            meta_after_reject
+                .get(&session.id)
+                .and_then(|m| m.get("project_dir"))
+                .is_none(),
+            "rejected turn must not bind project_dir"
+        );
+
+        // An accepted turn with idempotency key binds proj-a on creation.
+        let unrevoked_session = new_session("agent_test");
+        isolated
+            .store
+            .upsert_session(&unrevoked_session)
+            .await
+            .unwrap();
+        let first = enqueue_turn(
+            &isolated,
+            &unrevoked_session,
+            TurnRequest {
+                content: "hello",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-once"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.execution_dir.as_deref(), Some(proj_a_str.as_str()));
+
+        // Replaying the same request after active project switches to B must not overwrite A.
+        write_projects("proj-b");
+        let replay = enqueue_turn(
+            &isolated,
+            &unrevoked_session,
+            TurnRequest {
+                content: "hello",
+                source: "user",
+                thread_id: None,
+                options: Default::default(),
+                context: None,
+                key: Some("idem-once"),
+                max_attempts: 1,
+                run_after: None,
+                runtime_fallback: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.id, first.id);
+        let (_, meta_after_replay) = super::load_session_threads_meta(&isolated).await.unwrap();
+        assert_eq!(
+            meta_after_replay
+                .get(&unrevoked_session.id)
+                .and_then(|m| m.get("project_dir"))
+                .and_then(Value::as_str),
+            Some(proj_a_str.as_str())
+        );
     }
 }
 

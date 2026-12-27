@@ -1335,6 +1335,33 @@ async fn task_cwd_uses_execution_dir_when_no_worktree_bound() {
 }
 
 #[tokio::test]
+async fn non_git_selected_project_never_falls_back_to_entry_git_repo() {
+    let f = Fixture::open().await;
+    let entry = f.entrypoint(); // entry.cwd is Git repo B
+    let non_git = f._dir.path().join("non-git-project-a");
+    fs::create_dir_all(&non_git).unwrap();
+    let non_git_str = non_git.to_string_lossy().into_owned();
+
+    let mut task = f.task("run_non_git_a", "other");
+    task.context = None; // unclassified conversation
+    task.execution_dir = Some(non_git_str.clone());
+    let prepared = task_workspace::prepare(&f.state, &task, &entry)
+        .await
+        .expect("non-Git selected project must not fail or redirect to entry Git repo");
+    assert_eq!(
+        prepared, None,
+        "must not prepare a worktree of entry Git repo B"
+    );
+    assert_eq!(f.mode("run_non_git_a").await["mode"], json!(MODE_DEFAULT));
+    assert_eq!(
+        f.mode("run_non_git_a").await["cwd"],
+        json!(non_git_str.clone())
+    );
+    let cwd = f.state.task_cwd(Some(&task), None, &entry).await;
+    assert_eq!(cwd.as_deref(), Some(non_git_str.as_str()));
+}
+
+#[tokio::test]
 async fn native_runtime_allows_unclassified_git_project_but_blocks_explicit_write() {
     let f = Fixture::open().await;
     let mut native_entry = f.entrypoint();
@@ -1343,6 +1370,20 @@ async fn native_runtime_allows_unclassified_git_project_but_blocks_explicit_writ
         .extra
         .insert("protocol".into(), json!("claude-cli"));
 
+    // Unclassified with NO selected project on an entry Git repo must stay blocked.
+    let mut no_selection = f.task("run_native_no_selection", "other");
+    no_selection.context = None;
+    no_selection.execution_dir = None;
+    let err = task_workspace::prepare(&f.state, &no_selection, &native_entry)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServerError::Unavailable(_)));
+    assert_eq!(
+        f.mode("run_native_no_selection").await["mode"],
+        json!(MODE_BLOCKED)
+    );
+
+    // Unclassified with an explicitly selected valid Git project is allowed.
     let mut unclassified = f.task("run_native_unclassified", "other");
     unclassified.context = None;
     unclassified.execution_dir = Some(f.repo.to_string_lossy().into_owned());
@@ -1355,6 +1396,26 @@ async fn native_runtime_allows_unclassified_git_project_but_blocks_explicit_writ
         json!(MODE_FALLBACK)
     );
 
+    // Deleted execution_dir must be blocked instead of falling back to entry cwd.
+    let mut deleted = f.task("run_native_deleted", "other");
+    deleted.context = None;
+    deleted.execution_dir = Some(
+        f._dir
+            .path()
+            .join("gone-project")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let err = task_workspace::prepare(&f.state, &deleted, &native_entry)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServerError::Unavailable(_)));
+    assert_eq!(
+        f.mode("run_native_deleted").await["mode"],
+        json!(MODE_BLOCKED)
+    );
+
+    // Explicit repository_write stays blocked on native runtimes.
     let mut explicit_write = f.task("run_native_write", "repository_write");
     explicit_write.execution_dir = Some(f.repo.to_string_lossy().into_owned());
     let err = task_workspace::prepare(&f.state, &explicit_write, &native_entry)

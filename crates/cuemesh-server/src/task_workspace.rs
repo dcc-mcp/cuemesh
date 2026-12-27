@@ -372,39 +372,68 @@ pub(super) async fn prepare(
     } else {
         explicit_task_class(task)
     };
+    let explicit_exec_dir = task
+        .execution_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty());
+    // Validate an explicitly bound directory before any TaskClass::Other early
+    // return so DCC/UI tasks never fall back to an unrelated entrypoint cwd if
+    // their selected project disappears while queued.
+    if let Some(dir) = explicit_exec_dir {
+        if !Path::new(dir).is_dir() {
+            let class = explicit.unwrap_or(TaskClass::RepositoryWrite);
+            let mut details = Map::new();
+            details.insert("class".into(), json!(class.label()));
+            details.insert("cwd".into(), json!(dir));
+            let _ = record_mode(
+                state,
+                task,
+                MODE_BLOCKED,
+                Some("selected project directory is missing"),
+                details,
+            )
+            .await;
+            return Err(ServerError::Unavailable(format!(
+                "selected project directory is unavailable: {dir}"
+            )));
+        }
+    }
     if explicit == Some(TaskClass::Other) {
         let mut details = Map::new();
         details.insert("class".into(), json!(TaskClass::Other.label()));
+        if let Some(dir) = explicit_exec_dir {
+            details.insert("cwd".into(), json!(dir));
+        }
         let _ = record_mode(state, task, MODE_DEFAULT, None, details).await;
         return Ok(None);
     }
     let entry_cwd = crate::entrypoint_cwd(entrypoint);
-    let checkout = task
-        .execution_dir
-        .as_deref()
-        .map(Path::new)
-        .filter(|dir| {
+    let checkout = match explicit_exec_dir {
+        // When a project directory is explicitly set on the task, never fall back
+        // to the entrypoint's Git repository (which would redirect a non-Git
+        // project A into an unrelated Git repo B). For coding tasks, also enforce
+        // project matching and exact Git checkout root.
+        Some(dir) => Some(Path::new(dir)).filter(|path| {
             if !coding {
-                return is_git_repo(dir);
+                return is_git_repo(path);
             }
-            // A missing project, retargeted link or nested folder must never
-            // fall back to the manifest checkout or expose a broader Git root.
-            crate::automation_mcp::coding_thread::matches_project(task, dir)
-                && is_checkout_root(dir)
-        })
-        .or_else(|| {
-            if coding {
-                return None;
-            }
-            entry_cwd
-                .as_deref()
-                .map(Path::new)
-                .filter(|cwd| is_git_repo(cwd))
-        });
+            crate::automation_mcp::coding_thread::matches_project(task, path)
+                && is_checkout_root(path)
+        }),
+        None if coding => None,
+        None => entry_cwd
+            .as_deref()
+            .map(Path::new)
+            .filter(|cwd| is_git_repo(cwd)),
+    };
     let Some(checkout) = checkout else {
         let Some(class) = explicit else {
             let mut details = Map::new();
             details.insert("class".into(), json!(TaskClass::Other.label()));
+            if let Some(dir) = explicit_exec_dir {
+                details.insert("cwd".into(), json!(dir));
+            }
             let _ = record_mode(state, task, MODE_DEFAULT, None, details).await;
             return Ok(None);
         };
@@ -416,6 +445,8 @@ pub(super) async fn prepare(
             class,
             if coding {
                 PROJECT_ROOT_REQUIRED
+            } else if explicit_exec_dir.is_some() {
+                "selected project is not a Git checkout"
             } else {
                 "no configured Git checkout"
             },
@@ -439,33 +470,28 @@ pub(super) async fn prepare(
         runtime_capable(state, entrypoint).await
     };
     if !supported {
-        // Native runtimes (Codex app-server / Claude CLI) consume task.execution_dir
-        // directly instead of CueMesh-managed git worktrees. Allow unclassified
-        // non-coding conversations to run in their selected project directory while
-        // continuing to block coding tasks, registered-origin checks, and explicit
-        // repository_write requests.
+        // Native runtimes (Codex app-server / Claude CLI) consume an explicitly
+        // selected task.execution_dir directly instead of CueMesh-managed git
+        // worktrees. Only allow unclassified non-coding conversations when a valid
+        // project directory is explicitly selected; coding tasks, registered-origin
+        // checks, and tasks without a selected project keep write protection.
         if !coding
             && !registered_origin
             && explicit.is_none()
             && (crate::codex_app_server::matches(entrypoint) || crate::is_claude_cli(entrypoint))
         {
-            if let Some(cwd) = task
-                .execution_dir
-                .as_deref()
-                .map(str::trim)
-                .filter(|dir| !dir.is_empty())
-            {
+            if let Some(cwd) = explicit_exec_dir.filter(|dir| Path::new(dir).is_dir()) {
                 details.insert("cwd".into(), json!(cwd));
+                let _ = record_mode(
+                    state,
+                    task,
+                    MODE_FALLBACK,
+                    Some("runtime does not support isolated worktrees"),
+                    details,
+                )
+                .await;
+                return Ok(None);
             }
-            let _ = record_mode(
-                state,
-                task,
-                MODE_FALLBACK,
-                Some("runtime does not support isolated worktrees"),
-                details,
-            )
-            .await;
-            return Ok(None);
         }
         return handle_unavailable(
             state,
