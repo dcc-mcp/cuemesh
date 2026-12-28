@@ -8,6 +8,7 @@
 //!   Gateway publications (`/reviews/`) and `Range`-capable >4 MiB 3D/EXR/video streams.
 
 pub mod gateway_reviews;
+mod html_source;
 pub mod mcp_provider;
 pub mod runtime_sdk;
 pub mod store;
@@ -97,6 +98,7 @@ pub(crate) fn protected_routes() -> Router<AppState> {
             "/api/v1/files/stream",
             get(gateway_reviews::stream_workspace_file),
         )
+        .route("/api/v1/files/html-source", get(html_source::get_source))
 }
 
 /// Public / capability-token-scoped routes (mounted outside the host Bearer/Cookie

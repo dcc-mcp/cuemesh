@@ -341,6 +341,10 @@ impl AccountRegistry {
         registry
     }
 
+    pub(crate) fn single_user(&self) -> bool {
+        self.shared_store.is_none() && !self.members.configured() && !self.has_active_accounts()
+    }
+
     pub(crate) fn has_active_accounts(&self) -> bool {
         self.records
             .read()

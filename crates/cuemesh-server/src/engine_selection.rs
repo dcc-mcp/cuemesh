@@ -78,7 +78,8 @@ pub(super) fn stale() -> ServerError {
     ServerError::Conflict("Engine selection changed or expired. Refresh and confirm again.".into())
 }
 
-fn local(state: &AppState) -> Result<(), ServerError> {
+/// Shared listener and account boundary for embedded Desktop requests.
+pub(crate) fn local(state: &AppState) -> Result<(), ServerError> {
     if state.ingress != Ingress::Listener
         || state.mode != "local"
         || !state.owner_pid.is_some_and(|pid| pid > 0)

@@ -179,6 +179,7 @@ pub struct AppState {
     gateway: gateway::Gateway,
     local_discovery: Option<runtime_discovery::Discovery>,
     desktop_engines: Arc<engine_selection::Defaults>,
+    desktop_html_workspace: Option<Arc<std::path::Path>>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
@@ -519,6 +520,13 @@ impl AppState {
             && !self.gateway.configured()
     }
 
+    /// Opt the embedded local Desktop into inert HTML report reads from one
+    /// private workspace. Registration never probes or creates the directory.
+    pub fn with_desktop_html_previews(mut self, workspace: std::path::PathBuf) -> Self {
+        self.desktop_html_workspace = Some(workspace.into());
+        self
+    }
+
     /// Record the process whose exit ends this service, for status reports.
     pub fn with_owner_pid(mut self, pid: Option<u32>) -> Self {
         self.owner_pid = pid;
@@ -625,6 +633,7 @@ impl AppState {
             gateway: gateway::Gateway::from_env(),
             local_discovery: None,
             desktop_engines: Default::default(),
+            desktop_html_workspace: None,
             runtime_options: runtime_options::Registry::default(),
             custom_runtimes: runtime_registry::RuntimeRegistry::new(
                 std::env::var_os("CUEMESH_RUNTIMES_DIR").map(Into::into),

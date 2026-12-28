@@ -71,6 +71,31 @@ separate sessions, busy-turn reads and rejected writes, missing sessions and
 recovery with a new server state. Existing native and stdio E2E fixtures cover
 catalog reuse, saved options, execution, restart and streaming isolation.
 
+## Desktop HTML report source
+
+The embedded Windows Desktop host can call
+`AppState::with_desktop_html_previews(workspace)` with one fixed private
+workspace. Registration performs no filesystem access. The service must
+use its own process ID, a loopback listener in local mode and a single
+default account. The local execution node must permit reads.
+
+After an explicit open action, only a missing Studio metadata endpoint
+(plain HTTP 404) on the current registered local service permits the native
+client to request `GET /api/v1/files/html-source?path=<encoded-absolute-path>`.
+Preserve 401 and 403 denials. Use the host's existing API authentication
+and a normal absolute drive path. Browser cookies, browser-origin requests,
+forwarded requests and credentials in the URL are not accepted.
+
+This route returns the complete original bytes of a nonempty UTF-8
+`.html` or `.htm` report up to 2 MiB. It checks the local volume, directory
+chain and file under read locks and refuses redirects, hard links, hidden
+entries, NUL bytes and detected credentials. Keep credentials out of reports.
+Unsupported filesystems and platforms fail closed. The response is a
+non-cacheable plain-text attachment with sniffing and script execution
+disabled. The client must independently limit the bytes and render only a
+static sandbox without scripts or external resources. The general file
+streamer and attachment rules are unchanged.
+
 ## Desktop execution selection
 
 An embedded Desktop owner can explicitly enable text-only turns on an
