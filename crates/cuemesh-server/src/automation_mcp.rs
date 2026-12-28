@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) mod coding_thread;
 mod desktop_actions;
+pub(crate) mod management;
 mod project_registry;
 mod project_scope;
 pub(super) mod tracker_connections;
@@ -118,9 +119,10 @@ impl Scope {
         Ok(())
     }
 
-    fn available_tools(&self, access: ToolAccess) -> Value {
+    async fn available_tools(&self, access: ToolAccess) -> Value {
         let mut result = tools(access);
         if let Some(items) = result["tools"].as_array_mut() {
+            management::bots::extend(self, items).await;
             let policy = self.state.policy().ok();
             items.retain(|tool| {
                 policy.as_ref().is_some_and(|policy| {
@@ -1503,7 +1505,9 @@ fn tools(access: ToolAccess) -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "kind": { "type": "string", "enum": ["all", "local_workspace", "tracker_project"], "description": "Optional filter by project kind." }
+                    "kind": { "type": "string", "enum": ["all", "local_workspace", "tracker_project"], "description": "Optional filter by project kind." },
+                    "limit": {"type":"integer","minimum":1,"maximum":100,"default":50},
+                    "offset": {"type":"integer","minimum":0,"description":"Use next_offset from the previous page."}
                 }
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
@@ -1554,6 +1558,8 @@ struct RegisteredProject {
     kind: String,
     path: String,
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1575,10 +1581,11 @@ fn projects_store_path(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerError> {
+    use std::io::Read;
     project_registry::check_location(root)?;
     let path = projects_store_path(root);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ProjectsStore::default());
         }
@@ -1586,9 +1593,19 @@ fn load_projects_store(root: &std::path::Path) -> Result<ProjectsStore, ServerEr
             return Err(invalid(format!("Failed to read projects store: {error}")));
         }
     };
-    let store: ProjectsStore = serde_json::from_str(&raw).map_err(|_| {
+    let mut raw = Vec::new();
+    file.take(project_registry::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| invalid("Failed to read projects store"))?;
+    if raw.len() > project_registry::MAX_BYTES {
+        return Err(invalid("Project registry exceeds the size limit"));
+    }
+    let store: ProjectsStore = serde_json::from_slice(&raw).map_err(|_| {
         invalid("The project registry is invalid. Repair it before making changes.")
     })?;
+    if store.projects.len() > project_registry::MAX_PROJECTS {
+        return Err(invalid("Project registry exceeds the project limit"));
+    }
     let mut seen = std::collections::BTreeSet::new();
     if store
         .projects
@@ -1844,18 +1861,28 @@ async fn collect_session_meta_projects(
     let (_, meta) = super::load_session_threads_meta(&scope.state).await?;
     let mut seen: std::collections::BTreeSet<_> = existing.iter().map(|p| p.id.clone()).collect();
     let mut discovered = Vec::new();
-    for session in scope.state.store.list_sessions().await? {
-        let entry = &meta[&session.id];
-        if session.agent_id != scope.agent || entry["deleted"] == true {
+    // Session metadata is a legacy discovery source, never a grant. Bound
+    // ownership lookups and avoid materializing the entire session history.
+    let Some(entries) = meta.as_object() else {
+        return Ok(discovered);
+    };
+    for (id, entry, dir) in entries
+        .iter()
+        .filter_map(|(id, entry)| {
+            let dir = entry["project_dir"].as_str()?.trim();
+            (!dir.is_empty() && entry["deleted"] != true).then_some((id, entry, dir))
+        })
+        .take(256)
+    {
+        if !scope
+            .state
+            .store
+            .get_session(id)
+            .await?
+            .is_some_and(|s| s.agent_id == scope.agent)
+        {
             continue;
         }
-        let Some(dir) = entry["project_dir"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
         let Ok(path) = boundary.existing(dir) else {
             continue;
         };
@@ -1874,6 +1901,7 @@ async fn collect_session_meta_projects(
             kind: "local_workspace".into(),
             path,
             source: "session_meta".into(),
+            created_at: None,
         });
     }
     Ok(discovered)
@@ -1884,6 +1912,8 @@ async fn collect_session_meta_projects(
 struct ListProjectsArgs {
     #[serde(default)]
     kind: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1917,41 +1947,42 @@ async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
     if !scope.active.load(Ordering::SeqCst) {
         return Err(invalid("Automation session has ended"));
     }
-    let root = workspace_root(&scope.state, &scope.agent);
-    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
-    let mut store = {
+    let page = project_registry::Page::new(request.limit, request.offset)?;
+    let (store, boundary) = {
         let _guard = projects_lock().lock().await;
         scope.check_project_action("list_projects").await?;
-        load_projects_store(&root)?
+        project_registry::visible(&scope.state, &scope.agent)?
     };
-    store.projects.retain(|p| boundary.registered(p).is_ok());
-    let mut projects = store.projects.clone();
-    // Surface existing session_meta project_dir entries as local workspaces if not already registered.
-    projects.extend(collect_session_meta_projects(scope, &boundary, &projects).await?);
+    let discovered = collect_session_meta_projects(scope, &boundary, &store.projects).await?;
     scope.check_project_action("list_projects").await?;
     let filter_kind = request.kind.as_deref().unwrap_or("all");
-    let filtered: Vec<Value> = projects
-        .into_iter()
-        .filter(|p| filter_kind == "all" || p.kind == filter_kind)
-        .map(|p| {
-            let active = store.active_project_id.as_deref() == Some(p.id.as_str());
-            json!({
-                "id": p.id,
-                "name": p.name,
-                "kind": p.kind,
-                "path": p.path,
-                "source": p.source,
-                "active": active,
-            })
-        })
-        .collect();
+    let (projects, next_offset) = page.collect(
+        store
+            .projects
+            .iter()
+            .chain(&discovered)
+            .filter(|p| filter_kind == "all" || p.kind == filter_kind)
+            .map(|p| {
+                let active = store.active_project_id.as_deref() == Some(p.id.as_str());
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "kind": p.kind,
+                    "path": p.path,
+                    "source": p.source,
+                    "created_at": p.created_at,
+                    "active": active,
+                })
+            }),
+    );
     let active_project = store
         .active_project_id
         .as_deref()
         .and_then(|id| store.projects.iter().find(|p| p.id == id))
         .cloned();
     Ok(json!({
-        "projects": filtered,
+        "projects": projects,
+        "next_offset": next_offset,
         "activeProjectId": active_project.as_ref().map(|p| &p.id),
         "activeProject": active_project,
     }))
@@ -1960,39 +1991,11 @@ async fn list_projects_tool(scope: &Scope, args: Value) -> Result<Value, ServerE
 async fn create_project_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
     let request: CreateProjectArgs = serde_json::from_value(args)
         .map_err(|error| invalid(format!("Invalid create_project arguments: {error}")))?;
-    if !scope.active.load(Ordering::SeqCst) {
-        return Err(invalid("Automation session has ended"));
-    }
-    let raw = request.name.trim();
-    let safe_name = stream_privacy::Stream::new(&scope.state).complete(raw);
-    let name = safe_name.trim();
-    if name.is_empty() || raw.chars().count() > 128 || raw.chars().any(char::is_control) {
-        return Err(invalid(
-            "Project name must be 1 to 128 printable characters",
-        ));
-    }
-    let on_collision = request.on_collision.as_deref().unwrap_or("error");
-    if !matches!(on_collision, "error" | "reuse" | "suffix") {
-        return Err(invalid(format!(
-            "Invalid on_collision value '{on_collision}'; expected 'error', 'reuse', or 'suffix'"
-        )));
-    }
-    let workspace = workspace_root(&scope.state, &scope.agent);
-    let _guard = projects_lock().lock().await;
-    scope.check_project_action("create_project").await?;
-    let boundary = project_scope::Boundary::new(&scope.state, &scope.agent)?;
-    let store = load_projects_store(&workspace)?;
-    let (resolution, collision) =
-        project_registry::resolve(&boundary, &store, &request, name, on_collision)?;
-    scope.check_project_action("create_project").await?;
-    project_registry::publish(
-        &workspace,
-        &boundary,
-        store,
-        resolution,
-        request.select.unwrap_or(false),
-        collision,
-    )
+    let result = project_registry::create(&scope.state, &scope.agent, request, || {
+        scope.check_project_action("create_project")
+    })
+    .await?;
+    Ok(json!(result))
 }
 
 async fn select_project_tool(scope: &Scope, args: Value) -> Result<Value, ServerError> {
@@ -2118,7 +2121,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
     let version_match =
         capability_version_match(service_version, negotiated_client_version.as_deref());
 
-    let listed = scope.available_tools(access);
+    let listed = scope.available_tools(access).await;
     let available: Vec<String> = listed["tools"]
         .as_array()
         .map(|arr| {
@@ -2129,6 +2132,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
         .unwrap_or_default();
 
     let mut unavailable = Vec::new();
+    let bots = management::bots::capabilities(&available, &mut unavailable);
     if !can_bind_external {
         wake_tools::unavailable(&mut unavailable);
     }
@@ -2325,6 +2329,7 @@ async fn get_effective_capabilities_tool(scope: &Scope, args: Value) -> Result<V
                 "scope": "agent",
                 "freshness": freshness_label
             },
+            "bots": bots,
             "collaboration": collaboration,
             "external_tasks": {
                 "read": can_bind_external,
@@ -2459,7 +2464,7 @@ async fn rpc(
             json!({"protocolVersion":version,"serverInfo":{"name":"cuemesh-automation","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
         }
         "ping" => json!({}),
-        "tools/list" => scope.available_tools(scope.tool_access().await),
+        "tools/list" => scope.available_tools(scope.tool_access().await).await,
         "tools/call" => {
             let args = request["params"]["arguments"].clone();
             let args = if args.is_null() { json!({}) } else { args };
@@ -2490,6 +2495,9 @@ async fn rpc(
                 "list_projects" => list_projects_tool(&scope, args).await,
                 "create_project" => create_project_tool(&scope, args).await,
                 "select_project" => select_project_tool(&scope, args).await,
+                "list_bot_runtimes" | "create_bot" => {
+                    management::bots::call(&scope, name, args).await
+                }
                 name if tracker_connections::handles(name) => {
                     let result = tracker_connections::call(&scope, name, args).await;
                     return Json(json!({"jsonrpc":"2.0", "id":id, "result":result}))

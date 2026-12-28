@@ -123,6 +123,13 @@ pub(crate) async fn get_timeline(
 
 #[derive(Deserialize)]
 pub(crate) struct PersonalRunRequest {
+    #[serde(
+        default,
+        rename = "full_access",
+        alias = "fullAccess",
+        deserialize_with = "crate::foreground::reject"
+    )]
+    _unsupported: (),
     content: String,
     notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default, alias = "userTask")]
@@ -213,6 +220,26 @@ fn personal_admission(parent: Option<String>) -> cuemesh_persist::Admission {
 /// These names are reserved for the coordination lanes selected by dispatcher_snapshot.
 pub(crate) fn is_dispatcher_lane_name(name: &str) -> bool {
     name == "dispatcher" || name.starts_with("frontdesk_")
+}
+
+const REMEMBER_PREFIXES: [&str; 6] = [
+    "记住：",
+    "记住:",
+    "请记住：",
+    "请记住:",
+    "Remember:",
+    "remember:",
+];
+const FORGET_PREFIXES: [&str; 6] = ["忘掉：", "忘掉:", "忘记：", "忘记:", "Forget:", "forget:"];
+
+fn has_memory_commands(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        REMEMBER_PREFIXES
+            .iter()
+            .chain(FORGET_PREFIXES.iter())
+            .any(|prefix| trimmed.starts_with(prefix))
+    })
 }
 
 pub(crate) async fn start_personal_run(
@@ -386,7 +413,15 @@ pub(crate) async fn start_personal_run(
         }
     };
 
-    let task = conversations::enqueue_requested_turn(
+    // Hold the scheduler claim lock across admission and local memory updates so
+    // an in-flight claim or the 500ms poll cannot claim the queued turn with stale memory.
+    let claim_guard = if apply_memory_commands && has_memory_commands(&req.content) {
+        Some(state.runtime_usage.lock_claims().await)
+    } else {
+        None
+    };
+
+    let (task, created) = conversations::admit_requested_turn(
         &state,
         &session,
         TurnRequest {
@@ -405,32 +440,27 @@ pub(crate) async fn start_personal_run(
     )
     .await?;
 
-    // Only admitted ordinary turns may update memory. A refused follow-up
-    // or a replay must not persist instructions from a prior quote.
+    // Only newly admitted ordinary turns may update memory. Finish these
+    // updates before releasing the claim lock and notifying the scheduler.
     let root = workspace_root(&state, &agent_id);
-    if apply_memory_commands {
+    if created && apply_memory_commands {
         let _ = ensure_workspace_dirs(&root);
         for line in req.content.lines() {
             let trimmed = line.trim();
-            for prefix in [
-                "记住：",
-                "记住:",
-                "请记住：",
-                "请记住:",
-                "Remember:",
-                "remember:",
-            ] {
+            for prefix in REMEMBER_PREFIXES {
                 if let Some(rest) = trimmed.strip_prefix(prefix) {
                     let _ = append_memory_fact(&root, rest, effective_source, None);
                 }
             }
-            for prefix in ["忘掉：", "忘掉:", "忘记：", "忘记:", "Forget:", "forget:"] {
+            for prefix in FORGET_PREFIXES {
                 if let Some(rest) = trimmed.strip_prefix(prefix) {
                     let _ = forget_memory_keyword(&root, rest);
                 }
             }
         }
     }
+    drop(claim_guard);
+    state.scheduler_notify.notify_one();
 
     append_trace_event(
         &root,
@@ -515,6 +545,13 @@ fn default_steer_mode() -> String {
 
 #[derive(Deserialize)]
 pub(crate) struct SteerPersonalRunRequest {
+    #[serde(
+        default,
+        rename = "full_access",
+        alias = "fullAccess",
+        deserialize_with = "crate::foreground::reject"
+    )]
+    _unsupported: (),
     #[serde(default)]
     note: String,
     idempotency_key: Option<String>,

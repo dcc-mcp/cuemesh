@@ -9,6 +9,8 @@
 //! 2. Quickly locate & jump to the exact conversation message turn (`session_id` +
 //!    `message_id` / `turn_index`) that produced any video or artifact.
 
+mod items;
+
 use crate::accounts::{self, ScopedState};
 use crate::{issues, now, AppState, ServerError};
 use axum::extract::{Path, Query};
@@ -24,11 +26,13 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
-const LIBRARY_OUTPUTS_KEY: &str = "library:v1:outputs";
-const MAX_OUTPUTS: usize = 800;
+use cuemesh_persist::artifact_catalog::library::registration::{
+    MAX_OUTPUTS, OUTPUTS_KEY as LIBRARY_OUTPUTS_KEY,
+};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .merge(items::routes())
         .route("/api/v1/library/outputs", get(list_global_outputs_handler))
         .route(
             "/api/v1/sessions/{id}/outputs",
@@ -141,11 +145,7 @@ fn extract_media_refs_from_text(text: &str) -> Vec<(String, String)> {
             continue;
         }
         if seen.insert(token.to_owned()) {
-            let title = clean
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(clean)
-                .to_owned();
+            let title = clean.rsplit(['/', '\\']).next().unwrap_or(clean).to_owned();
             found.push((title, token.to_owned()));
         }
     }
@@ -234,10 +234,17 @@ fn filter_outputs(
     issue_id: Option<&str>,
     limit: usize,
 ) -> (BTreeMap<String, usize>, Vec<OutputAssetRecord>) {
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.title.cmp(&b.title)));
+    items.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.title.cmp(&b.title))
+    });
     let counts = facet_counts(&items);
 
-    if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
+    if let Some(k) = kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
         let low = k.to_ascii_lowercase();
         items.retain(|i| i.kind.as_str() == low);
     }
@@ -309,7 +316,9 @@ pub(crate) async fn list_global_outputs(
                     continue;
                 }
             }
-            for item in collect_extracted_session_outputs(state, &sess.id, None, Some(sess.agent_id)).await {
+            for item in
+                collect_extracted_session_outputs(state, &sess.id, None, Some(sess.agent_id)).await
+            {
                 if seen.insert((item.session_id.clone(), item.path.clone())) {
                     combined.push(item);
                 }
@@ -317,7 +326,12 @@ pub(crate) async fn list_global_outputs(
         }
     }
 
-    if let Some(sid) = query.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sid) = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         combined.retain(|i| {
             i.session_id.as_deref() == Some(sid) || i.parent_session_id.as_deref() == Some(sid)
         });
@@ -359,7 +373,9 @@ async fn list_session_outputs_handler(
     Path(session_id): Path<String>,
     Query(query): Query<SessionOutputsQuery>,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(list_session_outputs(&state, &session_id, query).await?))
+    Ok(Json(
+        list_session_outputs(&state, &session_id, query).await?,
+    ))
 }
 
 pub(crate) async fn list_session_outputs(
@@ -470,8 +486,7 @@ async fn register_session_output_handler(
     Path(session_id): Path<String>,
     Json(input): Json<RegisterOutputInput>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
-    let out =
-        register_session_output(&state, principal.as_deref(), &session_id, input).await?;
+    let out = register_session_output(&state, principal.as_deref(), &session_id, input).await?;
     Ok((StatusCode::CREATED, Json(out)))
 }
 

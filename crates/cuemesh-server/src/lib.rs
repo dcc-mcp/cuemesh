@@ -4,6 +4,7 @@ mod agent_env;
 pub mod artifacts;
 pub mod audio;
 mod automation_mcp;
+pub use automation_mcp::management::DesktopManagement;
 mod backups;
 mod bots;
 mod codebuddy_acp;
@@ -29,6 +30,8 @@ mod external_sessions;
 mod external_wakes;
 mod federation;
 mod feishu;
+mod foreground;
+pub use foreground::{DesktopForeground, DesktopPolicyAction, DesktopPolicyScope};
 mod gateway;
 pub use gateway::validate_gateway_registry;
 mod handoff;
@@ -160,6 +163,7 @@ pub struct AppState {
     deployment: Option<Arc<deployment::Contract>>,
     /// Where requests served with this state entered the service.
     ingress: Ingress,
+    desktop_management: Option<Arc<automation_mcp::management::Binding>>,
     /// Process master key. Per-account artifact capability keys are derived
     /// from it so a token minted for one account never verifies under another.
     web_session_key: Uuid,
@@ -180,6 +184,7 @@ pub struct AppState {
     local_discovery: Option<runtime_discovery::Discovery>,
     desktop_engines: Arc<engine_selection::Defaults>,
     desktop_html_workspace: Option<Arc<std::path::Path>>,
+    desktop_foreground: Option<Arc<foreground::Guard>>,
     runtime_options: runtime_options::Registry,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
@@ -611,6 +616,7 @@ impl AppState {
                 .transpose()
                 .map_err(|e| AdapterError::Failed(e.to_string()))?,
             ingress: Ingress::Listener,
+            desktop_management: None,
             web_session_key,
             subscription_grants_file: std::env::var_os("CUEMESH_SUBSCRIPTION_GRANTS_FILE")
                 .map(Into::into),
@@ -634,6 +640,7 @@ impl AppState {
             local_discovery: None,
             desktop_engines: Default::default(),
             desktop_html_workspace: None,
+            desktop_foreground: None,
             runtime_options: runtime_options::Registry::default(),
             custom_runtimes: runtime_registry::RuntimeRegistry::new(
                 std::env::var_os("CUEMESH_RUNTIMES_DIR").map(Into::into),
@@ -938,7 +945,11 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/dcc/instances/{id}/skills",
             get(dcc_context::skills).post(dcc_context::load_skill),
         )
-        .route("/api/v1/sessions/{id}/runs", post(create_session_run))
+        .route(
+            "/api/v1/sessions/{id}/runs",
+            post(create_session_run)
+                .route_layer(middleware::from_fn(automation_mcp::management::owner_turn)),
+        )
         .route("/api/v1/sessions/{id}/handoffs", get(handoff::list))
         .route("/api/v1/handoffs/{handoff_id}", get(handoff::get))
         .route("/api/v1/sessions/{id}/fork", post(subagents::fork_session))
@@ -1316,6 +1327,11 @@ pub async fn serve_until_ready<F, G>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // Cover early startup errors and cancellation before the signal task exists.
+    let _management_lifetime = state
+        .desktop_management
+        .as_ref()
+        .map(|binding| binding.revoke_on_exit());
     let mut shutdown = Box::pin(shutdown);
     if futures_util::poll!(&mut shutdown).is_ready() {
         return Ok(());
@@ -1362,8 +1378,12 @@ where
     let relay_handle = relay::connector::start_relay_connector(&state);
     let stop_for_signal = stop.clone();
     let personal_connectors = state.personal_connectors.clone();
+    let management = state.desktop_management.clone();
     let signal_handle = tokio::spawn(async move {
         shutdown.await;
+        if let Some(binding) = management {
+            binding.revoke();
+        }
         // Revoke first. Requests still draining cannot reopen a connector.
         personal_connectors.shutdown();
         let _ = stop_for_signal.send(true);
@@ -3215,6 +3235,9 @@ async fn prompt_acp_session(
     user: &MessageRecord,
     media: &mut images::publication::Turn,
 ) -> Result<(Option<String>, Option<Value>), ServerError> {
+    if task.source == foreground::SOURCE {
+        foreground::worker(state, task).await?;
+    }
     if engine_selection::selection(task)?.is_some() {
         return engine_delivery::prompt(state, task, user).await;
     }
@@ -3271,6 +3294,12 @@ async fn prompt_acp_session(
                 Operation::Change
             },
         )?;
+    }
+    if task.source == foreground::SOURCE
+        && runtime_policy::PolicyProvider::for_agent(agent)
+            != runtime_policy::PolicyProvider::CodexAppServer
+    {
+        return Err(ServerError::Forbidden);
     }
     let agent_backend =
         external_sessions::detect_agent_backend(agent).unwrap_or_else(|| "acp".to_string());
@@ -3523,7 +3552,11 @@ async fn prompt_acp_session(
         let mounts = runtime_mcp::mounts(state, &directory, agent).await?;
         let projection = &mounts.projection;
         let mut codex_mcp_args = projection.codex_config_args()?;
-        let _automation = automation_mcp::Connection::open(state, task, entrypoint).await?;
+        let _automation = if task.source == foreground::SOURCE {
+            None
+        } else {
+            automation_mcp::Connection::open(state, task, entrypoint).await?
+        };
         if let Some(conn) = &_automation {
             codex_mcp_args.extend(conn.codex_args()?);
             instructions = Some(automation_mcp::append_instructions(
@@ -3544,6 +3577,7 @@ async fn prompt_acp_session(
             user,
             Some((&state.codex_warm, state.scope.account_id.as_str())),
             codex_policy_plan,
+            Some(state),
         )
         .await?;
         return Ok(((!output.is_empty()).then_some(output), None));
@@ -4447,6 +4481,9 @@ async fn claude_cli_request<'a>(
                 )
                 .await?;
             }
+            if foreground::protected(state) {
+                foreground::bounded_plan(&policy_plan)?;
+            }
             let effective_run_options = if run_options
                 .and_then(|opts| opts.permission_mode.as_deref())
                 .is_none()
@@ -4476,6 +4513,15 @@ async fn claude_cli_request<'a>(
             // prompt write. A failing spawn above stays retryable, not uncertain.
             if let Some(sink) = delta_sink {
                 sink.arm_dispatch().await?;
+                if foreground::protected(state) {
+                    runtime_policy::validate_plan_for_dispatch(
+                        sink.store,
+                        sink.task,
+                        &state.account_id,
+                        &policy_plan,
+                    )
+                    .await?;
+                }
             }
             let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)
                 .with_request_timeout(request.timeout_ms);

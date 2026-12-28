@@ -187,6 +187,13 @@ async fn prompt_snapshot(
     task: &TaskRecord,
     options: Option<&str>,
 ) -> Result<Snapshot, ServerError> {
+    if task.source != foreground::SOURCE {
+        if let Some(id) = task.session_id.as_deref() {
+            foreground::ordinary(state, id, agent, options).await?;
+        } else if foreground::protected(state) {
+            return Err(ServerError::Forbidden);
+        }
+    }
     let policy = state.policy()?;
     let runtime = policy.agent(agent).restrict(policy.node("local"));
     if let Some(selection) = engine_selection::selection(task)? {
@@ -320,8 +327,9 @@ pub(super) async fn admit_prompt(
 ) -> Result<(), ServerError> {
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
-    let primary =
+    let mut primary =
         prompt_snapshot(state, &directory, agent, task, task.options_json.as_deref()).await?;
+    automation_mcp::management::admit(state, task, &mut primary.contract, None);
     let mut snapshots = BTreeMap::from([(task.agent_id.clone(), primary)]);
     if let Some(fallback) = runtime_fallback::from_context(task.context.as_ref()) {
         for id in fallback.runtimes {
@@ -437,6 +445,7 @@ pub(super) async fn for_attempt(
         )
         .await?
     };
+    automation_mcp::management::admit(&scoped, task, &mut live.contract, Some(&stored.contract));
     if let Some(project) = &stored.project {
         live.project = Some(Project::inspect(&scoped, task, &project.agent)?);
     }

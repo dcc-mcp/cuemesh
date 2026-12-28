@@ -2,6 +2,9 @@ use super::*;
 use serde_json::Map;
 use std::borrow::Cow;
 
+mod bots;
+pub(super) use bots::create_bot;
+
 const KEY: &str = "custom-agents";
 const PREFIX: &str = "custom-";
 
@@ -18,7 +21,7 @@ pub(super) struct CustomAgent {
     instructions: String,
 }
 
-fn template<'a>(
+pub(super) fn template<'a>(
     directory: &'a Directory,
     id: &str,
 ) -> Result<&'a cuemesh_manifest::AgentManifest, ServerError> {
@@ -40,7 +43,12 @@ fn append(
     id: &str,
     profile: CustomAgent,
 ) -> Result<(), ServerError> {
-    let mut agent = template(directory, &profile.template_id)?.clone();
+    let source = template(directory, &profile.template_id)?;
+    let mut agent = if id.starts_with(bots::PREFIX) {
+        bots::runtime(source)?
+    } else {
+        source.clone()
+    };
     agent
         .tags
         .push(format!("cuemesh:runtime-source:{}", profile.template_id));
@@ -135,8 +143,22 @@ pub(super) async fn directory(state: &AppState) -> Result<Cow<'_, Directory>, Se
 
 pub(super) async fn create(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(mut profile): Json<CustomAgent>,
+    Json(profile): Json<CustomAgent>,
 ) -> Result<(StatusCode, Json<cuemesh_core::AgentView>), ServerError> {
+    let id = register(&state, profile, PREFIX, || std::future::ready(Ok(()))).await?;
+    let directory = for_agent(&state, &id).await?;
+    Ok((StatusCode::CREATED, Json(directory.agent_view(&id)?)))
+}
+
+async fn register<F>(
+    state: &AppState,
+    mut profile: CustomAgent,
+    prefix: &str,
+    authorize: impl Fn() -> F,
+) -> Result<String, ServerError>
+where
+    F: std::future::Future<Output = Result<(), ServerError>>,
+{
     template(&state.directory, &profile.template_id)?;
     profile.name = profile.name.trim().to_owned();
     if profile.name.is_empty() {
@@ -153,20 +175,21 @@ pub(super) async fn create(
         ]
         .map(Some),
     )?;
-    let id = format!("{PREFIX}{}", Uuid::new_v4().simple());
+    let id = format!("{prefix}{}", Uuid::new_v4().simple());
     let mut patch = Map::new();
     patch.insert(id.clone(), serde_json::to_value(&profile)?);
     for _ in 0..5 {
-        let (revision, _) = state.store.settings(KEY).await?;
+        let (revision, entries) = state.store.settings(KEY).await?;
+        if prefix == bots::PREFIX {
+            bots::check_name_and_capacity(state, &entries, &profile.name).await?;
+        }
+        authorize().await?;
         match state
             .store
             .merge_settings(KEY, revision, Value::Object(patch.clone()))
             .await
         {
-            Ok(_) => {
-                let directory = for_agent(&state, &id).await?;
-                return Ok((StatusCode::CREATED, Json(directory.agent_view(&id)?)));
-            }
+            Ok(_) => return Ok(id),
             Err(PersistError::StaleRevision) => continue,
             Err(error) => return Err(error.into()),
         }

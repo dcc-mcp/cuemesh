@@ -17,6 +17,9 @@ pub(super) async fn inherit(
     parent: &TaskRecord,
     session: &SessionRecord,
 ) -> Result<(run_options::RunOptions, Ceiling), ServerError> {
+    if parent.source == foreground::SOURCE {
+        return Err(ServerError::Forbidden);
+    }
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
     let entry = agent

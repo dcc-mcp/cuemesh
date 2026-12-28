@@ -761,6 +761,7 @@ pub(super) async fn prompt<'a>(
     user: &MessageRecord,
     warm: Option<(&WarmSessions, &str)>,
     pre_resolved_policy: Option<runtime_policy::EffectivePolicyPlan>,
+    host: Option<&AppState>,
 ) -> Result<String, ServerError> {
     let launch = launch.into();
     let entry = launch.entry;
@@ -825,13 +826,8 @@ pub(super) async fn prompt<'a>(
     .await?;
     let policy_plan = match pre_resolved_policy {
         Some(plan) => {
-            runtime_policy::validate_plan_for_dispatch(
-                sink.store,
-                &session_id_owned,
-                account_id,
-                &plan,
-            )
-            .await?;
+            runtime_policy::validate_plan_for_dispatch(sink.store, sink.task, account_id, &plan)
+                .await?;
             if plan.is_resume == is_resume_turn {
                 plan
             } else {
@@ -858,6 +854,12 @@ pub(super) async fn prompt<'a>(
             .await?
         }
     };
+    let direct = sink.task.source == foreground::SOURCE;
+    if let Some(state) = host {
+        foreground::codex(state, sink.task, &policy_plan, false).await?;
+    } else if direct {
+        return Err(ServerError::Forbidden);
+    }
     let explicit_sandbox = policy_plan
         .explicit_sandbox
         .then(|| policy_plan.expected_sandbox.as_deref())
@@ -892,7 +894,7 @@ pub(super) async fn prompt<'a>(
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
     // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
-    let warm = warm.map(|(pool, account_id)| {
+    let warm = warm.filter(|_| !direct).map(|(pool, account_id)| {
         let lane_key = session_runtime::key(&session_id_owned, sink.task);
         (
             pool,
@@ -1123,6 +1125,15 @@ pub(super) async fn prompt<'a>(
         }
     };
 
+    if !direct
+        && host.is_some_and(foreground::protected)
+        && (!foreground::bounded(&verified_policy)
+            || verified_policy.sandbox.is_none()
+            || verified_policy.approval_policy.is_none())
+    {
+        process.terminate().await;
+        return Err(ServerError::Forbidden);
+    }
     let mut turn_params = json!({
         "threadId": &thread_id,
     });
@@ -1142,18 +1153,33 @@ pub(super) async fn prompt<'a>(
     let turn_rpc_id = next_rpc_id;
     next_rpc_id = next_rpc_id.wrapping_add(1).max(4);
     // An ephemeral thread without a turn is preflight, not a submitted prompt.
-    if let Err(err) = runtime_policy::validate_plan_for_dispatch(
-        sink.store,
-        &session_id_owned,
-        account_id,
-        &policy_plan,
-    )
-    .await
+    if let Err(err) =
+        runtime_policy::validate_plan_for_dispatch(sink.store, sink.task, account_id, &policy_plan)
+            .await
     {
         process.terminate().await;
         return Err(err);
     }
     sink.mark_dispatch(user).await?;
+    // mark_dispatch may wait for an operator hand-back. Recheck the exact
+    // revision and consume the live grant only at the native write boundary.
+    if let Some(state) = host.filter(|s| foreground::protected(s) || direct) {
+        let gate = async {
+            runtime_policy::validate_plan_for_dispatch(
+                sink.store,
+                sink.task,
+                account_id,
+                &policy_plan,
+            )
+            .await?;
+            foreground::codex(state, sink.task, &policy_plan, true).await
+        }
+        .await;
+        if let Err(err) = gate {
+            process.terminate().await;
+            return Err(err);
+        }
+    }
     let turn = match exchange(&mut process, turn_rpc_id, "turn/start", turn_params).await {
         Ok(turn) => turn,
         Err(err) => {
@@ -1261,7 +1287,7 @@ pub(super) async fn prompt<'a>(
     let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut active_commands = command_receipts::CommandTracker::default();
     let agent_id_owned = sink.task.agent_id.clone();
-    let mut reusable = true;
+    let mut reusable = !direct;
     let turn_result = {
         let active_commands = &mut active_commands;
         let turn_future = async {
@@ -1281,7 +1307,8 @@ pub(super) async fn prompt<'a>(
                 options: &turn_options,
             };
             loop {
-                let ready = pending.is_none()
+                let ready = !direct
+                    && pending.is_none()
                     && rejected.is_none()
                     && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0;
                 let value = match inbox.read(&mut process, Some(sink), ready).await? {
@@ -1320,7 +1347,7 @@ pub(super) async fn prompt<'a>(
                 handle_approval(
                     &mut process,
                     &value,
-                    request_matches.then_some(sink),
+                    (request_matches && !direct).then_some(sink),
                     Some(&open_tools),
                     Some(&progress),
                     request_matches.then_some(&mut active_mcp_calls),
@@ -3254,6 +3281,7 @@ mod image_tests {
             &user,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -3929,6 +3957,7 @@ mod image_tests {
             &user,
             Some((&pool, "work")),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -4126,6 +4155,7 @@ for raw in sys.stdin:
             &user,
             Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4200,6 +4230,7 @@ for raw in sys.stdin:
             },
             &user2,
             Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+            None,
             None,
         )
         .await

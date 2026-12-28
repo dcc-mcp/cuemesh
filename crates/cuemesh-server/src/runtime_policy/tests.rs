@@ -339,6 +339,7 @@ agents:
         &user_a,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -414,6 +415,7 @@ agents:
         &user_b,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -477,6 +479,7 @@ agents:
         },
         &user_c,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
         None,
     )
     .await
@@ -549,6 +552,7 @@ agents:
         &user_d,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -618,6 +622,7 @@ agents:
         &user_d2,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         Some(resume_plan),
+        None,
     )
     .await
     .unwrap_err();
@@ -666,6 +671,7 @@ agents:
         &user_d2,
         Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
         Some(stale_fresh_plan),
+        None,
     )
     .await
     .unwrap_err();
@@ -1816,6 +1822,7 @@ agents:
         0,
         &SessionPolicyRecord {
             revision: 1,
+            foreground_agent_id: None,
             session_id: s_xprov.id.clone(),
             account_id: accounts::DEFAULT_ACCOUNT_ID.to_owned(),
             provider: PolicyProvider::CodexAppServer,

@@ -60,7 +60,7 @@ pub(super) async fn prepare(
     content: &str,
     key: &str,
 ) -> Result<Effect, ServerError> {
-    if crate::engine_selection::selection(task)?.is_some() {
+    if task.source == foreground::SOURCE || crate::engine_selection::selection(task)?.is_some() {
         return Ok(Effect::Refuse("explicit_execution_required"));
     }
     validate_prompt(content)?;

@@ -47,6 +47,12 @@ pub(crate) struct RuntimeUsage {
 }
 
 impl RuntimeUsage {
+    /// Serialize in-process task claims against admission steps that must finish
+    /// local workspace writes before a newly queued task becomes claimable.
+    pub(crate) async fn lock_claims(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.claim_lock.lock().await
+    }
+
     fn decrement(&self, key: &str) {
         let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = guard.get_mut(key) {

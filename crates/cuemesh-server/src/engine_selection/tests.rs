@@ -1104,6 +1104,41 @@ async fn ordinary_personal_memory_commands_apply_once_after_admission() {
 }
 
 #[tokio::test]
+async fn personal_memory_commands_hold_scheduler_claim_lock_during_admission() {
+    let f = Fixture::new().await;
+    let root = personal::workspace_root(&f.state, AGENT);
+    let claim_guard = f.state.runtime_usage.lock_claims().await;
+    let state = f.state.clone();
+    let body = json!({"source":"desktop","content":"Remember: claim-lock-marker"});
+    let handle = tokio::spawn(async move {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/personal/reviewer/runs")
+            .header("content-type", "application/json")
+            .header("Idempotency-Key", "claim-lock-mem")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router(state).oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let result: Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"status": status.as_u16()}));
+        (status, result)
+    });
+
+    // While claim_lock is held, the turn must not be committed as queued before memory writes.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!handle.is_finished());
+    assert!(f.state.store.list_tasks().await.unwrap().is_empty());
+
+    drop(claim_guard);
+    let (status, queued) = handle.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(queued["status"], "queued");
+    assert!(personal::workspace::load_bounded_memory_md(&root).contains("claim-lock-marker"));
+}
+
+#[tokio::test]
 async fn failed_background_turns_cannot_displace_confirmation_from_the_session() {
     let database = tempfile::tempdir().unwrap();
     let path = database.path().join("session.db");
@@ -1255,4 +1290,57 @@ async fn restricted_history_omits_untrusted_payloads_and_never_replays_from_anot
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(f.run(&queued).await["status"], "completed");
     assert_eq!(f.captured().last().unwrap()["text"], json!(["separate"]));
+}
+
+#[tokio::test]
+async fn claude_definitive_error_fails_turn_without_reconciliation() {
+    let f = Fixture::new().await;
+    std::fs::write(f.root.path().join("scenario"), "provider_error").unwrap();
+    let body = f.body(SESSION, "claude-code", "none", "fail cleanly").await;
+    let first = f.send(&body, "fail").await;
+    let run = f.run(&first).await;
+    assert_eq!(run["status"], "failed");
+    assert_eq!(run["needs_reconciliation"], false);
+    let events = f.state.store.event_page(SESSION, None, -1).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "prompt.provider_failed"));
+
+    std::fs::remove_file(f.root.path().join("scenario")).unwrap();
+    let body = f.body(SESSION, "claude-code", "none", "recover").await;
+    let second = f.send(&body, "recover").await;
+    assert_eq!(f.run(&second).await["status"], "completed");
+}
+
+#[tokio::test]
+async fn selected_turn_skips_workspace_binding_and_keeps_revision() {
+    let f = Fixture::new().await;
+    let project_dir = f.root.path().join("active-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    f.state
+        .store
+        .upsert_session(&SessionRecord {
+            id: "unbound".into(),
+            agent_id: AGENT.into(),
+            status: "open".into(),
+            created_at: now(),
+            updated_at: now(),
+            closed_at: None,
+        })
+        .await
+        .unwrap();
+    let body = f
+        .body("unbound", "claude-code", "none", "no workspace pin")
+        .await;
+    let (status, queued) = f.request("sessions/unbound/runs", Some(body), "pin").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(f.run(&queued).await["status"], "completed");
+    let task = f
+        .state
+        .store
+        .get_task(queued["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.execution_dir, None);
 }

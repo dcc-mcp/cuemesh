@@ -131,7 +131,7 @@ impl Resolved {
             if let Some(thread) = thread {
                 self.codex(&mut process, &thread, input).await
             } else {
-                self.claude(&mut process, input).await
+                self.claude(&mut process, sink, input).await
             }
         };
         let result = timeout(
@@ -256,6 +256,7 @@ impl Resolved {
     async fn claude(
         &self,
         process: &mut AcpProcess,
+        sink: DeltaSink<'_>,
         input: Vec<Value>,
     ) -> Result<String, ServerError> {
         send(
@@ -301,10 +302,25 @@ impl Resolved {
                 return Err(rejected());
             }
             if frame["type"] == "result" {
-                if frame["session_id"] != session
-                    || frame["subtype"] != "success"
-                    || frame["is_error"] != false
-                {
+                if frame["session_id"] != session {
+                    return Err(rejected());
+                }
+                if frame["is_error"] == true {
+                    let message = frame
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            frame
+                                .get("errors")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("Claude CLI returned an error");
+                    return Err(sink.provider_failure("claude-cli", message).await);
+                }
+                if frame["subtype"] != "success" || frame["is_error"] != false {
                     return Err(rejected());
                 }
                 return frame["result"]
@@ -341,7 +357,11 @@ pub(crate) async fn prompt(
     };
     let result = resolved.run(state, sink, user).await;
     resolved.report(sink, result.is_ok()).await?;
-    let output = result.map_err(|_| rejected())?;
+    let output = match result {
+        Ok(output) => output,
+        Err(err @ ServerError::ProviderTurnFailed(_)) => return Err(err),
+        Err(_) => return Err(rejected()),
+    };
     Ok((
         Some(privacy.complete(&output)),
         Some(json!({"model":resolved.model})),

@@ -255,6 +255,7 @@ impl Policy {
                     | "get_effective_capabilities"
                     | "list_plugins"
                     | "list_projects"
+                    | "list_bot_runtimes"
                     | "get_coding_run"
                     | "list_external_bindings"
                     | "list_user_tasks"

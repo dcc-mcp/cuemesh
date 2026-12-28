@@ -78,6 +78,10 @@ else:
         send({"type": "assistant", "message": {"content": [{"type": "server_tool_use"}]}})
     if scenario == "preflight":
         send({"type": "system", "subtype": "hook_started"})
-    send({"type": "result", "session_id": "native-chat", "subtype": "success",
-          "model": "changed" if scenario == "late" else "alpha",
-          "is_error": False, "result": "Claude answer"})
+    if scenario == "provider_error":
+        send({"type": "result", "session_id": "native-chat", "subtype": "error_during_execution",
+              "model": "alpha", "is_error": True, "result": "Synthetic Claude error"})
+    else:
+        send({"type": "result", "session_id": "native-chat", "subtype": "success",
+              "model": "changed" if scenario == "late" else "alpha",
+              "is_error": False, "result": "Claude answer"})

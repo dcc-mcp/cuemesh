@@ -46,7 +46,7 @@ pub(crate) use workspace::{
     load_sensor_state, save_autonomy_tasks, save_episodes, workspace_root_for_state,
 };
 
-use crate::AppState;
+use crate::{automation_mcp::management, AppState};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Method, Request};
@@ -154,11 +154,18 @@ fn history_routes(state: &AppState) -> Router<AppState> {
 
 fn personal_routes(state: &AppState) -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/personal/{id}/projects",
+            get(management::projects::list)
+                .post(management::projects::create)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         // Timeline & Multi-Lane Execution
         .route("/api/v1/personal/{id}/timeline", get(lanes::get_timeline))
         .route(
             "/api/v1/personal/{id}/runs",
-            post(lanes::start_personal_run),
+            post(lanes::start_personal_run)
+                .route_layer(middleware::from_fn(management::owner_turn)),
         )
         .route(
             "/api/v1/personal/{id}/runs/{run_id}/steer",
