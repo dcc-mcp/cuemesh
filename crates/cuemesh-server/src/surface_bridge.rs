@@ -13,13 +13,14 @@
 //! - Clients report execution receipts via `POST /api/v1/client/actions/result`,
 //!   and callers query them via `GET /api/v1/client/actions/{action_id}/result`.
 
+pub(crate) mod targeted;
+
 use super::*;
 use axum::extract::Query;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio_stream::Stream;
 
 const MAX_TABS: usize = 20;
 const MAX_DCCS: usize = 24;
@@ -79,6 +80,9 @@ pub struct SurfaceHotspotItem {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SurfaceSnapshot {
+    /// A disconnected window cannot remain an available fallback snapshot.
+    #[serde(skip)]
+    pub(crate) lifetime: Option<std::sync::Weak<()>>,
     pub client_id: String,
     pub app_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,6 +144,8 @@ pub struct SurfaceActionEvent {
     pub action: String,
     pub params: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -150,6 +156,7 @@ pub struct SurfaceActionEvent {
 
 #[derive(Clone)]
 pub struct SurfaceBridgeRegistry {
+    clients: targeted::Clients,
     store: Option<Arc<dyn Store>>,
     snapshot: Arc<Mutex<Option<SurfaceSnapshot>>>,
     history: Arc<Mutex<(u64, Vec<SurfaceActionEvent>)>>,
@@ -163,6 +170,7 @@ impl Default for SurfaceBridgeRegistry {
         let (tx, _) = broadcast::channel(128);
         let (result_tx, _) = broadcast::channel(128);
         Self {
+            clients: targeted::Clients::default(),
             store: None,
             snapshot: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new((0, Vec::new()))),
@@ -305,7 +313,15 @@ impl SurfaceBridgeRegistry {
     }
 
     pub async fn snapshot(&self) -> Option<SurfaceSnapshot> {
-        self.snapshot.lock().await.clone()
+        let mut snapshot = self.snapshot.lock().await;
+        if snapshot
+            .as_ref()
+            .and_then(|state| state.lifetime.as_ref())
+            .is_some_and(|lifetime| lifetime.strong_count() == 0)
+        {
+            *snapshot = None;
+        }
+        snapshot.clone()
     }
 
     pub async fn set_hotspot_liked(&self, id: &str, liked: bool) -> bool {
@@ -347,10 +363,7 @@ impl SurfaceBridgeRegistry {
         self.result_tx.subscribe()
     }
 
-    pub async fn record_result(
-        &self,
-        mut incoming: SurfaceActionResult,
-    ) -> Result<SurfaceActionResult, ServerError> {
+    fn validate_result(incoming: &mut SurfaceActionResult) -> Result<(), ServerError> {
         incoming.action_id = incoming.action_id.trim().to_owned();
         if incoming.action_id.is_empty()
             || incoming.action_id.len() > 128
@@ -392,7 +405,14 @@ impl SurfaceBridgeRegistry {
             }
         }
         incoming.error = sanitize_optional(incoming.error.take(), 1024);
+        Ok(())
+    }
 
+    pub async fn record_result(
+        &self,
+        mut incoming: SurfaceActionResult,
+    ) -> Result<SurfaceActionResult, ServerError> {
+        Self::validate_result(&mut incoming)?;
         // Require the action event to exist in recent history and match seq/action.
         let history = self.history.lock().await;
         let Some(ev) = history.1.iter().find(|ev| ev.id == incoming.action_id) else {
@@ -520,6 +540,7 @@ impl SurfaceBridgeRegistry {
         guard.0 += 1;
         let ev = SurfaceActionEvent {
             seq: guard.0,
+            target_client_id: None,
             id: format!("act_{}", Uuid::new_v4().simple()),
             action: action.to_owned(),
             params: validated_params,
@@ -1123,9 +1144,18 @@ pub(super) async fn get_client_state(
 
 pub(super) async fn update_client_state(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(incoming): Json<SurfaceSnapshot>,
+    headers: HeaderMap,
+    Json(mut incoming): Json<SurfaceSnapshot>,
 ) -> Result<Json<Value>, ServerError> {
+    let key = targeted::connection_key(&headers)?;
+    incoming.lifetime = state
+        .surface_bridge
+        .clients
+        .binding(key, &incoming.client_id)?;
     let saved = state.surface_bridge.sync_snapshot(incoming).await?;
+    if let Some(key) = key {
+        state.surface_bridge.clients.publish(key, &saved)?;
+    }
     Ok(Json(json!({
         "ok": true,
         "updatedAt": saved.updated_at,
@@ -1172,8 +1202,15 @@ pub(super) async fn post_client_action(
 
 pub(super) async fn post_client_action_result(
     accounts::ScopedState(state): accounts::ScopedState,
-    Json(incoming): Json<SurfaceActionResult>,
+    headers: HeaderMap,
+    Json(mut incoming): Json<SurfaceActionResult>,
 ) -> Result<Json<Value>, ServerError> {
+    if targeted::is_private(incoming.action_id.trim()) {
+        let key = targeted::connection_key(&headers)?.ok_or(ServerError::Forbidden)?;
+        SurfaceBridgeRegistry::validate_result(&mut incoming)?;
+        state.surface_bridge.clients.deliver_result(key, incoming)?;
+        return Ok(Json(json!({ "ok": true })));
+    }
     let saved = state.surface_bridge.record_result(incoming).await?;
     Ok(Json(json!({
         "ok": true,
@@ -1200,14 +1237,28 @@ pub(super) async fn get_client_action_result(
 pub(super) struct ActionStreamQuery {
     #[serde(default)]
     pub after: Option<u64>,
+    #[serde(default, rename = "clientId")]
+    pub client_id: Option<String>,
 }
 
 pub(super) async fn stream_client_actions(
     accounts::ScopedState(state): accounts::ScopedState,
     Query(query): Query<ActionStreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<impl axum::response::IntoResponse, ServerError> {
     let after = query.after.unwrap_or(0);
     let mut rx = state.surface_bridge.tx.subscribe();
+    let connection = query
+        .client_id
+        .map(|id| state.surface_bridge.clients.register(id))
+        .transpose()?;
+    let mut headers = HeaderMap::new();
+    if let Some(binding) = &connection {
+        headers.insert(targeted::CONNECTION_HEADER, binding.response_header()?);
+        headers.insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+    }
     let replay: Vec<SurfaceActionEvent> = if after > 0 {
         state
             .surface_bridge
@@ -1238,12 +1289,26 @@ pub(super) async fn stream_client_actions(
             }
         }
         loop {
-            match rx.recv().await {
+            let received = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                received = rx.recv() => received,
+            };
+            match received {
                 Ok(ev) => {
                     if ev.seq <= last_seq {
                         continue;
                     }
                     last_seq = ev.seq;
+                    let ev = if targeted::is_private(&ev.id) {
+                        let Some(event) = connection.as_ref().and_then(|c| c.request(&ev.id))
+                        else {
+                            continue;
+                        };
+                        event
+                    } else {
+                        ev
+                    };
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                     let sse = Event::default()
                         .id(ev.seq.to_string())
@@ -1259,8 +1324,9 @@ pub(super) async fn stream_client_actions(
         }
     });
 
-    Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    let stream = Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
+    Ok((headers, stream))
 }
 
 #[cfg(test)]

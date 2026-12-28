@@ -1214,8 +1214,13 @@ fn cors_layer(origins: &admission::Origins) -> CorsLayer {
             http::Method::DELETE,
             http::Method::OPTIONS,
         ])
-        .expose_headers([header::ETAG, header::CONTENT_DISPOSITION])
+        .expose_headers([
+            header::ETAG,
+            header::CONTENT_DISPOSITION,
+            http::HeaderName::from_static(surface_bridge::targeted::CONNECTION_HEADER),
+        ])
         .allow_headers([
+            http::HeaderName::from_static(surface_bridge::targeted::CONNECTION_HEADER),
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,

@@ -1,0 +1,361 @@
+//! Account-local, turn-bound Desktop actions. Private requests never enter
+//! the broadcast stream, replay history, workspace traces or provider tools.
+use super::{
+    append_trace_event, invalid, json, surface_bridge, workspace_root, Ordering, Scope,
+    ServerError, Value,
+};
+use contract::{Request, SCOPED};
+use surface_bridge::{SurfaceActionResult, SurfaceSnapshot};
+
+mod contract;
+mod schema;
+mod sidebar;
+#[cfg(test)]
+mod targeted_tests;
+#[cfg(test)]
+mod tests;
+
+pub(super) use schema::tool;
+
+const CONTROL: &str = "control_desktop_ui";
+const STATE: &str = "get_collaboration_state";
+
+pub(super) const GUIDANCE: &str = "\
+    If control_desktop_ui is listed, check get_workspace_environment.availableUiActions first. \
+    Supply action and its fields together, e.g. {\"action\":\"query_library\",\"threadId\":\"…\"}. \
+    get_collaboration_state, list_collaboration_items, open_collaboration_item, query_library, \
+    open_library_item, manage_sidebar and inspect_diagram are control_desktop_ui action values. \
+    The separate provider tool list_collaboration_items uses a provider handle. \
+    Use current Desktop result IDs for opens. For navigate_view use collaboration/work/trackers, \
+    inbox for attention, or library/files. Sidebar mutations need local user review. \
+    On approval_required or review_pending, ask the user to review, then call manage_sidebar with operation \"list\". \
+    Never approve or retry a proposal. Opening a report does not verify rendering. \
+    Check inspect_diagram with surface report or chat and report its actual status. \
+    A legacy dispatch is unverified. Never infer completion from dispatch or a timeout.";
+
+#[derive(Default)]
+pub(super) struct Desktop {
+    pub snapshot: Option<SurfaceSnapshot>,
+    pub subscribers: usize,
+}
+
+fn supported(snapshot: &SurfaceSnapshot, action: &str) -> bool {
+    snapshot.supported_actions.iter().any(|id| id == action)
+        && !snapshot.action_catalog.iter().any(|entry| {
+            entry["id"] == action
+                && (entry["callable"] == false || entry["currentlyAvailable"] == false)
+        })
+}
+
+fn filter_catalog(snapshot: &mut SurfaceSnapshot, targeted: bool) {
+    let actions = snapshot
+        .supported_actions
+        .iter()
+        .filter(|id| {
+            contract::ACTIONS.iter().any(|spec| spec.id == id.as_str())
+                && (targeted || !SCOPED.contains(&id.as_str()))
+                && supported(snapshot, id)
+        })
+        .cloned()
+        .collect();
+    snapshot.supported_actions = actions;
+    for entry in &mut snapshot.action_catalog {
+        if let Some(id) = entry["id"].as_str() {
+            if SCOPED.contains(&id) && !snapshot.supported_actions.iter().any(|s| s == id) {
+                entry["currentlyAvailable"] = json!(false);
+                if !targeted {
+                    entry["unavailableReason"] = json!("targeted_dispatch_unavailable");
+                }
+            }
+        }
+    }
+}
+
+impl Desktop {
+    /// Once a private client is observed, a missing or ambiguous match is
+    /// offline for this caller. Never consult the last writer's snapshot.
+    pub async fn current(scope: &Scope, targeted: bool) -> Self {
+        let bridge = &scope.state.surface_bridge;
+        if !scope.active.load(Ordering::SeqCst) || scope.state.isolation.is_some() {
+            return Self::default();
+        }
+        if !targeted && !bridge.has_targeted_clients() {
+            let mut snapshot = bridge.snapshot().await;
+            if !bridge.has_targeted_clients() {
+                if let Some(state) = &mut snapshot {
+                    filter_catalog(state, false);
+                }
+                return Self {
+                    snapshot,
+                    subscribers: bridge.subscriber_count(),
+                };
+            }
+        }
+        // The registry belongs to the verified account scope, including non-default accounts.
+        if scope.check_project_action(CONTROL).await.is_err() {
+            return Self::default();
+        }
+        let mut snapshot = bridge.targeted_snapshot(&scope.agent, scope.session_id.as_deref());
+        if let Some(state) = &mut snapshot {
+            filter_catalog(state, true);
+        }
+        Self {
+            subscribers: usize::from(snapshot.is_some()),
+            snapshot,
+        }
+    }
+
+    pub fn actions(&self) -> &[String] {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.supported_actions.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+pub(super) async fn environment(
+    scope: &Scope,
+    targeted: bool,
+) -> Result<(Desktop, Option<Value>), ServerError> {
+    let desktop = Desktop::current(scope, targeted).await;
+    if !desktop.actions().iter().any(|action| action == STATE) {
+        return Ok((desktop, None));
+    }
+    // The optional read is still a control action. A read-only grant to
+    // get_workspace_environment alone must never mint a Desktop capability.
+    scope.require_tool("get_workspace_environment")?;
+    let response = dispatch_targeted(scope, STATE, json!({})).await;
+    scope.require_tool("get_workspace_environment")?;
+    let current = Desktop::current(scope, true).await;
+    let state = response
+        .ok()
+        .filter(|receipt| receipt.ok)
+        .and_then(|receipt| receipt.result)
+        .filter(|_| {
+            current.actions().iter().any(|action| action == STATE)
+                && current.snapshot.as_ref().map(|s| &s.client_id)
+                    == desktop.snapshot.as_ref().map(|s| &s.client_id)
+        });
+    Ok((current, state))
+}
+
+fn target(scope: &Scope, action: &str) -> Result<String, ServerError> {
+    scope
+        .state
+        .surface_bridge
+        .targeted_snapshot(&scope.agent, scope.session_id.as_deref())
+        .filter(|snapshot| supported(snapshot, action))
+        .map(|snapshot| snapshot.client_id)
+        .ok_or_else(|| {
+            ServerError::Unavailable(
+                "Action requires one connected Desktop window for this session".into(),
+            )
+        })
+}
+
+async fn dispatch_targeted(
+    scope: &Scope,
+    action: &str,
+    params: Value,
+) -> Result<SurfaceActionResult, ServerError> {
+    let session = scope.session_id.as_deref().ok_or(ServerError::Forbidden)?;
+    scope.admit_tool(CONTROL).await?;
+    scope.check_project_action(CONTROL).await?;
+    let client = target(scope, action)?;
+    let receipt = scope
+        .state
+        .surface_bridge
+        .dispatch_to_desktop(&scope.agent, &scope.run, session, action, params)
+        .await;
+    scope.check_project_action(CONTROL).await?;
+    let receipt = receipt?;
+    if target(scope, action)? != client || receipt.action != action {
+        return Err(ServerError::Forbidden);
+    }
+    if receipt.ok && !receipt.result.as_ref().is_some_and(Value::is_object) {
+        return Err(ServerError::Unavailable(
+            "Desktop returned no verifiable result".into(),
+        ));
+    }
+    Ok(receipt)
+}
+
+fn outcome(receipt: SurfaceActionResult) -> Value {
+    let mut response = json!({
+        "dispatched": true, "action":receipt.action, "actionId":receipt.action_id,
+        "seq":receipt.seq, "ok":receipt.ok, "verified":receipt.ok,
+    });
+    if receipt.ok {
+        response["result"] = receipt.result.unwrap_or(Value::Null);
+    } else {
+        let failure = failure_result(&receipt);
+        response["error"] = failure["code"].clone();
+        response["result"] = failure;
+    }
+    response
+}
+
+// A failed operation can contain a raw diagnostic or pending local proposal.
+// Decode only documented result fields. Unknown values never become tool text.
+fn failure_result(receipt: &SurfaceActionResult) -> Value {
+    const CODES: &[&str] = &[
+        "approval_required",
+        "review_pending",
+        "invalid_input",
+        "invalid_params",
+        "incompatible_version",
+        "missing_permission",
+        "profile_unavailable",
+        "project_unavailable",
+        "denied",
+        "disconnected",
+        "stale",
+        "missing_file",
+        "origin_unavailable",
+        "unsupported",
+        "unavailable",
+        "result_too_large",
+        "parse_error",
+        "pending",
+        "not_rendered",
+        "panel_verification_failed",
+    ];
+    let result = receipt.result.as_ref().unwrap_or(&Value::Null);
+    let code = [
+        receipt.error.as_deref(),
+        result["code"].as_str(),
+        result["status"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| CODES.contains(s))
+    .unwrap_or("desktop_action_failed");
+    let mut safe = json!({"ok":false, "code":code});
+    match (receipt.action.as_str(), code) {
+        ("collapse_side_panels", "panel_verification_failed") => {
+            for field in [
+                "partialFailure",
+                "leftOk",
+                "rightOk",
+                "tabsPreserved",
+                "liveCallPreserved",
+            ] {
+                safe[field] = json!(result[field].as_bool());
+            }
+        }
+        (
+            "inspect_diagram",
+            "parse_error" | "unsupported" | "not_rendered" | "pending" | "unavailable",
+        ) => {
+            let status = match result["status"].as_str() {
+                Some(
+                    status @ ("parse_error" | "unsupported" | "not_rendered" | "pending"
+                    | "unavailable"),
+                ) => status,
+                _ => code,
+            };
+            safe["status"] = json!(status);
+            if let Some(surface @ ("chat" | "report")) = result["surface"].as_str() {
+                safe["surface"] = json!(surface);
+            }
+            if let Some(theme @ ("light" | "dark")) = result["theme"].as_str() {
+                safe["theme"] = json!(theme);
+            }
+            if let Some(rendered) = result["rendered"].as_bool() {
+                safe["rendered"] = json!(rendered);
+            }
+        }
+        _ => {}
+    }
+    safe
+}
+
+async fn check_destination(scope: &Scope, params: &Value) -> Result<(), ServerError> {
+    let id = params["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("open_session_tab requires session_id"))?;
+    if scope.state.store.get_session(id).await?.is_none() {
+        return Err(ServerError::NotFound(
+            "Destination session was not found".into(),
+        ));
+    }
+    let (_, metadata) = crate::load_session_threads_meta(&scope.state).await?;
+    if let Some(meta) = metadata.get(id) {
+        if meta["deleted"] == true {
+            return Err(ServerError::NotFound(
+                "Destination session has been deleted".into(),
+            ));
+        }
+        if meta["archived"] == true {
+            return Err(invalid(
+                "Unarchive the destination session before opening a tab",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn control(
+    scope: &Scope,
+    args: Value,
+    targeted: bool,
+) -> Result<Value, ServerError> {
+    let request = Request::parse(args)?;
+    let action = request.action;
+    let bridge = &scope.state.surface_bridge;
+    let targeted = targeted || bridge.has_targeted_clients() || SCOPED.contains(&action);
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(ServerError::Forbidden);
+    }
+    if !targeted {
+        scope.admit_tool(CONTROL).await?;
+    }
+    if action == "open_session_tab" {
+        if targeted {
+            scope.check_project_action(CONTROL).await?;
+        }
+        check_destination(scope, &request.params).await?;
+    }
+    if !scope.active.load(Ordering::SeqCst) {
+        return Err(ServerError::Forbidden);
+    }
+    if targeted || bridge.has_targeted_clients() {
+        return dispatch_targeted(scope, action, request.normalized()?)
+            .await
+            .map(outcome);
+    }
+
+    // Compatibility only. A legacy event has no authenticated response.
+    scope.require_tool(CONTROL)?;
+    let (event, delivered) = bridge
+        .dispatch(
+            action,
+            request.params,
+            Some(scope.agent.clone()),
+            Some(scope.run.clone()),
+            scope.session_id.clone(),
+        )
+        .await?;
+    append_trace_event(
+        &workspace_root(&scope.state, &scope.agent),
+        "desktop_ui",
+        "client.action.dispatched",
+        &format!(
+            "Run {} dispatched desktop UI action '{}'",
+            scope.run, action
+        ),
+        json!({"seq":event.seq,"action":action,"delivered":delivered}),
+    );
+    let mut response = json!({
+        "dispatched":true,"verified":false,"seq":event.seq,"action":action,"deliveredSubscribers":delivered
+    });
+    if !matches!(
+        action,
+        "open_url" | "open_file" | "open_report" | "open_artifact" | "refresh_feed"
+    ) {
+        response["params"] = event.params;
+    }
+    Ok(response)
+}
