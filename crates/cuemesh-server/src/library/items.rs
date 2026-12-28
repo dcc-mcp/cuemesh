@@ -200,7 +200,15 @@ async fn read(
         ));
     }
     let mut page = index::page(Access::new(&state).await?, filter, Some(&id)).await?;
-    let item = page.items.pop().ok_or_else(missing)?;
+    let item = match page.items.pop() {
+        Some(item) => item,
+        None if page.partial => {
+            return Err(ServerError::Unavailable(
+                "library lookup unavailable".into(),
+            ));
+        }
+        None => return Err(missing()),
+    };
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(Detail { item }),

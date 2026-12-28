@@ -464,6 +464,13 @@ async fn paths_secrets_private_records_and_forged_ownership_never_enter_the_inde
         "/artifacts/credentials.json",
         "/artifacts/a.exe",
         "/artifacts/dir\\unsafe.png",
+        "/artifacts/gho_example.png",
+        "/artifacts/ghu_example.png",
+        "/artifacts/ghs_example.png",
+        "/artifacts/xoxp-example.png",
+        "/artifacts/xoxa-example.png",
+        "/artifacts/AIzaExample.png",
+        "/artifacts/AKIAExample.png",
         "C:\\tmp\\bad.jpg",
         "/a/unknown/",
         "local.pdf",
@@ -644,6 +651,13 @@ async fn malformed_and_retention_limited_sources_are_explicit_without_losing_goo
     assert_eq!(page["partial"], true);
     assert_eq!(page["count"], 1);
     assert_eq!(page["items"][0]["artifact_id"], "kept");
+    get(
+        &f.app,
+        &format!("{ITEMS}/o_{}", "0".repeat(64)),
+        OWNER,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
 }
 
 #[tokio::test]

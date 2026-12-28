@@ -146,6 +146,55 @@ async fn repeated_and_back_to_back_batches_preserve_manual_records_and_turn_prov
 }
 
 #[tokio::test]
+async fn explicit_null_ownership_hints_in_manual_records_are_skipped_not_accepted() {
+    let f = Fixture::new().await;
+    let project = f.dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let project_str = fs::canonicalize(&project)
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    f.session("chat", "artist", OLD).await;
+    f.meta(json!({"chat":{"project_dir": project_str}})).await;
+    ready(&f, RUN, Some(&project_str), "2025-01-02T00:00:00Z").await;
+    let null_account = f
+        .output(
+            "chat",
+            json!({"path":"/artifacts/null-account.pdf","title":"Null account",
+                "metadata":{"account_id":null}}),
+        )
+        .await;
+    let null_project = f
+        .output(
+            "chat",
+            json!({"path":"/artifacts/null-project.pdf","title":"Null project",
+                "metadata":{"project_id":null}}),
+        )
+        .await;
+    let mut input = payload(
+        RUN,
+        json!([
+            {"path":"/artifacts/null-account.pdf","kind":"document"},
+            {"path":"/artifacts/null-project.pdf","kind":"document"},
+            {"path":"/artifacts/fresh.png","kind":"image"}
+        ]),
+    );
+    input["project"] = json!(project_str);
+    let response = post(&f, input, StatusCode::OK).await;
+    assert_eq!(
+        response,
+        json!({"session_id":"chat","run_id":RUN,"registered":1,"skipped":2})
+    );
+    let (_, stored) = f.db.settings(OUTPUTS_KEY).await.unwrap();
+    let items = stored["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(items.contains(&null_account));
+    assert!(items.contains(&null_project));
+    assert_eq!(f.get(ITEMS).await["count"], 1);
+}
+
+#[tokio::test]
 async fn bound_files_and_published_heads_need_exact_project_agent_and_run() {
     let f = Fixture::new().await;
     f.session("chat", "artist", OLD).await;

@@ -308,11 +308,16 @@ fn register(store: &RelationalStore, batch: Batch) -> Result<usize, PersistError
                 && item["kind"] == output.kind.as_str()
                 && item["metadata"]["source"] != "message_scan"
                 && same_label(item)
-                && (item["metadata"]["account_id"].is_null()
-                    || item["metadata"]["account_id"] == batch.account)
+                && item["metadata"]
+                    .get("account_id")
+                    .is_none_or(|v| v.as_str() == Some(batch.account.as_str()))
                 && (item["agent_id"].is_null() || item["agent_id"] == batch.agent)
-                && (item["metadata"]["project_id"].is_null()
-                    || item["metadata"]["project_id"].as_str() == batch.project_id.as_deref())
+                && item["metadata"].get("project_id").is_none_or(|v| {
+                    match batch.project_id.as_deref() {
+                        Some(p) => v.as_str() == Some(p),
+                        None => v.is_null(),
+                    }
+                })
                 && (item["metadata"]["source"] != SOURCE
                     || (item["metadata"]["run_id"] == batch.run
                         && item["message_id"] == origin.message
