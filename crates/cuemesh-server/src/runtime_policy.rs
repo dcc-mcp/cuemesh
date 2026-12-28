@@ -935,12 +935,11 @@ pub(crate) async fn resolve_claude_turn_policy(
         None => None,
     };
 
-    let saved_mode = match saved_cfg
-        .and_then(|c| c.permission_mode.as_deref().or(c.sandbox.as_deref()))
-    {
-        Some(raw) => Some(validate_claude_permission_mode(raw)?.to_owned()),
-        None => None,
-    };
+    let saved_mode =
+        match saved_cfg.and_then(|c| c.permission_mode.as_deref().or(c.sandbox.as_deref())) {
+            Some(raw) => Some(validate_claude_permission_mode(raw)?.to_owned()),
+            None => None,
+        };
     let expected_claude_mode = run_mode.or(saved_mode).or(entry_mode);
     let explicit_claude_mode = expected_claude_mode.is_some();
 
@@ -1016,7 +1015,9 @@ pub(crate) async fn record_native_readback(
             None if persist_as_default => (None, Some(effective.clone())),
             None => (None, None),
         };
-        let record_provider = existing.as_ref().map_or(provider, |current| current.provider);
+        let record_provider = existing
+            .as_ref()
+            .map_or(provider, |current| current.provider);
         let record = SessionPolicyRecord {
             foreground_agent_id: existing
                 .as_ref()
@@ -1196,7 +1197,9 @@ pub(crate) async fn record_policy_failure(
         reason: Some(reason.to_owned()),
         recorded_at: timestamp.clone(),
     };
-    let record_provider = existing.as_ref().map_or(provider, |current| current.provider);
+    let record_provider = existing
+        .as_ref()
+        .map_or(provider, |current| current.provider);
     let record = SessionPolicyRecord {
         foreground_agent_id: existing
             .as_ref()
