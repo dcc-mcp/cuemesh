@@ -709,12 +709,18 @@ pub(super) async fn claim(
 pub(super) async fn worker(state: &AppState, task: &TaskRecord) -> Result<(), ServerError> {
     if task.source != SOURCE {
         let directory = custom_agents::for_agent(state, &task.agent_id).await?;
+        let is_fallback = task
+            .context
+            .as_ref()
+            .and_then(|c| c.get("fallback_runtime"))
+            .and_then(Value::as_str)
+            == Some(task.agent_id.as_str());
         return ordinary(
             state,
             task.session_id.as_deref().ok_or_else(denied)?,
             directory.agent(&task.agent_id)?,
             task.options_json.as_deref(),
-            false,
+            is_fallback,
         )
         .await;
     }

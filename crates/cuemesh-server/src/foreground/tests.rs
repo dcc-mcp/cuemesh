@@ -730,3 +730,51 @@ async fn failed_full_access_allows_reconfirmation_but_blocks_submit() {
     assert_eq!(record.revision, 2);
     assert!(record.last_error.is_none());
 }
+
+#[tokio::test]
+async fn worker_allows_cross_provider_fallback_only_when_marked() {
+    let f = Fixture::new().await;
+    let bounded = json!({"expected_revision":0,"permission_mode":"read-only"});
+    assert_eq!(
+        send(&f.state, request("PUT", POLICY, bounded)).await.0,
+        StatusCode::OK
+    );
+
+    let mut task = TaskRecord {
+        id: "task_fallback_worker".into(),
+        session_id: Some(ID.into()),
+        agent_id: "other".into(),
+        kind: "prompt".into(),
+        source: "api".into(),
+        thread_id: None,
+        worker_id: Some(f.state.instance_id.clone()),
+        execution_dir: None,
+        deployment_admission: None,
+        prompt: "synthetic fallback".into(),
+        options_json: None,
+        context: None,
+        status: "running".into(),
+        attempts: 1,
+        max_attempts: 1,
+        run_after: now(),
+        lease_until: Some(timestamp_after_seconds(120)),
+        lease_owner: Some(f.state.instance_id.clone()),
+        lease_generation: 1,
+        waiting_reason: None,
+        last_error: None,
+        created_at: now(),
+        updated_at: now(),
+        completed_at: None,
+    };
+
+    // Without fallback_runtime marker, cross-provider execution is denied.
+    assert!(worker(&f.state, &task).await.is_err());
+
+    // Mismatched fallback_runtime marker is also denied.
+    task.context = Some(json!({"fallback_runtime": AGENT}));
+    assert!(worker(&f.state, &task).await.is_err());
+
+    // Matching fallback_runtime marker allows bounded cross-provider worker execution.
+    task.context = Some(json!({"fallback_runtime": "other"}));
+    assert!(worker(&f.state, &task).await.is_ok());
+}
