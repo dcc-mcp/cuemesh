@@ -393,6 +393,15 @@ impl ArtifactStore {
             .collect())
     }
 
+    /// Read only the current workspace heads. Never materialize HTML, files or capabilities.
+    pub(crate) fn library_heads(
+        &self,
+        id: Option<String>,
+        offset: usize,
+    ) -> Result<Vec<cuemesh_persist::artifact_catalog::library::Head>, ArtifactStoreError> {
+        Ok(self.catalog.library_heads(id, offset)?)
+    }
+
     pub fn delete(&self, id_or_addr: &str) -> Result<bool, ArtifactStoreError> {
         let id = extract_id_from_address(id_or_addr);
         Ok(self.catalog.delete(id, Utc::now().to_rfc3339())?)

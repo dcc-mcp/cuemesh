@@ -1,5 +1,7 @@
 //! The artifact catalog stores metadata only. Blobs remain in the account's
 //! content-addressed volume. Both databases share the same domain operations.
+pub mod library;
+
 use super::{db, params, Connection, OptionalExtension, PersistError, PostgresStore};
 use serde_json::Value;
 use std::path::PathBuf;

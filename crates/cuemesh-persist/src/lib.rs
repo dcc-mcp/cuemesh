@@ -140,6 +140,7 @@ pub trait Store:
     + task_checkpoints::CheckpointStore
     + user_tasks::UserTaskStore
     + run_control::ControlStore
+    + artifact_catalog::library::registration::PublicationStore
     + Send
     + Sync
 {
