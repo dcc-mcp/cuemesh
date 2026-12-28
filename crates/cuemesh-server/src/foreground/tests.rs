@@ -1,0 +1,672 @@
+//! No scheduler, sockets, credentials, home directories or provider executables.
+//! Exercise the real router, admission store and final pre-write guard.
+use super::*;
+use axum::body::{to_bytes, Body};
+use cuemesh_manifest::ManifestSet;
+use cuemesh_persist::SqliteStore;
+use tower::ServiceExt;
+
+const AGENT: &str = "synthetic-native";
+const ID: &str = "ses_synthetic";
+const POLICY: &str = "/api/v1/sessions/ses_synthetic/policy";
+const RUNS: &str = "/api/v1/sessions/ses_synthetic/runs";
+
+struct Fixture {
+    state: AppState,
+    host: DesktopForeground,
+    current: Arc<AtomicBool>,
+}
+
+fn request(method: &str, path: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("idempotency-key", "manual-1")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn direct() -> Value {
+    json!({
+        "content":"synthetic prompt",
+        "context":{"kind":"other","app":"dcc-buddy","attrs":{"input_modality":"text"}},
+        "options":{},
+        "full_access":{"session_id":ID, "agent_id":AGENT, "account_id":"default",
+            "provider":CODEX, "expected_revision":1}
+    })
+}
+
+async fn send(state: &AppState, req: Request<Body>) -> (StatusCode, Value) {
+    let response = router(state.clone()).oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let set = ManifestSet {
+            team: serde_json::from_value(json!({
+                "apiVersion":"cuemesh.dev/v1", "kind":"Team","metadata":{"name":"synthetic"},
+                "agents":[
+                    {"id":AGENT, "type":"generic","entrypoints":{"acp":{
+                        "command":["nonexistent-test-only"],"protocol":CODEX}}},
+                    {"id":"other", "type":"generic","entrypoints":{"acp":{
+                        "command":["nonexistent-test-only"],"protocol":"claude-cli"}}}
+                ]
+            }))
+            .unwrap(),
+            files: Vec::new(),
+        };
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let (state, host) = AppState::new(
+            Directory::new(set),
+            store.clone(),
+            "local",
+            "127.0.0.1:0",
+            None,
+        )
+        .unwrap()
+        .with_owner_pid(Some(std::process::id()))
+        .with_desktop_foreground_policy(&[AGENT, "other"])
+        .unwrap();
+        for (id, agent) in [
+            (ID, AGENT),
+            ("second", AGENT),
+            ("personal_synthetic-native", AGENT),
+            ("unsupported", "other"),
+        ] {
+            let mut session = new_session(agent);
+            session.id = id.into();
+            store.upsert_session(&session).await.unwrap();
+        }
+        Self {
+            state,
+            host,
+            current: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn private(&self, method: &str, path: &str, body: Value) -> Request<Body> {
+        let mut req = request(method, path, body);
+        let current = self.current.clone();
+        self.host.bind(&mut req, move |scope, action| {
+            current.load(Ordering::Acquire)
+                && scope.account_id == accounts::DEFAULT_ACCOUNT_ID
+                && match action {
+                    DesktopPolicyAction::Inspect => true,
+                    DesktopPolicyAction::Configure => {
+                        scope.session_id == ID && scope.expected_revision == 0
+                    }
+                    DesktopPolicyAction::Submit { key, content } => {
+                        key == "manual-1" && content == "synthetic prompt"
+                    }
+                    DesktopPolicyAction::Dispatch { key, run_id } => {
+                        key == "manual-1" && !run_id.is_empty()
+                    }
+                }
+        });
+        req
+    }
+
+    async fn configured() -> Self {
+        let f = Self::new().await;
+        let (status, initial) = send(&f.state, f.private("GET", POLICY, Value::Null)).await;
+        assert_eq!(status, StatusCode::OK, "{initial}");
+        assert_eq!(initial["capabilities"]["full_access_per_run"], true);
+        let (status, receipt) = send(
+            &f.state,
+            f.private(
+                "PUT",
+                POLICY,
+                json!({"expected_revision":0,"permission_mode":FULL}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["capabilities"]["full_access_per_run"], true);
+        assert_eq!(receipt["revision"], 1);
+        let (_, fresh) = send(&f.state, f.private("GET", POLICY, Value::Null)).await;
+        assert_eq!(fresh["capabilities"]["full_access_per_run"], true);
+        assert_eq!(
+            fresh["configured"],
+            json!({"permission_mode":FULL,"sandbox":FULL,"approval_policy":"never"})
+        );
+        f
+    }
+
+    async fn claim(&self) -> TaskRecord {
+        self.state
+            .store
+            .claim_next_task(
+                &now(),
+                &timestamp_after_seconds(120),
+                &self.state.instance_id,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn plan(&self) -> EffectivePolicyPlan {
+        let entry = &self.state.directory.agent(AGENT).unwrap().entrypoints["acp"];
+        runtime_policy::resolve_codex_turn_policy(
+            self.state.store.as_ref(),
+            ID,
+            &self.state.account_id,
+            entry,
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn bounded_compatibility_and_no_implicit_or_public_opt_in() {
+    let f = Fixture::new().await;
+    let mut standalone = f.state.clone().with_owner_pid(None);
+    standalone.desktop_foreground = None;
+    for state in [&standalone, &f.state] {
+        let (status, view) = send(state, request("GET", POLICY, Value::Null)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(view["capabilities"]["full_access_per_run"], true);
+        assert!(!send(state, request("POST", RUNS, direct()))
+            .await
+            .0
+            .is_success());
+    }
+    let bounded = json!({"expected_revision":0,"permission_mode":"read-only"});
+    assert_eq!(
+        send(&f.state, request("PUT", POLICY, bounded)).await.0,
+        StatusCode::OK
+    );
+    assert!(!send(&f.state, f.private("POST", RUNS, direct()))
+        .await
+        .0
+        .is_success());
+    for invalid in [
+        f.private("POST", RUNS, json!({"content":"missing scope"})),
+        request(
+            "POST",
+            RUNS,
+            json!({"content":"wider","options":{"permission_mode":"workspace-write"}}),
+        ),
+    ] {
+        assert!(!send(&f.state, invalid).await.0.is_success());
+    }
+    let (status, run) = send(
+        &f.state,
+        request(
+            "POST",
+            RUNS,
+            json!({"content":"bounded","options":{"permission_mode":"plan"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    assert!(run.get("full_access").is_none());
+    let task = f.claim().await;
+    assert!(claim(&f.state, &task).await.unwrap().is_none());
+    worker(&f.state, &task).await.unwrap();
+    assert_eq!(task.source, "web");
+    assert_eq!(
+        f.plan().await.expected_sandbox.as_deref(),
+        Some("read-only")
+    );
+}
+
+#[tokio::test]
+async fn authorized_direct_receipt_requires_a_live_single_worker_and_matching_native_plan() {
+    let f = Fixture::configured().await;
+    let call = send(&f.state, f.private("POST", RUNS, direct()));
+    tokio::pin!(call);
+    tokio::select! {
+        result = &mut call => panic!("premature acceptance or error {result:?}"),
+        _ = f.state.scheduler_notify.notified() => {}
+    }
+    let task = f.claim().await;
+    assert_eq!(task.source, SOURCE);
+    assert!(!json!(&task).to_string().contains("full_access"));
+    let scoped = deployment::for_attempt(&f.state, &task).await.unwrap();
+    let _claim = claim(&scoped, &task).await.unwrap().unwrap();
+    worker(&scoped, &task).await.unwrap();
+    let plan = f.plan().await;
+    codex(&scoped, &task, &plan, false).await.unwrap();
+    codex(&scoped, &task, &plan, true).await.unwrap();
+    assert!(codex(&scoped, &task, &plan, true).await.is_err());
+    let (status, receipt) = call.await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["id"], task.id);
+    assert_eq!(receipt["status"], "running");
+    assert_eq!(receipt["attempts"], 1);
+    assert_eq!(receipt["session_id"], ID);
+    assert_eq!(receipt["agent_id"], AGENT);
+    assert_eq!(receipt["full_access"], direct()["full_access"]);
+    assert!(!send(&f.state, f.private("POST", RUNS, direct()))
+        .await
+        .0
+        .is_success());
+    assert_eq!(f.state.store.list_tasks().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn wrong_authority_scope_bypass_and_indirect_inputs_are_never_admitted() {
+    let f = Fixture::configured().await;
+    assert!(!send(&f.state, request("POST", RUNS, direct()))
+        .await
+        .0
+        .is_success());
+    for (key, value) in [
+        ("account_id", json!("another")),
+        ("agent_id", json!("other")),
+        ("session_id", json!("second")),
+        ("provider", json!("claude-cli")),
+        ("provider", json!("generic-acp")),
+        ("expected_revision", json!(0)),
+        ("expected_revision", json!(2)),
+        ("expected_revision", json!("1")),
+        ("expected_revision", json!(-1)),
+        ("approved", json!(true)),
+    ] {
+        let mut body = direct();
+        body["full_access"][key] = value;
+        assert!(
+            !send(&f.state, f.private("POST", RUNS, body))
+                .await
+                .0
+                .is_success(),
+            "{key}"
+        );
+    }
+    for (key, value) in [
+        ("run_after", json!(now())),
+        ("user_task", json!({})),
+        ("notification", json!({})),
+        ("runtime_fallback", json!({})),
+        ("goal", json!({})),
+        ("parent_run_id", json!("delegated")),
+        ("source", json!("live")),
+        ("lane", json!("parallel")),
+        ("auto_run", json!(true)),
+        ("context", json!({"kind":"voice","app":"dcc-buddy"})),
+        (
+            "context",
+            json!({"kind":"other","app":"dcc-buddy","attrs":{"input_modality":"voice_dictation"}}),
+        ),
+        (
+            "context",
+            json!({"kind":"other","app":"dcc-buddy","attrs":{"input_modality":"text","speech":{}}}),
+        ),
+        ("options", json!({"permission_mode":"auto"})),
+        ("options", json!({"permission_mode":null})),
+        ("options", json!({"execution":{}})),
+        ("options", json!({"persistent":true})),
+        ("options", json!({"skill_ids":["x"]})),
+        ("options", json!({"ignore_rate_limit_hold":true})),
+        ("options", json!({"approval_policy":"never"})),
+        ("full_access", Value::Null),
+        ("content", json!("replaced prompt")),
+    ] {
+        let mut body = direct();
+        body[key] = value;
+        assert!(
+            !send(&f.state, f.private("POST", RUNS, body))
+                .await
+                .0
+                .is_success(),
+            "{key}"
+        );
+    }
+    let mut missing_key = f.private("POST", RUNS, direct());
+    missing_key.headers_mut().remove("idempotency-key");
+    assert!(!send(&f.state, missing_key).await.0.is_success());
+    for path in [
+        "/api/v1/personal/synthetic-native/runs",
+        "/api/v1/sessions/personal_synthetic-native/runs",
+    ] {
+        assert!(!send(&f.state, f.private("POST", path, direct()))
+            .await
+            .0
+            .is_success());
+    }
+    assert!(f.state.store.list_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restart_scope_loss_revocation_and_task_mutation_stop_native_delivery() {
+    let f = Fixture::configured().await;
+    let call = send(&f.state, f.private("POST", RUNS, direct()));
+    tokio::pin!(call);
+    tokio::select! {
+        result = &mut call => panic!("unexpected early result {result:?}"),
+        _ = f.state.scheduler_notify.notified() => {}
+    }
+    let task = f.claim().await;
+    let (restarted, _) = f
+        .state
+        .clone()
+        .with_desktop_foreground_policy(&[AGENT])
+        .unwrap();
+    assert!(claim(&restarted, &task).await.is_err());
+    for mutation in 0..8 {
+        let mut changed = task.clone();
+        match mutation {
+            0 => changed.agent_id = "other".into(),
+            1 => changed.session_id = Some("second".into()),
+            2 => changed.thread_id = Some("parallel".into()),
+            3 => changed.attempts += 1,
+            4 => changed.lease_generation += 1,
+            5 => changed.lease_owner = Some("another".into()),
+            6 => changed.prompt = "delegated".into(),
+            _ => changed.options_json = Some(json!({"permission_mode":"auto"}).to_string()),
+        }
+        assert!(claim(&f.state, &changed).await.is_err());
+    }
+    let _claim = claim(&f.state, &task).await.unwrap().unwrap();
+    assert!(claim(&f.state, &task).await.is_err());
+    let plan = f.plan().await;
+    let mut stale = plan.clone();
+    stale.revision = Some(2);
+    assert!(codex(&f.state, &task, &stale, true).await.is_err());
+    let mut resume = plan.clone();
+    resume.is_resume = true;
+    assert!(codex(&f.state, &task, &resume, true).await.is_err());
+    f.current.store(false, Ordering::Release);
+    assert!(codex(&f.state, &task, &plan, true).await.is_err());
+    f.current.store(true, Ordering::Release);
+    let revoke = request(
+        "POST",
+        &format!("{POLICY}/revoke"),
+        json!({"expected_revision":1}),
+    );
+    assert_eq!(send(&f.state, revoke).await.0, StatusCode::OK);
+    assert!(codex(&f.state, &task, &plan, true).await.is_err());
+    assert!(worker(&f.state, &task).await.is_err());
+}
+
+#[tokio::test]
+async fn saved_policy_never_authorizes_legacy_voice_background_or_pending_after_disconnect() {
+    let f = Fixture::configured().await;
+    let session = ensure_session(&f.state, ID).await.unwrap();
+    let mut restarted = f.state.clone().with_owner_pid(None);
+    restarted.desktop_foreground = None;
+    for state in [&f.state, &restarted] {
+        for source in [
+            "web",
+            "live",
+            "im",
+            "schedule",
+            "automation",
+            "studio",
+            "personal",
+            "subagent",
+            SOURCE,
+        ] {
+            assert!(
+                enqueue_prompt(state, &session, "unconfirmed", source, None)
+                    .await
+                    .is_err(),
+                "{source}"
+            );
+        }
+        let (_, view) = send(state, request("GET", POLICY, Value::Null)).await;
+        assert_ne!(view["capabilities"]["full_access_per_run"], true);
+        assert!(
+            !send(state, request("POST", RUNS, json!({"content":"ordinary"})))
+                .await
+                .0
+                .is_success()
+        );
+    }
+    assert!(f.state.store.list_tasks().await.unwrap().is_empty());
+    {
+        let call = send(&f.state, f.private("POST", RUNS, direct()));
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("unexpected early result {result:?}"),
+            _ = f.state.scheduler_notify.notified() => {}
+        }
+    }
+    let task = f.claim().await;
+    assert!(claim(&f.state, &task).await.is_err());
+    let mut old = task.clone();
+    old.source = "web".into();
+    assert!(worker(&f.state, &old).await.is_err());
+    assert!(worker(&restarted, &old).await.is_err());
+    let reduce = request(
+        "PUT",
+        POLICY,
+        json!({"expected_revision":1,"permission_mode":"read-only"}),
+    );
+    assert_eq!(send(&f.state, reduce).await.0, StatusCode::OK);
+    assert!(claim(&f.state, &task).await.is_err());
+}
+
+#[tokio::test]
+async fn only_paired_production_owner_can_inspect_or_configure_exact_supported_policy() {
+    let f = Fixture::new().await;
+    let (foreign, _) = f
+        .state
+        .clone()
+        .with_desktop_foreground_policy(&[AGENT])
+        .unwrap();
+    let (no_agents, _) = f.state.clone().with_desktop_foreground_policy(&[]).unwrap();
+    for state in [foreign, no_agents, f.state.clone().with_owner_pid(None)] {
+        let (_, view) = send(&state, f.private("GET", POLICY, Value::Null)).await;
+        assert_ne!(view["capabilities"]["full_access_per_run"], true);
+    }
+    for id in ["unsupported", "personal_synthetic-native"] {
+        let (_, view) = send(
+            &f.state,
+            f.private("GET", &format!("/api/v1/sessions/{id}/policy"), Value::Null),
+        )
+        .await;
+        assert_ne!(view["capabilities"]["full_access_per_run"], true);
+    }
+    for mode in ["auto", "bypassPermissions", FULL] {
+        let put = request(
+            "PUT",
+            POLICY,
+            json!({"expected_revision":0,"permission_mode":mode}),
+        );
+        assert!(!send(&f.state, put).await.0.is_success());
+        let post = request(
+            "POST",
+            RUNS,
+            json!({"content":"ordinary","options":{"permission_mode":mode}}),
+        );
+        assert!(!send(&f.state, post).await.0.is_success());
+    }
+    for body in [
+        json!({"expected_revision":0,"permission_mode":"auto"}),
+        json!({"expected_revision":0,"permission_mode":"bypassPermissions"}),
+        json!({"expected_revision":0,"permission_mode":FULL,"sandbox":FULL}),
+        json!({"expected_revision":0,"sandbox":"dangerFullAccess"}),
+        json!({"expected_revision":0,"approval_policy":"never"}),
+        json!({"expected_revision":0,"permission_mode":"read-only","approval_policy":"never"}),
+    ] {
+        assert!(!send(&f.state, f.private("PUT", POLICY, body))
+            .await
+            .0
+            .is_success());
+    }
+    f.current.store(false, Ordering::Release);
+    let (_, view) = send(&f.state, f.private("GET", POLICY, Value::Null)).await;
+    assert_ne!(view["capabilities"]["full_access_per_run"], true);
+    assert_eq!(view["revision"], 0);
+    assert!(!send(
+        &f.state,
+        f.private(
+            "PUT",
+            POLICY,
+            json!({"expected_revision":0,"permission_mode":FULL})
+        )
+    )
+    .await
+    .0
+    .is_success());
+}
+
+#[tokio::test]
+async fn late_claim_and_reset_with_unchanged_policy_cannot_resurrect_consent() {
+    for late in [true, false] {
+        let f = Fixture::configured().await;
+        let call = send(&f.state, f.private("POST", RUNS, direct()));
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("unexpected early result {result:?}"),
+            _ = f.state.scheduler_notify.notified() => {}
+        }
+        let task = f.claim().await;
+        if late {
+            tokio::time::pause();
+            tokio::time::advance(CLAIM_WINDOW + Duration::from_millis(1)).await;
+            assert!(claim(&f.state, &task).await.is_err());
+            assert!(!call.await.0.is_success());
+            tokio::time::resume();
+        } else {
+            let lease = claim(&f.state, &task).await.unwrap().unwrap();
+            let plan = f.plan().await;
+            assert!(check_parent(&f.state, Some(&task.id), None).await.is_err());
+            let session = ensure_session(&f.state, ID).await.unwrap();
+            assert!(coding_run::inherit(&f.state, &task, &session)
+                .await
+                .is_err());
+            codex_app_server::clear_external_thread_binding(f.state.store.as_ref(), ID)
+                .await
+                .unwrap();
+            assert_eq!(f.plan().await.revision, plan.revision);
+            assert!(codex(&f.state, &task, &plan, true).await.is_err());
+            drop(lease);
+            assert!(!call.await.0.is_success());
+        }
+    }
+}
+
+#[tokio::test]
+async fn bearer_relay_device_and_changed_owner_cannot_supply_a_private_proof() {
+    use cuemesh_core::platform::AuthMethod;
+    let f = Fixture::new().await;
+    let owner = Principal::local_owner();
+    let expected = scope(&ensure_session(&f.state, ID).await.unwrap(), &f.state, 0);
+    for mutation in 0..10 {
+        let mut actor = owner.clone();
+        let mut state = f.state.clone();
+        match mutation {
+            0 => actor.auth_method = AuthMethod::StaticToken,
+            1 => actor.subject_id = "account:other".into(),
+            2 => actor.roles.clear(),
+            3 => actor.scopes.clear(),
+            4 => actor.tenant_id = "other".into(),
+            5 => state.ingress = Ingress::Relay,
+            6 => state.device = Some("synthetic-device".into()),
+            7 => state.mode = "remote".into(),
+            8 => state.bind = "0.0.0.0:0".into(),
+            _ => state.instance_id = "replaced".into(),
+        }
+        let req = f.private("GET", POLICY, Value::Null);
+        let proof = req.extensions().get::<Proof>().unwrap();
+        assert!(proof
+            .check(&state, &actor, &expected, DesktopPolicyAction::Inspect)
+            .await
+            .is_err());
+    }
+    let req = f.private("GET", POLICY, Value::Null);
+    let proof = req.extensions().get::<Proof>().unwrap();
+    proof
+        .check(&f.state, &owner, &expected, DesktopPolicyAction::Inspect)
+        .await
+        .unwrap();
+    assert!(proof
+        .check(&f.state, &owner, &expected, DesktopPolicyAction::Inspect)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn unmarked_auto_and_incomplete_native_legacy_records_never_expand() {
+    let f = Fixture::configured().await;
+    let key = runtime_policy::policy_key(ID);
+    let (rev, mut saved) = f.state.store.settings(&key).await.unwrap();
+    saved["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("foreground_agent_id");
+    saved["policy"]["desired"]["permission_mode"] = json!("auto");
+    f.state
+        .store
+        .replace_settings(&key, rev, saved)
+        .await
+        .unwrap();
+    // deployment::contract_for also considers an out-of-process desktop
+    // owner desktop-owned. Old rows do not yet have our deny-only marker.
+    let other_pid = if std::process::id() == 42 { 43 } else { 42 };
+    let mut sidecar = f.state.clone().with_owner_pid(Some(other_pid));
+    sidecar.desktop_foreground = None;
+    let (status, _) = send(
+        &sidecar,
+        request("POST", RUNS, json!({"content":"sidecar"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, view) = send(&sidecar, f.private("GET", POLICY, Value::Null)).await;
+    assert_ne!(view["capabilities"]["full_access_per_run"], true);
+    for malformed in [false, true] {
+        if malformed {
+            let (rev, mut saved) = f.state.store.settings(&key).await.unwrap();
+            saved["policy"]["desired"]["permission_mode"] = json!(FULL);
+            saved["policy"]["configured"]["approval_policy"] = Value::Null;
+            f.state
+                .store
+                .replace_settings(&key, rev, saved)
+                .await
+                .unwrap();
+        }
+        let (_, view) = send(&f.state, f.private("GET", POLICY, Value::Null)).await;
+        assert_ne!(view["capabilities"]["full_access_per_run"], true);
+        assert!(!send(&f.state, f.private("POST", RUNS, direct()))
+            .await
+            .0
+            .is_success());
+        assert!(
+            !send(&f.state, request("POST", RUNS, json!({"content":"legacy"})))
+                .await
+                .0
+                .is_success()
+        );
+        assert!(f.state.store.list_tasks().await.unwrap().is_empty());
+    }
+}
+
+#[test]
+fn incomplete_or_busy_snapshot_cannot_prove_foreground() {
+    let scope: DesktopPolicyScope =
+        serde_json::from_value(direct()["full_access"].clone()).unwrap();
+    let good = json!({
+        "session":{"id":ID,"agent_id":AGENT,"status":"open"},
+        "active_tasks":[], "pending_approval_ids":[], "unresolved_run_ids":[],
+        "truncated":{"active_tasks":false,"pending_approval_ids":false,"unresolved_run_ids":false},
+        "needs_reconciliation":false
+    });
+    assert!(idle(&good, &scope, None));
+    for field in ["active_tasks", "pending_approval_ids", "unresolved_run_ids"] {
+        let mut snapshot = good.clone();
+        snapshot[field] = json!(["busy"]);
+        assert!(!idle(&snapshot, &scope, None));
+        snapshot[field] = Value::Null;
+        assert!(!idle(&snapshot, &scope, None));
+        snapshot[field] = json!([]);
+        snapshot["truncated"][field] = json!(true);
+        assert!(!idle(&snapshot, &scope, None));
+    }
+    let mut snapshot = good;
+    snapshot["needs_reconciliation"] = json!(true);
+    assert!(!idle(&snapshot, &scope, None));
+}

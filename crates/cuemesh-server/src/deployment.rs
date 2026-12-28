@@ -187,6 +187,13 @@ async fn prompt_snapshot(
     task: &TaskRecord,
     options: Option<&str>,
 ) -> Result<Snapshot, ServerError> {
+    if task.source != foreground::SOURCE {
+        if let Some(id) = task.session_id.as_deref() {
+            foreground::ordinary(state, id, agent, options).await?;
+        } else if foreground::protected(state) {
+            return Err(ServerError::Forbidden);
+        }
+    }
     let policy = state.policy()?;
     let runtime = policy.agent(agent).restrict(policy.node("local"));
     if let Some(selection) = engine_selection::selection(task)? {

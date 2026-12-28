@@ -123,6 +123,13 @@ pub(crate) async fn get_timeline(
 
 #[derive(Deserialize)]
 pub(crate) struct PersonalRunRequest {
+    #[serde(
+        default,
+        rename = "full_access",
+        alias = "fullAccess",
+        deserialize_with = "crate::foreground::reject"
+    )]
+    _unsupported: (),
     content: String,
     notification: Option<cuemesh_core::notification::NotificationPolicy>,
     #[serde(default, alias = "userTask")]
@@ -538,6 +545,13 @@ fn default_steer_mode() -> String {
 
 #[derive(Deserialize)]
 pub(crate) struct SteerPersonalRunRequest {
+    #[serde(
+        default,
+        rename = "full_access",
+        alias = "fullAccess",
+        deserialize_with = "crate::foreground::reject"
+    )]
+    _unsupported: (),
     #[serde(default)]
     note: String,
     idempotency_key: Option<String>,

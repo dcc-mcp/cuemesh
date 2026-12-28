@@ -297,7 +297,10 @@ async fn dispatch(
             .steer_input(run, &control.key_hash)
             .await?
             .is_some();
-    let effect = if inactive && !old_steer {
+    let effect = if task.source == crate::foreground::SOURCE && !matches!(signal, Signal::Cancel {})
+    {
+        Effect::Refuse("foreground_turn_only")
+    } else if inactive && !old_steer {
         Effect::Refuse("inactive_run")
     } else {
         match signal {

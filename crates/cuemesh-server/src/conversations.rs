@@ -1,7 +1,40 @@
 use super::*;
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum RunSubmission {
+    Foreground(DirectRun),
+    Ordinary(CreateRunRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DirectRun {
+    content: String,
+    context: Value,
+    #[serde(default)]
+    options: DirectOptions,
+    full_access: foreground::DesktopPolicyScope,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectOptions {
+    model: Option<String>,
+    effort: Option<String>,
+    tier: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct CreateRunRequest {
+    // Never let a malformed direct submission fall through to ordinary admission.
+    #[serde(
+        default,
+        rename = "full_access",
+        alias = "fullAccess",
+        deserialize_with = "foreground::reject"
+    )]
+    _unsupported: (),
     content: String,
     notification: Option<cuemesh_core::notification::NotificationPolicy>,
     context: Option<Value>,
@@ -60,21 +93,34 @@ pub(super) async fn check_parent(
             "on_parent_cancel must be request_cancel or abandon".into(),
         ));
     }
-    state
+    let task = state
         .store
         .get_task(parent)
         .await?
         .ok_or_else(|| ServerError::NotFound(parent.into()))?;
+    if task.source == foreground::SOURCE {
+        return Err(ServerError::Forbidden);
+    }
     Ok(Some((parent.to_owned(), policy.to_owned())))
 }
 
 pub(super) async fn create_session_run(
     accounts::ScopedState(state): accounts::ScopedState,
+    axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    proof: Option<axum::Extension<foreground::Proof>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(mut request): Json<CreateRunRequest>,
+    Json(submission): Json<RunSubmission>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
     let session = ensure_session(&state, &id).await?;
+    let mut request = match submission {
+        RunSubmission::Foreground(direct) => {
+            let axum::Extension(proof) = proof.ok_or(ServerError::Forbidden)?;
+            return submit_foreground(&state, &session, &principal, proof, &headers, direct).await;
+        }
+        RunSubmission::Ordinary(_) if proof.is_some() => return Err(ServerError::Forbidden),
+        RunSubmission::Ordinary(request) => request,
+    };
     engine_selection::authorize(
         &state,
         &mut request.options,
@@ -144,6 +190,75 @@ pub(super) async fn create_session_run(
             run["goal"] = json!(goal);
         }
     }
+    Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+async fn submit_foreground(
+    state: &AppState,
+    session: &SessionRecord,
+    principal: &cuemesh_core::platform::Principal,
+    proof: foreground::Proof,
+    headers: &HeaderMap,
+    request: DirectRun,
+) -> Result<(StatusCode, Json<Value>), ServerError> {
+    if !foreground::text_context(Some(&request.context))
+        || headers.get_all("idempotency-key").iter().count() != 1
+        || request.full_access.session_id != session.id
+        || request.full_access.agent_id != session.agent_id
+    {
+        return Err(ServerError::Forbidden);
+    }
+    let key = request_key(headers)?.ok_or(ServerError::Forbidden)?;
+    let registration =
+        user_tasks::text_registration(state, &request.content, Some(&request.context), None, true)?;
+    if registration
+        .as_ref()
+        .is_some_and(|r| r.intent != cuemesh_persist::user_tasks::Intent::New)
+    {
+        return Err(ServerError::Forbidden);
+    }
+    let turn = TurnRequest {
+        context: Some(request.context),
+        options: run_options::RunOptions {
+            model: request.options.model,
+            effort: request.options.effort,
+            tier: request.options.tier,
+            ..Default::default()
+        },
+        ..prompt_request(&request.content, foreground::SOURCE, Some(key))
+    };
+    let admission = cuemesh_persist::Admission::default();
+    let mut prepared = prepare_turn_without_skill_check(state, session, &turn, &admission)
+        .await?
+        .with_registration(registration);
+    prepared.fingerprint = digest(&json!([prepared.fingerprint, request.full_access]));
+    let id = prepared.task.id.clone();
+    let claims = state.runtime_usage.lock_claims().await;
+    let pending = foreground::Pending::reserve(
+        state,
+        principal,
+        proof,
+        request.full_access,
+        key,
+        &prepared.task,
+    )
+    .await?;
+    let (task, provenance, created) = prepared
+        .commit_with_status(state, Some(key), &admission)
+        .await?;
+    if !created || task.id != id {
+        return Err(ServerError::Conflict(
+            "Foreground submission cannot be replayed".into(),
+        ));
+    }
+    super::session_provenance::record_provenance_if_absent(state, provenance).await?;
+    drop(claims);
+    state.scheduler_notify.notify_one();
+    let (task, scope) = pending.receipt().await?;
+    let mut run = prompt_run(&task);
+    run["full_access"] = json!(scope);
+    user_tasks::attach_receipt(state, &task, &mut run).await?;
+    deployment::expose(state, &mut run).await?;
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
@@ -436,6 +551,9 @@ pub(super) async fn admit_requested_turn(
     registration: Option<cuemesh_persist::user_tasks::Registration>,
 ) -> Result<(TaskRecord, bool), ServerError> {
     let key = request.key;
+    if request.source == foreground::SOURCE {
+        return Err(ServerError::Forbidden);
+    }
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission)
         .await?
         .with_registration(registration);
@@ -652,6 +770,9 @@ pub(super) async fn prepare_turn(
     request: TurnRequest<'_>,
     admission: &cuemesh_persist::Admission,
 ) -> Result<PreparedTurn, ServerError> {
+    if request.source == foreground::SOURCE {
+        return Err(ServerError::Forbidden);
+    }
     let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
     engine_selection::require_legacy_session(state, &session.id).await?;
     if let Err(err) = runtime_policy::ensure_session_not_revoked(
@@ -1145,7 +1266,13 @@ pub(super) async fn await_output(
 }
 
 pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
-    let attempt = match deployment::for_attempt(state, &task).await {
+    let (attempt, _foreground_claim) = match async {
+        let claim = foreground::claim(state, &task).await?;
+        let scoped = deployment::for_attempt(state, &task).await?;
+        Ok::<_, ServerError>((scoped, claim))
+    }
+    .await
+    {
         Ok(scoped) => scoped,
         Err(error) => {
             // A failed resource check is terminal. It must not be classified
@@ -1779,6 +1906,7 @@ pub(super) async fn work_attempt(
     state: &AppState,
     task: &TaskRecord,
 ) -> Result<(Option<MessageRecord>, UsageRecord), ServerError> {
+    foreground::worker(state, task).await?;
     integrations::check_task_target(state, task)?;
     let session_id = task
         .session_id

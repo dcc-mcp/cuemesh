@@ -202,6 +202,10 @@ pub(crate) struct PolicyReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionPolicyRecord {
+    /// Deny-only binding. A worker without the desktop host must still
+    /// refuse inheritance after restart. This is never a consent receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) foreground_agent_id: Option<String>,
     pub(crate) revision: u64,
     pub(crate) session_id: String,
     pub(crate) account_id: String,
@@ -808,11 +812,20 @@ pub(crate) async fn ensure_session_not_revoked(
 /// been revoked and that the policy revision still matches the resolved plan.
 pub(crate) async fn validate_plan_for_dispatch(
     store: &dyn Store,
-    session_id: &str,
+    task: &TaskRecord,
     account_id: &str,
     plan: &EffectivePolicyPlan,
 ) -> Result<(), ServerError> {
+    let session_id = task.session_id.as_deref().unwrap_or_default();
     let current = ensure_session_not_revoked(store, session_id, account_id).await?;
+    if let Some(agent) = current
+        .as_ref()
+        .and_then(|r| r.foreground_agent_id.as_ref())
+    {
+        if task.source != foreground::SOURCE || agent != &task.agent_id {
+            return Err(ServerError::Forbidden);
+        }
+    }
     let current_rev = current.as_ref().map(|r| r.revision);
     if current_rev != plan.revision {
         return Err(ServerError::Conflict(format!(
@@ -896,6 +909,12 @@ pub(crate) async fn resolve_claude_turn_policy(
     run_opts: Option<&run_options::RunOptions>,
 ) -> Result<EffectivePolicyPlan, ServerError> {
     let saved = ensure_session_not_revoked(store, session_id, account_id).await?;
+    if saved
+        .as_ref()
+        .is_some_and(|r| r.foreground_agent_id.is_some())
+    {
+        return Err(ServerError::Forbidden);
+    }
     let saved_cfg = saved.as_ref().and_then(|r| r.configured.as_ref());
 
     let run_mode = match run_opts.and_then(|o| o.permission_mode.as_deref()) {
@@ -987,6 +1006,9 @@ pub(crate) async fn record_native_readback(
             None => (None, None),
         };
         let record = SessionPolicyRecord {
+            foreground_agent_id: existing
+                .as_ref()
+                .and_then(|p| p.foreground_agent_id.clone()),
             revision: next_rev,
             session_id: session_id.to_owned(),
             account_id: if account_id.is_empty() {
@@ -1085,6 +1107,7 @@ pub(crate) async fn clear_native_imported_policy_on_reset(
         };
         let record = SessionPolicyRecord {
             revision: next_rev,
+            foreground_agent_id: None,
             session_id: current.session_id,
             account_id: current.account_id,
             provider: current.provider,
@@ -1162,6 +1185,9 @@ pub(crate) async fn record_policy_failure(
         recorded_at: timestamp.clone(),
     };
     let record = SessionPolicyRecord {
+        foreground_agent_id: existing
+            .as_ref()
+            .and_then(|p| p.foreground_agent_id.clone()),
         revision: next_rev,
         session_id: session_id.to_owned(),
         account_id: if account_id.is_empty() {
@@ -1210,6 +1236,7 @@ pub(super) struct GetPolicyQuery {
 pub(super) async fn get_policy_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    proof: Option<axum::Extension<foreground::Proof>>,
     Path(id): Path<String>,
     Query(query): Query<GetPolicyQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -1232,6 +1259,22 @@ pub(super) async fn get_policy_handler(
     if let Some(ref record) = stored {
         if record.account_id != target.scope.account_id {
             return Err(ServerError::Forbidden);
+        }
+    }
+    let mut capabilities = provider.capabilities();
+    if let Some(axum::Extension(proof)) = proof {
+        let expected =
+            foreground::scope(&session, &target, stored.as_ref().map_or(0, |r| r.revision));
+        if query
+            .account_id
+            .as_ref()
+            .is_none_or(|v| v == &state.account_id)
+            && proof
+                .check(&target, &principal, &expected, DesktopPolicyAction::Inspect)
+                .await
+                .is_ok()
+        {
+            capabilities["full_access_per_run"] = json!(true);
         }
     }
     let default_state = if provider.supports_native_readback() {
@@ -1257,7 +1300,7 @@ pub(super) async fn get_policy_handler(
             "last_error": record.last_error,
             "updated_at": record.updated_at,
             "verified_at": record.verified_at,
-            "capabilities": provider.capabilities(),
+            "capabilities": capabilities,
         }))),
         None => Ok(Json(json!({
             "session_id": session.id,
@@ -1276,7 +1319,7 @@ pub(super) async fn get_policy_handler(
             "last_error": Value::Null,
             "updated_at": Value::Null,
             "verified_at": Value::Null,
-            "capabilities": provider.capabilities(),
+            "capabilities": capabilities,
         }))),
     }
 }
@@ -1285,6 +1328,7 @@ pub(super) async fn get_policy_handler(
 pub(super) async fn update_policy_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
+    proof: Option<axum::Extension<foreground::Proof>>,
     Path(id): Path<String>,
     Json(input): Json<UpdatePolicyRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -1332,6 +1376,45 @@ pub(super) async fn update_policy_handler(
             input.expected_revision, current_rev
         )));
     }
+    let mut capabilities = provider.capabilities();
+    let guarded = proof.is_some()
+        || foreground::protected(&target)
+        || existing
+            .as_ref()
+            .is_some_and(|p| p.foreground_agent_id.is_some());
+    let admission = if guarded && foreground::requires_confirmation(&desired, &configured) {
+        if provider != PolicyProvider::CodexAppServer
+            || input.permission_mode.as_deref() != Some("danger-full-access")
+            || input.sandbox.is_some()
+            || input.approval_policy.is_some()
+            || input.model.is_some()
+            || input.effort.is_some()
+            || input.session_id.as_ref().is_some_and(|v| v != &id)
+            || input
+                .account_id
+                .as_ref()
+                .is_some_and(|v| v != &state.account_id)
+        {
+            return Err(ServerError::Forbidden);
+        }
+        let axum::Extension(proof) = proof.ok_or(ServerError::Forbidden)?;
+        let lock = target
+            .runtime_sessions
+            .get(&id)
+            .await
+            .admission
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ServerError::Forbidden)?;
+        let scope = foreground::scope(&session, &target, current_rev);
+        proof
+            .check(&target, &principal, &scope, DesktopPolicyAction::Configure)
+            .await?;
+        capabilities["full_access_per_run"] = json!(true);
+        Some(lock)
+    } else {
+        None
+    };
     let next_rev = current_rev.saturating_add(1);
     let timestamp = now();
     let sync_state = if provider.supports_native_readback() {
@@ -1363,6 +1446,7 @@ pub(super) async fn update_policy_handler(
         account_id: target.scope.account_id.clone(),
         provider,
         sync_state,
+        foreground_agent_id: admission.as_ref().map(|_| session.agent_id.clone()),
         desired: Some(desired),
         configured: Some(configured),
         effective: None,
@@ -1396,7 +1480,7 @@ pub(super) async fn update_policy_handler(
         "last_actor": record.last_actor,
         "last_receipt": record.last_receipt,
         "updated_at": record.updated_at,
-        "capabilities": provider.capabilities(),
+        "capabilities": capabilities,
     })))
 }
 
@@ -1467,6 +1551,9 @@ pub(super) async fn revoke_policy_handler(
         account_id: target.scope.account_id.clone(),
         provider,
         sync_state: PolicySyncState::Revoked,
+        foreground_agent_id: existing
+            .as_ref()
+            .and_then(|p| p.foreground_agent_id.clone()),
         desired: existing.as_ref().and_then(|r| r.desired.clone()),
         configured: None,
         effective: None,
