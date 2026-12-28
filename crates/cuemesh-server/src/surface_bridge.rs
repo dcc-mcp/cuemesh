@@ -256,14 +256,30 @@ impl SurfaceBridgeRegistry {
         if let Some(store) = self.store.as_deref() {
             hotspot_read_state::reconcile(store, &mut incoming.hotspots).await?;
         }
-        let saved = self.update_snapshot(incoming).await;
+        let saved = Self::normalize_snapshot(incoming);
         if let Some(key) = key {
             self.clients.publish(key, &saved)?;
         }
+        let mut snapshot = self.snapshot.lock().await;
+        if key.is_some()
+            && saved
+                .lifetime
+                .as_ref()
+                .is_some_and(|lifetime| lifetime.strong_count() == 0)
+        {
+            return Err(ServerError::Forbidden);
+        }
+        *snapshot = Some(saved.clone());
         Ok(saved)
     }
 
-    pub async fn update_snapshot(&self, mut incoming: SurfaceSnapshot) -> SurfaceSnapshot {
+    pub async fn update_snapshot(&self, incoming: SurfaceSnapshot) -> SurfaceSnapshot {
+        let saved = Self::normalize_snapshot(incoming);
+        *self.snapshot.lock().await = Some(saved.clone());
+        saved
+    }
+
+    fn normalize_snapshot(mut incoming: SurfaceSnapshot) -> SurfaceSnapshot {
         incoming.client_id = if incoming.client_id.trim().is_empty() {
             "desktop".into()
         } else {
@@ -335,7 +351,6 @@ impl SurfaceBridgeRegistry {
         incoming.action_catalog_version = sanitize_optional(incoming.action_catalog_version, 32);
         incoming.action_catalog.truncate(MAX_ACTION_CATALOG);
         incoming.updated_at = now();
-        *self.snapshot.lock().await = Some(incoming.clone());
         incoming
     }
 
@@ -2351,5 +2366,90 @@ agents:
             .await;
         assert!(matches!(evicted_res, Err(ServerError::NotFound(_))));
         assert!(bridge.action_result(&old_ev.id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn keyed_sync_snapshot_does_not_overwrite_shared_state_after_disconnect() {
+        let bridge = SurfaceBridgeRegistry::default();
+        let conn = bridge.clients.register("win-1".into()).unwrap();
+        let key = conn
+            .response_header()
+            .unwrap()
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .unwrap();
+        let mut initial = SurfaceSnapshot {
+            client_id: "win-1".into(),
+            active_session_id: Some("session-initial".into()),
+            ..Default::default()
+        };
+        initial.lifetime = bridge.clients.binding(Some(key), "win-1").unwrap();
+        bridge.sync_snapshot(initial, Some(key)).await.unwrap();
+
+        let mut stale = SurfaceSnapshot {
+            client_id: "win-1".into(),
+            active_session_id: Some("session-stale".into()),
+            ..Default::default()
+        };
+        stale.lifetime = bridge.clients.binding(Some(key), "win-1").unwrap();
+        // Disconnect before sync_snapshot runs.
+        drop(conn);
+
+        let err = bridge.sync_snapshot(stale, Some(key)).await.unwrap_err();
+        assert!(matches!(err, ServerError::Forbidden));
+        // Dead-lifetime snapshot is cleared on read rather than replaced by stale state.
+        assert!(bridge.snapshot().await.is_none());
+
+        // Also verify an unrelated live shared snapshot is preserved when a dropped key posts.
+        let live_conn = bridge.clients.register("win-live".into()).unwrap();
+        let live_key = live_conn
+            .response_header()
+            .unwrap()
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .unwrap();
+        let mut live = SurfaceSnapshot {
+            client_id: "win-live".into(),
+            active_session_id: Some("session-live".into()),
+            ..Default::default()
+        };
+        live.lifetime = bridge.clients.binding(Some(live_key), "win-live").unwrap();
+        bridge.sync_snapshot(live, Some(live_key)).await.unwrap();
+
+        let dropped_conn = bridge.clients.register("win-drop".into()).unwrap();
+        let dropped_key = dropped_conn
+            .response_header()
+            .unwrap()
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .unwrap();
+        let mut dropped = SurfaceSnapshot {
+            client_id: "win-drop".into(),
+            active_session_id: Some("session-drop".into()),
+            ..Default::default()
+        };
+        dropped.lifetime = bridge
+            .clients
+            .binding(Some(dropped_key), "win-drop")
+            .unwrap();
+        drop(dropped_conn);
+
+        let err = bridge
+            .sync_snapshot(dropped, Some(dropped_key))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServerError::Forbidden));
+        assert_eq!(
+            bridge
+                .snapshot()
+                .await
+                .unwrap()
+                .active_session_id
+                .as_deref(),
+            Some("session-live")
+        );
     }
 }

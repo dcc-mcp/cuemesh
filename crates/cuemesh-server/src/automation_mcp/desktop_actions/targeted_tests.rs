@@ -638,7 +638,7 @@ async fn successful_receipts_strip_sensitive_keys_and_redact_embedded_secrets() 
             json!({"action":"query_library"}),
             json!({
                 "status":"ok",
-                "items":[{"id":"item-1","note":"token=secret-value-1","accessToken":"tok-abc","nested":{"api_key":"k-123","x-cuemesh-surface":"hdr-1"}}],
+                "items":[{"id":"item-1","note":"token=secret-value-1 password=\"first second\"","accessToken":"tok-abc","nested":{"api_key":"k-123","x-cuemesh-surface":"hdr-1"}}],
                 "authorization":"Bearer bearer-xyz",
                 "client_secret":"s-456",
             }),
@@ -649,6 +649,8 @@ async fn successful_receipts_strip_sensitive_keys_and_redact_embedded_secrets() 
     let text = reply.to_string();
     for leaked in [
         "secret-value-1",
+        "first",
+        "second",
         "tok-abc",
         "k-123",
         "hdr-1",
@@ -696,7 +698,6 @@ async fn successful_receipts_strip_sensitive_keys_and_redact_embedded_secrets() 
 
 #[tokio::test]
 async fn native_feed_read_mark_uses_server_path_when_targeted_client_is_connected() {
-    use cuemesh_persist::Store;
     let (_root, scope) = fixture().await;
     let _other = Window::open(&scope, "other", "different", &["set_hotspot_read"]).await;
     let entry = scope

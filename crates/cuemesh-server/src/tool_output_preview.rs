@@ -602,7 +602,7 @@ fn redact_text_value(text: &str, privacy: &crate::stream_privacy::Stream<'_>) ->
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect();
-    privacy.complete(&redact_json_secrets(&crate::redact_secrets(&clean)))
+    privacy.complete(&crate::redact_secrets(&redact_json_secrets(&clean)))
 }
 
 /// Recursively shrink only oversized fields; keep the JSON envelope valid.
