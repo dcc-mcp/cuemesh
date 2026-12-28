@@ -1,0 +1,208 @@
+# Rust paths relative to cuemesh_server. No directory wildcards. Every source
+# file, including separate test modules, has a reviewed owner.
+core = [
+      "conversations::message_events",
+      "personal::lanes",  "personal::reply",
+    "rate_limit_hold",
+
+
+      "user_schedules",
+
+    "worktree_reclaim",
+]
+
+# Application services, shared data, API routes and composition roots.
+assembly = [
+    "lib", "accounts", "admission", "agent_env", "artifacts", "artifacts::gateway_reviews",
+    "artifacts::mcp_provider", "artifacts::runtime_sdk", "artifacts::store", "artifacts::types",
+    "audio", "audio::routes", "audio::wav", "automation_mcp", "backups", "collaboration",
+    "automation_mcp::project_scope",
+    "automation_mcp::coding_thread", "automation_mcp::wake_tools", "coding_run", "external_wakes_mcp",
+    "command_receipts", "companion", "context_budget", "context_recall",
+    "context_recall::evolution", "context_recall::evolution::replay",
+    "context_recall::evolution::skills", "context_recall::retrieval", "custom_agents",
+    # The node controller and transport select and authorize concrete workers.
+    "execution_nodes", "execution_nodes::access", "execution_nodes::config", "execution_nodes::controller",
+    # The host resolves concrete runtime bindings, account homes and policy ceilings.
+    "deployment", "isolation", "resource_access",
+    "execution_nodes::transport",
+    "evolution_engine", "external_import", "external_sessions", "federation", "gateway",
+    "gateway::config", "gateway::local", "gateway::services", "gateway::usage",
+    "gateway::usage::journal", "images", "images::publication", "inbox", "integrations",
+    "issues", "leader_recall", "library", "live_call", "live_call::execution",
+    "live_call::control", "live_call::controls", "live_call::echo", "live_call::reconnect",
+    "live_updates", "local_recall",
+    "local_recall::benchmark", "local_recall::encoder", "local_recall::history",
+    "manifest_changes", "mcp_apps", "mcp_skills", "memory_provider", "memory_provider::ledger",
+     "notification", "plugins::environment",
+    "personal", "personal::autonomy_api", "personal::connectors", "personal::context",
+    "personal::ecosystem", "personal::installation_store", "personal::memory_api",
+    "personal::scheduler", "personal::types", "personal::vault", "personal::watcher_api",
+    "personal::workspace", "plugin_capability", "plugins", "run_options",
+    "runtime_discovery", "runtime_options", "runtime_policy", "runtime_registry",
+      "session_runtime", "settings", "stream_privacy", "studio",
+    "subagents", "subscriptions", "subscriptions::auth", "super_agent", "super_agent::policy",
+    "super_agent_mcp", "superagent", "superagent::lifecycle", "sync", "sync::config",
+    "thread_recall", "tool_activity", "tool_output_preview", "work",
+
+    # Host entry points and checkpoint binding to the effective runtime.
+    "run_control::routes", "task_checkpoints::validation", "user_tasks", "user_tasks::api",
+    "user_tasks::automation",
+
+    # Fixture hosts and tests may wire concrete implementations.
+    "external_wakes_tests", "handoff_tests::external_wake_tests",
+    "live_call::tests::hangup::buddy_actions", "live_call::tests::hangup::requests",
+    "live_call::tests::hangup::stack", "node_contract_tests::run_control_owner_tests",
+    "run_control::forms::schema_tests", "run_control::integration_tests",
+    "run_control::owner_tests", "run_control::tests", "task_checkpoints::tests",
+    "task_checkpoints::tests::scheduler",
+    # Source paths and logical test modules loaded with #[path].
+    "steer::tests::dispatch", "steer::tests::runtime", "steer_tests::control_integration",
+    "steer_tests::dispatch", "steer_tests::run_control_tests", "steer_tests::runtime",
+    "artifacts::tests", "audio::tests", "collaboration::tests", "context_recall::tests",
+    "context_recall::tests::evolution", "context_recall::tests::semantic", "dispatcher_tests",
+    "automation_mcp::coding_thread::tests", "automation_mcp::coding_thread::tests::isolated_projects",
+    "automation_mcp::tracker_connections::tests", "automation_mcp::tracker_connections::tests::grants",
+    "deployment::tests", "deployment::tests::attempts", "deployment::tests::devices",
+    "deployment::tests::homes", "deployment::tests::resources", "execution_nodes::tests::grants",
+    "automation_mcp::tracker_connections::tests::fixture",
+    "automation_mcp::tracker_connections::tests::persistence",
+    "automation_mcp::tracker_connections::tests::resilience",
+    "conversations::live_tests", "execution_nodes::tests", "execution_nodes::tests::boundaries",
+    "execution_nodes::tests::sandbox", "handoff_tests::recovery", "identity::tests",
+    "identity::tests::lifecycle", "identity::tests::validation",
+    "gateway::model::tests", "gateway::tests", "gateway::usage::tests",
+    "gateway::usage::tests::pressure", "handoff_tests", "images::publication::tests",
+    "live_call::tests::dcc_target", "live_call::tests::dcc_target::lifecycle",
+    "live_call::tests::dcc_target::lifecycle::approvals", "live_call::tests::hangup",
+    "live_call::tests::interruption", "live_call::tests::live_video", "mcp_apps::tests",
+    "live_call::tests::execution_model", "live_call::tests::live_video::guards",
+    "live_call::tests::live_video::lifecycle", "live_call::tests::live_video::native",
+    "notification::tests",
+    "memory_provider::tests", "multica_feed::tests", "node_contract_tests",
+    "personal::scheduler::tests", "personal::tests", "personal::wechat::pairing::tests",
+    "personal::wecom::pairing::tests", "personal::wecom::tests", "plugin_capability::conformance",
+    "relay::tests", "run_approvals::tests", "runtime_fallback_tests", "runtime_policy::tests",
+     "steer_tests", "steer_tests::dispatcher_tests", # #[path] alias
+    "subscriptions::tests", "super_agent::tests",
+    "sync::tests", "task_workspace::tests", "turn_timeouts::tests",
+    "automation_mcp::coding_thread::tests::project_contract",
+    "automation_mcp::project_registry",
+    "identity::tests::tenants",
+    "personal::memory_api::desktop",
+    "personal::memory_api::desktop::tests",
+    "quotas",
+    "quotas::members",
+    "quotas::tests",
+    "sync::memory",
+    "sync::memory::api",
+    "sync::memory::client",
+    "sync::memory::protocol",
+    "sync::memory::recall",
+    "sync::memory::settings",
+    "sync::tests::hybrid",
+    "task_workspace::tests::selection",
+    "bots",
+    "conversations",
+    "external_wakes",
+    "handoff",
+    "personal::lanes::dispatch",
+    "run_approvals",
+    "run_control",
+    "run_control::decisions",
+    "run_control::forms",
+    "run_control::forms::schema",
+    "runtime_fallback",
+    "scheduler",
+    "session_provenance",
+    "steer",
+    "task_checkpoints",
+    "task_workspace",
+    "turn_admission",
+    "turn_timeouts",
+    "user_tasks::admission",
+    "user_tasks::recovery",
+    "workflows",
+]
+
+# One key per integration. Helpers may depend on their own integration.
+[adapters]
+runtime_mcp = ["runtime_mcp"]
+codebuddy = ["codebuddy_acp"]
+codex = ["codex_app_server", "codex_app_server::steering"]
+pi = ["pi_rpc"]
+model = ["model_api"]
+openmausbot = ["openmausbot"]
+harness = ["harness_runtime"]
+model_gateway = ["gateway::model", "gateway::model::sse"]
+dcc = ["dcc_context", "live_call::target", "personal::scheduler::dcc", "studio::inventory", "studio_mcp", "super_agent::dcc"]
+dcc_buddy = ["user_tasks::buddy", "user_tasks::buddy::application", "user_tasks::buddy::skills"]
+feishu = ["feishu"]
+wechat = ["personal::wechat", "personal::wechat::pairing"]
+wecom = ["notification::wecom", "personal::wecom", "personal::wecom::pairing", "super_agent::wecom"]
+github = ["personal::github", "personal::github::gateway"]
+web = ["web_chat"]
+multica = ["multica_feed"]
+video = [
+    "live_call::video", "live_call::video::control", "live_call::video::lease",
+    "live_call::video::native", "live_call::video::negotiation", "live_call::video::sdp",
+]
+execution_worker = [
+    "execution_nodes::mcp", "execution_nodes::operations", "execution_nodes::process",
+    "execution_nodes::sandbox", "execution_nodes::task", "execution_nodes::worker",
+]
+identity = ["identity", "identity::jwks", "identity::policy", "identity::routes", "identity::token"]
+tracker_connections = [
+    "automation_mcp::tracker_connections::access",
+    "automation_mcp::tracker_connections", "automation_mcp::tracker_connections::bindings",
+    "automation_mcp::tracker_connections::catalog", "automation_mcp::tracker_connections::profiles",
+    "automation_mcp::tracker_connections::providers", "automation_mcp::tracker_connections::tools",
+]
+surface = ["surface_bridge", "hotspot_read_state"]
+work_tracker = ["work_trackers"]
+memory = ["memory_provider::bridge"]
+script = ["personal::script_watcher"]
+relay = ["relay", "relay::connector", "relay::hub", "relay::mesh", "relay::types"]
+sync_node = ["sync::node"]
+sync_hub = ["sync::hub"]
+
+[exceptions]
+"codex_app_server -> AcpProcess" = { count = 6, reason = "The native transport still shares the process wrapper defined for stdio ACP in lib.rs." }
+
+# These adapters still import their parent prelude. Paths used through the
+# prelude are checked individually. Remove a row when narrowing its import.
+"codebuddy_acp -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"codex_app_server -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"live_call::target -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"live_call::video -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"memory_provider::bridge -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"model_api -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"openmausbot -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"personal::scheduler::dcc -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"pi_rpc -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"studio::inventory -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"studio_mcp -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"super_agent::dcc -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"super_agent::wecom -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"surface_bridge -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"sync::hub -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"sync::node -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"web_chat -> super::*" = { count = 1, reason = "Legacy parent prelude." }
+"automation_mcp::tracker_connections::profiles -> multica_feed" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"automation_mcp::tracker_connections::providers -> multica_feed" = { count = 2, reason = "Known legacy coupling recorded for incremental layer migration." }
+"automation_mcp::tracker_connections::tools -> multica_feed" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"codex_app_server::steering -> AcpProcess" = { count = 2, reason = "Known legacy coupling recorded for incremental layer migration." }
+"codex_app_server::steering -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"dcc_context -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"live_call::video::control -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"live_call::video::lease -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"live_call::video::native -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"live_call::video::negotiation -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"live_call::video::sdp -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"memory_provider::bridge -> model_api" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"openmausbot -> model_api" = { count = 3, reason = "Known legacy coupling recorded for incremental layer migration." }
+"runtime_mcp -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"user_tasks::buddy -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"user_tasks::buddy::application -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"user_tasks::buddy::skills -> super::*" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
+"work_trackers -> model_api" = { count = 1, reason = "Known legacy coupling recorded for incremental layer migration." }
