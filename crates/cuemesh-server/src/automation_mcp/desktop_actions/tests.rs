@@ -69,7 +69,9 @@ fn one_desktop_tool_keeps_the_provider_contract_separate() {
         properties["manifest"]["properties"]["placement"]["additionalProperties"],
         false
     );
-    assert_eq!(properties["operation"]["enum"].as_array().unwrap().len(), 8);
+    let names = properties["operation"]["enum"].as_array().unwrap();
+    assert_eq!(names.len(), 10);
+    assert!(names.contains(&json!("inspect")) && names.contains(&json!("compose")));
     for key in [
         "clientId",
         "targetClientId",
@@ -300,4 +302,127 @@ fn targeted_core_uses_the_bridge_validator_and_preserves_navigation() {
     ] {
         assert!(params(input).is_err());
     }
+}
+
+#[test]
+fn home_art_requests_are_closed_and_preserve_the_ordered_design() {
+    let inspect = json!({"action":"compose_home_art","operation":"inspect"});
+    let compose = json!({
+        "action":"compose_home_art", "operation":"compose",
+        "date":"2024-02-29", "scene":"winter", "palette":"jade", "layout":"arc",
+        "accents":["star","crystal","cloud"]
+    });
+    assert_eq!(
+        params(inspect.clone()).unwrap(),
+        json!({"operation":"inspect"})
+    );
+    let mut expected = compose.clone();
+    expected.as_object_mut().unwrap().remove("action");
+    assert_eq!(params(compose.clone()).unwrap(), expected);
+    for field in ["operation", "date", "scene", "palette", "layout", "accents"] {
+        let mut missing = compose.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(params(missing).is_err(), "{field}");
+        let mut extra = inspect.clone();
+        extra[field] = compose[field].clone();
+        assert!(params(extra).is_err(), "{field}");
+    }
+    for field in [
+        "facts",
+        "url",
+        "text",
+        "image",
+        "script",
+        "provider",
+        "sessionId",
+        "agentId",
+        "targetClientId",
+        "authored",
+    ] {
+        let mut extra = compose.clone();
+        extra[field] = json!("unexpected");
+        assert!(params(extra).is_err(), "{field}");
+    }
+    for (field, value) in [
+        ("operation", json!("list")),
+        ("date", json!("0000-01-01")),
+        ("date", json!("1900-02-29")),
+        ("date", json!("2024-04-31")),
+        ("date", json!("2024-2-29")),
+        ("date", json!("2024-02-29T00:00:00Z")),
+        ("scene", json!("winter ")),
+        ("palette", json!("gold")),
+        ("layout", json!("grid")),
+        ("accents", json!([])),
+        ("accents", json!(["leaf", "star", "leaf"])),
+        ("accents", json!(["leaf", "cloud", "frame", "star"])),
+        ("accents", json!(["text"])),
+        ("accents", json!(["orbit", false])),
+        ("accents", json!("star")),
+    ] {
+        let mut invalid = compose.clone();
+        invalid[field] = value;
+        assert!(params(invalid).is_err(), "{field}");
+    }
+    assert!(params(json!({"action":"manage_sidebar","operation":"inspect"})).is_err());
+}
+
+#[test]
+fn home_art_schema_exposes_two_operations_and_only_design_choices() {
+    let spec = tool();
+    let schema = &spec["inputSchema"];
+    let props = &schema["properties"];
+    assert!(spec["description"]
+        .as_str()
+        .unwrap()
+        .contains("compose_home_art"));
+    let art = schema["dependentSchemas"]["action"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["properties"]["action"]["const"] == "compose_home_art")
+        .unwrap();
+    let ops = art["oneOf"].as_array().unwrap();
+    assert_eq!(ops.len(), 2);
+    let branch = |id: &str| {
+        ops.iter()
+            .find(|op| op["properties"]["operation"]["const"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        branch("inspect")["propertyNames"]["enum"],
+        json!(["action", "operation"])
+    );
+    assert_eq!(
+        branch("compose")["required"],
+        json!(["operation", "date", "scene", "palette", "layout", "accents"])
+    );
+    assert_eq!(props["date"]["format"], "date");
+    assert_eq!(
+        props["scene"]["enum"],
+        json!([
+            "winter",
+            "lunar",
+            "cinema",
+            "sky",
+            "design",
+            "sound",
+            "computing",
+            "studio"
+        ])
+    );
+    assert_eq!(
+        props["palette"]["enum"],
+        json!(["ice", "jade", "ochre", "vermilion"])
+    );
+    assert_eq!(props["layout"]["enum"], json!(["arc", "pair", "cascade"]));
+    assert_eq!(
+        props["accents"]["items"]["enum"],
+        json!([
+            "crystal", "lantern", "blossom", "star", "leaf", "cloud", "orbit", "ribbon", "frame"
+        ])
+    );
+    assert_eq!(props["accents"]["minItems"], 1);
+    assert_eq!(props["accents"]["maxItems"], 3);
+    assert_eq!(props["accents"]["uniqueItems"], true);
 }

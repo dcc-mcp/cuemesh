@@ -14,6 +14,13 @@ The following names are **action values**. The independent provider tool named
 | `open_library_item` | Current result `id` and optional `target` (preview or origin). |
 | `manage_sidebar` | `operation` and the fields specified below. |
 | `inspect_diagram` | `surface` (chat or report). |
+| `compose_home_art` | Use `operation` as described below to inspect or compose today's decorative New Chat illustration. |
+
+For `compose_home_art`, first send `{"action":"compose_home_art","operation":"inspect"}`.
+On request, use `operation: "compose"` with the exact returned `date` and `scene`,
+a `palette`, a `layout` and one to three distinct `accents` in display order.
+Desktop owns the local day. The design expires at local midnight or when the window's
+connection changes. This action cannot change facts or start a provider.
 
 Check `get_workspace_environment` for `availableUiActions` and
 `desktopState.actionCatalogVersion` / `desktopState.actionCatalog`.

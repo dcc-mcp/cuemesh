@@ -1,6 +1,6 @@
 //! The flat MCP arguments have one discriminator. Use the same field lists for
 //! the advertised schema and for dispatch, including clients that skip schemas.
-use super::{invalid, json, sidebar, surface_bridge, ServerError, Value};
+use super::{home_art, invalid, json, sidebar, surface_bridge, ServerError, Value};
 
 pub(super) const SCOPED: &[&str] = &[
     "get_collaboration_state",
@@ -10,6 +10,7 @@ pub(super) const SCOPED: &[&str] = &[
     "open_library_item",
     "manage_sidebar",
     "inspect_diagram",
+    home_art::ACTION,
 ];
 
 pub(super) const COLLABORATION_KINDS: &[&str] = &["task", "review", "inbox"];
@@ -109,6 +110,7 @@ pub(super) const ACTIONS: &[Fields] = &[
         &["scope", "manifest", "id", "order"],
     ),
     Fields::new("inspect_diagram", &["surface"], &[]),
+    Fields::new(home_art::ACTION, &["operation"], home_art::DESIGN),
 ];
 
 pub(super) struct Request {
@@ -128,6 +130,7 @@ impl Request {
         }
         let valid = match spec.id {
             "manage_sidebar" => sidebar::validate(&args),
+            home_art::ACTION => home_art::validate(&args),
             action if SCOPED.contains(&action) => valid_filters(action, &args),
             _ => args.as_object().is_some_and(|obj| {
                 obj.iter().all(|(key, value)| match key.as_str() {

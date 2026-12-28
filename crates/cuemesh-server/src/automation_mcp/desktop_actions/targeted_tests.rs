@@ -376,7 +376,11 @@ async fn legacy_snapshot_cannot_advertise_or_receive_private_actions() {
     bridge
         .update_snapshot(SurfaceSnapshot {
             client_id: "legacy".into(),
-            supported_actions: vec!["open_report".into(), STATE.into()],
+            supported_actions: vec![
+                "open_report".into(),
+                STATE.into(),
+                "compose_home_art".into(),
+            ],
             action_catalog: vec![json!({"id":STATE,"currentlyAvailable":true})],
             ..Default::default()
         })
@@ -395,6 +399,8 @@ async fn legacy_snapshot_cannot_advertise_or_receive_private_actions() {
         call(&scope, CONTROL, json!({"action":STATE})).await["isError"],
         true
     );
+    let inspect = json!({"action":"compose_home_art","operation":"inspect"});
+    assert_eq!(call(&scope, CONTROL, inspect).await["isError"], true);
     assert!(bridge.history_snapshot().await.is_empty());
     let report = call(
         &scope,
@@ -725,4 +731,166 @@ async fn native_feed_read_mark_uses_server_path_when_targeted_client_is_connecte
     assert_eq!(data["dispatched"], true);
     assert_eq!(data["verified"], false);
     assert_eq!(scope.state.surface_bridge.history_snapshot().await.len(), 1);
+}
+
+#[tokio::test]
+async fn home_art_uses_the_selected_private_window_and_exact_readback() {
+    let (_root, scope) = fixture().await;
+    let action = "compose_home_art";
+    let inspect = json!({"action":action,"operation":"inspect"});
+    let _other = Window::open(&scope, "other", "different", &[action]).await;
+    assert_eq!(
+        call(&scope, CONTROL, inspect.clone()).await["isError"],
+        true
+    );
+    let mut window = Window::open(&scope, "current", "session", &[action]).await;
+    let env = payload(&call(&scope, ENVIRONMENT, json!({})).await);
+    assert_eq!(env["availableUiActions"], json!([action]));
+    let caps = payload(&call(&scope, "get_effective_capabilities", json!({})).await);
+    assert_eq!(
+        caps["domains"]["workspace"]["supported_actions"],
+        json!([action])
+    );
+    let current = json!({"status":"ok","date":"2000-02-29","scene":"lunar",
+        "palette":"vermilion","layout":"pair","accents":["lantern"],"authored":false});
+    let (event, reply) = window
+        .exchange(&scope, CONTROL, inspect.clone(), current.clone(), None)
+        .await;
+    assert_eq!(event["params"], json!({"operation":"inspect"}));
+    assert_eq!(payload(&reply)["result"], current);
+
+    let design = json!({"action":action,"operation":"compose","date":"2000-02-29",
+        "scene":"lunar","palette":"ochre","layout":"cascade","accents":["blossom","ribbon"]});
+    let applied = json!({"status":"ok","date":"2000-02-29","scene":"lunar",
+        "palette":"ochre","layout":"cascade","accents":["blossom","ribbon"],"authored":true});
+    let (event, reply) = window
+        .exchange(&scope, CONTROL, design.clone(), applied.clone(), None)
+        .await;
+    let mut expected = design.clone();
+    expected.as_object_mut().unwrap().remove("action");
+    assert_eq!(event["action"], action);
+    assert_eq!(event["params"], expected);
+    let data = payload(&reply);
+    assert_eq!(data["actionId"], event["id"]);
+    assert_eq!(data["verified"], true);
+    assert_eq!(data["result"], applied);
+    assert!(data.get("params").is_none());
+    for (field, value) in [
+        ("authored", json!(false)),
+        ("date", json!("2000-03-01")),
+        ("scene", json!("sky")),
+        ("palette", json!("jade")),
+        ("layout", json!("arc")),
+        ("accents", json!(["ribbon", "blossom"])),
+    ] {
+        let mut mismatched = applied.clone();
+        mismatched[field] = value;
+        let (_, reply) = window
+            .exchange(&scope, CONTROL, design.clone(), mismatched, None)
+            .await;
+        assert_eq!(reply["isError"], true, "{field}");
+    }
+    assert!(scope
+        .state
+        .surface_bridge
+        .history_snapshot()
+        .await
+        .is_empty());
+    assert!(!workspace_root(&scope.state, &scope.agent).exists());
+}
+
+#[tokio::test]
+async fn home_art_rejects_malformed_success_and_preserves_safe_failures() {
+    let (_root, scope) = fixture().await;
+    let mut window = Window::open(&scope, "current", "session", &["compose_home_art"]).await;
+    let inspect = json!({"action":"compose_home_art","operation":"inspect"});
+    let result = json!({"status":"ok","date":"2026-12-28","scene":"studio",
+        "palette":"ice","layout":"arc","accents":["frame"],"authored":true});
+    for (field, value) in [
+        ("status", json!("pending")),
+        ("authored", json!("true")),
+        ("date", json!("2026-02-29")),
+        ("scene", json!("private-value")),
+        ("palette", Value::Null),
+        ("layout", json!("free")),
+        ("accents", json!(["leaf", "leaf"])),
+        ("facts", json!("private-value")),
+        ("token", json!("private-value")),
+    ] {
+        let mut invalid = result.clone();
+        invalid[field] = value;
+        let (_, reply) = window
+            .exchange(&scope, CONTROL, inspect.clone(), invalid, None)
+            .await;
+        assert_eq!(reply["isError"], true, "{field}");
+        assert!(!reply.to_string().contains("private-value"));
+    }
+    for code in [
+        "disabled",
+        "stale",
+        "invalid_params",
+        "denied",
+        "unavailable",
+    ] {
+        let (_, reply) = window
+            .exchange(
+                &scope,
+                CONTROL,
+                inspect.clone(),
+                json!({"raw":"private-value"}),
+                Some(code),
+            )
+            .await;
+        assert_eq!(reply["isError"], true);
+        let data = payload(&reply);
+        assert_eq!(data["error"], code);
+        assert_eq!(data["verified"], false);
+        assert!(!reply.to_string().contains("private-value"));
+    }
+}
+
+#[tokio::test]
+async fn home_art_cannot_follow_a_window_replacement() {
+    let (_root, scope) = fixture().await;
+    let action = "compose_home_art";
+    let input = json!({"action":action,"operation":"inspect"});
+    let mut window = Window::open(&scope, "current", "session", &[action]).await;
+    let competing = Window::open(&scope, "second", "session", &[action]).await;
+    assert_eq!(call(&scope, CONTROL, input.clone()).await["isError"], true);
+    // Acknowledged state changes remove ambiguity before dispatch. Stream
+    // teardown is asynchronous and must not be used as a scheduling barrier.
+    competing
+        .post(
+            "/api/v1/client/state",
+            json!({
+                "clientId":"second","appName":"DCC Buddy","activeAgentId":"other",
+                "activeSessionId":"session","supportedActions":[action]
+            }),
+        )
+        .await;
+
+    let pending = call(&scope, CONTROL, input.clone());
+    tokio::pin!(pending);
+    let first = tokio::select! {
+        _ = &mut pending => panic!("expected a private request"),
+        event = window.event() => event,
+    };
+    drop(window);
+    let failed = timeout(Duration::from_secs(2), pending).await.unwrap();
+    assert_eq!(failed["isError"], true);
+    let mut replacement = Window::open(&scope, "current", "session", &[action]).await;
+
+    let today = json!({"status":"ok","date":"2027-01-01","scene":"sky",
+        "palette":"ice","layout":"pair","accents":["cloud"],"authored":false});
+    let (next, reply) = replacement
+        .exchange(&scope, CONTROL, input, today.clone(), None)
+        .await;
+    assert_ne!(first["id"], next["id"]);
+    assert_eq!(payload(&reply)["result"], today);
+    assert!(scope
+        .state
+        .surface_bridge
+        .history_snapshot()
+        .await
+        .is_empty());
 }

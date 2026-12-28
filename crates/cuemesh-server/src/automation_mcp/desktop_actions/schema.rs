@@ -1,4 +1,4 @@
-use super::{contract::*, json, sidebar, Value};
+use super::{contract::*, home_art, json, sidebar, Value};
 
 pub(in crate::automation_mcp) fn tool() -> Value {
     let mut views = vec![
@@ -22,14 +22,15 @@ pub(in crate::automation_mcp) fn tool() -> Value {
                     branch["properties"]["kind"] = json!({"enum":COLLABORATION_KINDS})
                 }
                 "query_library" => branch["properties"]["kind"] = json!({"enum":LIBRARY_KINDS}),
-                "manage_sidebar" => {
-                    branch["properties"]["id"] = sidebar::id_schema();
-                    branch["oneOf"] = Value::Array(
+                "manage_sidebar" | home_art::ACTION => {
+                    let operations = if action.id == home_art::ACTION {
+                        home_art::OPERATIONS
+                    } else {
+                        branch["properties"]["id"] = sidebar::id_schema();
                         sidebar::OPERATIONS
-                            .iter()
-                            .map(|op| op.branch("operation"))
-                            .collect(),
-                    );
+                    };
+                    branch["oneOf"] =
+                        Value::Array(operations.iter().map(|op| op.branch("operation")).collect());
                 }
                 _ => {}
             }
@@ -37,7 +38,9 @@ pub(in crate::automation_mcp) fn tool() -> Value {
         })
         .collect::<Vec<_>>();
     let names = |specs: &[Fields]| specs.iter().map(|spec| spec.id).collect::<Vec<_>>();
-    let properties = json!({
+    let mut operations = names(sidebar::OPERATIONS);
+    operations.extend(names(home_art::OPERATIONS));
+    let mut properties = json!({
         "action":{"type":"string","enum":names(ACTIONS)},
         "url":{"type":"string","description":"HTTP(S) URL to open."},
         "file_path":{"type":"string","description":"Local path for open_file."},
@@ -68,14 +71,28 @@ pub(in crate::automation_mcp) fn tool() -> Value {
         "offset":{"type":"integer","minimum":0,"maximum":MAX_OFFSET,"description":"Page offset, default 0."},
         "target":{"type":"string","enum":TARGETS,"description":"Preview the output or open its origin conversation."},
         "surface":{"type":"string","enum":SURFACES,"description":"Inspect the latest chat turn or current report."},
-        "operation":{"type":"string","enum":names(sidebar::OPERATIONS),"description":"Sidebar changes require local review."},
+        "operation":{"type":"string","enum":operations,"description":"Sidebar changes require local review. For compose_home_art use inspect alone, then compose with all five design fields."},
         "scope":{"type":"string","enum":sidebar::SCOPES,"description":"Defaults to profile. Omit for list."},
         "manifest":sidebar::manifest_schema(),
         "order":sidebar::order_schema()
     });
+    properties["date"] = json!({
+        "type":"string", "format":"date", "pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        "description":"Exact Desktop local YYYY-MM-DD from inspect."
+    });
+    properties["scene"] = json!({
+        "type":"string", "enum":home_art::SCENES, "description":"Exact scene returned by inspect."
+    });
+    properties["palette"] = json!({"type":"string", "enum":home_art::PALETTES});
+    properties["layout"] = json!({"type":"string", "enum":home_art::LAYOUTS});
+    properties["accents"] = json!({
+        "type":"array", "items":{"type":"string","enum":home_art::ACCENTS},
+        "minItems":1, "maxItems":home_art::MAX_ACCENTS, "uniqueItems":true,
+        "description":"One to three distinct accents in display order."
+    });
     json!({
         "name":"control_desktop_ui",
-        "description":"Call one DCC Buddy action using flat arguments. Check get_workspace_environment for availableUiActions. List or open current Collaboration and Library items, request a personal sidebar change for local approval, inspect a diagram, navigate, open tabs, adjust appearance and panels, or control the feed. The Desktop list_collaboration_items action is independent of the provider tool. A legacy dispatch is unverified.",
+        "description":"Call one DCC Buddy action using flat arguments. Check get_workspace_environment for availableUiActions. List or open current Collaboration and Library items, request a personal sidebar change for local approval, inspect a diagram, navigate, open tabs, adjust appearance and panels, or control the feed. When requested, use compose_home_art to inspect then compose today's decorative New Chat illustration without changing facts. The Desktop list_collaboration_items action is independent of the provider tool. A legacy dispatch is unverified.",
         "inputSchema":{
             "type":"object", "properties":properties, "required":["action"],
             "additionalProperties":false, "dependentSchemas":{"action":{"oneOf":branches}}

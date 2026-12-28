@@ -8,6 +8,7 @@ use contract::{Request, SCOPED};
 use surface_bridge::{SurfaceActionResult, SurfaceSnapshot};
 
 mod contract;
+mod home_art;
 mod schema;
 mod sidebar;
 #[cfg(test)]
@@ -24,7 +25,11 @@ pub(super) const GUIDANCE: &str = "\
     If control_desktop_ui is listed, check get_workspace_environment.availableUiActions first. \
     Supply action and its fields together, e.g. {\"action\":\"query_library\",\"threadId\":\"…\"}. \
     get_collaboration_state, list_collaboration_items, open_collaboration_item, query_library, \
-    open_library_item, manage_sidebar and inspect_diagram are control_desktop_ui action values. \
+    open_library_item, manage_sidebar, inspect_diagram and compose_home_art are control_desktop_ui action values. \
+    Only when asked to customize today's decorative New Chat illustration, use compose_home_art \
+    with operation \"inspect\" first. For \"compose\", reuse the returned date and scene exactly, \
+    then choose palette, layout and ordered accents. This never changes facts or starts a provider. \
+    The design lasts only in this connected window until local midnight or a connection change. \
     The separate provider tool list_collaboration_items uses a provider handle. \
     Use current Desktop result IDs for opens. For navigate_view use collaboration/work/trackers, \
     inbox for attention, or library/files. Sidebar mutations need local user review. \
@@ -218,6 +223,7 @@ async fn dispatch_targeted(
     scope.admit_tool(CONTROL).await?;
     scope.check_project_action(CONTROL).await?;
     let client = target(scope, action)?;
+    let art_request = (action == home_art::ACTION).then(|| params.clone());
     let receipt = scope
         .state
         .surface_bridge
@@ -235,6 +241,14 @@ async fn dispatch_targeted(
                 "Desktop returned no verifiable result".into(),
             ));
         };
+        if art_request
+            .as_ref()
+            .is_some_and(|request| receipt.error.is_some() || !home_art::confirms(request, &result))
+        {
+            return Err(ServerError::Unavailable(
+                "Desktop did not confirm the New Chat illustration".into(),
+            ));
+        }
         let privacy = crate::stream_privacy::Stream::new(&scope.state);
         receipt.result = Some(sanitize_success_result(result, &privacy));
     }
@@ -293,7 +307,7 @@ fn failure_result(receipt: &SurfaceActionResult) -> Value {
     ]
     .into_iter()
     .flatten()
-    .find(|s| CODES.contains(s))
+    .find(|s| CODES.contains(s) || (receipt.action == home_art::ACTION && *s == "disabled"))
     .unwrap_or("desktop_action_failed");
     let mut safe = json!({"ok":false, "code":code});
     match (receipt.action.as_str(), code) {

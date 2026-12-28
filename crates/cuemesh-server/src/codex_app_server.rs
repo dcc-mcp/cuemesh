@@ -5,6 +5,8 @@ use sha2::Digest;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
+#[cfg(test)]
+mod gateway_guard_tests;
 mod steering;
 
 const DEFAULT_WARM_IDLE_SECS: u64 = 300;
@@ -1271,7 +1273,8 @@ pub(super) async fn prompt<'a>(
             let mut pending: Option<(u32, String)> = None;
             let mut rejected = None;
             let mut tool_calls = steering::Calls::default();
-            let mut active_mcp_calls = ActiveMcpCalls::default();
+            let mut active_mcp_calls =
+                ActiveMcpCalls::for_turn(&thread_id, &turn_id, sink.task.context.as_ref());
             let continuation = steering::Continuation {
                 account: account_id,
                 policy_revision: effective_policy_rev,
@@ -1320,7 +1323,7 @@ pub(super) async fn prompt<'a>(
                     request_matches.then_some(sink),
                     Some(&open_tools),
                     Some(&progress),
-                    request_matches.then_some(&active_mcp_calls),
+                    request_matches.then_some(&mut active_mcp_calls),
                 )
                 .await?;
                 // Form defaults and examples can contain credentials. Only the
@@ -1453,8 +1456,12 @@ pub(super) async fn prompt<'a>(
                                     if item_type == "mcpToolCall"
                                         && is_gateway_wrapper(s, raw_name) =>
                                 {
-                                    parse_gateway_call(s, raw_name, item.get("arguments"))
-                                        .map(|gw| gw.display_label())
+                                    item["id"]
+                                        .as_str()
+                                        .and_then(|id| active_mcp_calls.calls.get(id))
+                                        .and_then(Option::as_ref)
+                                        .and_then(|entry| entry.gateway.as_ref())
+                                        .map(GatewayCall::display_label)
                                         .unwrap_or_else(|| {
                                             format!("{s} · {raw_name} (unidentified)")
                                         })
@@ -1608,6 +1615,11 @@ pub(super) async fn prompt<'a>(
                                     retry_error = None;
                                     rejected = None;
                                     turn_id = next;
+                                    active_mcp_calls = ActiveMcpCalls::for_turn(
+                                        &thread_id,
+                                        &turn_id,
+                                        sink.task.context.as_ref(),
+                                    );
                                     progress.notify_one();
                                     continue;
                                 }
@@ -1869,7 +1881,7 @@ async fn send(process: &mut AcpProcess, value: Value) -> Result<(), ServerError>
 const GATEWAY_SERVER: &str = "dcc-mcp-gateway";
 const MAX_GATEWAY_ARG_KEYS: usize = 8;
 const MAX_GATEWAY_ARRAY_ITEMS: usize = 6;
-const MAX_GATEWAY_ARG_DEPTH: usize = 2;
+const MAX_GATEWAY_BATCH: usize = 32;
 const MAX_GATEWAY_STRING_CHARS: usize = 80;
 const MAX_GATEWAY_ARGS_SUMMARY_CHARS: usize = 240;
 const MAX_GATEWAY_OPS_PREVIEW: usize = 4;
@@ -1892,6 +1904,9 @@ fn parse_gateway_slug(slug: &str) -> Option<(String, String)> {
     if app.is_empty()
         || instance.is_empty()
         || operation.is_empty()
+        || app.len() > 64
+        || instance.len() > 64
+        || operation.len() > 96
         || !slug.bytes().all(is_identifier_byte)
     {
         return None;
@@ -1923,89 +1938,91 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_gateway_value(value: &Value, depth: usize) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => {
-            let clean = redact_secrets(s);
-            truncate_chars(&clean, MAX_GATEWAY_STRING_CHARS)
-        }
-        Value::Array(items) => {
-            if depth >= MAX_GATEWAY_ARG_DEPTH {
-                return format!("[{} items]", items.len());
-            }
-            let shown: Vec<String> = items
-                .iter()
-                .take(MAX_GATEWAY_ARRAY_ITEMS)
-                .map(|item| format_gateway_value(item, depth + 1))
-                .collect();
-            let suffix = if items.len() > MAX_GATEWAY_ARRAY_ITEMS {
-                format!(", … +{} more", items.len() - MAX_GATEWAY_ARRAY_ITEMS)
-            } else {
-                String::new()
-            };
-            format!("[{}{suffix}]", shown.join(", "))
-        }
-        Value::Object(map) => {
-            if depth >= MAX_GATEWAY_ARG_DEPTH {
-                return format!("{{{} keys}}", map.len());
-            }
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(k, _)| k.as_str());
-            let shown: Vec<String> = entries
-                .iter()
-                .take(MAX_GATEWAY_ARG_KEYS)
-                .map(|(k, v)| {
-                    if is_sensitive_arg_key(k) {
-                        format!("{k}=[REDACTED]")
-                    } else {
-                        format!("{k}={}", format_gateway_value(v, depth + 1))
-                    }
-                })
-                .collect();
-            let suffix = if entries.len() > MAX_GATEWAY_ARG_KEYS {
-                format!(", … +{} more", entries.len() - MAX_GATEWAY_ARG_KEYS)
-            } else {
-                String::new()
-            };
-            format!("{{{}{suffix}}}", shown.join(", "))
-        }
-    }
+// Gateway inputs are tool-defined. Project a small set of typed fields rather
+// than recursively rendering user-controlled keys, code, paths or free text.
+fn safe_object_name(value: &Value) -> Option<&str> {
+    let name = value.as_str()?;
+    (!name.is_empty()
+        && name.len() <= MAX_GATEWAY_STRING_CHARS
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !is_sensitive_arg_key(name)
+        && !name.starts_with("sk_")
+        && !name.starts_with("ghp_"))
+    .then_some(name)
 }
 
-fn summarize_gateway_args(args: Option<&Value>) -> Option<String> {
-    let val = args?;
-    if val.is_null() {
+fn summarize_gateway_args(operation: &str, args: Option<&Value>) -> Option<String> {
+    let map = args?.as_object()?;
+    if map.is_empty() {
         return None;
     }
-    let summary = match val {
-        Value::Object(map) if map.is_empty() => return None,
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(k, _)| k.as_str());
-            let shown: Vec<String> = entries
-                .iter()
-                .take(MAX_GATEWAY_ARG_KEYS)
-                .map(|(k, v)| {
-                    if is_sensitive_arg_key(k) {
-                        format!("{k}=[REDACTED]")
-                    } else {
-                        format!("{k}={}", format_gateway_value(v, 1))
-                    }
-                })
-                .collect();
-            let suffix = if entries.len() > MAX_GATEWAY_ARG_KEYS {
-                format!(", … +{} more", entries.len() - MAX_GATEWAY_ARG_KEYS)
-            } else {
-                String::new()
-            };
-            format!("{}{suffix}", shown.join(", "))
+    let mut shown = Vec::new();
+    match operation.split_once("__").map(|(_, action)| action) {
+        Some("list_objects") => {
+            if let Some(kind) = map.get("object_type").and_then(Value::as_str) {
+                if matches!(
+                    kind,
+                    "mesh" | "camera" | "joint" | "transform" | "curve" | "light" | "locator"
+                ) {
+                    shown.push(format!("object_type={kind}"));
+                }
+            }
         }
-        other => format_gateway_value(other, 0),
-    };
-    Some(truncate_chars(&summary, MAX_GATEWAY_ARGS_SUMMARY_CHARS))
+        Some("rename_object") => {
+            for key in ["old", "new"] {
+                if let Some(name) = map.get(key).and_then(safe_object_name) {
+                    shown.push(format!("{key}={name}"));
+                }
+            }
+        }
+        Some("delete_objects") => {
+            if let Some(names) = map.get("names").and_then(Value::as_array) {
+                if let Some(preview) = names
+                    .iter()
+                    .take(MAX_GATEWAY_ARRAY_ITEMS)
+                    .map(safe_object_name)
+                    .collect::<Option<Vec<_>>>()
+                {
+                    let suffix = if names.len() > preview.len() {
+                        ", …"
+                    } else {
+                        ""
+                    };
+                    shown.push(format!("names=[{}{suffix}]", preview.join(", ")));
+                }
+            }
+        }
+        _ => {}
+    }
+    for key in stream_privacy::KEYS {
+        if map.contains_key(key) {
+            shown.push(format!("{key}=[REDACTED]"));
+        }
+    }
+    if map.len() > shown.len() {
+        // Preserve the existing inline redaction signal without echoing a note.
+        for value in map
+            .values()
+            .take(MAX_GATEWAY_ARG_KEYS)
+            .filter_map(Value::as_str)
+        {
+            let head = truncate_chars(value, MAX_GATEWAY_STRING_CHARS);
+            if let Some(key) = head.split_whitespace().find_map(|word| {
+                let (name, _) = word.split_once('=')?;
+                stream_privacy::KEYS
+                    .into_iter()
+                    .find(|key| name.eq_ignore_ascii_case(key))
+            }) {
+                shown.push(format!("{key}=[REDACTED]"));
+                break;
+            }
+        }
+        shown.push("…".to_owned());
+    }
+    Some(truncate_chars(
+        &shown.join(", "),
+        MAX_GATEWAY_ARGS_SUMMARY_CHARS,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2105,10 +2122,45 @@ impl GatewayCall {
     }
 }
 
+// The qualified slug is the only routing authority. Do not present a
+// nested dispatch or a second target selector as an unambiguous call.
+fn has_gateway_selector(value: &Value) -> bool {
+    [
+        "instance_id",
+        "instanceId",
+        "instance_uuid",
+        "instance_short",
+        "dcc_pid",
+        "dcc_type",
+        "dcc_name",
+        "host_pid",
+        "pid",
+        "target",
+        "dccTarget",
+        "tool_slug",
+        "calls",
+    ]
+    .iter()
+    .any(|key| value.get(*key).is_some())
+}
+
 fn parse_single_gateway_op(call: &Value) -> Option<ParsedGatewayOp> {
     let slug = call.get("tool_slug").and_then(Value::as_str)?;
     let (target, operation) = parse_gateway_slug(slug)?;
-    let args_summary = summarize_gateway_args(call.get("arguments").or_else(|| call.get("args")));
+    if call.as_object()?.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "tool_slug" | "arguments" | "args" | "response_format"
+        )
+    }) || (call.get("arguments").is_some() && call.get("args").is_some())
+    {
+        return None;
+    }
+    let args = call.get("arguments").or_else(|| call.get("args"));
+    if args.is_some_and(|v| !v.is_object() || has_gateway_selector(v)) {
+        return None;
+    }
+    let args_summary = summarize_gateway_args(&operation, args);
     Some(ParsedGatewayOp {
         target,
         operation,
@@ -2123,10 +2175,19 @@ fn parse_gateway_call(server: &str, wrapper: &str, args: Option<&Value>) -> Opti
     let args = args?;
     let operations = match (args.get("tool_slug"), args.get("calls")) {
         (Some(_), None) if wrapper != "call_tools" => vec![parse_single_gateway_op(args)?],
-        (None, Some(Value::Array(calls))) if wrapper != "call_tool" && !calls.is_empty() => calls
-            .iter()
-            .map(parse_single_gateway_op)
-            .collect::<Option<Vec<_>>>()?,
+        (None, Some(Value::Array(calls)))
+            if wrapper != "call_tool"
+                && (1..=MAX_GATEWAY_BATCH).contains(&calls.len())
+                && args
+                    .as_object()?
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "calls" | "response_format")) =>
+        {
+            calls
+                .iter()
+                .map(parse_single_gateway_op)
+                .collect::<Option<Vec<_>>>()?
+        }
         _ => return None,
     };
     Some(GatewayCall {
@@ -2136,47 +2197,44 @@ fn parse_gateway_call(server: &str, wrapper: &str, args: Option<&Value>) -> Opti
     })
 }
 
-fn explicit_call_id(params: &Value) -> Option<&str> {
-    params
-        .get("itemId")
-        .or_else(|| params.get("toolCallId"))
-        .or_else(|| params.get("callId"))
-        .or_else(|| params.pointer("/_meta/itemId"))
-        .or_else(|| params.pointer("/_meta/toolCallId"))
-        .or_else(|| params.pointer("/_meta/callId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+// A malformed or conflicting reference cannot fall through to an inline call.
+// MCP _meta is supplied by the server, so it may veto a link but never create one.
+fn gateway_claim<'a>(params: &'a Value, paths: &[&str]) -> Result<Option<&'a str>, ()> {
+    let mut found = None;
+    for value in paths.iter().filter_map(|path| params.pointer(path)) {
+        let claim = value
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128 && s.trim() == *s)
+            .ok_or(())?;
+        if found.is_some_and(|previous| previous != claim) {
+            return Err(());
+        }
+        found = Some(claim);
+    }
+    Ok(found)
 }
 
-fn is_gateway_message_non_wrapper(params: &Value) -> bool {
-    if let Some(tool) = params
-        .get("tool")
-        .or_else(|| params.get("toolName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return !is_gateway_wrapper(GATEWAY_SERVER, tool);
+fn explicit_call_id(params: &Value) -> Result<Option<&str>, ()> {
+    let id = gateway_claim(params, &["/itemId", "/toolCallId", "/callId"])?;
+    let meta = gateway_claim(
+        params,
+        &["/_meta/itemId", "/_meta/toolCallId", "/_meta/callId"],
+    )?;
+    if meta.is_some() && id != meta {
+        return Err(());
     }
-    let msg = params
-        .get("title")
-        .or_else(|| params.get("message"))
-        .or_else(|| params.get("description"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if let Some(rest) = msg.split("to run tool \"").nth(1) {
-        if let Some(tool) = rest.split('"').next().filter(|s| !s.is_empty()) {
-            return !is_gateway_wrapper(GATEWAY_SERVER, tool);
-        }
-    }
-    false
+    Ok(id)
+}
+
+fn declared_tool(params: &Value) -> Result<Option<&str>, ()> {
+    gateway_claim(params, &["/tool", "/toolName", "/_meta/tool_name"])
 }
 
 #[derive(Clone, Debug)]
 struct ActiveMcpCall {
-    server: String,
     tool: String,
+    environment: Value,
+    arguments_digest: String,
     gateway: Option<GatewayCall>,
 }
 
@@ -2187,91 +2245,132 @@ enum GatewayCorrelation {
     NotGateway,
 }
 
-#[derive(Default)]
 struct ActiveMcpCalls {
-    calls: std::collections::HashMap<String, ActiveMcpCall>,
+    thread: String,
+    turn: String,
+    target: Option<String>,
+    // Completed, consumed and duplicate IDs stay ineligible until the turn ends.
+    calls: std::collections::HashMap<String, Option<ActiveMcpCall>>,
 }
 
 impl ActiveMcpCalls {
-    fn observe(&mut self, item: &Value, started: bool) {
-        if item["type"].as_str() != Some("mcpToolCall") {
-            return;
-        }
-        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        if started {
-            let server = item["server"].as_str().unwrap_or_default();
-            let tool = item["tool"].as_str().unwrap_or_default();
-            let gateway = if is_gateway_wrapper(server, tool) {
-                parse_gateway_call(server, tool, item.get("arguments"))
-            } else {
-                None
-            };
-            self.calls.insert(
-                id.to_owned(),
-                ActiveMcpCall {
-                    server: server.to_owned(),
-                    tool: tool.to_owned(),
-                    gateway,
-                },
-            );
-        } else {
-            self.calls.remove(id);
+    fn for_turn(thread: &str, turn: &str, context: Option<&Value>) -> Self {
+        let target = context.filter(|ctx| ctx["kind"] == "dcc").and_then(|ctx| {
+            let attrs = &ctx["attrs"];
+            let app = ctx["app"].as_str()?;
+            let id = attrs["gateway_session"].as_str()?;
+            let pid = u32::try_from(attrs["pid"].as_u64()?).ok()?;
+            (pid != 0 && attrs["dcc_lock"] == id && !app.contains('.') && !id.contains('.'))
+                .then(|| format!("{app}.{id}"))
+        });
+        Self {
+            thread: thread.to_owned(),
+            turn: turn.to_owned(),
+            target,
+            calls: Default::default(),
         }
     }
 
-    fn correlate(&self, server: &str, params: &Value) -> GatewayCorrelation {
+    fn scoped(&self, wrapper: &str, args: &Value) -> Option<GatewayCall> {
+        let target = self.target.as_ref()?;
+        let gateway = parse_gateway_call(GATEWAY_SERVER, wrapper, Some(args))?;
+        gateway
+            .operations
+            .iter()
+            .all(|op| &op.target == target)
+            .then_some(gateway)
+    }
+
+    fn observe(&mut self, item: &Value, started: bool) {
+        let Some(id) = item["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+        else {
+            return;
+        };
+        if let Some(previous) = self.calls.get_mut(id) {
+            *previous = None;
+            return;
+        }
+        if item["type"] != "mcpToolCall" || self.calls.len() >= 256 {
+            return;
+        }
+        let entry = if started
+            && item["server"] == GATEWAY_SERVER
+            && item
+                .get("status")
+                .is_none_or(|status| status == "inProgress")
+            && (item["environmentId"].is_null()
+                || item["environmentId"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 128))
+        {
+            let tool = item["tool"].as_str().unwrap_or_default();
+            let args = &item["arguments"];
+            Some(ActiveMcpCall {
+                tool: tool.to_owned(),
+                environment: item["environmentId"].clone(),
+                arguments_digest: conversations::digest(args),
+                gateway: self.scoped(tool, args),
+            })
+        } else {
+            None
+        };
+        self.calls.insert(id.to_owned(), entry);
+    }
+
+    fn correlate(&mut self, server: &str, params: &Value) -> GatewayCorrelation {
+        use GatewayCorrelation::{Matched, NotGateway, Unidentified};
         if server != GATEWAY_SERVER {
-            return GatewayCorrelation::NotGateway;
+            return NotGateway;
         }
-        if let Some(id) = explicit_call_id(params) {
-            return match self.calls.get(id) {
-                Some(entry) if entry.server == server => {
-                    if is_gateway_wrapper(&entry.server, &entry.tool) {
-                        entry.gateway.clone().map_or(
-                            GatewayCorrelation::Unidentified,
-                            GatewayCorrelation::Matched,
-                        )
-                    } else {
-                        GatewayCorrelation::NotGateway
-                    }
-                }
-                _ => GatewayCorrelation::Unidentified,
+        let (Ok(tool), Ok(id)) = (declared_tool(params), explicit_call_id(params)) else {
+            return Unidentified;
+        };
+        if id.is_none() && tool.is_some_and(|name| !is_gateway_wrapper(server, name)) {
+            return NotGateway;
+        }
+        if params["threadId"] != self.thread
+            || params["turnId"] != self.turn
+            || self.thread.is_empty()
+            || self.turn.is_empty()
+        {
+            return Unidentified;
+        }
+        if params
+            .pointer("/_meta/codex_approval_kind")
+            .is_some_and(|kind| kind != "mcp_tool_call")
+        {
+            return Unidentified;
+        }
+        let arguments = params.get("arguments");
+        let meta = params.pointer("/_meta/tool_params");
+        if let Some(id) = id {
+            let Some(entry) = self.calls.get_mut(id).and_then(Option::take) else {
+                return Unidentified;
             };
+            if entry.environment != params["environmentId"]
+                || tool.is_some_and(|name| name != entry.tool)
+                || [arguments, meta]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| conversations::digest(v) != entry.arguments_digest)
+            {
+                return Unidentified;
+            }
+            if !is_gateway_wrapper(server, &entry.tool) {
+                return NotGateway;
+            }
+            return entry.gateway.map_or(Unidentified, Matched);
         }
-        if let Some(args) = params.get("arguments") {
-            let wrapper = params
-                .get("tool")
-                .or_else(|| params.get("toolName"))
-                .and_then(Value::as_str)
-                .unwrap_or("call");
-            if is_gateway_wrapper(server, wrapper) {
-                return parse_gateway_call(server, wrapper, Some(args)).map_or(
-                    GatewayCorrelation::Unidentified,
-                    GatewayCorrelation::Matched,
-                );
+        // An explicit dispatch on the request is self-contained. A bare
+        // elicitation is independent of all in-flight and earlier tool calls.
+        if let (Some(wrapper), Some(args)) = (tool, arguments) {
+            if meta.is_none_or(|m| m == args) {
+                return self.scoped(wrapper, args).map_or(Unidentified, Matched);
             }
         }
-        let matches: Vec<&ActiveMcpCall> = self
-            .calls
-            .values()
-            .filter(|entry| entry.server == server)
-            .collect();
-        match matches.as_slice() {
-            [entry] => {
-                if is_gateway_wrapper(&entry.server, &entry.tool) {
-                    entry.gateway.clone().map_or(
-                        GatewayCorrelation::Unidentified,
-                        GatewayCorrelation::Matched,
-                    )
-                } else {
-                    GatewayCorrelation::NotGateway
-                }
-            }
-            [] if is_gateway_message_non_wrapper(params) => GatewayCorrelation::NotGateway,
-            _ => GatewayCorrelation::Unidentified,
-        }
+        Unidentified
     }
 }
 
@@ -2282,7 +2381,7 @@ fn build_codex_approval_request(method: &str, params: &Value) -> Option<Value> {
 fn build_codex_approval_request_with_calls(
     method: &str,
     params: &Value,
-    active_calls: Option<&ActiveMcpCalls>,
+    active_calls: Option<&mut ActiveMcpCalls>,
 ) -> Option<Value> {
     match method {
         "item/commandExecution/requestApproval" => {
@@ -2419,36 +2518,17 @@ fn build_codex_approval_request_with_calls(
             }
             let correlation = match active_calls {
                 Some(calls) => calls.correlate(server, params),
-                None if server == GATEWAY_SERVER => {
-                    if let Some(args) = params.get("arguments") {
-                        let wrapper = params
-                            .get("tool")
-                            .or_else(|| params.get("toolName"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("call");
-                        if is_gateway_wrapper(server, wrapper) {
-                            parse_gateway_call(server, wrapper, Some(args)).map_or(
-                                GatewayCorrelation::Unidentified,
-                                GatewayCorrelation::Matched,
-                            )
-                        } else {
-                            GatewayCorrelation::NotGateway
-                        }
-                    } else if is_gateway_message_non_wrapper(params) {
-                        GatewayCorrelation::NotGateway
-                    } else {
-                        GatewayCorrelation::Unidentified
-                    }
+                None if server != GATEWAY_SERVER => GatewayCorrelation::NotGateway,
+                None if matches!(declared_tool(params), Ok(Some(tool)) if !is_gateway_wrapper(server, tool)) => {
+                    GatewayCorrelation::NotGateway
                 }
-                None => GatewayCorrelation::NotGateway,
+                None => GatewayCorrelation::Unidentified,
             };
             let (title, detail) = match correlation {
                 GatewayCorrelation::Matched(gw) => gw.approval_title_and_detail(),
                 GatewayCorrelation::Unidentified => (
-                    format!("Approve unidentified MCP action ({server})"),
-                    format!(
-                        "Unidentified inner operation: correlated gateway call details are unavailable or ambiguous · {msg}"
-                    ),
+                    "Unidentified DCC operation".to_owned(),
+                    "Unidentified inner operation · permissions: dcc-mcp-gateway".to_owned(),
                 ),
                 GatewayCorrelation::NotGateway => {
                     (format!("Approve MCP action ({server})"), msg.to_owned())
@@ -2547,7 +2627,7 @@ async fn handle_approval(
     sink: Option<DeltaSink<'_>>,
     open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
     progress: Option<&Arc<tokio::sync::Notify>>,
-    active_calls: Option<&ActiveMcpCalls>,
+    active_calls: Option<&mut ActiveMcpCalls>,
 ) -> Result<(), ServerError> {
     if let (Some(id), Some(method)) = (value.get("id"), value["method"].as_str()) {
         let params = value.get("params").unwrap_or(&Value::Null);
@@ -3352,7 +3432,16 @@ mod image_tests {
 
     #[test]
     fn gateway_approval_correlates_dcc_op_redacts_args_and_fails_closed_when_unverified() {
-        let mut active = ActiveMcpCalls::default();
+        let for_instance = |id: &str| {
+            ActiveMcpCalls::for_turn(
+                "thread",
+                "turn",
+                Some(&json!({
+                    "kind":"dcc", "app":"maya", "attrs":{"gateway_session":id,"dcc_lock":id,"pid":123}
+                })),
+            )
+        };
+        let mut active = for_instance("inst-a");
         let read_item = json!({
             "type": "mcpToolCall",
             "id": "call-read-1",
@@ -3365,7 +3454,8 @@ mod image_tests {
         });
         active.observe(&read_item, true);
 
-        let elicitation = json!({
+        let mut elicitation = json!({
+            "threadId":"thread", "turnId":"turn", "itemId":"call-read-1",
             "mode": "form",
             "serverName": "dcc-mcp-gateway",
             "message": "Allow the dcc-mcp-gateway MCP server to run tool \"call\"?"
@@ -3373,7 +3463,7 @@ mod image_tests {
         let req = build_codex_approval_request_with_calls(
             "mcpServer/elicitation/request",
             &elicitation,
-            Some(&active),
+            Some(&mut active),
         )
         .expect("gateway approval request");
         let title = req["title"].as_str().unwrap();
@@ -3429,13 +3519,13 @@ mod image_tests {
         let unidentified = build_codex_approval_request_with_calls(
             "mcpServer/elicitation/request",
             &stale_prompt,
-            Some(&active),
+            Some(&mut active),
         )
         .expect("unidentified approval request");
         assert!(unidentified["title"]
             .as_str()
             .unwrap()
-            .contains("unidentified"));
+            .contains("Unidentified DCC operation"));
         assert!(!unidentified["title"]
             .as_str()
             .unwrap()
@@ -3456,11 +3546,13 @@ mod image_tests {
                 "arguments": { "names": ["pCube1"] }
             }
         });
+        let mut active = for_instance("inst-b");
         active.observe(&write_item, true);
+        elicitation["itemId"] = json!("call-write-2");
         let write_req = build_codex_approval_request_with_calls(
             "mcpServer/elicitation/request",
             &elicitation,
-            Some(&active),
+            Some(&mut active),
         )
         .expect("write approval request");
         assert!(write_req["title"]
@@ -3475,28 +3567,33 @@ mod image_tests {
 
         // Concurrent interleaved read + write without explicit ID must be marked unidentified.
         active.observe(&read_item, true);
+        let mut next_write = write_item.clone();
+        next_write["id"] = json!("call-write-3");
+        active.observe(&next_write, true);
+        elicitation.as_object_mut().unwrap().remove("itemId");
         let ambiguous = build_codex_approval_request_with_calls(
             "mcpServer/elicitation/request",
             &elicitation,
-            Some(&active),
+            Some(&mut active),
         )
         .expect("ambiguous approval request");
         assert!(ambiguous["title"]
             .as_str()
             .unwrap()
-            .contains("unidentified"));
+            .contains("Unidentified DCC operation"));
 
         // Explicit itemId disambiguates target and operation cleanly.
         let targeted = json!({
+            "threadId":"thread", "turnId":"turn",
             "mode": "form",
             "serverName": "dcc-mcp-gateway",
-            "itemId": "call-write-2",
+            "itemId": "call-write-3",
             "message": "Allow the dcc-mcp-gateway MCP server to run tool \"call\"?"
         });
         let targeted_req = build_codex_approval_request_with_calls(
             "mcpServer/elicitation/request",
             &targeted,
-            Some(&active),
+            Some(&mut active),
         )
         .expect("targeted write approval");
         assert!(targeted_req["title"]
@@ -3510,6 +3607,7 @@ mod image_tests {
 
         // Unknown explicit itemId must NOT fall back to another active call.
         let unknown_id = json!({
+            "threadId":"thread", "turnId":"turn",
             "mode": "form",
             "serverName": "dcc-mcp-gateway",
             "itemId": "call-missing-99",
@@ -3518,13 +3616,13 @@ mod image_tests {
         let unknown_req = build_codex_approval_request_with_calls(
             "mcpServer/elicitation/request",
             &unknown_id,
-            Some(&active),
+            Some(&mut active),
         )
         .expect("unknown id approval");
         assert!(unknown_req["title"]
             .as_str()
             .unwrap()
-            .contains("unidentified"));
+            .contains("Unidentified DCC operation"));
 
         // Non-wrapper gateway tool (e.g. search) keeps standard approval text.
         let search_req = build_codex_approval_request_with_calls(
@@ -3532,6 +3630,7 @@ mod image_tests {
             &json!({
                 "mode": "form",
                 "serverName": "dcc-mcp-gateway",
+                "tool": "search",
                 "message": "Allow the dcc-mcp-gateway MCP server to run tool \"search\"?"
             }),
             None,
@@ -3588,7 +3687,8 @@ mod image_tests {
             "b": 1, "c": 2, "d": 3, "e": 4, "f": 5, "g": 6, "h": 7, "i": 8, "j": 9,
             "password": "pw"
         });
-        let summary = summarize_gateway_args(Some(&huge_args)).expect("summary");
+        let summary =
+            summarize_gateway_args("maya_scene__list_objects", Some(&huge_args)).expect("summary");
         assert!(summary.chars().count() <= MAX_GATEWAY_ARGS_SUMMARY_CHARS + 1);
         assert!(summary.contains("…"));
 
@@ -3596,7 +3696,9 @@ mod image_tests {
         let inline_secret = json!({
             "note": "hello token=inline-secret world"
         });
-        let inline_summary = summarize_gateway_args(Some(&inline_secret)).expect("inline summary");
+        let inline_summary =
+            summarize_gateway_args("maya_scene__list_objects", Some(&inline_secret))
+                .expect("inline summary");
         assert!(
             inline_summary.contains("token=[REDACTED]"),
             "inline_summary={inline_summary}"
