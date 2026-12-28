@@ -778,3 +778,76 @@ async fn worker_allows_cross_provider_fallback_only_when_marked() {
     task.context = Some(json!({"fallback_runtime": "other"}));
     assert!(worker(&f.state, &task).await.is_ok());
 }
+
+#[tokio::test]
+async fn cross_provider_fallback_readback_and_failure_preserve_primary_provider() {
+    let f = Fixture::new().await;
+    let bounded = json!({"expected_revision":0,"permission_mode":"read-only"});
+    assert_eq!(
+        send(&f.state, request("PUT", POLICY, bounded)).await.0,
+        StatusCode::OK
+    );
+    let (_, initial) = runtime_policy::load_record(f.state.store.as_ref(), ID)
+        .await
+        .unwrap();
+    let initial = initial.unwrap();
+    assert_eq!(initial.provider, PolicyProvider::CodexAppServer);
+
+    // 1. Successful Claude fallback readback must not overwrite primary Codex provider.
+    let after_ok = runtime_policy::record_native_readback(
+        f.state.store.as_ref(),
+        ID,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::ClaudeCli,
+        Some(initial.revision),
+        Some("run_fb_ok"),
+        NormalizedPolicy {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(after_ok.provider, PolicyProvider::CodexAppServer);
+    assert_eq!(
+        after_ok.last_receipt.as_ref().unwrap().provider,
+        PolicyProvider::ClaudeCli.as_str()
+    );
+    let primary_agent = f.state.directory.agent(AGENT).unwrap();
+    assert!(ordinary(&f.state, ID, primary_agent, None, false)
+        .await
+        .is_ok());
+
+    // 2. Failed Claude fallback readback must also preserve primary Codex provider and bounded policy.
+    runtime_policy::record_policy_failure(
+        f.state.store.as_ref(),
+        ID,
+        accounts::DEFAULT_ACCOUNT_ID,
+        PolicyProvider::ClaudeCli,
+        Some(after_ok.revision),
+        Some("run_fb_fail"),
+        runtime_policy::PolicySyncState::Rejected,
+        "fallback failed",
+        Some(NormalizedPolicy {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let (_, after_fail) = runtime_policy::load_record(f.state.store.as_ref(), ID)
+        .await
+        .unwrap();
+    let after_fail = after_fail.unwrap();
+    assert_eq!(after_fail.provider, PolicyProvider::CodexAppServer);
+    assert_eq!(
+        after_fail.configured.as_ref().unwrap().sandbox.as_deref(),
+        Some("read-only")
+    );
+    assert!(ordinary(&f.state, ID, primary_agent, None, false)
+        .await
+        .is_ok());
+}

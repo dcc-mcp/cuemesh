@@ -849,6 +849,19 @@ pub(crate) async fn resolve_codex_turn_policy(
 ) -> Result<EffectivePolicyPlan, ServerError> {
     let saved = ensure_session_not_revoked(store, session_id, account_id).await?;
     let saved_cfg = saved.as_ref().and_then(|r| r.configured.as_ref());
+    let saved_mapped = saved_cfg
+        .and_then(|c| c.permission_mode.as_deref())
+        .and_then(|m| map_codex_permission_mode(m).ok());
+    let saved_sandbox = saved_cfg.and_then(|c| {
+        c.sandbox
+            .clone()
+            .or_else(|| saved_mapped.map(|(s, _)| s.to_owned()))
+    });
+    let saved_approval = saved_cfg.and_then(|c| {
+        c.approval_policy
+            .clone()
+            .or_else(|| saved_mapped.map(|(_, a)| a.to_owned()))
+    });
 
     let run_sandbox = match run_opts.and_then(|o| o.permission_mode.as_deref()) {
         Some(raw) => Some(map_codex_permission_mode(raw)?.0.to_owned()),
@@ -867,12 +880,8 @@ pub(crate) async fn resolve_codex_turn_policy(
         None => None,
     };
 
-    let explicit_sandbox_val = run_sandbox
-        .or_else(|| saved_cfg.and_then(|c| c.sandbox.clone()))
-        .or(entry_sandbox);
-    let explicit_approval_val = run_approval
-        .or_else(|| saved_cfg.and_then(|c| c.approval_policy.clone()))
-        .or(entry_approval);
+    let explicit_sandbox_val = run_sandbox.or(saved_sandbox).or(entry_sandbox);
+    let explicit_approval_val = run_approval.or(saved_approval).or(entry_approval);
 
     let explicit_sandbox = explicit_sandbox_val.is_some();
     let explicit_approval_policy = explicit_approval_val.is_some();
@@ -926,7 +935,9 @@ pub(crate) async fn resolve_claude_turn_policy(
         None => None,
     };
 
-    let saved_mode = match saved_cfg.and_then(|c| c.permission_mode.as_deref()) {
+    let saved_mode = match saved_cfg
+        .and_then(|c| c.permission_mode.as_deref().or(c.sandbox.as_deref()))
+    {
         Some(raw) => Some(validate_claude_permission_mode(raw)?.to_owned()),
         None => None,
     };
@@ -1005,6 +1016,7 @@ pub(crate) async fn record_native_readback(
             None if persist_as_default => (None, Some(effective.clone())),
             None => (None, None),
         };
+        let record_provider = existing.as_ref().map_or(provider, |current| current.provider);
         let record = SessionPolicyRecord {
             foreground_agent_id: existing
                 .as_ref()
@@ -1019,7 +1031,7 @@ pub(crate) async fn record_native_readback(
             } else {
                 account_id.to_owned()
             },
-            provider,
+            provider: record_provider,
             sync_state: PolicySyncState::Effective,
             desired,
             configured,
@@ -1184,6 +1196,7 @@ pub(crate) async fn record_policy_failure(
         reason: Some(reason.to_owned()),
         recorded_at: timestamp.clone(),
     };
+    let record_provider = existing.as_ref().map_or(provider, |current| current.provider);
     let record = SessionPolicyRecord {
         foreground_agent_id: existing
             .as_ref()
@@ -1198,7 +1211,7 @@ pub(crate) async fn record_policy_failure(
         } else {
             account_id.to_owned()
         },
-        provider,
+        provider: record_provider,
         sync_state,
         desired: existing.as_ref().and_then(|r| r.desired.clone()),
         configured: existing.as_ref().and_then(|r| r.configured.clone()),
