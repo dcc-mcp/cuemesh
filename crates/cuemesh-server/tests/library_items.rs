@@ -450,6 +450,8 @@ async fn paths_secrets_private_records_and_forged_ownership_never_enter_the_inde
         "archived":{"archived":true},"wrong-account":{"account_id":"foreign"}}),
     )
     .await;
+    let aiza_path = format!("/artifacts/{}{}.png", "AIza", "0".repeat(16));
+    let akia_path = format!("/artifacts/{}{}_final.png", "AKIA", "0".repeat(16));
     for path in [
         "../private.pdf",
         "file:///tmp/private.png",
@@ -469,8 +471,8 @@ async fn paths_secrets_private_records_and_forged_ownership_never_enter_the_inde
         "/artifacts/ghs_example.png",
         "/artifacts/xoxp-example.png",
         "/artifacts/xoxa-example.png",
-        "/artifacts/AIzaExample.png",
-        "/artifacts/AKIAExample.png",
+        aiza_path.as_str(),
+        akia_path.as_str(),
         "C:\\tmp\\bad.jpg",
         "/a/unknown/",
         "local.pdf",
@@ -478,6 +480,16 @@ async fn paths_secrets_private_records_and_forged_ownership_never_enter_the_inde
         f.output("public", json!({"title":"Blocked", "path":path}))
             .await;
     }
+    f.output(
+        "public",
+        json!({"title":"Slovakia","path":"/artifacts/slovakia.png"}),
+    )
+    .await;
+    f.output(
+        "public",
+        json!({"title":"Aizawa","path":"/artifacts/Aizawa.png"}),
+    )
+    .await;
     f.output(
         "public",
         json!({"title":"Blocked","path":"/artifacts/agent.pdf","agent_id":"other"}),
@@ -496,11 +508,33 @@ async fn paths_secrets_private_records_and_forged_ownership_never_enter_the_inde
     )
     .await;
     let page = f.get(ITEMS).await;
-    assert_eq!(page["count"], 2);
-    assert_eq!(page["items"][0]["title"], "final.pdf");
-    assert_eq!(page["items"][1]["title"], "Interactive Artifact");
-    assert!(page["items"][0].get("message_id").is_none());
-    assert!(page["items"][1].get("session_id").is_none());
+    assert_eq!(page["count"], 4);
+    let titles: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    assert!(titles.contains(&"Slovakia"));
+    assert!(titles.contains(&"Aizawa"));
+    assert!(titles.contains(&"final.pdf"));
+    assert!(titles.contains(&"Interactive Artifact"));
+    assert!(page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["title"] == "final.pdf")
+        .unwrap()
+        .get("message_id")
+        .is_none());
+    assert!(page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["title"] == "Interactive Artifact")
+        .unwrap()
+        .get("session_id")
+        .is_none());
     for marker in [
         "Blocked",
         "private",

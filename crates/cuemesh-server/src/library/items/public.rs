@@ -41,8 +41,6 @@ impl<'a> Labels<'a> {
             "xoxb-",
             "xoxp-",
             "xoxa-",
-            "aiza",
-            "akia",
             "bearer ",
             "private key",
             "api_key",
@@ -57,6 +55,15 @@ impl<'a> Labels<'a> {
             && !lower
                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
                 .any(|s| s.starts_with("sk-") && s.len() > 12)
+            && !text
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .any(|s| s.starts_with("AIza") && s.len() >= 16)
+            && !text.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| {
+                s.starts_with("AKIA")
+                    && s.len() >= 16
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
             && self.privacy.complete(text) == text
             && context_recall::bounded(text, 1024).0 == text
             && self.state.account_secrets.read().is_ok_and(|secrets| {
