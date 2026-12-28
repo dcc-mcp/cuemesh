@@ -226,6 +226,12 @@ fn sanitize_http_url(raw: &str) -> Result<String, ServerError> {
     Ok(trimmed.to_owned())
 }
 
+pub(crate) fn is_native_feed_id(id: &str) -> bool {
+    id.strip_prefix("feed_")
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|n| n > 0 && format!("feed_{n}") == id)
+}
+
 impl SurfaceBridgeRegistry {
     pub(crate) fn with_store(store: Arc<dyn Store>) -> Self {
         Self {
@@ -234,11 +240,13 @@ impl SurfaceBridgeRegistry {
         }
     }
 
-    // Serialize snapshot acknowledgements with explicit marks. An old snapshot
-    // must not revert an unacknowledged action after a reconnect or restart.
+    // Serialize snapshot acknowledgements and targeted publishes with explicit
+    // marks so concurrent state POSTs cannot leave a targeted snapshot older
+    // than the shared snapshot.
     async fn sync_snapshot(
         &self,
         mut incoming: SurfaceSnapshot,
+        key: Option<Uuid>,
     ) -> Result<SurfaceSnapshot, ServerError> {
         let _guard = self.history.lock().await;
         incoming.hotspots.truncate(MAX_HOTSPOTS * 4);
@@ -248,7 +256,11 @@ impl SurfaceBridgeRegistry {
         if let Some(store) = self.store.as_deref() {
             hotspot_read_state::reconcile(store, &mut incoming.hotspots).await?;
         }
-        Ok(self.update_snapshot(incoming).await)
+        let saved = self.update_snapshot(incoming).await;
+        if let Some(key) = key {
+            self.clients.publish(key, &saved)?;
+        }
+        Ok(saved)
     }
 
     pub async fn update_snapshot(&self, mut incoming: SurfaceSnapshot) -> SurfaceSnapshot {
@@ -502,11 +514,8 @@ impl SurfaceBridgeRegistry {
             }
         }
         drop(snapshot);
-        if let Some(seq) = id
-            .strip_prefix("feed_")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|n| *n > 0 && format!("feed_{n}") == id)
-        {
+        if is_native_feed_id(id) {
+            let seq = id["feed_".len()..].parse::<i64>().unwrap();
             let page = store.list_feed(None, seq.checked_add(1), 1).await?;
             if page
                 .items
@@ -1167,10 +1176,7 @@ pub(super) async fn update_client_state(
         .surface_bridge
         .clients
         .binding(key, &incoming.client_id)?;
-    let saved = state.surface_bridge.sync_snapshot(incoming).await?;
-    if let Some(key) = key {
-        state.surface_bridge.clients.publish(key, &saved)?;
-    }
+    let saved = state.surface_bridge.sync_snapshot(incoming, key).await?;
     Ok(Json(json!({
         "ok": true,
         "updatedAt": saved.updated_at,
@@ -1554,7 +1560,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        bridge.sync_snapshot(snapshot.clone()).await.unwrap();
+        bridge.sync_snapshot(snapshot.clone(), None).await.unwrap();
         async fn check(state: &AppState, count: usize) {
             let page = query_hotspots_core(state, None, None, 1, None, true)
                 .await
@@ -1581,13 +1587,16 @@ mod tests {
         };
         update("a", true).await.unwrap();
         update("a", true).await.unwrap();
-        bridge.sync_snapshot(snapshot.clone()).await.unwrap();
+        bridge.sync_snapshot(snapshot.clone(), None).await.unwrap();
         check(&state, 1).await;
         let restarted = SurfaceBridgeRegistry::with_store(state.store.clone());
-        let replay = restarted.sync_snapshot(snapshot.clone()).await.unwrap();
+        let replay = restarted
+            .sync_snapshot(snapshot.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(replay.hotspots[0].read, Some(true));
         assert!(replay.hotspots[0].liked);
-        bridge.sync_snapshot(replay).await.unwrap();
+        bridge.sync_snapshot(replay, None).await.unwrap();
         update("a", false).await.unwrap();
         check(&state, 2).await;
         update("a", true).await.unwrap();
@@ -1598,7 +1607,11 @@ mod tests {
             validate_surface_action("set_hotspot_read", json!({"id":"a","read":"true"})).is_err()
         );
         let other = crate::context_recall::tests::state().await;
-        other.surface_bridge.sync_snapshot(snapshot).await.unwrap();
+        other
+            .surface_bridge
+            .sync_snapshot(snapshot, None)
+            .await
+            .unwrap();
         check(&other, 2).await;
     }
 
@@ -1611,7 +1624,7 @@ mod tests {
                         {"id":"new","title":"New","read":false}]
         }))
         .unwrap();
-        bridge.sync_snapshot(legacy).await.unwrap();
+        bridge.sync_snapshot(legacy, None).await.unwrap();
         let all = query_hotspots_core(&state, None, None, 10, None, false)
             .await
             .unwrap();

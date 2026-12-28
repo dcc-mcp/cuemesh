@@ -626,3 +626,102 @@ async fn an_empty_receipt_or_disconnect_never_turns_into_legacy_success() {
         .await
         .is_empty());
 }
+
+#[tokio::test]
+async fn successful_receipts_strip_sensitive_keys_and_redact_embedded_secrets() {
+    let (_root, scope) = fixture().await;
+    let mut window = Window::open(&scope, "current", "session", &[STATE, "query_library"]).await;
+    let (_, reply) = window
+        .exchange(
+            &scope,
+            CONTROL,
+            json!({"action":"query_library"}),
+            json!({
+                "status":"ok",
+                "items":[{"id":"item-1","note":"token=secret-value-1","accessToken":"tok-abc","nested":{"api_key":"k-123","x-cuemesh-surface":"hdr-1"}}],
+                "authorization":"Bearer bearer-xyz",
+                "client_secret":"s-456",
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(reply["isError"], false);
+    let text = reply.to_string();
+    for leaked in [
+        "secret-value-1",
+        "tok-abc",
+        "k-123",
+        "hdr-1",
+        "bearer-xyz",
+        "s-456",
+    ] {
+        assert!(!text.contains(leaked), "leaked {leaked} in {text}");
+    }
+    let result = &payload(&reply)["result"];
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["items"][0]["id"], "item-1");
+    assert!(result.get("authorization").is_none());
+    assert!(result.get("client_secret").is_none());
+    assert!(result["items"][0].get("accessToken").is_none());
+    assert!(result["items"][0]["nested"].get("api_key").is_none());
+    assert!(result["items"][0]["nested"]
+        .get("x-cuemesh-surface")
+        .is_none());
+
+    let (_, env_reply) = window
+        .exchange(
+            &scope,
+            ENVIRONMENT,
+            json!({}),
+            json!({
+                "status":"ok",
+                "counts":{"tasks":1},
+                "refreshToken":"ref-999",
+                "summary":"password=pw-789"
+            }),
+            None,
+        )
+        .await;
+    let env_text = env_reply.to_string();
+    assert!(!env_text.contains("ref-999"));
+    assert!(!env_text.contains("pw-789"));
+    assert_eq!(
+        payload(&env_reply)["collaborationState"]["counts"]["tasks"],
+        1
+    );
+    assert!(payload(&env_reply)["collaborationState"]
+        .get("refreshToken")
+        .is_none());
+}
+
+#[tokio::test]
+async fn native_feed_read_mark_uses_server_path_when_targeted_client_is_connected() {
+    use cuemesh_persist::Store;
+    let (_root, scope) = fixture().await;
+    let _other = Window::open(&scope, "other", "different", &["set_hotspot_read"]).await;
+    let entry = scope
+        .state
+        .store
+        .append_feed(cuemesh_persist::NewFeedEntry {
+            agent_id: None,
+            source: "feed.test".into(),
+            event_key: "evt-1".into(),
+            kind: "note".into(),
+            title: "Native feed item".into(),
+            body: String::new(),
+            style: None,
+        })
+        .await
+        .unwrap();
+    let reply = call(
+        &scope,
+        CONTROL,
+        json!({"action":"set_hotspot_read","id":format!("feed_{}", entry.seq),"read":true}),
+    )
+    .await;
+    assert_eq!(reply["isError"], false, "reply: {reply}");
+    let data = payload(&reply);
+    assert_eq!(data["dispatched"], true);
+    assert_eq!(data["verified"], false);
+    assert_eq!(scope.state.surface_bridge.history_snapshot().await.len(), 1);
+}

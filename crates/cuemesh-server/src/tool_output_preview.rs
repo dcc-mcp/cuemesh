@@ -562,7 +562,7 @@ pub(crate) fn bound_tool_value(
 /// - String values are stripped of control characters and passed through the
 ///   producer privacy stream; embedded `key=value` pairs are masked too.
 /// Arrays and nested objects are traversed recursively.
-fn redact_value(value: &Value, privacy: &crate::stream_privacy::Stream<'_>) -> Value {
+pub(crate) fn redact_value(value: &Value, privacy: &crate::stream_privacy::Stream<'_>) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());

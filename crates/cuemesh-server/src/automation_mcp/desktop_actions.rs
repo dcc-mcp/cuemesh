@@ -153,6 +153,62 @@ fn target(scope: &Scope, action: &str) -> Result<String, ServerError> {
         })
 }
 
+fn is_sensitive_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "authtoken"
+            | "idtoken"
+            | "bearertoken"
+            | "sessiontoken"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "clientsecret"
+            | "apikey"
+            | "authorization"
+            | "authheader"
+            | "cookie"
+            | "setcookie"
+            | "credential"
+            | "credentials"
+            | "privatekey"
+            | "xcuemeshsurface"
+    )
+}
+
+fn strip_sensitive_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| !is_sensitive_key(key));
+            for child in map.values_mut() {
+                strip_sensitive_keys(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_sensitive_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_success_result(
+    mut result: Value,
+    privacy: &crate::stream_privacy::Stream<'_>,
+) -> Value {
+    strip_sensitive_keys(&mut result);
+    crate::tool_output_preview::redact_value(&result, privacy)
+}
+
 async fn dispatch_targeted(
     scope: &Scope,
     action: &str,
@@ -172,10 +228,15 @@ async fn dispatch_targeted(
     if target(scope, action)? != client || receipt.action != action {
         return Err(ServerError::Forbidden);
     }
-    if receipt.ok && !receipt.result.as_ref().is_some_and(Value::is_object) {
-        return Err(ServerError::Unavailable(
-            "Desktop returned no verifiable result".into(),
-        ));
+    let mut receipt = receipt;
+    if receipt.ok {
+        let Some(result) = receipt.result.take().filter(Value::is_object) else {
+            return Err(ServerError::Unavailable(
+                "Desktop returned no verifiable result".into(),
+            ));
+        };
+        let privacy = crate::stream_privacy::Stream::new(&scope.state);
+        receipt.result = Some(sanitize_success_result(result, &privacy));
     }
     Ok(receipt)
 }
@@ -325,12 +386,21 @@ pub(super) async fn control(
     let request = Request::parse(args)?;
     let action = request.action;
     let bridge = &scope.state.surface_bridge;
-    let targeted = targeted || bridge.has_targeted_clients() || SCOPED.contains(&action);
+    let native_read = action == "set_hotspot_read"
+        && request.params["id"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(surface_bridge::is_native_feed_id);
+    let targeted =
+        !native_read && (targeted || bridge.has_targeted_clients() || SCOPED.contains(&action));
     if !scope.active.load(Ordering::SeqCst) {
         return Err(ServerError::Forbidden);
     }
     if !targeted {
         scope.admit_tool(CONTROL).await?;
+    }
+    if native_read {
+        scope.check_project_action(CONTROL).await?;
     }
     if action == "open_session_tab" {
         if targeted {
@@ -341,7 +411,7 @@ pub(super) async fn control(
     if !scope.active.load(Ordering::SeqCst) {
         return Err(ServerError::Forbidden);
     }
-    if targeted || bridge.has_targeted_clients() {
+    if !native_read && (targeted || bridge.has_targeted_clients()) {
         return dispatch_targeted(scope, action, request.normalized()?)
             .await
             .map(outcome);
