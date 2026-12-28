@@ -186,10 +186,11 @@ async fn prompt_snapshot(
     agent: &AgentManifest,
     task: &TaskRecord,
     options: Option<&str>,
+    fallback: bool,
 ) -> Result<Snapshot, ServerError> {
     if task.source != foreground::SOURCE {
         if let Some(id) = task.session_id.as_deref() {
-            foreground::ordinary(state, id, agent, options).await?;
+            foreground::ordinary(state, id, agent, options, fallback).await?;
         } else if foreground::protected(state) {
             return Err(ServerError::Forbidden);
         }
@@ -327,8 +328,15 @@ pub(super) async fn admit_prompt(
 ) -> Result<(), ServerError> {
     let directory = custom_agents::for_agent(state, &task.agent_id).await?;
     let agent = directory.agent(&task.agent_id)?;
-    let mut primary =
-        prompt_snapshot(state, &directory, agent, task, task.options_json.as_deref()).await?;
+    let mut primary = prompt_snapshot(
+        state,
+        &directory,
+        agent,
+        task,
+        task.options_json.as_deref(),
+        false,
+    )
+    .await?;
     automation_mcp::management::admit(state, task, &mut primary.contract, None);
     let mut snapshots = BTreeMap::from([(task.agent_id.clone(), primary)]);
     if let Some(fallback) = runtime_fallback::from_context(task.context.as_ref()) {
@@ -344,7 +352,7 @@ pub(super) async fn admit_prompt(
                 task.options_json.as_deref(),
             );
             let snapshot =
-                prompt_snapshot(state, &directory, agent, task, options.as_deref()).await?;
+                prompt_snapshot(state, &directory, agent, task, options.as_deref(), true).await?;
             snapshots.insert(id, snapshot);
         }
     }
@@ -436,12 +444,19 @@ pub(super) async fn for_attempt(
     } else {
         let directory = custom_agents::for_agent(&scoped, &task.agent_id).await?;
         let agent = directory.agent(&task.agent_id)?;
+        let is_fallback = task
+            .context
+            .as_ref()
+            .and_then(|c| c.get("fallback_runtime"))
+            .and_then(Value::as_str)
+            == Some(task.agent_id.as_str());
         prompt_snapshot(
             &scoped,
             &directory,
             agent,
             task,
             task.options_json.as_deref(),
+            is_fallback,
         )
         .await?
     };

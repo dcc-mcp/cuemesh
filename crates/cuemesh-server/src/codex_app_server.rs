@@ -1177,7 +1177,9 @@ pub(super) async fn prompt<'a>(
         .await;
         if let Err(err) = gate {
             process.terminate().await;
-            return Err(err);
+            return Err(sink
+                .provider_failure("codex-app-server", &err.to_string())
+                .await);
         }
     }
     let turn = match exchange(&mut process, turn_rpc_id, "turn/start", turn_params).await {

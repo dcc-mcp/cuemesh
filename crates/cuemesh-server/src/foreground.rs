@@ -119,14 +119,16 @@ pub(super) fn bounded(policy: &NormalizedPolicy) -> bool {
     policy.permission_mode.as_deref().is_none_or(bounded_mode)
         && policy.sandbox.as_deref().is_none_or(|s| {
             matches!(
-                s,
-                "read-only" | "workspace-write" | "readOnly" | "workspaceWrite"
+                runtime_policy::validate_codex_sandbox(s),
+                Ok("read-only" | "workspace-write")
             )
         })
-        && policy
-            .approval_policy
-            .as_deref()
-            .is_none_or(|p| matches!(p, "on-request" | "on-failure" | "untrusted"))
+        && policy.approval_policy.as_deref().is_none_or(|p| {
+            matches!(
+                runtime_policy::validate_codex_approval_policy(p),
+                Ok("on-request" | "on-failure" | "untrusted")
+            )
+        })
 }
 
 pub(super) fn requires_confirmation(
@@ -136,7 +138,7 @@ pub(super) fn requires_confirmation(
     !bounded(desired) || !bounded(configured)
 }
 
-fn exact_full(record: &SessionPolicyRecord) -> bool {
+fn exact_full_values(record: &SessionPolicyRecord) -> bool {
     let mode = NormalizedPolicy {
         permission_mode: Some(FULL.into()),
         ..Default::default()
@@ -149,9 +151,19 @@ fn exact_full(record: &SessionPolicyRecord) -> bool {
     record.provider == PolicyProvider::CodexAppServer
         && record.revision > 0
         && !record.revoked
-        && record.last_error.is_none()
         && record.desired.as_ref() == Some(&mode)
         && record.configured.as_ref() == Some(&config)
+}
+
+fn exact_full(record: &SessionPolicyRecord) -> bool {
+    let config = NormalizedPolicy {
+        permission_mode: Some(FULL.into()),
+        sandbox: Some(FULL.into()),
+        approval_policy: Some("never".into()),
+        ..Default::default()
+    };
+    exact_full_values(record)
+        && record.last_error.is_none()
         && match record.sync_state {
             PolicySyncState::Configured => record.effective.is_none() && !record.proven_callable,
             PolicySyncState::Effective => {
@@ -223,12 +235,45 @@ fn check_override(
     Ok(())
 }
 
+fn adapt_configured(target: PolicyProvider, configured: &NormalizedPolicy) -> NormalizedPolicy {
+    match target {
+        PolicyProvider::CodexAppServer => {
+            let mapped = configured
+                .permission_mode
+                .as_deref()
+                .and_then(|m| runtime_policy::map_codex_permission_mode(m).ok());
+            NormalizedPolicy {
+                sandbox: configured
+                    .sandbox
+                    .clone()
+                    .or_else(|| mapped.map(|(s, _)| s.to_owned())),
+                approval_policy: configured
+                    .approval_policy
+                    .clone()
+                    .or_else(|| mapped.map(|(_, a)| a.to_owned())),
+                ..configured.clone()
+            }
+        }
+        PolicyProvider::ClaudeCli => NormalizedPolicy {
+            permission_mode: configured
+                .permission_mode
+                .as_deref()
+                .or(configured.sandbox.as_deref())
+                .and_then(|m| runtime_policy::validate_claude_permission_mode(m).ok())
+                .map(str::to_owned),
+            ..configured.clone()
+        },
+        _ => configured.clone(),
+    }
+}
+
 /// Common admission and worker gate, including old tasks with no receipt.
 pub(super) async fn ordinary(
     state: &AppState,
     id: &str,
     agent: &AgentManifest,
     options: Option<&str>,
+    fallback: bool,
 ) -> Result<(), ServerError> {
     let (_, saved) = runtime_policy::load_record(state.store.as_ref(), id).await?;
     if saved
@@ -248,9 +293,10 @@ pub(super) async fn ordinary(
         return Err(denied());
     }
     if let Some(p) = saved {
+        let agent_provider = PolicyProvider::for_agent(agent);
         if p.session_id != id
             || p.account_id != state.account_id
-            || p.provider != PolicyProvider::for_agent(agent)
+            || (!fallback && p.provider != agent_provider)
             || !p.configured.as_ref().is_none_or(bounded)
             || !p.desired.as_ref().is_none_or(bounded)
             || !p.effective.as_ref().is_none_or(bounded)
@@ -258,7 +304,12 @@ pub(super) async fn ordinary(
             return Err(denied());
         }
         if let (Some(configured), Some(mode)) = (p.configured.as_ref(), mode) {
-            check_override(p.provider, configured, mode)?;
+            if p.provider == agent_provider {
+                check_override(p.provider, configured, mode)?;
+            } else {
+                let adapted = adapt_configured(agent_provider, configured);
+                check_override(agent_provider, &adapted, mode)?;
+            }
         }
     }
     Ok(())
@@ -420,6 +471,9 @@ impl Proof {
             return Err(denied());
         }
         let full = current.as_ref().is_some_and(exact_full);
+        let reconfirmable_full = current
+            .as_ref()
+            .is_some_and(|p| exact_full_values(p) && p.last_error.is_some());
         if matches!(
             action,
             DesktopPolicyAction::Submit { .. } | DesktopPolicyAction::Dispatch { .. }
@@ -429,6 +483,7 @@ impl Proof {
             }
         } else if let Some(p) = current.as_ref() {
             if !full
+                && !(matches!(action, DesktopPolicyAction::Configure) && reconfirmable_full)
                 && (!matches!(
                     p.sync_state,
                     PolicySyncState::Declared
@@ -659,6 +714,7 @@ pub(super) async fn worker(state: &AppState, task: &TaskRecord) -> Result<(), Se
             task.session_id.as_deref().ok_or_else(denied)?,
             directory.agent(&task.agent_id)?,
             task.options_json.as_deref(),
+            false,
         )
         .await;
     }

@@ -4514,13 +4514,17 @@ async fn claude_cli_request<'a>(
             if let Some(sink) = delta_sink {
                 sink.arm_dispatch().await?;
                 if foreground::protected(state) {
-                    runtime_policy::validate_plan_for_dispatch(
+                    if let Err(err) = runtime_policy::validate_plan_for_dispatch(
                         sink.store,
                         sink.task,
                         &state.account_id,
                         &policy_plan,
                     )
-                    .await?;
+                    .await
+                    {
+                        let _ = process.child.kill().await;
+                        return Err(sink.provider_failure("claude-cli", &err.to_string()).await);
+                    }
                 }
             }
             let limits = turn_timeouts::entrypoint_acp_turn_timeouts(entrypoint)

@@ -670,3 +670,63 @@ fn incomplete_or_busy_snapshot_cannot_prove_foreground() {
     snapshot["needs_reconciliation"] = json!(true);
     assert!(!idle(&snapshot, &scope, None));
 }
+
+#[test]
+fn bounded_accepts_normalized_aliases_and_rejects_never() {
+    for (sandbox, approval) in [
+        ("readOnly", "onRequest"),
+        ("workspaceWrite", "onFailure"),
+        ("read-only", "untrusted"),
+    ] {
+        assert!(bounded(&NormalizedPolicy {
+            permission_mode: Some("read-only".into()),
+            sandbox: Some(sandbox.into()),
+            approval_policy: Some(approval.into()),
+            ..Default::default()
+        }));
+    }
+    assert!(!bounded(&NormalizedPolicy {
+        permission_mode: Some("read-only".into()),
+        approval_policy: Some("never".into()),
+        ..Default::default()
+    }));
+    assert!(!bounded(&NormalizedPolicy {
+        sandbox: Some("dangerFullAccess".into()),
+        ..Default::default()
+    }));
+}
+
+#[tokio::test]
+async fn failed_full_access_allows_reconfirmation_but_blocks_submit() {
+    let f = Fixture::configured().await;
+    let key = runtime_policy::policy_key(ID);
+    let (rev, mut saved) = f.state.store.settings(&key).await.unwrap();
+    saved["policy"]["last_error"] = json!("transient failure");
+    f.state
+        .store
+        .replace_settings(&key, rev, saved)
+        .await
+        .unwrap();
+    assert!(!send(&f.state, f.private("POST", RUNS, direct()))
+        .await
+        .0
+        .is_success());
+    let mut reconfirm = request(
+        "PUT",
+        POLICY,
+        json!({"expected_revision":1,"permission_mode":FULL}),
+    );
+    f.host.bind(&mut reconfirm, |scope, action| {
+        scope.account_id == accounts::DEFAULT_ACCOUNT_ID
+            && scope.session_id == ID
+            && scope.expected_revision == 1
+            && matches!(action, DesktopPolicyAction::Configure)
+    });
+    assert_eq!(send(&f.state, reconfirm).await.0, StatusCode::OK);
+    let (_, record) = runtime_policy::load_record(f.state.store.as_ref(), ID)
+        .await
+        .unwrap();
+    let record = record.unwrap();
+    assert_eq!(record.revision, 2);
+    assert!(record.last_error.is_none());
+}
