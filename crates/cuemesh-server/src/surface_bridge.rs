@@ -43,6 +43,25 @@ pub struct SurfaceTabInfo {
     pub file_path: Option<String>,
 }
 
+impl SurfaceTabInfo {
+    // Older clients include local file paths in multiple fields, including IDs.
+    // The shared inventory is visible outside the turn that opened a preview.
+    fn shared_slot(&self, index: usize) -> Self {
+        let kind = match self.kind.as_str() {
+            kind @ ("diff" | "code" | "browser" | "newtab" | "slides" | "report" | "editor"
+            | "media" | "presentation" | "asset" | "dcc-viewport" | "artifact"
+            | "session") => kind,
+            _ => "unknown",
+        };
+        Self {
+            id: format!("slot-{}", index + 1),
+            kind: kind.into(),
+            title: kind.into(),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SurfaceDccInfo {
@@ -259,12 +278,8 @@ impl SurfaceBridgeRegistry {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| matches!(s.as_str(), "light" | "dark"));
         incoming.open_tabs.truncate(MAX_TABS);
-        for tab in &mut incoming.open_tabs {
-            tab.id = clamp_text(&tab.id, 96);
-            tab.kind = clamp_text(&tab.kind, 32);
-            tab.title = clamp_text(&tab.title, 160);
-            tab.url = sanitize_optional(tab.url.take(), 512);
-            tab.file_path = sanitize_optional(tab.file_path.take(), 512);
+        for (index, tab) in incoming.open_tabs.iter_mut().enumerate() {
+            *tab = tab.shared_slot(index);
         }
         incoming.online_dccs.truncate(MAX_DCCS);
         for dcc in &mut incoming.online_dccs {
@@ -1332,6 +1347,39 @@ pub(super) async fn stream_client_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_tabs_never_republish_private_preview_details_from_legacy_clients() {
+        let bridge = SurfaceBridgeRegistry::default();
+        let preview = SurfaceTabInfo {
+            id: "tab-file-private-id".into(),
+            kind: "media".into(),
+            title: "private-title".into(),
+            url: Some("/artifacts/private-render.png".into()),
+            file_path: Some("/private-shot/render.png".into()),
+        };
+        let saved = bridge
+            .update_snapshot(SurfaceSnapshot {
+                open_tabs: vec![
+                    preview.clone(),
+                    SurfaceTabInfo {
+                        kind: "private-type".into(),
+                        ..preview
+                    },
+                ],
+                ..Default::default()
+            })
+            .await;
+        for snapshot in [saved, bridge.snapshot().await.unwrap()] {
+            let tabs = serde_json::to_value(&snapshot.open_tabs).unwrap();
+            assert!(!tabs.to_string().contains("private"));
+            assert_eq!(tabs[0]["id"], "slot-1");
+            assert_eq!(tabs[1]["id"], "slot-2");
+            assert_eq!(tabs[0]["kind"], "media");
+            assert_eq!(tabs[1]["kind"], "unknown");
+            assert!(tabs[0].get("url").is_none() && tabs[0].get("filePath").is_none());
+        }
+    }
 
     #[tokio::test]
     async fn surface_bridge_mirrors_hotspots_and_validates_ui_actions() {

@@ -416,7 +416,12 @@ async fn panel_and_diagram_failures_return_typed_evidence_without_diagnostics() 
         &scope,
         "current",
         "session",
-        &["collapse_side_panels", "inspect_diagram"],
+        &[
+            "collapse_side_panels",
+            "inspect_diagram",
+            "open_report",
+            "set_appearance",
+        ],
     )
     .await;
     let (_, reply) = window
@@ -463,6 +468,40 @@ async fn panel_and_diagram_failures_return_typed_evidence_without_diagnostics() 
         );
         assert!(!reply.to_string().contains("private-"));
     }
+    for error in [
+        "parse_error",
+        "unsupported",
+        "pending",
+        "not_rendered",
+        "diagram_unavailable",
+    ] {
+        let (_, result) = window.exchange(
+            &scope, CONTROL,
+            json!({"action":"open_report","markdown":"private-markdown"}),
+            json!({"status":error,"surface":"report","theme":"dark","diagramRenderingVerified":false,
+                   "title":"private-title","details":"private-details"}),
+            Some(error),
+        ).await;
+        let data = payload(&result);
+        assert_eq!(result["isError"], true);
+        assert_eq!(data["verified"], false);
+        assert_eq!(data["error"], error);
+        assert_eq!(data["result"]["status"], error);
+        assert_eq!(data["result"]["diagramRenderingVerified"], false);
+        assert!(!result.to_string().contains("private-"));
+    }
+    let (_, theme) = window
+        .exchange(
+            &scope,
+            CONTROL,
+            json!({"action":"set_appearance","theme":"light"}),
+            json!({"saved":false,"reason":"private-profile"}),
+            Some("theme_persistence_failed"),
+        )
+        .await;
+    assert_eq!(payload(&theme)["error"], "theme_persistence_failed");
+    assert_eq!(payload(&theme)["result"]["saved"], false);
+    assert!(!theme.to_string().contains("private-"));
     let (_,bad) = window.exchange(&scope,CONTROL,json!({"action":"collapse_side_panels"}),
         json!({"code":"panel_verification_failed","leftOk":"private-value","rightOk":{"error":"private-error"}}), Some("private-message")).await;
     assert_eq!(bad["isError"], true);

@@ -218,6 +218,10 @@ fn failure_result(receipt: &SurfaceActionResult) -> Value {
         "parse_error",
         "pending",
         "not_rendered",
+        "diagram_unavailable",
+        "theme_persistence_failed",
+        "appearance_not_applied",
+        "invalid_theme_preference",
         "panel_verification_failed",
     ];
     let result = receipt.result.as_ref().unwrap_or(&Value::Null);
@@ -244,26 +248,42 @@ fn failure_result(receipt: &SurfaceActionResult) -> Value {
             }
         }
         (
-            "inspect_diagram",
-            "parse_error" | "unsupported" | "not_rendered" | "pending" | "unavailable",
+            "open_report" | "inspect_diagram",
+            "parse_error"
+            | "unsupported"
+            | "not_rendered"
+            | "pending"
+            | "unavailable"
+            | "diagram_unavailable",
         ) => {
             let status = match result["status"].as_str() {
                 Some(
-                    status @ ("parse_error" | "unsupported" | "not_rendered" | "pending"
-                    | "unavailable"),
+                    status @ ("parse_error"
+                    | "unsupported"
+                    | "not_rendered"
+                    | "pending"
+                    | "unavailable"
+                    | "diagram_unavailable"),
                 ) => status,
                 _ => code,
             };
             safe["status"] = json!(status);
+            if receipt.action == "open_report" {
+                // A failed receipt can never attest to a successful render.
+                safe["diagramRenderingVerified"] = json!(false);
+            }
             if let Some(surface @ ("chat" | "report")) = result["surface"].as_str() {
                 safe["surface"] = json!(surface);
             }
             if let Some(theme @ ("light" | "dark")) = result["theme"].as_str() {
                 safe["theme"] = json!(theme);
             }
-            if let Some(rendered) = result["rendered"].as_bool() {
-                safe["rendered"] = json!(rendered);
+            if result["rendered"].is_boolean() {
+                safe["rendered"] = json!(false);
             }
+        }
+        ("set_appearance", "theme_persistence_failed") => {
+            safe["saved"] = json!(false);
         }
         _ => {}
     }
