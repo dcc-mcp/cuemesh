@@ -3,6 +3,7 @@
 //! and explicit cancellation separation.
 use super::*;
 mod buddy_actions;
+mod recovery;
 mod requests;
 mod stack;
 

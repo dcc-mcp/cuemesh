@@ -381,3 +381,47 @@ async fn replay_and_partial_transcripts_still_work_without_a_live_host() {
     assert_eq!(result["buffered"], true);
     assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn start_proof_requires_the_original_live_dcc_binding() {
+    let (backend, _, stopped) = StubBackend::ok("v=0\r\n");
+    let mut state = test_state(backend).await;
+    let (pid, worker) = registry(&mut state).await;
+    let guard = Guard(pid, worker);
+    let session = open_session_for_agent(&state, "voxy").await.unwrap().id;
+    let secret = || format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut initial = offer(&session);
+    initial["startProof"] = json!(secret());
+    let (status, original) = request(&state, "POST", BOUND, initial.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut retry = offer(&session);
+    retry["previousStartProof"] = initial["startProof"].clone();
+    retry["startProof"] = json!(secret());
+    let mut plain = retry.clone();
+    plain.as_object_mut().unwrap().remove("dccTarget");
+    assert_eq!(
+        request(&state, "POST", "/api/v1/live/sessions", plain)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let mut changed = retry.clone();
+    changed["dccTarget"] = json!({"app":"blender","instanceId":"first","pid":610});
+    assert_eq!(
+        request(&state, "POST", BOUND, changed.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    guard.0.store(713, Ordering::SeqCst);
+    changed["dccTarget"] = json!({"app":"blender","instanceId":"second","pid":713});
+    assert_eq!(
+        request(&state, "POST", BOUND, changed).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(!stopped.load(Ordering::SeqCst));
+    guard.0.store(712, Ordering::SeqCst);
+    let (status, fresh) = request(&state, "POST", BOUND, retry).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(fresh["callId"], original["callId"]);
+    assert_eq!(fresh["dccTarget"], original["dccTarget"]);
+    state.live_calls.stop_all().await;
+}

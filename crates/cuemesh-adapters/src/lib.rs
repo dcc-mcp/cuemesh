@@ -1,3 +1,4 @@
+mod dcc_inspection;
 mod dcc_skills;
 pub mod openmausbot;
 pub use dcc_skills::MAX_DCC_SKILL_NAME_LEN;
@@ -5,6 +6,7 @@ pub use dcc_skills::MAX_DCC_SKILL_NAME_LEN;
 use async_trait::async_trait;
 use cuemesh_core::{McpServerView, ResourceList, SkillView, ToolView};
 use cuemesh_manifest::{AgentManifest, AgentType};
+use dcc_inspection::Inspection;
 use serde_json::{json, Value};
 use std::env;
 use std::net::IpAddr;
@@ -825,9 +827,21 @@ impl DccMcpAdapter {
         id: &str,
         pid: u32,
     ) -> Result<(), AdapterError> {
+        self.verify_local_instance_guarded(app, id, pid, |_| true)
+            .await
+    }
+
+    /// Check a caller-owned binding against this exact registration. The
+    /// identity is private gateway data and must not be logged or persisted.
+    pub async fn verify_local_instance_guarded(
+        &self,
+        app: &str,
+        id: &str,
+        pid: u32,
+        check: impl FnOnce(&Value) -> bool,
+    ) -> Result<(), AdapterError> {
         let instances = self.live_instances().await?;
-        let (instance, _) = scoped_dcc_instance(&instances, app, id)?;
-        verify_host_pid(instance, Some(pid))
+        Inspection::resolve(&instances, app, id, Some(pid))?.check_binding(self, check)
     }
 
     pub async fn live_instances(&self) -> Result<Vec<Value>, AdapterError> {
@@ -909,18 +923,25 @@ impl DccMcpAdapter {
         id: &str,
         pid: Option<u32>,
     ) -> Result<Value, AdapterError> {
+        self.inspect_instance_for_pid_guarded(app, id, pid, |_| true)
+            .await
+    }
+
+    /// Apply the same binding check to the snapshot used for routing,
+    /// before issuing diagnostics. Never expose the gateway data to agents.
+    pub async fn inspect_instance_for_pid_guarded(
+        &self,
+        app: &str,
+        id: &str,
+        pid: Option<u32>,
+        check: impl FnOnce(&Value) -> bool,
+    ) -> Result<Value, AdapterError> {
         let instances = self.live_instances().await?;
-        let (instance, short) = scoped_dcc_instance(&instances, app, id)?;
-        verify_host_pid(instance, pid)?;
-        let mut tool = format!("{app}.{short}.dcc_diagnostics__get_instance_info");
-        let mut result = self
-            .call_gateway_tool(&self.base_url, &tool, &json!({}))
+        let target = Inspection::resolve(&instances, app, id, pid)?;
+        target.check_binding(self, check)?;
+        let (mut tool, mut result) = target
+            .read(self, "dcc_diagnostics__get_instance_info")
             .await?;
-        if !dcc_receipt_matches(&result, id) {
-            return Err(AdapterError::Failed(
-                "DCC-MCP did not confirm the selected instance".into(),
-            ));
-        }
         let fallback = match (app, result["error"].as_str()) {
             ("3dsmax", Some("unknown-action")) => Some("3dsmax_scene__get_scene_info"),
             ("maya" | "blender", Some("no-source-file" | "unknown-action")) => {
@@ -929,13 +950,15 @@ impl DccMcpAdapter {
             _ => None,
         };
         if let Some(action) = fallback {
-            tool = format!("{app}.{short}.{action}");
-            result = self
-                .call_scoped_scene_tool(app, id, short, &tool, pid)
-                .await?;
+            // Inspection never activates skills. The confirmed diagnostics
+            // read has already revalidated the original registration.
+            (tool, result) = target.read(self, action).await?;
+        }
+        if !result["error"].is_null() {
+            return Err(AdapterError::Failed("DCC-MCP inspection failed".into()));
         }
         verify_dcc_receipt(&result, id)?;
-        self.recheck_host(app, id, short, pid).await?;
+        let instance = target.registration;
         let scene_context = scene_session_context(&result);
         Ok(json!({
             "app": app,
@@ -960,9 +983,18 @@ impl DccMcpAdapter {
         };
         let (_, short) = scoped_dcc_instance(instances, app, id)?;
         let tool = format!("{app}.{short}.{action}");
-        let result = self
-            .call_scoped_scene_tool(app, id, short, &tool, None)
-            .await?;
+        let result = match self
+            .call_gateway_tool(&self.base_url, &tool, &json!({}))
+            .await
+        {
+            Err(error) if error.to_string().contains("skill-not-loaded") => {
+                self.load_gateway_skill(&self.base_url, id, app, &format!("{app}-scene"))
+                    .await?;
+                self.call_gateway_tool(&self.base_url, &tool, &json!({}))
+                    .await?
+            }
+            response => response?,
+        };
         verify_dcc_receipt(&result, id)?;
         Ok(Some(scene_session_context(&result)))
     }
@@ -998,51 +1030,6 @@ impl DccMcpAdapter {
             .pointer("/output/context")
             .unwrap_or(&result["context"]);
         Ok(json!({"status": context["status"], "canvas": context["canvas"]}))
-    }
-
-    async fn recheck_host(
-        &self,
-        app: &str,
-        id: &str,
-        short: &str,
-        pid: Option<u32>,
-    ) -> Result<(), AdapterError> {
-        if pid.is_none() {
-            return Ok(());
-        }
-        let instances = self.live_instances().await?;
-        let (instance, current) = scoped_dcc_instance(&instances, app, id)?;
-        if current != short {
-            return Err(AdapterError::Failed(
-                "DCC-MCP routing prefix changed".into(),
-            ));
-        }
-        verify_host_pid(instance, pid)
-    }
-
-    async fn call_scoped_scene_tool(
-        &self,
-        app: &str,
-        id: &str,
-        short: &str,
-        tool: &str,
-        pid: Option<u32>,
-    ) -> Result<Value, AdapterError> {
-        self.recheck_host(app, id, short, pid).await?;
-        match self
-            .call_gateway_tool(&self.base_url, tool, &json!({}))
-            .await
-        {
-            Err(error) if error.to_string().contains("skill-not-loaded") => {
-                self.recheck_host(app, id, short, pid).await?;
-                self.load_gateway_skill(&self.base_url, id, app, &format!("{app}-scene"))
-                    .await?;
-                self.recheck_host(app, id, short, pid).await?;
-                self.call_gateway_tool(&self.base_url, tool, &json!({}))
-                    .await
-            }
-            response => response,
-        }
     }
 
     fn dcc_type(agent: &AgentManifest) -> Option<&str> {

@@ -3,6 +3,7 @@ use super::*;
 use axum::routing::get;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+mod launch;
 mod lifecycle;
 
 const BOUND: &str = "/api/v1/live/dcc-sessions";

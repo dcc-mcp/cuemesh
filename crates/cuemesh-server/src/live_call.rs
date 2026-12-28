@@ -15,6 +15,7 @@ mod control;
 mod controls;
 mod echo;
 mod execution;
+mod lifecycle;
 pub(crate) mod reconnect;
 pub(super) use control::post_control;
 mod target;
@@ -486,10 +487,16 @@ fn parse_voice_approval_intent(text: &str) -> VoiceApprovalIntent {
 }
 
 /// Request payload for `POST /api/v1/live/sessions`.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CreateLiveSessionRequest {
     pub sdp: String,
+    /// Fresh 32-byte client secret in lowercase hex, retained only as a scoped digest.
+    #[serde(default)]
+    start_proof: Option<lifecycle::StartProof>,
+    /// After an ambiguous start, present the old proof with a new proof and SDP.
+    #[serde(default)]
+    previous_start_proof: Option<lifecycle::StartProof>,
     #[serde(default)]
     reconnect_greeting: bool,
     #[serde(default)]
@@ -584,6 +591,7 @@ pub struct LiveEvent {
 /// Negotiation request handed to an upstream voice provider backend.
 #[derive(Clone)]
 pub struct NegotiateRequest {
+    provider_end: mpsc::Sender<lifecycle::End>,
     pub(crate) account: std::sync::Weak<crate::accounts::AccountScope>,
     pub(crate) launch: crate::agent_env::Launch,
     pub offer_sdp: String,
@@ -897,25 +905,49 @@ impl DefaultLiveCallBackend {
         // and confirms startup via `thread/realtime/started`.
         let answer_sdp = proc.wait_for_sdp(&thread_id).await?;
 
-        // Split stdout into a background pump so `thread/realtime/transcript/done`
-        // (user utterances) are delegated into CueMesh even if the WebRTC data
-        // channel only emits partial deltas.
-        let (utt_tx, utt_rx) = mpsc::unbounded_channel::<String>();
-        let transcript_ids = reconnect::TranscriptIds::default();
-        let source_ids = transcript_ids.clone();
         let CodexLiveRpc {
             child,
             stdin,
-            mut stdout,
+            stdout,
             next_id,
         } = proc;
-        let pump_thread_id = thread_id.clone();
+        let (utt_rx, transcript_ids) = Self::read_codex_events(stdout, req, &thread_id);
+        let handle = Arc::new(CodexLiveHandle {
+            transcript_ids,
+            session_id: req.session_id.clone(),
+            thread_id,
+            writer: Mutex::new(Some(CodexLiveWriter { stdin, next_id })),
+            child: Mutex::new(Some(child)),
+        });
+
+        Ok(NegotiatedUpstream {
+            provider: "codex".into(),
+            answer_sdp,
+            voice: req.voice.clone(),
+            handle,
+            server_utterances: Some(utt_rx),
+            live_video: None,
+            server_video_events: None,
+        })
+    }
+
+    // Closure must not wait behind a pending transcript or depend on a WebRTC callback.
+    fn read_codex_events(
+        mut stdout: impl tokio::io::AsyncBufRead + Unpin + Send + 'static,
+        req: &NegotiateRequest,
+        thread_id: &str,
+    ) -> (mpsc::UnboundedReceiver<String>, reconnect::TranscriptIds) {
+        let (utt_tx, utt_rx) = mpsc::unbounded_channel::<String>();
+        let transcript_ids = reconnect::TranscriptIds::default();
+        let source_ids = transcript_ids.clone();
+        let pump_thread_id = thread_id.to_owned();
         let pump_session_id = req.session_id.clone();
+        let provider_end = req.provider_end.clone();
         tokio::spawn(async move {
-            loop {
+            let reason = loop {
                 let mut raw = String::new();
                 match stdout.read_line(&mut raw).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => break lifecycle::End::Transport,
                     Ok(_) => {}
                 }
                 context_budget::append_wire_frame(&pump_session_id, "rx-live", &raw);
@@ -982,28 +1014,12 @@ impl DefaultLiveCallBackend {
                         source_ids.send(&utt_tx, text, params);
                     }
                 } else if method == "thread/realtime/closed" {
-                    break;
+                    break lifecycle::End::from_provider(params);
                 }
-            }
+            };
+            let _ = provider_end.try_send(reason);
         });
-
-        let handle = Arc::new(CodexLiveHandle {
-            transcript_ids,
-            session_id: req.session_id.clone(),
-            thread_id,
-            writer: Mutex::new(Some(CodexLiveWriter { stdin, next_id })),
-            child: Mutex::new(Some(child)),
-        });
-
-        Ok(NegotiatedUpstream {
-            provider: "codex".into(),
-            answer_sdp,
-            voice: req.voice.clone(),
-            handle,
-            server_utterances: Some(utt_rx),
-            live_video: None,
-            server_video_events: None,
-        })
+        (utt_rx, transcript_ids)
     }
 
     async fn negotiate_openai(
@@ -1409,6 +1425,7 @@ struct ActiveLiveRun {
 }
 
 struct ActiveCall {
+    start_proof: Option<lifecycle::StartProof>,
     greeting: Mutex<reconnect::Greeting>,
     call_id: String,
     session_id: String,
@@ -1484,6 +1501,7 @@ impl ActiveCall {
 #[derive(Clone)]
 pub struct LiveCallRegistry {
     backend: Arc<dyn LiveCallBackend>,
+    starting: Arc<lifecycle::Starting>,
     calls: Arc<Mutex<HashMap<String, Arc<ActiveCall>>>>,
     by_session: Arc<Mutex<HashMap<String, String>>>,
     video_bindings: Arc<video::BindingRegistry>,
@@ -1500,6 +1518,7 @@ impl LiveCallRegistry {
     pub fn with_backend(backend: Arc<dyn LiveCallBackend>) -> Self {
         Self {
             backend,
+            starting: Arc::default(),
             calls: Arc::new(Mutex::new(HashMap::new())),
             by_session: Arc::new(Mutex::new(HashMap::new())),
             video_bindings: Arc::new(video::BindingRegistry::default()),
@@ -1953,6 +1972,7 @@ pub(super) async fn create_session(
             "CueMesh server is shutting down".into(),
         ));
     }
+    req.validate_recovery()?;
     let trimmed = req.sdp.trim();
     if trimmed.is_empty() || !trimmed.starts_with("v=") || trimmed.len() > 64 * 1024 {
         return Err(LiveCallError::BadOffer(
@@ -2056,56 +2076,11 @@ pub(super) async fn create_session(
     )
     .await;
 
-    // Guard against two concurrent calls on the same session unless the caller
-    // explicitly asks to replace an abandoned/previous call handle.
-    {
-        let existing_call_id = {
-            let by_session = state.live_calls.by_session.lock().await;
-            by_session.get(&session.id).cloned()
-        };
-        if let Some(existing_call_id) = existing_call_id {
-            if req.replace_existing {
-                let removed = {
-                    let mut by_session = state.live_calls.by_session.lock().await;
-                    if by_session.get(&session.id).map(String::as_str)
-                        == Some(existing_call_id.as_str())
-                    {
-                        by_session.remove(&session.id);
-                    }
-                    state
-                        .live_calls
-                        .calls
-                        .lock()
-                        .await
-                        .remove(&existing_call_id)
-                };
-                if let Some(old_call) = removed {
-                    video::retire_share(&old_call, "replaced").await;
-                    old_call.retire().await;
-                    user_tasks::retire_input(&state, &old_call.session_id, &old_call.call_id).await;
-                    state
-                        .pending_run_approvals
-                        .cancel_for_call(&old_call.session_id, &old_call.call_id)
-                        .await;
-                    old_call
-                        .emit(
-                            "live.closed",
-                            json!({
-                                "callId": existing_call_id,
-                                "reason": "replaced",
-                            }),
-                        )
-                        .await;
-                    old_call.upstream.stop().await;
-                }
-            } else {
-                return Err(LiveCallError::CallInProgress(format!(
-                    "session '{}' already has an active live call ({existing_call_id})",
-                    session.id
-                )));
-            }
-        }
-    }
+    let _offer = state
+        .live_calls
+        .starting
+        .reserve(&session.id, req.start_proof.is_some())?;
+    let start_proof = lifecycle::prepare_start(&state, &principal, &session, &req).await?;
 
     let preview = reconnect::snapshot(&state, &session.id, false).await?;
     let (mut system_prompt, context_receipt) = build_live_voice_prompt(
@@ -2119,9 +2094,11 @@ pub(super) async fn create_session(
     let prompt_preview: String = system_prompt.chars().take(600).collect();
 
     let signaling_started = std::time::Instant::now();
+    let (provider_end, ended) = mpsc::channel(1);
     let negotiated = video::exchange(
         state.live_calls.backend.as_ref(),
         NegotiateRequest {
+            provider_end,
             account: Arc::downgrade(&state.scope),
             launch: state.runtime_launch()?,
             offer_sdp: offer.to_owned(),
@@ -2161,6 +2138,7 @@ pub(super) async fn create_session(
 
     let (events_tx, _) = broadcast::channel(128);
     let active = Arc::new(ActiveCall {
+        start_proof,
         greeting: Mutex::default(),
         call_id: call_id.clone(),
         session_id: session.id.clone(),
@@ -2258,6 +2236,7 @@ pub(super) async fn create_session(
         calls.insert(call_id.clone(), active.clone());
     }
 
+    lifecycle::observe(&state, &active, ended);
     video::monitor(&active, negotiated.server_video_events).await;
 
     // Negotiation can outlast a run or a manager operation. Build the
@@ -4183,22 +4162,9 @@ pub(super) async fn delete_session(
         .remove(&call_id)
         .ok_or_else(|| LiveCallError::NotFound(format!("live call '{call_id}' not found")))?;
 
-    call.retire().await;
-    user_tasks::retire_input(&state, &call.session_id, &call.call_id).await;
-    {
-        let mut by_session = state.live_calls.by_session.lock().await;
-        if by_session.get(&call.session_id).map(String::as_str) == Some(call_id.as_str()) {
-            by_session.remove(&call.session_id);
-        }
-    }
-
-    video::retire_share(&call, "hangup").await;
-    call.emit(
-        "live.closed",
-        json!({ "callId": call_id, "reason": "client_hangup" }),
-    )
-    .await;
-    call.upstream.stop().await;
+    tokio::spawn(lifecycle::retire(state, call, lifecycle::End::Hangup))
+        .await
+        .map_err(|_| LiveCallError::ServiceUnavailable("Voice cleanup interrupted".into()))?;
 
     Ok(Json(json!({ "closed": true, "callId": call_id })))
 }

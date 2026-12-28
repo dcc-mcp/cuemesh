@@ -164,6 +164,31 @@ call. SSE events have monotonically increasing sequence numbers and retain a
 bounded replay tail. A reconnecting client should pass its last received
 sequence in `after` and treat a missing call as a terminal result.
 
+### Lost start responses
+
+For an existing conversation, a client can send a fresh `startProof` with the
+offer on either live-session creation route. Generate 32 random bytes for each
+attempt and encode them as lowercase hex. Keep the value in memory only with
+the original endpoint, account, conversation, agent and DCC target. Never
+include it in URLs, logs or stored application state. Set `replaceExisting`
+to false. Once the call ID is confirmed, discard the proof and use that ID
+for normal teardown.
+
+If the response is lost, an explicit retry uses a new offer and proof, plus
+the last ambiguous offer's `previousStartProof`. An active call can only be
+recovered when the caller, conversation, agent, target and server-observed
+launch identity still match. A conflicting retry returns 409. Never replace
+an unrelated call or reuse a saved SDP answer. Older servers that ignore
+these fields keep their normal conflict behavior.
+
+A bound call checks the original registration before accepting each turn and
+validates the gateway response before using scene context. A legacy gateway
+that omits launch metadata cannot distinguish two launches whose reported
+identities and routes are identical. If the provider reports expiry, closure
+or a broken stream, the service retires that call and emits `live.closed` with
+`session_expired`, `provider_closed` or `provider_disconnected`. Silence alone
+does not establish expiry.
+
 The stock CueMesh server does not install speech models, open audio devices, or
 persist provider credentials. Codex subscription negotiation removes API-key
 overrides from the child environment. OpenAI fallback reads its key only inside

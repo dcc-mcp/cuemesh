@@ -3192,10 +3192,16 @@ async fn prompt_acp_session(
                 .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
             let pid = dcc_context::requested_pid(context.pointer("/attrs/pid"))?;
             state.require_dcc(Some(id), Operation::Read)?;
-            let receipt = state
-                .dcc_mcp_adapter
-                .inspect_instance_for_pid(app, id, pid)
-                .await?;
+            let receipt = if task.source == "live" {
+                state
+                    .inspect_live_dcc_turn(task, session_id, app, id, pid)
+                    .await?
+            } else {
+                state
+                    .dcc_mcp_adapter
+                    .inspect_instance_for_pid(app, id, pid)
+                    .await?
+            };
             let event = event(
                 session_id,
                 "dcc.context.resolved",
