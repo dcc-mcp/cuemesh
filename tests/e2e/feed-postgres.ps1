@@ -283,6 +283,7 @@ max_connections = 24
         Invoke-RustTest @('--test', 'handoff', 'postgres_handoff_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_handoff_contract'
         return
     }
+    Invoke-RustTest @('--test', 'app_registry', 'postgres_app_registry_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_app_registry_contract'
     Invoke-RustTest @('--test', 'run_control', 'postgres_control_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_control_contract'
     Invoke-RustTest @('--lib', 'feed::tests::postgres_feed_memory_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_uncertain_prompt_restart', '--', '--ignored', '--exact')

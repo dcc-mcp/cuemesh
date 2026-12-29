@@ -17,6 +17,7 @@ const STEPS: &[Step] = &[
     run_control,
     hybrid_memory,
     task_quotas,
+    app_registry,
 ];
 
 pub(super) const SCHEMA_VERSION: usize = STEPS.len();
@@ -38,6 +39,11 @@ fn run_control(db: &Connection) -> Result<(), PersistError> {
 
 fn hybrid_memory(db: &Connection) -> Result<(), PersistError> {
     db.execute_batch(include_str!("hybrid.sql"))?;
+    Ok(())
+}
+
+fn app_registry(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("app_registry.sql"))?;
     Ok(())
 }
 
