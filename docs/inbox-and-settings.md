@@ -92,6 +92,41 @@ Profile and preference edits require the resource's quoted ETag in
 `If-Match`. A missing ETag yields 428 and a stale one yields 412. Empty
 profile strings clear the field. An empty locale follows the device language.
 
+### Shared assistant skill shortcuts
+
+`GET /api/v1/settings/preferences` returns `assistant_home` for the authenticated
+account. An unset, cleared or invalid stored value reads as `null` without a
+write. Clients can then show `general` and no pins. An absent key identifies
+an older service. Use the GET response's quoted ETag in `If-Match` when
+patching the same endpoint. Read the new ETag from the PATCH response.
+
+```json
+{
+  "assistant_home": {
+    "skillPhase": "modeling",
+    "skillPins": [
+      {"skillId":"maya-scene","agentId":"voxy-lead","host":"maya","phase":"modeling","group":"shortcuts"}
+    ]
+  }
+}
+```
+
+PATCH either field or both. Omitted fields keep validated values. A pin
+array replaces the previous list, `[]` clears the list and `assistant_home: null`
+clears both fields. A malformed object rejects the whole patch with 400.
+On 412, reload the current account's preferences before reconciling changes.
+
+* Both phase fields allow `general`, `concept`, `modeling`, `rigging`, `animation`,
+  `lookdev`, `fx`, `rendering`, `compositing`, `review` and `publish`.
+* Submit up to 32 pins. Exact five-field duplicates collapse in first-seen
+  order. Groups are `shortcuts` and `gallery`. Hosts use `desktop` or a canonical
+  Desktop host ID, such as `maya`, `3dsmax`, `houdini`, `unreal` or `blender`.
+* Skill IDs use lowercase ASCII letters and digits separated by single
+  hyphens, up to 64 characters. Agent IDs match `[A-Za-z0-9][A-Za-z0-9._:-]{0,95}`
+  and exclude `..`. The five identifiers are the only allowed pin fields.
+  Clients recheck registration, permissions and instance availability at use
+  time. Saving a pin grants no execution or loading authority.
+
 Provider discovery reports installation independently of configuration, last
 authenticated probe and connectivity. A probe creates a durable operation,
 returns 202, and may consume provider usage. Poll its `state` until succeeded
