@@ -902,11 +902,15 @@ pub(crate) async fn delete_issue(
         let mut seen = HashSet::from([resolved.clone()]);
         let mut cursor = 0;
         while cursor < ids.len() {
-            let parent = ids[cursor].clone();
+            let parent_id = ids[cursor].clone();
+            let parent_key = current
+                .records
+                .get(&parent_id)
+                .map(|record| record.key.as_str());
             for record in current.records.values() {
-                if record.parent_id.as_deref() == Some(parent.as_str())
-                    && seen.insert(record.id.clone())
-                {
+                let is_child = record.parent_id.as_deref() == Some(parent_id.as_str())
+                    || parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key));
+                if is_child && seen.insert(record.id.clone()) {
                     ids.push(record.id.clone());
                 }
             }
@@ -1870,4 +1874,95 @@ pub(crate) async fn attach_output_asset(
         Ok(())
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuemesh_core::Directory;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::{SqliteStore, Store};
+    use std::fs;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    const TEST_TEAM_YAML: &str = r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata:
+  name: issues-delete-unit-test
+agents:
+  - id: claude-lead
+    type: claude
+    role: lead
+    tags: [coding]
+    entrypoints:
+      acp:
+        command: ["claude"]
+        protocol: claude-cli
+    capabilities:
+      sessions: supported
+      acp: supported
+"#;
+
+    #[tokio::test]
+    async fn delete_issue_rejects_missing_and_read_only_principals() {
+        let dir = tempdir().expect("tempdir");
+        let manifest_dir = dir.path().join("manifests");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::write(manifest_dir.join("team.cuemesh.yaml"), TEST_TEAM_YAML).unwrap();
+
+        let set = ManifestSet::load(&manifest_dir).expect("load manifests");
+        let store = Arc::new(SqliteStore::open(&dir.path().join("cuemesh.db")).expect("sqlite"));
+        store.migrate().await.expect("migrate");
+        let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:4318", None)
+            .expect("state")
+            .with_manifest_directory(manifest_dir);
+
+        let writer = Principal::local_owner();
+        let created = create_issue(
+            &state,
+            Some(&writer),
+            CreateIssueInput {
+                title: "Protected issue".into(),
+                description: String::new(),
+                kind: None,
+                raw_type: None,
+                parent_id: None,
+                parent_key: None,
+                status: None,
+                priority: None,
+                assignee: None,
+                dcc_app: None,
+                task_type: None,
+                folder: None,
+                labels: Vec::new(),
+                external_binding: None,
+                session_binding: None,
+                pr: None,
+                metadata: BTreeMap::new(),
+                source_surface: None,
+            },
+        )
+        .await
+        .expect("create issue");
+        let key = created["issue"]["key"].as_str().unwrap().to_owned();
+
+        let err = delete_issue(&state, None, &key)
+            .await
+            .expect_err("missing principal must be unauthorized");
+        assert!(matches!(err, ServerError::Unauthorized));
+
+        let read_only = Principal {
+            scopes: vec!["account:read".into()],
+            ..Principal::local_owner()
+        };
+        let err = delete_issue(&state, Some(&read_only), &key)
+            .await
+            .expect_err("read-only principal must be forbidden");
+        assert!(matches!(err, ServerError::Forbidden));
+
+        let still_there = get_issue(&state, &key).await.expect("issue still exists");
+        assert_eq!(still_there["issue"]["key"], key);
+    }
 }

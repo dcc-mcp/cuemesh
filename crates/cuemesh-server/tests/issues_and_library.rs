@@ -9,7 +9,7 @@
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Json;
 use cuemesh_core::Directory;
 use cuemesh_manifest::profile::resolve_profile;
@@ -18,6 +18,7 @@ use cuemesh_persist::{SqliteStore, Store};
 use cuemesh_server::{router, AppState};
 use serde_json::{json, Value};
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -42,7 +43,10 @@ agents:
       acp: supported
 "#;
 
-async fn build_app() -> (axum::Router, tempfile::TempDir) {
+async fn build_app_with_options(
+    api_token: Option<&str>,
+    with_accounts_dir: bool,
+) -> (axum::Router, tempfile::TempDir) {
     let dir = tempdir().expect("tempdir");
     let manifest_dir = dir.path().join("manifests");
     let runtimes_dir = dir.path().join("runtimes");
@@ -55,22 +59,39 @@ async fn build_app() -> (axum::Router, tempfile::TempDir) {
     let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
     store.migrate().await.expect("migrate");
 
-    let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:4318", None)
-        .expect("state")
-        .with_resolved_profile(resolved)
-        .with_manifest_directory(manifest_dir)
-        .with_runtimes_directory(runtimes_dir);
+    let mut state = AppState::new(
+        Directory::new(set),
+        store,
+        "local",
+        "127.0.0.1:4318",
+        api_token.map(str::to_owned),
+    )
+    .expect("state")
+    .with_resolved_profile(resolved)
+    .with_manifest_directory(manifest_dir)
+    .with_runtimes_directory(runtimes_dir);
+    if with_accounts_dir {
+        state = state.with_accounts_directory(dir.path().join("accounts"));
+    }
 
     (router(state), dir)
 }
 
-async fn send_json(
+async fn build_app() -> (axum::Router, tempfile::TempDir) {
+    build_app_with_options(None, false).await
+}
+
+async fn send_json_with_auth(
     app: &axum::Router,
     method: Method,
     uri: &str,
+    auth: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = auth {
+        builder = builder.header("Authorization", tok);
+    }
     let req = if let Some(b) = body {
         builder = builder.header("content-type", "application/json");
         builder.body(Body::from(b.to_string())).unwrap()
@@ -84,6 +105,15 @@ async fn send_json(
         .unwrap();
     let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, val)
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_json_with_auth(app, method, uri, None, body).await
 }
 
 #[tokio::test]
@@ -165,7 +195,92 @@ async fn projected_issue_reads_preserve_detail_and_filter_shapes() {
 
 #[tokio::test]
 async fn deleting_an_issue_removes_its_descendants_without_touching_external_bridges() {
+    let external_mutations = Arc::new(AtomicUsize::new(0));
+    let counter_delete = external_mutations.clone();
+    let counter_patch = external_mutations.clone();
+    let mock_tracker = axum::Router::new()
+        .route(
+            "/rest/api/3/search",
+            get(|| async {
+                Json(json!({
+                    "issues": [
+                        {
+                            "id": "JIRA-501",
+                            "title": "External parent ticket",
+                            "status": "todo",
+                            "priority": "high"
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/rest/api/3/issue/{id}",
+            delete(move || {
+                let c = counter_delete.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            })
+            .patch(move || {
+                let c = counter_patch.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_tracker).await;
+    });
+
     let (app, _dir) = build_app().await;
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/custom-runtimes",
+        Some(json!({
+            "id": "delete-test-jira",
+            "name": "Delete Test Jira",
+            "kind": "work-tracker",
+            "enabled": true,
+            "direction": "bidirectional",
+            "config": { "driver": "jira", "base_url": mock_base }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, imported) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/import",
+        Some(json!({
+            "tracker_id": "delete-test-jira",
+            "external_id": "JIRA-501"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    let imported_key = imported["issue"]["key"].as_str().unwrap().to_owned();
+
+    // Child created with only `parent_key` referencing the future parent (`CM-103`).
+    // `issues::detail` treats `parent_key` matches as subtasks even when `parent_id` is None.
+    let (status, key_only_child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({"title": "Parent-key linked child", "parent_key": "CM-103"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(key_only_child["issue"]["parent_id"].is_null());
+    assert_eq!(key_only_child["issue"]["parent_key"], "CM-103");
+    let key_only_child_key = key_only_child["issue"]["key"].as_str().unwrap().to_owned();
+
     let (status, parent) = send_json(
         &app,
         Method::POST,
@@ -174,32 +289,204 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let key = parent["issue"]["key"].as_str().unwrap();
+    let parent_key = parent["issue"]["key"].as_str().unwrap().to_owned();
+    assert_eq!(parent_key, "CM-103");
+
     let (status, child) = send_json(
         &app,
         Method::POST,
         "/api/v1/issues",
-        Some(json!({"title": "Child issue", "parent_id": key})),
+        Some(json!({"title": "Child issue", "parent_id": parent_key})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, deleted) =
-        send_json(&app, Method::DELETE, &format!("/api/v1/issues/{key}"), None).await;
+    let child_key = child["issue"]["key"].as_str().unwrap().to_owned();
+
+    let (status, unrelated) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({"title": "Unrelated issue", "parent_key": "CM-999"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let unrelated_key = unrelated["issue"]["key"].as_str().unwrap().to_owned();
+
+    // Detail confirms both `parent_id` and `parent_key`-only children belong to `CM-103`.
+    let (status, detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{parent_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let subtask_keys: Vec<&str> = detail["subtasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["key"].as_str().unwrap())
+        .collect();
+    assert!(subtask_keys.contains(&child_key.as_str()));
+    assert!(subtask_keys.contains(&key_only_child_key.as_str()));
+
+    let (status, deleted) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{parent_key}"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
-    assert_eq!(deleted["count"], 2);
-    let (status, list) = send_json(&app, Method::GET, "/api/v1/issues", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(list["count"], 0);
-    let child_key = child["issue"]["key"].as_str().unwrap();
+    assert_eq!(deleted["count"], 3);
+
+    for gone in [&parent_key, &child_key, &key_only_child_key] {
+        let (status, _) =
+            send_json(&app, Method::GET, &format!("/api/v1/issues/{gone}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{gone} should be deleted");
+    }
+
+    // Unrelated issue with a different `parent_key` and the imported external issue remain untouched.
     let (status, _) = send_json(
         &app,
         Method::GET,
-        &format!("/api/v1/issues/{child_key}"),
+        &format!("/api/v1/issues/{unrelated_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Deleting the imported issue locally must not send any mutation to the external tracker.
+    let (status, deleted_ext) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{imported_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted_ext["deleted"], true);
+    assert_eq!(deleted_ext["count"], 1);
+    assert_eq!(external_mutations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn delete_issue_enforces_auth_not_found_and_account_scope_isolation() {
+    let owner_token = "issue-delete-owner-token-12345";
+    let (app, _dir) = build_app_with_options(Some(owner_token), true).await;
+    let owner_auth = format!("Bearer {owner_token}");
+
+    let (status, alice_created) = send_json_with_auth(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&owner_auth),
+        Some(json!({ "id": "delete-alice" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alice_auth = format!("Bearer {}", alice_created["token"].as_str().unwrap());
+
+    let (status, bob_created) = send_json_with_auth(
+        &app,
+        Method::POST,
+        "/api/v1/accounts",
+        Some(&owner_auth),
+        Some(json!({ "id": "delete-bob" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_auth = format!("Bearer {}", bob_created["token"].as_str().unwrap());
+
+    let (status, alice_issue) = send_json_with_auth(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(&alice_auth),
+        Some(json!({ "title": "Alice scoped issue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alice_key = alice_issue["issue"]["key"].as_str().unwrap().to_owned();
+
+    let (status, bob_issue) = send_json_with_auth(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(&bob_auth),
+        Some(json!({ "title": "Bob scoped issue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_key = bob_issue["issue"]["key"].as_str().unwrap().to_owned();
+    assert_eq!(alice_key, bob_key);
+
+    // Missing auth and invalid token must return 401 without deleting the issue.
+    let (status, _) = send_json_with_auth(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{alice_key}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send_json_with_auth(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{alice_key}"),
+        Some("Bearer invalid-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Missing ID returns 404.
+    let (status, _) = send_json_with_auth(
+        &app,
+        Method::DELETE,
+        "/api/v1/issues/DOES-NOT-EXIST",
+        Some(&alice_auth),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Deleting Alice's `CM-1` must not affect Bob's `CM-1`.
+    let (status, deleted) = send_json_with_auth(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{alice_key}"),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["count"], 1);
+
+    let (status, _) = send_json_with_auth(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{alice_key}"),
+        Some(&alice_auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, bob_still_there) = send_json_with_auth(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{bob_key}"),
+        Some(&bob_auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bob_still_there["issue"]["title"], "Bob scoped issue");
 }
 
 #[tokio::test]
