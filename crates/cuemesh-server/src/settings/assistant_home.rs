@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-const PIN_LIMIT: usize = 32;
+pub(crate) const PIN_LIMIT: usize = 32;
 const PHASES: &[&str] = &[
     "general",
     "concept",
@@ -86,7 +86,7 @@ const HOSTS: &[&str] = &[
     "zbrush",
 ];
 
-fn valid_skill(id: &str) -> bool {
+pub(crate) fn valid_skill(id: &str) -> bool {
     id.len() <= 64
         && id.split('-').all(|part| {
             !part.is_empty()
@@ -96,13 +96,21 @@ fn valid_skill(id: &str) -> bool {
         })
 }
 
-fn valid_agent(id: &str) -> bool {
+pub(crate) fn valid_agent(id: &str) -> bool {
     id.len() <= 96
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && !id.contains("..")
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+}
+
+pub(crate) fn placement(row: &Value) -> Option<(&str, &str, &str)> {
+    let host = row.get("host")?.as_str()?;
+    let phase = row.get("phase")?.as_str()?;
+    let group = row.get("group")?.as_str()?;
+    (HOSTS.contains(&host) && PHASES.contains(&phase) && matches!(group, "shortcuts" | "gallery"))
+        .then_some((host, phase, group))
 }
 
 // Validate both ingress and stored data. A malformed historical record
@@ -118,16 +126,8 @@ pub(super) fn project(value: &Value) -> Option<Value> {
     for row in rows {
         let skill = row.get("skillId")?.as_str()?;
         let agent = row.get("agentId")?.as_str()?;
-        let host = row.get("host")?.as_str()?;
-        let stage = row.get("phase")?.as_str()?;
-        let group = row.get("group")?.as_str()?;
-        if row.as_object()?.len() != 5
-            || !valid_skill(skill)
-            || !valid_agent(agent)
-            || !HOSTS.contains(&host)
-            || !PHASES.contains(&stage)
-            || !matches!(group, "shortcuts" | "gallery")
-        {
+        let (host, stage, group) = placement(row)?;
+        if row.as_object()?.len() != 5 || !valid_skill(skill) || !valid_agent(agent) {
             return None;
         }
         if seen.insert((agent, host, stage, group, skill)) {

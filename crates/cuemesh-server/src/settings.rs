@@ -2,7 +2,7 @@ use super::*;
 use cuemesh_core::AgentView;
 use cuemesh_manifest::AgentManifest;
 
-mod assistant_home;
+pub(super) mod assistant_home;
 
 async fn profile(state: &AppState, id: &str) -> Result<(i64, AgentView), ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;

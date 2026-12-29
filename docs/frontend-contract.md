@@ -100,6 +100,54 @@ The feature panels map to these routes.
 | Deliverable Library | `/api/v1/library/outputs`, `/api/v1/sessions/{id}/outputs` |
 | Custom Runtimes | `/api/v1/custom-runtimes` |
 
+### Agent home shortcuts
+
+An optional `buddy.shortcuts` entry in the existing skill catalog describes
+where to offer a draft chip. Bind the skill to each participating agent.
+
+```yaml
+apiVersion: cuemesh.dev/v1
+kind: Team
+catalogs:
+  skills:
+    - id: maya-scene
+      prompt_guidance: "Report selection and scene units."
+      buddy:
+        shortcuts:
+          - { host: maya, phase: modeling, group: gallery }
+agents:
+  - id: voxy-lead
+    type: claude
+    entrypoints:
+      acp: { command: [claude], protocol: claude-cli }
+    skills:
+      items: [{ ref: maya-scene, enabled: true }]
+    capabilities: { skills: supported, acp: supported }
+```
+
+`GET /api/v1/agents/voxy-lead/skills` can return the following top-level
+field alongside `agent_id`, `skills` and `prompt_guidance`.
+
+```json
+{
+  "home_shortcuts": [
+    {"skillId":"maya-scene","host":"maya","phase":"modeling","group":"gallery"}
+  ]
+}
+```
+
+The service omits the field when no rows qualify. An ID must occur exactly
+once in this agent's effective inventory, with `source: declared`,
+`enabled: true`, `drift: false`, and be present in the agent's
+`prompt_guidance` list. The catalog supplies `skillId`. The `buddy` object accepts
+only `shortcuts`, and each placement accepts exactly `host`, `phase` and
+`group`. Unknown fields invalidate that object or placement. The first 32
+distinct rows follow the agent's guidance order and then placement order.
+IDs, hosts, phases and groups follow the
+[shared preference rules](inbox-and-settings.md#shared-assistant-skill-shortcuts).
+Listing suggestions never saves pins, installs, enables, loads or runs a skill.
+The client must check the active instance separately.
+
 ## Chat and history
 
 Create a session, append messages, and render the durable history.
