@@ -14,6 +14,57 @@ const OTHER: &str = "142aeb98-2222-4222-8222-222222222222";
 const DIAGNOSTICS: &str = "maya.142aeb98.dcc_diagnostics__get_instance_info";
 const SCENE: &str = "maya.142aeb98.maya_scene__get_session_info";
 
+#[tokio::test]
+#[ignore = "requires an isolated local editor registration and approved read-only fixture"]
+async fn verify_local_bound_read() {
+    let port: u16 = std::env::var("DCC_TEST_GATEWAY_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let app = std::env::var("DCC_TEST_APP").unwrap();
+    let id = std::env::var("DCC_TEST_INSTANCE").unwrap();
+    let pid: u32 = std::env::var("DCC_TEST_HOST_PID").unwrap().parse().unwrap();
+    let adapter = DccMcpAdapter::new(format!("http://127.0.0.1:{port}")).unwrap();
+    let mut admitted = None;
+    adapter
+        .verify_local_instance_guarded(&app, &id, pid, |identity| {
+            admitted = Some(identity.clone());
+            true
+        })
+        .await
+        .unwrap();
+    let check = |identity: &Value| Some(identity) == admitted.as_ref();
+    let inventory = cuemesh_adapters::instance_reads(&app);
+    assert!(inventory.len() >= 2);
+    for action in [
+        "dcc_diagnostics__get_instance_info",
+        inventory[1],
+        inventory[0],
+    ] {
+        let args = if action == "maya_scene__list_objects" {
+            json!({"object_type":"transform","dag":false})
+        } else {
+            json!({})
+        };
+        let result = adapter
+            .read_bound_instance(&app, &id, pid, action, &args, check)
+            .await
+            .unwrap();
+        if action == "dcc_diagnostics__get_instance_info" {
+            assert_eq!(result["gateway_session"], id);
+        } else {
+            assert_eq!(result["_meta"]["dcc"]["instance_id"], id);
+        }
+        assert!(result["request_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+        eprintln!(
+            "{app} pid={pid} instance={id} action={action} request={} tool={}",
+            result["request_id"], result["tool"]
+        );
+    }
+}
+
 fn registration() -> Value {
     json!({
         "instance_id": ID, "instance_short": "142aeb98", "dcc_type": "maya",
@@ -54,6 +105,28 @@ impl Gateway {
         let mut gateway = Self::default();
         gateway.diagnostics.1["success"] = json!(false);
         gateway.diagnostics.1["error"] = json!("unknown-action");
+        gateway
+    }
+
+    fn mcp_fallback() -> Self {
+        let mut gateway = Self::default();
+        gateway.diagnostics.1 = json!({
+            "_meta":{"dcc":{"instance_id":ID,"instance_short":"142aeb98","dcc_type":"maya"}},
+            "content":[{"type":"text","text":"opaque"}],
+            "isError":true,
+            "structuredContent":{
+                "success":false, "error":"no-source-file", "request_id":"diagnostics-id",
+                "context":{"action":"dcc_diagnostics__get_instance_info","dcc_name":"maya","request_id":"diagnostics-id"}
+            }
+        });
+        gateway.scene.1 = json!({
+            "_meta":{"dcc":{"instance_id":ID,"instance_short":"142aeb98","dcc_type":"maya"}},
+            "isError":false,
+            "structuredContent":{
+                "success":true,"error":null,"request_id":"session-id",
+                "context":{"maya_version":"2024","scene_file":"Synthetic.ma"}
+            }
+        });
         gateway
     }
 
@@ -114,6 +187,40 @@ impl Gateway {
         assert_eq!(admission.is_ok(), !expected.is_empty());
         inspection
     }
+}
+
+#[tokio::test]
+async fn uses_only_correlated_missing_diagnostics_in_a_structured_gateway_reply() {
+    let result = Gateway::mcp_fallback()
+        .inspect(&[DIAGNOSTICS, SCENE])
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "session-id");
+    assert_eq!(result["version"], "2024");
+    assert_eq!(result["tool"], SCENE);
+    for (pointer, value) in [
+        ("/_meta/dcc/instance_id", json!(OTHER)),
+        ("/structuredContent/error", json!("policy-denied")),
+        ("/structuredContent/context/request_id", json!("other-call")),
+        ("/structuredContent/context/dcc_name", json!("other")),
+        (
+            "/structuredContent/context/action",
+            json!("different-operation"),
+        ),
+        ("/structuredContent/success", json!(true)),
+    ] {
+        let mut gateway = Gateway::mcp_fallback();
+        *gateway.diagnostics.1.pointer_mut(pointer).unwrap() = value;
+        assert!(gateway.inspect(&[DIAGNOSTICS]).await.is_err(), "{pointer}");
+    }
+    for field in ["code", "error", "output", "result"] {
+        let mut gateway = Gateway::mcp_fallback();
+        gateway.diagnostics.1[field] = json!("policy-denied");
+        assert!(gateway.inspect(&[DIAGNOSTICS]).await.is_err(), "{field}");
+    }
+    let mut conflict = Gateway::mcp_fallback();
+    conflict.scene.1["structuredContent"]["context"]["host_pid"] = json!(9999);
+    assert!(conflict.inspect(&[DIAGNOSTICS, SCENE]).await.is_err());
 }
 
 #[tokio::test]

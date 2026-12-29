@@ -953,7 +953,15 @@ impl DccMcpAdapter {
             .read(self, "dcc_diagnostics__get_instance_info")
             .await?;
         let fallback = match (app, result["error"].as_str()) {
-            ("3dsmax", Some("unknown-action")) => Some("3dsmax_scene__get_scene_info"),
+            ("3dsmax", Some("unknown-action" | "no-source-file")) => {
+                Some("3dsmax_scene__get_scene_info")
+            }
+            ("houdini", Some("unknown-action" | "no-source-file")) => {
+                Some("houdini_scene__get_scene_info")
+            }
+            ("unreal", Some("unknown-action" | "no-source-file")) => {
+                Some("unreal_level__get_level_info")
+            }
             ("maya" | "blender", Some("no-source-file" | "unknown-action")) => {
                 scene_session_action(app)
             }

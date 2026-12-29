@@ -51,6 +51,65 @@ fn route_component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Core may wrap a sidecar result in an MCP CallToolResult. Preserve the
+/// transport identity and the adapter's correlation ID. Never parse the free
+/// text parts as evidence or turn a policy rejection into a fallback.
+fn normalize_sidecar(mut reply: Value, app: &str, action: &str) -> Result<Value, AdapterError> {
+    let Some(inner) = reply
+        .get("structuredContent")
+        .filter(|inner| inner.is_object())
+    else {
+        return Ok(reply);
+    };
+    let request = inner.get("request_id").and_then(Value::as_str);
+    if request.is_some_and(|id| {
+        id.trim().is_empty() || id.len() > 256 || reply.get("request_id").is_some_and(|v| v != id)
+    }) {
+        return Err(changed());
+    }
+    let absent = action == "dcc_diagnostics__get_instance_info"
+        && reply["isError"] == true
+        && inner["success"] == false
+        && matches!(
+            inner["error"].as_str(),
+            Some("no-source-file" | "unknown-action")
+        )
+        && inner["context"]["action"] == action
+        && inner["context"]["dcc_name"] == app
+        && request.is_some_and(|id| inner["context"]["request_id"] == id)
+        && ["output", "result", "code", "error", "success"]
+            .iter()
+            .all(|k| reply[*k].is_null())
+        && ["output", "result", "code", "isError"]
+            .iter()
+            .all(|k| inner[*k].is_null());
+    if absent {
+        // Keep a negative receipt. inspect_resolved alone can choose the
+        // predefined, read-only alternative after the live registration check.
+        return Ok(json!({"_meta":reply["_meta"], "success":false,
+                         "request_id":request, "error":inner["error"]}));
+    }
+    if inner["isError"] == true
+        || inner["success"] == false
+        || !inner["error"].is_null()
+        || inner["code"] == "policy-denied"
+        || inner["status"] == "error"
+    {
+        return Err(AdapterError::Failed("DCC-MCP inspection failed".into()));
+    }
+    if reply["isError"] == false && reply.get("output").is_none() {
+        let id = request.map(str::to_owned);
+        let output = reply["structuredContent"].take();
+        let object = reply.as_object_mut().ok_or_else(changed)?;
+        object.remove("structuredContent");
+        object.insert("output".into(), output);
+        if let Some(id) = id {
+            object.insert("request_id".into(), Value::String(id));
+        }
+    }
+    Ok(reply)
+}
+
 impl<'a> Inspection<'a> {
     pub(super) fn resolve(
         rows: &'a [Value],
@@ -153,6 +212,9 @@ impl<'a> Inspection<'a> {
             &reply["_meta"]["dcc"],
             &reply["output"],
             &reply["output"]["_meta"]["dcc"],
+            &reply["structuredContent"],
+            &reply["structuredContent"]["_meta"]["dcc"],
+            &reply["structuredContent"]["context"],
         ] {
             let conflict = [
                 "dcc_type",
@@ -204,6 +266,7 @@ impl<'a> Inspection<'a> {
             .call_gateway_tool(&adapter.base_url, &tool, arguments)
             .await?;
         self.confirm(&reply)?;
+        let reply = normalize_sidecar(reply, self.app, action)?;
         if matches!(self.route, Route::Full) {
             // A successful HTTP response can still wrap a backend rejection.
             for part in [
