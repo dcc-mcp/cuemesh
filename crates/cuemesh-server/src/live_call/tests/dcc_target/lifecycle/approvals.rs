@@ -395,7 +395,10 @@ async fn spoken_approval_requires_card_announcement_before_resolving() {
     call.announced_approvals.lock().await.remove(&approval_id);
 
     let (_, Json(blocked)) = say(&state, &call, "premature-yes", "yes").await.unwrap();
-    assert_eq!(blocked["requiresUi"], true, "unexpected response: {blocked}");
+    assert_eq!(
+        blocked["requiresUi"], true,
+        "unexpected response: {blocked}"
+    );
     assert_eq!(
         blocked["approvalResolved"], false,
         "unexpected response: {blocked}"
