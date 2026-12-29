@@ -1,3 +1,4 @@
+pub mod app_registry;
 pub mod artifact_catalog;
 pub mod backup;
 mod bots;
@@ -56,6 +57,7 @@ pub use postgres_store::{ImportReport, PostgresStore};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use cuemesh_core::app_registry_contract::{AppDefinition, AppMutation, AppScope};
 use cuemesh_core::usage::{UsageEntry, UsageFilter, UsagePage};
 use cuemesh_core::{
     ApprovalRecord, EventRecord, MessageRecord, RunRecord, SessionRecord, TaskRecord, UsageRecord,
@@ -99,6 +101,8 @@ pub enum PersistError {
     Conflict(&'static str),
     #[error("{0}")]
     InvalidInput(&'static str),
+    #[error(transparent)]
+    AppRegistry(#[from] cuemesh_core::app_registry_contract::AppRegistryError),
     #[error("database lock poisoned")]
     LockPoisoned,
 }
@@ -173,6 +177,26 @@ pub trait Store:
     fn supports_local_backups(&self) -> bool {
         true
     }
+
+    /// Internal app metadata storage. Callers must authorize the resolved scope
+    /// before selecting the account-private store; this is not a route or grant.
+    async fn app_registration(
+        &self,
+        scope: &AppScope,
+        app_id: &str,
+    ) -> Result<AppDefinition, PersistError>;
+    async fn app_registrations(
+        &self,
+        scope: &AppScope,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AppDefinition>, PersistError>;
+    async fn mutate_app_registration(
+        &self,
+        scope: &AppScope,
+        request: &AppMutation,
+        registration_id: Option<&str>,
+    ) -> Result<app_registry::AppMutationReceipt, PersistError>;
 
     async fn issue_snapshot(
         &self,
@@ -955,6 +979,32 @@ fn session_from_row(row: &db::Row<'_, '_>) -> rusqlite::Result<SessionRecord> {
 
 #[async_trait]
 impl Store for RelationalStore {
+    async fn app_registration(
+        &self,
+        scope: &AppScope,
+        app_id: &str,
+    ) -> Result<AppDefinition, PersistError> {
+        app_registry::get(&*self.read_connection()?, scope, app_id)
+    }
+
+    async fn app_registrations(
+        &self,
+        scope: &AppScope,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AppDefinition>, PersistError> {
+        app_registry::list(&*self.read_connection()?, scope, after, limit)
+    }
+
+    async fn mutate_app_registration(
+        &self,
+        scope: &AppScope,
+        request: &AppMutation,
+        registration_id: Option<&str>,
+    ) -> Result<app_registry::AppMutationReceipt, PersistError> {
+        app_registry::mutate(&*self.connection()?, scope, request, registration_id)
+    }
+
     fn event_topics(&self) -> Option<live::Topics<()>> {
         Some(self.events.clone())
     }

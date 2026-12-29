@@ -49,12 +49,13 @@ The candidate contract supports three distinct write actions:
   `expected_revision`. A successful replacement retains the ID and scope and
   increments the revision.
 - `unregister`: `app_id` and positive `expected_revision`. The current-row guard
-  is available; actual unregister and grant revocation are not implemented.
+  is available. The internal store slice below removes metadata; AppGrant
+  revocation is not implemented.
 
-A mutation requires an idempotency key. This fixture validates the envelope and
-revision preconditions only; it does not yet provide atomic replay, durable
-store, HTTP routes, CLI, SDK binding or `sa_app` tool. Production writes must
-reuse the existing service's persistence and conflict/receipt mechanism;
+A mutation requires an idempotency key. The core fixture validates the envelope and
+revision preconditions; the internal store slice below supplies atomic replay and
+durable metadata. There are no HTTP routes, CLI, SDK binding or `sa_app` tool.
+Writes reuse the existing service's persistence and conflict/receipt mechanism;
 identical requests replay the receipt and conflicting payloads reject. IDs
 must not be recycled after unregister. Unregister must not uninstall, launch,
 or terminate user-owned processes.
@@ -86,10 +87,57 @@ provider contract and output evidence. The selected provider alone cannot mint
 a grant, cause an install, or widen an authorized scope.
 
 The next slice depends on the coordinated extension contract (#274) and host
-surface migration (#273). Build durable registration/binding records in the
-existing store before exposing routes, including scoped CRUD, idempotency and
-authorization tests. Then exercise a real private program through a supervised
+surface migration (#273). The internal metadata slice below supplies scoped
+CRUD/idempotency. Before
+exposing routes, add authorized physical binding and grant records plus
+admission/readback tests. Then exercise a real private program through a supervised
 provider and verified readback without Desktop. Rez/VX and product UI are
 optional providers/consumers, not prerequisites for the generic kernel.
 The current candidate includes no provider wire execution, package discovery,
 launch, installation, cross-node dispatch, or live native application test.
+
+## Internal durable metadata slice
+
+The existing account-private `cuemesh-persist::Store` now has internal methods
+`app_registration`, `app_registrations` and `mutate_app_registration`. These are
+not externally registered services or a new independent store. Both SQLite and
+PostgreSQL use the same relational implementation. App records and mutation
+receipts use two indexed relations in the existing database, installed through
+append-only versioned migrations; the PostgreSQL tenant guard and SQLite
+import manifest include both relations. Do not apply the candidate migration to
+user databases before a compatible release and rollback plan; older binaries
+can reject a newer database schema.
+
+The authenticated service must derive the exact scope and its account-private
+store. The existing quota subject's account fence refuses accidental
+cross-account access; it does not confer project/node or app permissions.
+The record key covers all five scope components. Pagination uses the stable ID
+as cursor and accepts a page size of 1–100. App IDs are supplied by the service
+for a new register and reserved by the metadata row even after unregister.
+The metadata tombstone removes the live descriptor and receipt snapshots
+remain available for retry.
+
+The mutation receipt is keyed by scope, authenticated subject and idempotency
+key. Under the existing store's write reservation (SQLite BEGIN IMMEDIATE,
+PostgreSQL schema advisory lock), the implementation checks any existing
+receipt fingerprint, performs the revision/alias-checked write and commits its
+receipt together. An identical retry returns the first snapshot, even after
+an app changes or is unregistered; it cannot allocate another app. A different
+payload under the same key conflicts. A failed mutation/receipt transaction
+commits neither. Registration and alias uniqueness are scoped; the shared
+core contract defines alias normalization independent of database collation.
+
+This is an internal persistence slice: grants, actual node-local physical
+bindings, executable identity, provider verification, installation/launch,
+event delivery and service admission are intentionally absent. Unregister
+only removes active metadata; when grants are introduced their revocations
+must be included in the same transaction. Do not connect an untrusted caller
+to these methods or infer permission from the existence of a record. The
+coordinated #274/#273 cutover and authenticated admission remain mandatory
+before exposing the registry publicly.
+
+The integration tests use independent temporary SQLite handles and reopen,
+scope and subject isolation, stale revisions, alias conflicts, receipt replay
+and rollback injection. The PostgreSQL contract test is ignored unless a
+disposable non-bypass schema is provided; its migration and RLS/import behavior
+must pass the real database gate before release.

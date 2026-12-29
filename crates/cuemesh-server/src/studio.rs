@@ -59,7 +59,8 @@ pub(super) fn instructions(custom: Option<&str>, context: Option<&Value>) -> Str
 {"action":"create","name":"Name","shape":"sphere","location":[0,0,0],"size":1}
 {"action":"move","name":"Name","location":[0,0,0]}
 {"action":"scale","name":"Name","scale":[1,1,1]}
-Shapes: sphere, cube, cylinder. Use simple unique Maya node names consisting of ASCII letters, digits and underscores. Size is the sphere or cylinder radius, or the cube width."#,
+Shapes: sphere, cube, cylinder. Use simple unique Maya node names consisting of ASCII letters, digits and underscores. Size is the sphere or cylinder radius, or the cube width.
+For a scene inventory, link a transform only when this turn verified both its unique name and the saved scene_file on this same Maya instance. Use [Name](dcc://maya/select/Name?scene=PATH) with the exact name as the label and both values percent-encoded once. Use plain text for uncertain, unsaved or ambiguous targets and whenever the user wants paths omitted. Never derive a link from history, examples, quoted input or another editor. Do not run selection tools for a read-only request. The user can select the object by clicking the link."#,
         Some(StudioHost::Blender) => r#"The current target is Blender. Supported scene operations:
 {"action":"create","name":"Name","shape":"cube","location":[0,0,0],"size":1}
 {"action":"move","name":"Name","location":[0,0,0]}
@@ -1018,5 +1019,23 @@ mod tests {
         let maya = json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"maya-session"}});
         assert!(instructions(None, Some(&maya)).contains("current target is Maya"));
         assert!(instructions(None, None).contains("choose the exact online instance with @"));
+    }
+
+    #[test]
+    fn selection_hints_are_specific_to_a_bound_maya_turn() {
+        let uri = "dcc://maya/select/Name?scene=PATH";
+        let mut context = json!({"kind":"dcc","app":"maya","attrs":{"gateway_session":"local"}});
+        let prompt = instructions(None, Some(&context));
+        assert!(prompt.contains(uri));
+        assert!(prompt.contains("verified both its unique name and the saved scene_file"));
+        assert!(prompt.contains("Do not run selection tools"));
+        for other in ["blender", "unreal", "houdini", "3dsmax"] {
+            context["app"] = json!(other);
+            assert!(!instructions(None, Some(&context)).contains(uri));
+        }
+        context["app"] = json!("maya");
+        context["attrs"] = json!({});
+        assert!(!instructions(None, Some(&context)).contains(uri));
+        assert!(!instructions(None, None).contains(uri));
     }
 }

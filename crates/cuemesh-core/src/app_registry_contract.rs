@@ -45,6 +45,11 @@ struct DraftWire {
 pub struct AppDraft(DraftWire);
 
 impl AppDraft {
+    /// Validate metadata read from the durable store at its decoding boundary.
+    pub fn parse(value: Value) -> Result<Self, AppRegistryError> {
+        serde_json::from_value::<DraftWire>(value)?.validate()
+    }
+
     pub fn name(&self) -> &str {
         &self.0.name
     }
@@ -141,7 +146,8 @@ enum MutationActionWire {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum AppMutationAction {
     Register {
         definition: AppDraft,
@@ -254,12 +260,23 @@ impl AppDefinition {
         id: String,
         draft: AppDraft,
     ) -> Result<Self, AppRegistryError> {
-        if !valid_record_id(&id) {
+        Self::restore(scope, id, 1, draft)
+    }
+
+    /// Restore a durable row. The service/store supplies the authenticated
+    /// scope; metadata is already parsed at the storage boundary.
+    pub fn restore(
+        scope: AppScope,
+        id: String,
+        revision: u64,
+        draft: AppDraft,
+    ) -> Result<Self, AppRegistryError> {
+        if !valid_record_id(&id) || revision == 0 {
             return Err(AppRegistryError::InvalidDefinition);
         }
         Ok(Self {
             id,
-            revision: 1,
+            revision,
             scope,
             draft,
         })

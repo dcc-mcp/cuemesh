@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("postgres/012_import.sql"),
     include_str!("artifact_catalog.sql"),
     include_str!("postgres/013_tool_catalog.sql"),
+    include_str!("app_registry.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -428,6 +429,51 @@ impl SteerStore for PostgresStore {
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn app_registration(
+        &self,
+        scope: &AppScope,
+        app_id: &str,
+    ) -> Result<AppDefinition, PersistError> {
+        let (scope, app_id) = (scope.clone(), app_id.to_owned());
+        dispatch!(self, Store::app_registration, &scope, &app_id)
+    }
+
+    async fn app_registrations(
+        &self,
+        scope: &AppScope,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AppDefinition>, PersistError> {
+        let (scope, after) = (scope.clone(), after.map(str::to_owned));
+        dispatch!(
+            self,
+            Store::app_registrations,
+            &scope,
+            after.as_deref(),
+            limit
+        )
+    }
+
+    async fn mutate_app_registration(
+        &self,
+        scope: &AppScope,
+        request: &AppMutation,
+        registration_id: Option<&str>,
+    ) -> Result<app_registry::AppMutationReceipt, PersistError> {
+        let (scope, request, registration_id) = (
+            scope.clone(),
+            request.clone(),
+            registration_id.map(str::to_owned),
+        );
+        dispatch!(
+            self,
+            Store::mutate_app_registration,
+            &scope,
+            &request,
+            registration_id.as_deref()
+        )
+    }
+
     fn event_topics(&self) -> Option<live::Topics<()>> {
         Some(self.events.clone())
     }

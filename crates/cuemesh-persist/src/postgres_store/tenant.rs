@@ -325,6 +325,8 @@ pub(super) const TABLES: &[&str] = &[
     "run_questions",
     "task_dispatch",
     "request_quotas",
+    "app_registry_records",
+    "app_registry_receipts",
 ];
 
 pub(super) const ARTIFACTS: &[&str] = &[
