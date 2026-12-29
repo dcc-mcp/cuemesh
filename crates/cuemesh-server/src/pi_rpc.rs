@@ -3131,6 +3131,7 @@ process.stdin.on('data', (d) => {
 
         let good_blocks = json!([
             {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+            {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAC/9k="},
             {"type": "text", "text": "describe image"}
         ]);
         let (out, _) = prompt(
@@ -3154,7 +3155,10 @@ process.stdin.on('data', (d) => {
         assert_eq!(prompt_cmd["message"], "describe image");
         assert_eq!(
             prompt_cmd["images"],
-            json!([{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}])
+            json!([
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+                {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAC/9k="}
+            ])
         );
     }
 

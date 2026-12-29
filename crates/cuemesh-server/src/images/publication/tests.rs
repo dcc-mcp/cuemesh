@@ -10,9 +10,13 @@ use axum::{
 };
 use tower::ServiceExt;
 
+mod multi;
+
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRuoAAAAASUVORK5CYII=";
 const TOKEN: &str = "owner-fixture";
+// Minimal fixture for the existing JPEG signature and end-marker checks.
+const JPEG: &str = "/9j/4AAC/9k=";
 
 async fn request(app: &Router, path: &str, auth: &str, post: Option<Value>) -> (StatusCode, Value) {
     let method = if post.is_some() { "POST" } else { "GET" };
@@ -35,6 +39,10 @@ async fn request(app: &Router, path: &str, auth: &str, post: Option<Value>) -> (
 }
 
 async fn admitted() -> (AppState, Router, TaskRecord, Turn) {
+    admitted_images(false).await
+}
+
+async fn admitted_images(multiple: bool) -> (AppState, Router, TaskRecord, Turn) {
     let state = state().await;
     session(&state, "s1", "maya").await;
     session(&state, "s2", "maya").await;
@@ -48,12 +56,18 @@ async fn admitted() -> (AppState, Router, TaskRecord, Turn) {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let id = uploaded["id"].as_str().unwrap();
+    let attrs = if multiple {
+        let second = multi::upload(&app, "s1", "image/jpeg", JPEG).await;
+        json!({"reference_image_ids":[id,second]})
+    } else {
+        json!({"reference_image_id":id})
+    };
     let at = now();
     let task: TaskRecord = serde_json::from_value(json!({
         "id":"run_1","session_id":"s1","agent_id":"maya","source":"fixture",
         "kind":"prompt","status":"queued","prompt":"inspect","attempts":0,
         "max_attempts":2,"run_after":at,"created_at":at,"updated_at":at,
-        "context":{"attrs":{"reference_image_id":id}}
+        "context":{"attrs":attrs}
     }))
     .unwrap();
     super::super::validate_reference(&state, "s1", task.context.as_ref())
@@ -80,11 +94,14 @@ async fn admitted() -> (AppState, Router, TaskRecord, Turn) {
         .await
         .unwrap());
     let mut media = Turn::default();
-    let block = super::super::for_prompt(&state, &task, "s1", &user.id, &mut media)
+    let blocks = super::super::for_prompt(&state, &task, "s1", &user.id, &mut media)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(block["data"], PNG);
+    assert_eq!(blocks.len(), if multiple { 2 } else { 1 });
+    assert_eq!(blocks[0]["data"], PNG);
+    if multiple {
+        assert_eq!(blocks[1]["data"], JPEG);
+    }
     (state, app, task, media)
 }
 
@@ -204,7 +221,7 @@ async fn forged_metadata_and_inherited_inputs_cannot_grant_publication() {
     let auto = super::super::for_prompt(&state, &task, "s1", "later", &mut inherited)
         .await
         .unwrap();
-    assert!(auto.is_some());
+    assert_eq!(auto.len(), 1);
     inherited.claude(&claude());
     inherited.finish_claude(&json!({"type":"result","is_error":false}));
     assert!(!inherited.has_output());
@@ -387,6 +404,10 @@ async fn claude_terminal_and_tool_subturns_are_not_image_captions() {
 }
 
 async fn stdio(protocol: &str, script: &str) -> (Value, Value, String) {
+    stdio_turn(protocol, script, false).await
+}
+
+async fn stdio_turn(protocol: &str, script: &str, multiple: bool) -> (Value, Value, String) {
     let dir = tempfile::tempdir().unwrap();
     let team = json!({"apiVersion":"cuemesh.dev/v1","kind":"Team","metadata":{"name":"local"},
     "agents":[{"id":"studio","type":"generic","entrypoints":{"acp":{
@@ -413,8 +434,14 @@ async fn stdio(protocol: &str, script: &str) -> (Value, Value, String) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+    let attrs = if multiple {
+        let second = multi::upload(&app, "s1", "image/jpeg", JPEG).await;
+        json!({"reference_image_ids":[second, upload["id"]]})
+    } else {
+        json!({"reference_image_id":upload["id"]})
+    };
     let body = json!({"content":"test","context":{
-        "kind":"dcc", "app":"maya", "attrs":{"reference_image_id":upload["id"]}
+        "kind":"dcc", "app":"maya", "attrs":attrs
     }});
     let (status, run) = request(&app, "/api/v1/sessions/s1/runs", TOKEN, Some(body)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{run}");
@@ -545,12 +572,7 @@ async fn rejected_attempts_and_replaced_uploads_do_not_restore_media() {
     assert!(reply["messages"][1].get("images").is_none());
 
     let (state, app, task, media) = admitted().await;
-    let id = task
-        .context
-        .as_ref()
-        .and_then(super::super::reference)
-        .unwrap()
-        .to_string();
+    let id = super::super::reference_ids(task.context.as_ref().unwrap()).unwrap()[0].to_string();
     media.claude(&claude());
     media.finish_claude(&json!({"type":"result","is_error":false}));
     media.stage(&state, &task, &row).await;

@@ -344,6 +344,7 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
     let object = context
         .as_object()
         .ok_or_else(|| invalid("must be an object"))?;
+    images::reference_ids(context)?;
     if !matches!(
         object.get("kind").and_then(Value::as_str),
         Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "voice" | "other")
@@ -874,6 +875,9 @@ async fn encode_turn(
     }
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
     let agent = directory.agent(&session.agent_id)?;
+    if context.as_ref().is_some_and(images::has_reference) {
+        images::require_image_adapter(agent)?;
+    }
     let allowed_skills = subagents::prompt_guidance_ids(&directory, &session.agent_id)?;
     let mut session_workspace = None;
     let (options_json, execution_dir, effective_model, effective_effort, provenance_harness) =

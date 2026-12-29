@@ -295,13 +295,35 @@ Upload one PNG, JPEG, or WebP image up to 1 MiB to
 `name`, `mime_type`, and base64 `data`. The response contains the image ID
 and metadata. The session image route returns the original bytes as base64.
 
-Set `context.attrs.reference_image_id` on a chat run to attach the original
-image to the agent's prompt. CueMesh checks that the image belongs to the
-session and passes it as an image content block. Claude Code receives it via
-stream JSON. Subsequent turns without a new reference reuse the most recent
-reference for the same session and exact DCC instance. Keep sending the
-selected instance context on follow-ups. CueMesh stores the upload with the
-local workspace data.
+Read `GET /api/v1/runtimes` and select the row by `agent_id`. Its
+`capabilities` object contains `reference_images`, `max_reference_images`,
+and `max_reference_image_bytes`. Available native Claude CLI, Codex
+app-server and Pi RPC expose `true`, `12`, `1048576`. Unavailable, text-only
+and unconfirmed transports expose `false`, `0`, `0`. The adapter hint
+`entrypoints.acp.image_input` is `supported`, `unsupported` or `unknown`.
+A specific model can still reject images. Older services without limits
+can use one image if they already support it. Never silently truncate a
+selection.
+
+After uploading each image to the same session, send **one** of these
+forms in `POST /api/v1/sessions/{session_id}/runs` under `context.attrs`.
+
+* `reference_image_id` holds one upload ID string.
+* `reference_image_ids` holds an ordered array of 1–12 distinct ID strings.
+  Each verified image precedes the current user text in the same order.
+
+Empty, duplicate, invalid or excessive IDs and conflicting fields return 400.
+A missing or foreign-session upload returns 404. The entire group is checked
+again before dispatch. Display-only `desktop_image_ids` never authorize
+model input. Rust clients can use `cuemesh_server::DCC_MAX_REFERENCE_IMAGES`
+and `cuemesh_server::DCC_MAX_REFERENCE_IMAGE_BYTES`.
+
+For follow-ups without an explicit selection, preserve the DCC app, host,
+`gateway_session` and PID. Only the last same-target selection before the
+current turn is eligible. A stale group is skipped in full. Managed ACP
+requires `agentCapabilities.promptCapabilities.image` for a batch. An older
+adapter without a declaration retains the legacy single-image transport.
+See [assistant media](assistant-media.md) for output and inspection receipts.
 
 ## DCC Studio
 

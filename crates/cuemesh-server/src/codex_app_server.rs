@@ -3308,7 +3308,8 @@ mod image_tests {
     fn turn_input_wraps_validated_images_without_paths_or_external_urls() {
         let blocks = json!([
             {"type":"text","text":"reference"},
-            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="},
+            {"type":"image","mimeType":"image/jpeg","data":"/9j/4AAC/9k="}
         ]);
         let input = turn_input(&blocks).unwrap();
         assert_eq!(
@@ -3318,6 +3319,11 @@ mod image_tests {
         assert_eq!(
             input[1],
             json!({"type":"image","url":"data:image/png;base64,iVBORw0KGgo="})
+        );
+        assert_eq!(input.len(), 3);
+        assert_eq!(
+            input[2],
+            json!({"type":"image","url":"data:image/jpeg;base64,/9j/4AAC/9k="})
         );
         for invalid in [
             json!({"type":"localImage","path":"C:/private.png"}),
