@@ -813,35 +813,50 @@ async fn execute(
     Ok(())
 }
 
-async fn scene_objects(gateway: &Gateway, target: &Instance) -> Result<Value, ServerError> {
-    if target.dcc_type == "maya" {
-        gateway.load(target, "maya-scene").await?;
-        let result = gateway
-            .call(
-                target,
-                "maya_scene__list_objects",
-                json!({"object_type":"transform","dag":false}),
-            )
-            .await?;
+pub(super) fn scene_arguments(app: &str) -> Value {
+    if app == "maya" {
+        json!({"object_type":"transform","dag":false})
+    } else {
+        json!({})
+    }
+}
+
+/// Keep one public scene shape for Studio and the run-scoped read. The
+/// latter must never call Studio's skill loader or resolve a second target.
+pub(super) fn scene_view(app: &str, result: &Value) -> Result<Value, ServerError> {
+    if app == "maya" {
         let names = result
             .pointer("/context/objects")
             .and_then(Value::as_array)
             .ok_or_else(|| ServerError::BadGateway("Maya did not return scene nodes".into()))?;
         let objects = names
             .iter()
-            .filter_map(Value::as_str)
+            .filter_map(|row| row.as_str().or_else(|| row["name"].as_str()))
             .map(|name| json!({"name":name,"type":"transform"}))
             .collect::<Vec<_>>();
         return Ok(json!({"objects":objects}));
     }
-    if target.dcc_type != "blender" {
-        return inventory::list(gateway, target).await;
+    if app == "blender" {
+        return result["context"]
+            .as_object()
+            .map(|row| Value::Object(row.clone()))
+            .ok_or_else(|| {
+                ServerError::BadGateway("Blender did not return a scene context".into())
+            });
     }
-    gateway.load(target, "blender-scene").await?;
-    let result = gateway
-        .call(target, "blender_scene__list_objects", json!({}))
-        .await?;
-    Ok(result["context"].clone())
+    inventory::project_for_host(app, result)
+}
+
+async fn scene_objects(gateway: &Gateway, target: &Instance) -> Result<Value, ServerError> {
+    let app = target.dcc_type.as_str();
+    let (skill, tool) = match app {
+        "maya" => ("maya-scene", "maya_scene__list_objects"),
+        "blender" => ("blender-scene", "blender_scene__list_objects"),
+        _ => return inventory::list(gateway, target).await,
+    };
+    gateway.load(target, skill).await?;
+    let result = gateway.call(target, tool, scene_arguments(app)).await?;
+    scene_view(app, &result)
 }
 
 pub(super) async fn scene(

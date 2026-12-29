@@ -672,6 +672,14 @@ pub(crate) fn read_tool_output_range(
     store: &ArtifactStore,
     params: &ToolOutputRange<'_>,
 ) -> Result<Value, ToolOutputError> {
+    read_scoped_tool_output_range(store, params, None)
+}
+
+pub(crate) fn read_scoped_tool_output_range(
+    store: &ArtifactStore,
+    params: &ToolOutputRange<'_>,
+    run: Option<&str>,
+) -> Result<Value, ToolOutputError> {
     let manifest = store.read(params.id, None, false, "")?;
     let binding = manifest
         .summary
@@ -679,7 +687,9 @@ pub(crate) fn read_tool_output_range(
         .get(TOOL_OUTPUT_CAPABILITY)
         .and_then(Value::as_object)
         .ok_or(ToolOutputError::Forbidden)?;
-    if binding.get("session_id").and_then(Value::as_str) != Some(params.session_id) {
+    if binding.get("session_id").and_then(Value::as_str) != Some(params.session_id)
+        || run.is_some_and(|id| binding.get("run_id").and_then(Value::as_str) != Some(id))
+    {
         return Err(ToolOutputError::Forbidden);
     }
     let expected = binding

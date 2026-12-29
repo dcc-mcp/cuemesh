@@ -345,6 +345,7 @@ pub(super) fn validate_context(context: Option<&Value>) -> Result<(), ServerErro
         .as_object()
         .ok_or_else(|| invalid("must be an object"))?;
     images::reference_ids(context)?;
+    dcc_route::target(Some(context))?;
     if !matches!(
         object.get("kind").and_then(Value::as_str),
         Some("dcc" | "channel" | "runtime" | "browser" | "shell" | "voice" | "other")
@@ -555,7 +556,7 @@ pub(super) async fn admit_requested_turn(
     if request.source == foreground::SOURCE {
         return Err(ServerError::Forbidden);
     }
-    let prepared = prepare_turn_without_skill_check(state, session, &request, admission)
+    let mut prepared = prepare_turn_without_skill_check(state, session, &request, admission)
         .await?
         .with_registration(registration);
     if let Err(err) = runtime_policy::ensure_session_not_revoked(
@@ -583,8 +584,7 @@ pub(super) async fn admit_requested_turn(
         }
         return Err(err);
     }
-    if let Err(error) = dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await
-    {
+    if let Err(error) = prepared.confirm_dcc(state).await {
         // A concurrent or reconnect retry can reach the live skill check after
         // the original run committed and its skill unloaded or host changed.
         // Resolve the receipt in the admission transaction so the fingerprint,
@@ -631,6 +631,11 @@ pub(super) async fn admit_requested_turn(
 }
 
 impl PreparedTurn {
+    async fn confirm_dcc(&mut self, state: &AppState) -> Result<(), ServerError> {
+        dcc_context::confirm_turn_skill(state, self.task.context.as_ref()).await?;
+        deployment::bind_dcc(state, &mut self.task).await
+    }
+
     pub(super) fn with_registration(
         mut self,
         registration: Option<cuemesh_persist::user_tasks::Registration>,
@@ -774,7 +779,8 @@ pub(super) async fn prepare_turn(
     if request.source == foreground::SOURCE {
         return Err(ServerError::Forbidden);
     }
-    let prepared = prepare_turn_without_skill_check(state, session, &request, admission).await?;
+    let mut prepared =
+        prepare_turn_without_skill_check(state, session, &request, admission).await?;
     engine_selection::require_legacy_session(state, &session.id).await?;
     if let Err(err) = runtime_policy::ensure_session_not_revoked(
         state.store.as_ref(),
@@ -802,7 +808,7 @@ pub(super) async fn prepare_turn(
         }
         return Err(err);
     }
-    dcc_context::confirm_turn_skill(state, prepared.task.context.as_ref()).await?;
+    prepared.confirm_dcc(state).await?;
     Ok(prepared)
 }
 
@@ -820,6 +826,8 @@ async fn prepare_turn_without_skill_check(
     {
         return Err(engine_selection::incompatible());
     }
+    // Do not repair a partial Desktop selection using a legacy lock default.
+    dcc_route::target(request.context.as_ref())?;
     let context = with_dcc_lock(request.context.clone());
     validate_prompt(request.content)?;
     validate_context(context.as_ref())?;
@@ -1328,6 +1336,13 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
         if let Some(id) = task.session_id.as_deref() {
             engine_selection::require_legacy_session(state, id).await?;
         }
+        let rewound = task_checkpoints::is_rewind(&task);
+        if rewound {
+            state
+                .runtime_sessions
+                .bind_task(&lane_key, &task, task.execution_dir.clone())
+                .await;
+        }
         task_checkpoints::prepare_prompt(state, &task, &directory, agent).await?;
         match agent
             .entrypoints
@@ -1376,7 +1391,12 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 .await;
             (prepared_worktree, work_attempt(state, &task).await)
         }
-        Err(error) => (false, Err(error)),
+        Err(error) => {
+            if task_checkpoints::is_rewind(&task) {
+                state.runtime_sessions.unbind_task(&lane_key).await;
+            }
+            (false, Err(error))
+        }
     };
     let timestamp = now();
     task.updated_at = timestamp.clone();

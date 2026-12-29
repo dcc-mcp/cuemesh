@@ -14,6 +14,18 @@ pub(super) struct Mounts {
     pub(super) lease: Option<Lease>,
 }
 
+impl Mounts {
+    /// No catalog URLs or credentials may bypass a per-run DCC connection.
+    pub(super) fn isolated(directory: &Directory) -> Self {
+        let mut projection = plugins::Projection::default();
+        projection.env = plugins::Environment::masked(directory);
+        Self {
+            projection,
+            lease: None,
+        }
+    }
+}
+
 pub(super) struct Lease {
     active: Arc<AtomicBool>,
     server: tokio::task::JoinHandle<()>,

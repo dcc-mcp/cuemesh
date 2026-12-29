@@ -102,6 +102,12 @@ fn project(app: &str, query: &Query, reply: &Value) -> Result<Value, ServerError
     }))
 }
 
+pub(super) fn project_for_host(app: &str, reply: &Value) -> Result<Value, ServerError> {
+    let query = query(app)
+        .ok_or_else(|| ServerError::InvalidRequest("Scene inventory is unavailable".into()))?;
+    project(app, &query, reply)
+}
+
 pub(super) async fn list(gateway: &Gateway, target: &Instance) -> Result<Value, ServerError> {
     let app = target.dcc_type.as_str();
     let query = query(app)

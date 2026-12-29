@@ -161,12 +161,17 @@ pub(super) async fn history(
     session: &str,
     user_id: &str,
 ) -> Result<Vec<MessageRecord>, ServerError> {
-    if is_rewind(task) {
-        return Ok(state.store.rewind_history(&task.id, session).await?);
-    }
-    let mut messages = state.store.list_messages(session).await?;
-    if let Some(pos) = messages.iter().position(|message| message.id == user_id) {
-        messages.truncate(pos);
-    }
+    let mut messages = if is_rewind(task) {
+        state.store.rewind_history(&task.id, session).await?
+    } else {
+        let mut rows = state.store.list_messages(session).await?;
+        if let Some(pos) = rows.iter().position(|message| message.id == user_id) {
+            rows.truncate(pos);
+        }
+        rows
+    };
+    // Only the provider's copy is filtered. Retain the conversation and its
+    // ordering, including answers, without replaying another editor's context.
+    dcc_route::scope_history(task.context.as_ref(), &mut messages);
     Ok(messages)
 }

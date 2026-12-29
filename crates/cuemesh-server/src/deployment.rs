@@ -26,6 +26,8 @@ struct Snapshot {
     contract: Contract,
     configuration_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    dcc_registration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<Project>,
 }
 
@@ -197,6 +199,15 @@ async fn prompt_snapshot(
     }
     let policy = state.policy()?;
     let runtime = policy.agent(agent).restrict(policy.node("local"));
+    let panel = dcc_route::target(task.context.as_ref())?;
+    if panel.is_some() {
+        dcc_route::require_scoped_runtime(state, directory, agent).await?;
+        if engine_selection::selection(task)?.is_some()
+            || matches!(task.source.as_str(), foreground::SOURCE | "live")
+        {
+            return Err(ServerError::Forbidden);
+        }
+    }
     if let Some(selection) = engine_selection::selection(task)? {
         // A selected text-only driver receives no MCP, DCC, or workspace grants.
         runtime
@@ -214,6 +225,7 @@ async fn prompt_snapshot(
             .insert(selection.engine_id.clone(), Mode::ReadOnly);
         return Ok(Snapshot {
             contract,
+            dcc_registration: None,
             project: None,
             configuration_digest: digest(&json!([agent, selection, options])),
         });
@@ -229,17 +241,20 @@ async fn prompt_snapshot(
     if agent.enabled == Some(false) {
         return Err(blocked("runtime is disabled"));
     }
-    let mut contract = contract_for(state, runtime.access_mode)?;
+    let ceiling = if panel.is_some() {
+        Mode::ReadOnly
+    } else {
+        runtime.access_mode
+    };
+    let mut contract = contract_for(state, ceiling)?;
     let resources = &mut contract.accessible_resources;
-    resources
-        .runtimes
-        .insert(agent.id.clone(), runtime.access_mode);
+    resources.runtimes.insert(agent.id.clone(), ceiling);
     let mut bindings = Vec::new();
     let mut add_server = |id: &str, mode: Mode| {
         if mode != Mode::Disabled {
             resources
                 .mcp_servers
-                .insert(id.to_owned(), mode.max(runtime.access_mode));
+                .insert(id.to_owned(), mode.max(ceiling));
         }
     };
     // Structured, validated DCC selectors only select a subset of an
@@ -250,10 +265,12 @@ async fn prompt_snapshot(
         decision.require(Operation::Read)?;
         resources
             .dcc_instances
-            .insert(id.into(), decision.access_mode.max(runtime.access_mode));
+            .insert(id.into(), decision.access_mode.max(ceiling));
     }
     if let Some(entry) = agent.entrypoints.get("acp") {
-        if entry.extra.contains_key("studio_dcc_agent") {
+        if panel.is_some() {
+            add_server("dcc", Mode::ReadOnly);
+        } else if entry.extra.contains_key("studio_dcc_agent") {
             if instance.is_some() {
                 add_server("dcc", policy.dcc(instance).access_mode);
             }
@@ -311,6 +328,7 @@ async fn prompt_snapshot(
     };
     Ok(Snapshot {
         contract,
+        dcc_registration: None,
         project: None,
         configuration_digest: digest(&json!([
             agent.entrypoints,
@@ -372,6 +390,24 @@ pub(super) async fn admit_prompt(
     Ok(())
 }
 
+/// Validate after computing the request fingerprint. An exact retry can still
+/// recover the already committed receipt when the original host has gone away.
+pub(super) async fn bind_dcc(state: &AppState, task: &mut TaskRecord) -> Result<(), ServerError> {
+    let Some(target) = dcc_route::target(task.context.as_ref())? else {
+        return Ok(());
+    };
+    let launch = target.launch(state).await?;
+    let snapshots = task
+        .deployment_admission
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| blocked("missing DCC admission"))?;
+    for snapshot in snapshots.values_mut() {
+        snapshot["dcc_registration"] = json!(launch);
+    }
+    Ok(())
+}
+
 fn team_snapshot(state: &AppState, task: &TaskRecord) -> Result<Snapshot, ServerError> {
     let policy = state.policy()?;
     policy.node("local").require(Operation::Change)?;
@@ -409,6 +445,7 @@ fn team_snapshot(state: &AppState, task: &TaskRecord) -> Result<Snapshot, Server
     }
     Ok(Snapshot {
         contract,
+        dcc_registration: None,
         project: None,
         configuration_digest: digest(&context["workflow"]),
     })
@@ -461,6 +498,12 @@ pub(super) async fn for_attempt(
         .await?
     };
     automation_mcp::management::admit(&scoped, task, &mut live.contract, Some(&stored.contract));
+    if task.kind == "prompt" {
+        if let Some(binding) = dcc_route::Binding::for_task(task)? {
+            binding.verify(&scoped).await?;
+            live.dcc_registration = stored.dcc_registration.clone();
+        }
+    }
     if let Some(project) = &stored.project {
         live.project = Some(Project::inspect(&scoped, task, &project.agent)?);
     }

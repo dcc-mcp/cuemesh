@@ -1,4 +1,5 @@
 mod dcc_inspection;
+pub use dcc_inspection::{instance_reads, valid_instance_read};
 mod dcc_skills;
 pub mod openmausbot;
 pub use dcc_skills::MAX_DCC_SKILL_NAME_LEN;
@@ -939,11 +940,28 @@ impl DccMcpAdapter {
         let instances = self.live_instances().await?;
         let target = Inspection::resolve(&instances, app, id, pid)?;
         target.check_binding(self, check)?;
+        self.inspect_resolved(target, app, id).await
+    }
+
+    async fn inspect_resolved(
+        &self,
+        target: Inspection<'_>,
+        app: &str,
+        id: &str,
+    ) -> Result<Value, AdapterError> {
         let (mut tool, mut result) = target
             .read(self, "dcc_diagnostics__get_instance_info")
             .await?;
         let fallback = match (app, result["error"].as_str()) {
-            ("3dsmax", Some("unknown-action")) => Some("3dsmax_scene__get_scene_info"),
+            ("3dsmax", Some("unknown-action" | "no-source-file")) => {
+                Some("3dsmax_scene__get_scene_info")
+            }
+            ("houdini", Some("unknown-action" | "no-source-file")) => {
+                Some("houdini_scene__get_scene_info")
+            }
+            ("unreal", Some("unknown-action" | "no-source-file")) => {
+                Some("unreal_level__get_level_info")
+            }
             ("maya" | "blender", Some("no-source-file" | "unknown-action")) => {
                 scene_session_action(app)
             }

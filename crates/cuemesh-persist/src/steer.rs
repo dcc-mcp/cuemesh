@@ -416,8 +416,10 @@ pub(super) fn schedule_followups(tx: &Connection, at: &str) -> Result<(), Persis
             if original_context["kind"] == "dcc"
                 && context["attrs"].get("gateway_session").is_some()
             {
-                if let Some(pid) = old.and_then(|a| a.get("pid")) {
-                    context["attrs"]["pid"] = pid.clone();
+                for key in ["pid", "instance_id", "target_online"] {
+                    if let Some(value) = old.and_then(|a| a.get(key)) {
+                        context["attrs"][key] = value.clone();
+                    }
                 }
             }
             for key in ["kind", "app", "host"] {

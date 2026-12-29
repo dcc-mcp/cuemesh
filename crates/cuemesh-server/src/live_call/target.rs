@@ -27,14 +27,13 @@ impl DccTarget {
                 "dccTarget.pid must be a local process ID".into(),
             ));
         }
-        state
-            .dcc_mcp_adapter
-            .verify_local_instance_guarded(&self.app, &self.instance_id, self.pid, |identity| {
-                let observed = conversations::digest(identity);
-                self.launch_fingerprint.get_or_init(|| observed.clone()) == &observed
-            })
+        let observed = dcc_context::verified_launch(state, &self.app, &self.instance_id, self.pid)
             .await
-            .map_err(|_| LiveCallError::DccTargetChanged)
+            .map_err(|_| LiveCallError::DccTargetChanged)?;
+        if self.launch_fingerprint.get_or_init(|| observed.clone()) != &observed {
+            return Err(LiveCallError::DccTargetChanged);
+        }
+        Ok(())
     }
 
     pub(super) fn context(&self, mut attrs: serde_json::Map<String, Value>) -> Value {

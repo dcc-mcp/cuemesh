@@ -799,6 +799,13 @@ pub(super) async fn prompt<'a>(
         );
 
     let mut effective_entry = entry.clone();
+    let dcc = dcc_route::codex_connection(
+        host,
+        sink.task,
+        &mut effective_entry,
+        !mcp_config_args.is_empty(),
+    )
+    .await?;
     if let Some(command) = effective_entry.command.as_mut() {
         if !mcp_config_args.is_empty() {
             command.extend(mcp_config_args.iter().cloned());
@@ -825,7 +832,7 @@ pub(super) async fn prompt<'a>(
         is_resume_turn,
     )
     .await?;
-    let policy_plan = match pre_resolved_policy {
+    let mut policy_plan = match pre_resolved_policy {
         Some(plan) => {
             runtime_policy::validate_plan_for_dispatch(sink.store, sink.task, account_id, &plan)
                 .await?;
@@ -855,6 +862,10 @@ pub(super) async fn prompt<'a>(
             .await?
         }
     };
+    if dcc.is_some() {
+        policy_plan.expected_sandbox = Some("read-only".into());
+        policy_plan.explicit_sandbox = true;
+    }
     let direct = sink.task.source == foreground::SOURCE;
     if let Some(state) = host {
         foreground::codex(state, sink.task, &policy_plan, false).await?;
@@ -895,13 +906,15 @@ pub(super) async fn prompt<'a>(
     // Try reusing a healthy warm `codex app-server` for this exact session, contract,
     // and target thread. If an explicit or persisted external resume targets a different
     // thread than the warm entry, discard the warm entry so cold-start runs `thread/resume`.
-    let warm = warm.filter(|_| !direct).map(|(pool, account_id)| {
-        let lane_key = session_runtime::key(&session_id_owned, sink.task);
-        (
-            pool,
-            WarmLane::new(account_id, &session_id_owned, &lane_key),
-        )
-    });
+    let warm = warm
+        .filter(|_| !direct && dcc.is_none())
+        .map(|(pool, account_id)| {
+            let lane_key = session_runtime::key(&session_id_owned, sink.task);
+            (
+                pool,
+                WarmLane::new(account_id, &session_id_owned, &lane_key),
+            )
+        });
     let mut warm_candidate = match &warm {
         Some((pool, lane)) => {
             pool.take(lane, &contract_hash, target_resume_id.as_deref())
@@ -957,7 +970,7 @@ pub(super) async fn prompt<'a>(
         let mut proc = initialize(&runtime, launch.with_entry(&effective_entry)).await?;
         let resumed = target_resume_id.is_some();
         let thread = if let Some(resume_id) = target_resume_id.as_deref() {
-            let resume_params = build_thread_resume_params(
+            let mut resume_params = build_thread_resume_params(
                 resume_id,
                 explicit_resume_cwd.as_deref(),
                 explicit_sandbox,
@@ -966,6 +979,9 @@ pub(super) async fn prompt<'a>(
                 effective_model,
                 effective_effort,
             );
+            if let Some(connection) = &dcc {
+                connection.restrict_thread(&mut resume_params);
+            }
             exchange(&mut proc, 2, "thread/resume", resume_params).await?
         } else {
             let mut thread_params = json!({
@@ -977,6 +993,9 @@ pub(super) async fn prompt<'a>(
             }
             if let Some(effort) = effective_effort {
                 thread_params["config"] = json!({"model_reasoning_effort": effort});
+            }
+            if let Some(connection) = &dcc {
+                connection.restrict_thread(&mut thread_params);
             }
             exchange(&mut proc, 2, "thread/start", thread_params).await?
         };
@@ -1148,6 +1167,29 @@ pub(super) async fn prompt<'a>(
     }
     if let Some(effort) = effective_effort {
         turn_params["effort"] = json!(effort);
+    }
+    if let Some(connection) = &dcc {
+        turn_params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+        let status = exchange(
+            &mut process,
+            next_rpc_id,
+            "mcpServerStatus/list",
+            json!({"threadId":thread_id,"limit":2,"detail":"toolsAndAuthOnly"}),
+        )
+        .await;
+        next_rpc_id += 1;
+        if !status
+            .as_ref()
+            .is_ok_and(|reply| connection.confirms_codex(reply))
+            || ["networkAccess", "network_access"]
+                .iter()
+                .any(|key| thread_sandbox.get(*key).is_some_and(|v| v != false))
+        {
+            process.terminate().await;
+            return Err(ServerError::AccessDenied(
+                "Codex did not confirm the isolated DCC tool connection".into(),
+            ));
+        }
     }
     let turn_options = turn_params.clone();
     turn_params["input"] = Value::Array(input);

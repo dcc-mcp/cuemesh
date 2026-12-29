@@ -1,5 +1,6 @@
 use super::*;
 use axum::response::IntoResponse;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 struct Scope {
@@ -8,15 +9,21 @@ struct Scope {
     agent: String,
     app: String,
     instance: String,
+    binding: Option<dcc_route::Binding>,
+    active: Arc<AtomicBool>,
+    listed: Arc<AtomicBool>,
 }
 
 pub(super) struct Connection {
     url: String,
+    active: Arc<AtomicBool>,
+    listed: Arc<AtomicBool>,
     listener: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
         self.listener.abort();
     }
 }
@@ -27,6 +34,11 @@ impl Connection {
         task: Option<&TaskRecord>,
     ) -> Result<Option<Self>, ServerError> {
         let Some(task) = task else { return Ok(None) };
+        let binding = dcc_route::Binding::for_task(task)?;
+        if let Some(bound) = &binding {
+            bound.check_run(state, task).await?;
+            bound.verify(state).await?;
+        }
         let Some((app, instance)) = studio::bound_target(task.context.as_ref()) else {
             return Ok(None);
         };
@@ -40,18 +52,25 @@ impl Connection {
             ServerError::InvalidRequest("Could not resolve the DCC-MCP connection address".into())
         })?;
         let path = format!("/mcp/{}", Uuid::new_v4().simple());
+        let active = Arc::new(AtomicBool::new(true));
+        let listed = Arc::new(AtomicBool::new(false));
         let router = Router::new().route(&path, post(rpc)).with_state(Scope {
             state: state.clone(),
             task: task.clone(),
             agent: task.agent_id.clone(),
             app: app.into(),
             instance: instance.into(),
+            binding,
+            active: active.clone(),
+            listed: listed.clone(),
         });
         let listener = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(Some(Self {
             url: format!("http://{addr}{path}"),
+            active,
+            listed,
             listener,
         }))
     }
@@ -59,6 +78,72 @@ impl Connection {
     pub(super) fn config(&self) -> String {
         json!({"mcpServers":{"dcc":{"type":"http","url":self.url}}}).to_string()
     }
+
+    /// Replace the complete table. Adding a dotted key would leave the user's
+    /// ambient gateway (and its active-window routing) available in parallel.
+    pub(super) fn restrict_codex(
+        &self,
+        entry: &mut cuemesh_manifest::Entrypoint,
+    ) -> Result<(), ServerError> {
+        let command = entry.command.as_mut().ok_or(ServerError::Forbidden)?;
+        let url = serde_json::to_string(&self.url)?;
+        command.push("-c".into());
+        command.push(format!(
+            "mcp_servers={{dcc={{url={url},enabled=true,required=true}}}}"
+        ));
+        Ok(())
+    }
+
+    pub(super) fn restrict_thread(&self, params: &mut Value) {
+        params["sandbox"] = json!("read-only");
+        let config = &mut params["config"];
+        config["mcp_servers"] = json!({"dcc":{"url":self.url,"enabled":true,"required":true}});
+        config["web_search"] = json!("disabled");
+        config["project_doc_max_bytes"] = json!(0);
+        config["features"] = json!({
+            "shell_tool":false,"unified_exec":false,"apply_patch_freeform":false,
+            "multi_agent":false,"js_repl":false,"apps":false,"plugins":false,"hooks":false,
+            "skill_mcp_dependency_install":false
+        });
+    }
+
+    /// Verify the actual thread after config layering. A name alone does not
+    /// prove that the provider connected to this turn's private endpoint.
+    pub(super) fn confirms_codex(&self, status: &Value) -> bool {
+        let Some([server]) = status["data"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        self.listed.load(Ordering::Acquire)
+            && status["nextCursor"].is_null()
+            && server["name"] == "dcc"
+            && server["tools"].as_object().is_some_and(|tools| {
+                tools.contains_key("inspect_instance")
+                    && tools.keys().all(|name| {
+                        matches!(
+                            name.as_str(),
+                            "inspect_instance"
+                                | "list_scene_objects"
+                                | "list_skills"
+                                | "read_tool_output"
+                                | "call"
+                        )
+                    })
+            })
+    }
+}
+
+fn gateway_read_tool(app: &str) -> Value {
+    let actions = cuemesh_adapters::instance_reads(app);
+    let item = json!({"type":"object","additionalProperties":false,
+        "properties":{"tool_slug":{"type":"string","enum":actions},
+        "arguments":{"type":"object"}},"required":["tool_slug"]});
+    json!({
+        "name":"call", "description":"Read this turn's DCC only. Use one listed action or an ordered batch of actions.",
+        "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+            "tool_slug":item["properties"]["tool_slug"],"arguments":item["properties"]["arguments"],
+            "calls":{"type":"array","items":item,"minItems":1,"maxItems":32}}},
+        "annotations":{"readOnlyHint":true}
+    })
 }
 
 fn tool(name: &str, description: &str) -> Value {
@@ -91,7 +176,7 @@ async fn rpc(
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     // The listener is local and its capability URL is sent only to the run process.
-    if headers.contains_key(header::ORIGIN) {
+    if headers.contains_key(header::ORIGIN) || !scope.active.load(Ordering::Acquire) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let id = request["id"].clone();
@@ -116,6 +201,7 @@ async fn rpc(
         }
         "ping" => json!({}),
         "tools/list" => {
+            scope.listed.store(true, Ordering::Release);
             let mut tools = vec![
                 tool(
                     "inspect_instance",
@@ -132,6 +218,9 @@ async fn rpc(
                     "Read the objects or nodes on the current DCC instance.",
                 ));
             }
+            if scope.binding.is_some() {
+                tools.push(gateway_read_tool(&scope.app));
+            }
             tools.push(read_tool_output_tool());
             json!({"tools":tools})
         }
@@ -145,6 +234,23 @@ async fn rpc(
                 .require_dcc(Some(&scope.instance), Operation::Read)
             {
                 json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
+            } else if let Some(binding) = &scope.binding {
+                if name == "read_tool_output" {
+                    if binding.check_run(&scope.state, &scope.task).await.is_err() {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    call_read_tool_output(&scope, args).await
+                } else {
+                    let outcome = binding
+                        .read(&scope.state, &scope.task, name, args, || {
+                            scope.active.load(Ordering::Acquire)
+                        })
+                        .await;
+                    if !scope.active.load(Ordering::Acquire) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    finish_tool_call(&scope, name, outcome).await
+                }
             } else if name == "read_tool_output" {
                 call_read_tool_output(&scope, args).await
             } else if !(args.is_null() || args.as_object().is_some_and(serde_json::Map::is_empty)) {
@@ -219,7 +325,8 @@ async fn call_read_tool_output(scope: &Scope, args: &Value) -> Value {
         Ok(store) => store,
         Err(e) => return err(&format!("artifact store unavailable: {e}")),
     };
-    match tool_output_preview::read_tool_output_range(&store, &params) {
+    let run = scope.binding.as_ref().map(|_| scope.task.id.as_str());
+    match tool_output_preview::read_scoped_tool_output_range(&store, &params, run) {
         Ok(value) => json!({
             "content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false
         }),
@@ -381,6 +488,9 @@ mod tests {
             agent: "blender".into(),
             app: "blender".into(),
             instance: "instance-1".into(),
+            binding: None,
+            active: Arc::new(AtomicBool::new(true)),
+            listed: Arc::new(AtomicBool::new(false)),
         };
         (tmp, scope, store)
     }

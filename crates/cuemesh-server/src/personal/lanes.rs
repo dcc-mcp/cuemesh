@@ -248,6 +248,16 @@ pub(crate) async fn start_personal_run(
     headers: HeaderMap,
     Json(req): Json<PersonalRunRequest>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    if let Some(target) = crate::dcc_route::target(req.context.as_ref())? {
+        if req
+            .dcc_lock
+            .as_deref()
+            .is_some_and(|lock| lock.trim().to_lowercase() != target.id)
+            || (req.source != "desktop" && req.source != target.app)
+        {
+            return Err(ServerError::DccTargetChanged);
+        }
+    }
     let mut options = req.options.with_notification(req.notification)?;
     let session = if options.execution.is_some() {
         let session = crate::ensure_session(&state, &personal_session_id(&agent_id)).await?;

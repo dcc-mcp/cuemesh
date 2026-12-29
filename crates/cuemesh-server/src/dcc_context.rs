@@ -135,11 +135,46 @@ pub(super) async fn confirm_turn_skill(
     }
 }
 
+/// Match the same private registration identity used by Live Call. Only the
+/// digest, never gateway addresses or launch data, belongs in a run's admission.
+pub(super) async fn verified_launch(
+    state: &AppState,
+    app: &str,
+    id: &str,
+    pid: u32,
+) -> Result<String, ServerError> {
+    let mut fingerprint = None;
+    state
+        .dcc_mcp_adapter
+        .verify_local_instance_guarded(app, id, pid, |identity| {
+            fingerprint = Some(conversations::digest(identity));
+            true
+        })
+        .await
+        .map_err(|_| ServerError::DccTargetChanged)?;
+    fingerprint.ok_or(ServerError::DccTargetChanged)
+}
+
 /// Reconfirm the exact process before allowing an operation that was waiting for review.
 pub(super) async fn verify_run_host(
     state: &AppState,
     task: &TaskRecord,
 ) -> Result<(), ServerError> {
+    if dcc_route::target(task.context.as_ref())?.is_some() {
+        let session = task
+            .session_id
+            .as_deref()
+            .ok_or(ServerError::DccTargetChanged)?;
+        let lane = session_runtime::key(session, task);
+        let claim = state
+            .runtime_sessions
+            .bound_task(&lane)
+            .await
+            .ok_or(ServerError::DccTargetChanged)?;
+        let binding = dcc_route::Binding::for_task(&claim)?.ok_or(ServerError::DccTargetChanged)?;
+        binding.check_run(state, task).await?;
+        return binding.verify(state).await;
+    }
     let Some(ctx) = task.context.as_ref().filter(|ctx| ctx["kind"] == "dcc") else {
         return Ok(());
     };

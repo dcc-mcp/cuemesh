@@ -19,6 +19,7 @@ mod context_recall;
 mod conversations;
 mod custom_agents;
 mod dcc_context;
+mod dcc_route;
 mod deployment;
 mod engine_delivery;
 mod engine_selection;
@@ -3295,6 +3296,7 @@ async fn prompt_acp_session(
         return engine_delivery::prompt(state, task, user).await;
     }
     let user_message_id = user.id.as_str();
+    let binding = dcc_route::Binding::for_task(task)?;
     let receipt = if let Some(context) =
         task.context.as_ref().filter(|value| value["kind"] == "dcc")
     {
@@ -3307,7 +3309,14 @@ async fn prompt_acp_session(
                 .ok_or_else(|| ServerError::InvalidRequest("Missing DCC application".into()))?;
             let pid = dcc_context::requested_pid(context.pointer("/attrs/pid"))?;
             state.require_dcc(Some(id), Operation::Read)?;
-            let receipt = if task.source == "live" {
+            let receipt = if let Some(binding) = &binding {
+                if task.session_id.as_deref() != Some(session_id) {
+                    return Err(ServerError::DccTargetChanged);
+                }
+                binding
+                    .read(state, task, "inspect_instance", &json!({}), || true)
+                    .await?
+            } else if task.source == "live" {
                 state
                     .inspect_live_dcc_turn(task, session_id, app, id, pid)
                     .await?
@@ -3347,6 +3356,9 @@ async fn prompt_acp_session(
                 Operation::Change
             },
         )?;
+    }
+    if binding.is_some() {
+        dcc_route::require_scoped_runtime(state, &directory, agent).await?;
     }
     if task.source == foreground::SOURCE
         && runtime_policy::PolicyProvider::for_agent(agent)
@@ -3616,10 +3628,14 @@ async fn prompt_acp_session(
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         let mut instructions = settings::instructions(state, agent).await?;
-        let mounts = runtime_mcp::mounts(state, &directory, agent).await?;
+        let mounts = if binding.is_some() {
+            runtime_mcp::Mounts::isolated(&directory)
+        } else {
+            runtime_mcp::mounts(state, &directory, agent).await?
+        };
         let projection = &mounts.projection;
         let mut codex_mcp_args = projection.codex_config_args()?;
-        let _automation = if task.source == foreground::SOURCE {
+        let _automation = if binding.is_some() || task.source == foreground::SOURCE {
             None
         } else {
             automation_mcp::Connection::open(state, task, entrypoint).await?
@@ -4060,14 +4076,20 @@ async fn acp_request_inner(
             .map(serde_json::from_str::<run_options::RunOptions>)
             .transpose()
             .map_err(|_| ServerError::InvalidRequest("Stored run options are invalid".into()))?;
+        let panel = delta_sink
+            .map(|sink| dcc_route::Binding::for_task(sink.task))
+            .transpose()?
+            .flatten()
+            .is_some();
         let is_studio = entrypoint.extra.contains_key("studio_dcc_agent");
+        let scoped = panel || is_studio;
         let context = delta_sink.and_then(|sink| sink.task.context.as_ref());
-        let dcc_connection = if is_studio {
+        let dcc_connection = if scoped {
             studio_mcp::Connection::open(state, delta_sink.map(|sink| sink.task)).await?
         } else {
             None
         };
-        let _automation = if !is_studio && request.method == "session/prompt" {
+        let _automation = if !scoped && request.method == "session/prompt" {
             match delta_sink {
                 Some(sink) => {
                     automation_mcp::Connection::open(state, sink.task, entrypoint).await?
@@ -4077,14 +4099,21 @@ async fn acp_request_inner(
         } else {
             None
         };
-        let mounts = if !is_studio && request.method == "session/prompt" {
+        let mounts = if panel {
+            Some(runtime_mcp::Mounts::isolated(&directory))
+        } else if !is_studio && request.method == "session/prompt" {
             Some(runtime_mcp::mounts(state, &directory, agent).await?)
         } else {
             None
         };
         let empty = plugins::Projection::default();
         let projection = mounts.as_ref().map_or(&empty, |m| &m.projection);
-        let (mcp_config, strict_mcp) = if is_studio {
+        let (mcp_config, strict_mcp) = if panel {
+            let connection = dcc_connection
+                .as_ref()
+                .ok_or(ServerError::DccTargetChanged)?;
+            (Some(connection.config()), true)
+        } else if is_studio {
             instructions = Some(studio::instructions(instructions.as_deref(), context));
             (
                 Some(dcc_connection.as_ref().map_or_else(
@@ -4127,6 +4156,13 @@ async fn acp_request_inner(
             } else {
                 (None, true)
             }
+        };
+        let restricted;
+        let entrypoint = if panel {
+            restricted = dcc_route::claude_entry(state, entrypoint);
+            &restricted
+        } else {
+            entrypoint
         };
         return claude_cli_request(
             state,
@@ -4887,9 +4923,10 @@ async fn spawn_agent_process_with_resume(
         process.args(["--mcp-config", config]);
     }
     if is_claude_cli(entrypoint) {
-        if let Some(options) = run_options {
-            options.apply(&mut process);
-        }
+        let disable_hooks = entrypoint.extra.get("disable_all_hooks") == Some(&Value::Bool(true));
+        run_options
+            .unwrap_or(&run_options::RunOptions::default())
+            .apply(&mut process, disable_hooks);
         process.args([
             "--print",
             "--verbose",

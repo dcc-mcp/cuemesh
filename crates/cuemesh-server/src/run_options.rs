@@ -379,15 +379,24 @@ impl RunOptions {
         Ok(Some(json!(self).to_string()))
     }
 
-    pub(super) fn apply(&self, command: &mut Command) {
+    pub(super) fn apply(&self, command: &mut Command, disable_hooks: bool) {
         if let Some(model) = &self.model {
             command.args(["--model", model]);
         }
         if let Some(effort) = &self.effort {
             command.args(["--effort", effort]);
         }
+        // The CLI accepts a single settings document. A tier change must
+        // never override the protection on a scoped DCC invocation.
+        let mut settings = serde_json::Map::new();
+        if disable_hooks {
+            settings.insert("disableAllHooks".into(), json!(true));
+        }
         if let Some(tier) = &self.tier {
-            let settings = json!({"fastMode": tier == "fast"});
+            settings.insert("fastMode".into(), json!(tier == "fast"));
+        }
+        if !settings.is_empty() {
+            let settings = Value::Object(settings);
             command.args(["--settings", &settings.to_string()]);
         }
         if let Some(claude_mode) = self.claude_permission_mode() {
