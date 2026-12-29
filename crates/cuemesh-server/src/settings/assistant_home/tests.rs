@@ -11,12 +11,12 @@ const URL: &str = "/api/v1/settings/preferences";
 const OWNER: &str = "owner-fixture";
 
 fn pin() -> Value {
-    json!({"skillId":"maya-scene","agentId":"voxy-lead","host":"maya",
-        "phase":"modeling","group":"shortcuts"})
+    json!({"skillId":"scene-inspect","agentId":"lead-agent","host":"custom-host",
+        "phase":"custom-stage","group":"quick-bar"})
 }
 
 fn home() -> Value {
-    json!({"skillPhase":"modeling","skillPins":[pin()]})
+    json!({"skillPhase":"custom-stage","skillPins":[pin()]})
 }
 
 #[tokio::test]
@@ -50,7 +50,7 @@ async fn tenant_tokens_select_independent_pins_and_revisions() {
         &app,
         &tokens[1],
         "\"0\"",
-        json!({"assistant_home":{"skillPhase":"concept"}}),
+        json!({"assistant_home":{"skillPhase":"stage-b"}}),
     )
     .await;
     assert_eq!(tag_a, tag_b);
@@ -60,7 +60,7 @@ async fn tenant_tokens_select_independent_pins_and_revisions() {
     );
     assert_eq!(
         call(&app, &tokens[1], None, None).await.2["assistant_home"],
-        json!({"skillPhase":"concept","skillPins":[]})
+        json!({"skillPhase":"stage-b","skillPins":[]})
     );
 }
 
@@ -142,12 +142,12 @@ async fn old_schema_round_trip_preserves_other_preferences_and_unknown_stored_fi
         &app,
         OWNER,
         &tag,
-        json!({"assistant_home":{"skillPhase":"review"},"locale":"en-US"}),
+        json!({"assistant_home":{"skillPhase":"review_stage"},"locale":"en-US"}),
     )
     .await;
     assert_eq!(
         reply["assistant_home"],
-        json!({"skillPhase":"review","skillPins":[pin()]})
+        json!({"skillPhase":"review_stage","skillPins":[pin()]})
     );
     assert_eq!(reply["locale"], "en-US");
     let (tag, reply) = save(
@@ -159,7 +159,7 @@ async fn old_schema_round_trip_preserves_other_preferences_and_unknown_stored_fi
     .await;
     assert_eq!(
         reply["assistant_home"],
-        json!({"skillPhase":"review","skillPins":[]})
+        json!({"skillPhase":"review_stage","skillPins":[]})
     );
     let (_, reply) = save(&app, OWNER, &tag, json!({"assistant_home":null})).await;
     assert_eq!(reply.get("assistant_home"), Some(&Value::Null));
@@ -193,7 +193,7 @@ async fn revision_required_and_concurrent_writers_cannot_lose_an_update() {
             &app,
             OWNER,
             Some("\"0\""),
-            Some(json!({"assistant_home":{"skillPhase":"fx"}}))
+            Some(json!({"assistant_home":{"skillPhase":"stage-b"}}))
         )
     );
     let (winner, loser) = if one.0 == StatusCode::OK {
@@ -222,16 +222,17 @@ async fn rejects_unbounded_and_non_identifier_data_without_echo_or_partial_write
         json!(true),
         json!([]),
         json!("not-a-home"),
-        json!({"skillPhase":null}),
-        json!({"skillPhase":"Modeling"}),
+        json!({"skillPhase":"Upper"}),
+        json!({"skillPhase":"bad/stage"}),
+        json!({"skillPhase":"-leading"}),
         json!({"skillPins":null}),
         json!({"skillPins":{}}),
         json!({"skillPins":[pin(),null]}),
         json!({"skillPins":[{}]}),
         json!({"skillPins":vec![pin();PIN_LIMIT+1]}),
-        json!({"skillPhase":"general","prompt":"never-echo"}),
+        json!({"skillPhase":"stage-a","prompt":"never-echo"}),
         json!({"skill_pins":[]}),
-        json!({"skillPhase":"general","model":"never-echo"}),
+        json!({"skillPhase":"stage-a","model":"never-echo"}),
     ];
     for (key, val) in [
         ("skillId", json!("")),
@@ -250,13 +251,15 @@ async fn rejects_unbounded_and_non_identifier_data_without_echo_or_partial_write
         ("agentId", json!("write code")),
         ("agentId", json!(7)),
         ("host", json!("*")),
-        ("host", json!("Maya")),
-        ("host", json!("maya-2024")),
-        ("host", json!("after-effects")),
-        ("host", json!("motionbuilder")),
-        ("host", json!("unknown")),
-        ("group", json!("hidden")),
-        ("phase", json!("script")),
+        ("host", json!("UpperHost")),
+        ("host", json!("host/path")),
+        ("host", json!("-bad")),
+        ("host", json!("_bad")),
+        ("host", json!("a".repeat(65))),
+        ("group", json!("Bad Group")),
+        ("group", json!("a.b")),
+        ("phase", json!("Upper")),
+        ("phase", json!("a/b")),
         ("phase", json!(null)),
         ("prompt", json!("never-echo")),
         ("path", json!("/tmp/never-echo")),
@@ -287,46 +290,54 @@ async fn rejects_unbounded_and_non_identifier_data_without_echo_or_partial_write
 }
 
 #[tokio::test]
-async fn phases_hosts_groups_identifier_limits_and_tuple_order_match_desktop() {
+async fn custom_hosts_stages_groups_and_nullable_phase_work_without_product_defaults() {
     let app = router(state().await);
     let mut boundary = pin();
     boundary["skillId"] = json!("a".repeat(64));
     boundary["agentId"] = json!(format!("A._:-{}", "0".repeat(91)));
-    boundary["host"] = json!("desktop");
-    let mut gallery = boundary.clone();
-    gallery["group"] = json!("gallery");
+    boundary["host"] = json!("acme_workstation-2");
+    boundary["phase"] = json!("custom_phase");
+    let mut second_group = boundary.clone();
+    second_group["group"] = json!("drawer_items");
     let (tag, reply) = save(
         &app,
         OWNER,
         "\"0\"",
-        json!({"assistant_home":{"skillPins":[boundary,gallery,boundary]}}),
+        json!({"assistant_home":{"skillPins":[boundary,second_group,boundary]}}),
     )
     .await;
+    // Unset phase remains null rather than injecting a product-specific default.
     assert_eq!(
         reply["assistant_home"],
-        json!({"skillPhase":"general","skillPins":[boundary,gallery]})
+        json!({"skillPhase":null,"skillPins":[boundary,second_group]})
     );
     let pins: Vec<_> = (0..PIN_LIMIT)
         .map(|i| {
             let mut row = pin();
-            row["phase"] = json!(PHASES[i % PHASES.len()]);
+            row["phase"] = json!(format!("stage-{i}"));
+            row["host"] = json!(format!("host_{i}"));
+            row["group"] = json!(format!("group-{i}"));
             row["skillId"] = json!(format!("item-{i}"));
             row
         })
         .collect();
-    let (_, reply) = save(
+    let (tag, reply) = save(
         &app,
         OWNER,
         &tag,
-        json!({"assistant_home":{"skillPins":pins}}),
+        json!({"assistant_home":{"skillPhase":"stage-0","skillPins":pins}}),
     )
     .await;
     assert_eq!(reply["assistant_home"]["skillPins"], json!(pins));
-    for host in HOSTS {
-        let mut candidate = home();
-        candidate["skillPins"][0]["host"] = json!(host);
-        assert_eq!(project(&candidate), Some(candidate));
-    }
+    let (_, cleared_phase) = save(
+        &app,
+        OWNER,
+        &tag,
+        json!({"assistant_home":{"skillPhase":null}}),
+    )
+    .await;
+    assert_eq!(cleared_phase["assistant_home"]["skillPhase"], Value::Null);
+    assert_eq!(cleared_phase["assistant_home"]["skillPins"], json!(pins));
 }
 
 #[tokio::test]
@@ -353,22 +364,22 @@ async fn invalid_history_is_invisible_and_can_be_replaced_without_resurrecting_r
         &app,
         OWNER,
         &tag,
-        json!({"assistant_home":{"skillPhase":"fx"}}),
+        json!({"assistant_home":{"skillPhase":"stage-b"}}),
     )
     .await;
     assert_eq!(
         fixed["assistant_home"],
-        json!({"skillPhase":"fx","skillPins":[]})
+        json!({"skillPhase":"stage-b","skillPins":[]})
     );
     let (_, stored) = state.store.settings("preferences").await.unwrap();
     assert_eq!(stored["legacy"], 123);
     assert_eq!(stored["assistant_home"], fixed["assistant_home"]);
     assert!(!stored.to_string().contains("never-echo"));
     for bad in [
-        json!({"skillPhase":"fx"}),
-        json!({"skillPins":[]}),
-        json!({"skillPhase":"fx","skillPins":[pin(),{"prompt":"never-echo"}]}),
-        json!({"skillPhase":"fx","skillPins":vec![pin();33]}),
+        json!({"skillPhase":"stage-b"}),
+        json!({"skillPhase":123,"skillPins":[]}),
+        json!({"skillPhase":"stage-b","skillPins":[pin(),{"prompt":"never-echo"}]}),
+        json!({"skillPhase":"stage-b","skillPins":vec![pin();33]}),
     ] {
         assert!(project(&bad).is_none());
     }

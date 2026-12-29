@@ -632,7 +632,7 @@ fn preferences_response(revision: i64, stored: Value) -> Response {
                 .collect::<serde_json::Map<String, Value>>()
         })
         .unwrap_or_default();
-    // An omitted field denotes an older server to linked Desktop clients.
+    // An omitted field denotes an older server to clients.
     // Null keeps synchronization available without exposing invalid history.
     let response = json!({
         "theme": stored["theme"].as_str().unwrap_or("system"),

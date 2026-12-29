@@ -26,8 +26,8 @@ async fn service(yaml: &str) -> AppState {
     .unwrap()
 }
 
-async fn list(app: &Router, agent: &str, token: &str, expected: StatusCode) -> Value {
-    let request = Request::get(format!("/api/v1/agents/{agent}/skills"))
+async fn list(app: &Router, path: &str, token: &str, expected: StatusCode) -> Value {
+    let request = Request::get(path)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
@@ -42,36 +42,39 @@ apiVersion: cuemesh.dev/v1
 kind: Team
 catalogs:
   skills:
-    - id: maya-scene
+    - id: scene-inspect
       prompt_guidance: private-guidance-marker
       source: "file:///private-source-marker"
       workspace: private-workspace-marker
-      buddy:
+      studio-alpha:
         shortcuts:
-          - {host: maya, phase: modeling, group: gallery}
-          - {host: maya, phase: modeling, group: gallery}
-          - {host: maya, phase: modeling, group: shortcuts}
+          - {host: custom-host, phase: custom-stage, group: quick-bar}
+          - {host: custom-host, phase: custom-stage, group: quick-bar}
+          - {host: custom-host, phase: custom-stage, group: tray_items}
+      studio-beta:
+        shortcuts:
+          - {host: other_app, phase: review_qa, group: sidebar}
     - id: mesh-review
       prompt_guidance: private-review-marker
-      buddy:
+      studio-alpha:
         shortcuts:
-          - {host: desktop, phase: review, group: gallery}
+          - {host: workspace-a, phase: inspect, group: pinned}
     - id: disabled
       prompt_guidance: private-disabled-marker
-      buddy: {shortcuts: [{host: maya, phase: general, group: shortcuts}]}
+      studio-alpha: {shortcuts: [{host: custom-host, phase: default_stage, group: tray_items}]}
     - id: no-guidance
       prompt_guidance: "    "
-      buddy: {shortcuts: [{host: maya, phase: general, group: shortcuts}]}
+      studio-alpha: {shortcuts: [{host: custom-host, phase: default_stage, group: tray_items}]}
     - id: unbound
       prompt_guidance: private-unbound-marker
-      buddy: {shortcuts: [{host: maya, phase: fx, group: gallery}]}
+      studio-alpha: {shortcuts: [{host: custom-host, phase: alt-stage, group: quick-bar}]}
     - id: classic
       prompt_guidance: private-classic-marker
 agents:
   - id: lead
     type: claude
     skills:
-      items: [{ref: mesh-review}, {ref: maya-scene}, {ref: disabled, enabled: false}, {ref: no-guidance}]
+      items: [{ref: mesh-review}, {ref: scene-inspect}, {ref: disabled, enabled: false}, {ref: no-guidance}]
     capabilities: {skills: supported}
   - id: secondary
     type: generic
@@ -110,7 +113,7 @@ async fn documented_manifest_matches_the_route_and_legacy_payload_is_unchanged()
     let expected: Value = serde_json::from_str(sample("```json")).unwrap();
     let mut actual = list(
         &router(service(manifest).await),
-        "voxy-lead",
+        "/api/v1/agents/lead-agent/skills",
         TOKEN,
         StatusCode::OK,
     )
@@ -125,51 +128,112 @@ async fn documented_manifest_matches_the_route_and_legacy_payload_is_unchanged()
     legacy["catalogs"]["skills"][0]
         .as_object_mut()
         .unwrap()
-        .remove("buddy");
+        .remove("example-ui");
     let legacy = service(&serde_yaml::to_string(&legacy).unwrap()).await;
     assert_eq!(
-        list(&router(legacy), "voxy-lead", TOKEN, StatusCode::OK).await,
+        list(
+            &router(legacy),
+            "/api/v1/agents/lead-agent/skills",
+            TOKEN,
+            StatusCode::OK
+        )
+        .await,
         actual
     );
 }
 
 #[tokio::test]
-async fn route_joins_only_this_agents_prompt_guidance_and_never_writes_preferences() {
+async fn route_joins_only_this_agents_prompt_guidance_filters_providers_and_never_writes() {
     let state = service(MANIFEST).await;
     let app = router(state.clone());
-    list(&app, "lead", "invalid-token", StatusCode::UNAUTHORIZED).await;
-    list(&app, "missing", TOKEN, StatusCode::NOT_FOUND).await;
-    let lead = list(&app, "lead", TOKEN, StatusCode::OK).await;
+    list(
+        &app,
+        "/api/v1/agents/lead/skills",
+        "invalid-token",
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    list(
+        &app,
+        "/api/v1/agents/missing/skills",
+        TOKEN,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    list(
+        &app,
+        "/api/v1/agents/lead/skills?provider=Bad!",
+        TOKEN,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let lead = list(&app, "/api/v1/agents/lead/skills", TOKEN, StatusCode::OK).await;
     assert_eq!(
         lead["prompt_guidance"],
-        json!(["mesh-review", "maya-scene"])
+        json!(["mesh-review", "scene-inspect"])
     );
     assert_eq!(
         lead["home_shortcuts"],
         json!([
-            {"skillId":"mesh-review","host":"desktop","phase":"review","group":"gallery"},
-            {"skillId":"maya-scene","host":"maya","phase":"modeling","group":"gallery"},
-            {"skillId":"maya-scene","host":"maya","phase":"modeling","group":"shortcuts"}
+            {"skillId":"mesh-review","provider":"studio-alpha","host":"workspace-a","phase":"inspect","group":"pinned"},
+            {"skillId":"scene-inspect","provider":"studio-alpha","host":"custom-host","phase":"custom-stage","group":"quick-bar"},
+            {"skillId":"scene-inspect","provider":"studio-alpha","host":"custom-host","phase":"custom-stage","group":"tray_items"},
+            {"skillId":"scene-inspect","provider":"studio-beta","host":"other_app","phase":"review_qa","group":"sidebar"}
         ])
     );
     assert!(!lead.to_string().contains("private-"));
-    assert_eq!(lead, list(&app, "lead", TOKEN, StatusCode::OK).await);
-    let other = list(&app, "secondary", TOKEN, StatusCode::OK).await;
+    assert_eq!(
+        lead,
+        list(&app, "/api/v1/agents/lead/skills", TOKEN, StatusCode::OK).await
+    );
+    let beta_only = list(
+        &app,
+        "/api/v1/agents/lead/skills?provider=studio-beta",
+        TOKEN,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        beta_only["home_shortcuts"],
+        json!([
+            {"skillId":"scene-inspect","provider":"studio-beta","host":"other_app","phase":"review_qa","group":"sidebar"}
+        ])
+    );
+    let none = list(
+        &app,
+        "/api/v1/agents/lead/skills?provider=unregistered-ext",
+        TOKEN,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(none.get("home_shortcuts").is_none());
+    let other = list(
+        &app,
+        "/api/v1/agents/secondary/skills",
+        TOKEN,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(
         other["home_shortcuts"],
         json!([
-            {"skillId":"unbound","host":"maya","phase":"fx","group":"gallery"}
+            {"skillId":"unbound","provider":"studio-alpha","host":"custom-host","phase":"alt-stage","group":"quick-bar"}
         ])
     );
-    let legacy = list(&app, "legacy", TOKEN, StatusCode::OK).await;
+    let legacy = list(&app, "/api/v1/agents/legacy/skills", TOKEN, StatusCode::OK).await;
     assert_eq!(legacy.as_object().unwrap().len(), 3);
     assert_eq!(legacy["prompt_guidance"], json!(["classic"]));
     assert!(legacy.get("home_shortcuts").is_none());
     // Manifest composition removes disabled agents from the directory.
-    assert!(list(&app, "offline", TOKEN, StatusCode::NOT_FOUND)
-        .await
-        .get("home_shortcuts")
-        .is_none());
+    assert!(list(
+        &app,
+        "/api/v1/agents/offline/skills",
+        TOKEN,
+        StatusCode::NOT_FOUND
+    )
+    .await
+    .get("home_shortcuts")
+    .is_none());
     assert_eq!(
         state.store.settings("preferences").await.unwrap(),
         (0, json!({}))
@@ -248,9 +312,9 @@ impl Adapter for Inventory {
 fn catalog(entries: Vec<(&str, Value)>) -> String {
     let skills: Vec<_> = entries
         .iter()
-        .map(|(id, buddy)| {
+        .map(|(id, ext)| {
             json!({
-                "id":id,"prompt_guidance":"private-guidance-marker","buddy":buddy
+                "id":id,"prompt_guidance":"private-guidance-marker","custom-provider":ext
             })
         })
         .collect();
@@ -267,7 +331,7 @@ fn catalog(entries: Vec<(&str, Value)>) -> String {
 }
 
 fn placement_row() -> Value {
-    json!({"host":"maya","phase":"modeling","group":"gallery"})
+    json!({"host":"custom-host","phase":"custom-stage","group":"custom-group"})
 }
 
 #[tokio::test]
@@ -288,7 +352,13 @@ async fn adapter_drift_disabled_absent_and_unbound_rows_are_filtered() {
     );
     let mut state = service(&yaml).await;
     state.generic_adapter = Arc::new(Inventory);
-    let result = list(&router(state), "lead", TOKEN, StatusCode::OK).await;
+    let result = list(
+        &router(state),
+        "/api/v1/agents/lead/skills",
+        TOKEN,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(
         result["prompt_guidance"],
         json!([
@@ -304,7 +374,7 @@ async fn adapter_drift_disabled_absent_and_unbound_rows_are_filtered() {
     assert_eq!(
         result["home_shortcuts"],
         json!([
-            {"skillId":"current","host":"maya","phase":"modeling","group":"gallery"}
+            {"skillId":"current","provider":"custom-provider","host":"custom-host","phase":"custom-stage","group":"custom-group"}
         ])
     );
 }
@@ -314,18 +384,21 @@ async fn bad_shapes_and_unsafe_fields_cannot_supply_defaults_or_override_identit
     let mut rows = vec![
         Value::Null,
         json!({}),
-        json!(["maya", "modeling", "gallery"]),
+        json!(["custom-host", "custom-stage", "custom-group"]),
     ];
     for (key, value) in [
-        ("host", json!("Maya")),
-        ("host", json!("maya-2024")),
+        ("host", json!("UpperHost")),
         ("host", json!("*")),
         ("host", json!("file:///private-marker")),
-        ("phase", json!("make-it")),
-        ("group", json!("run")),
+        ("host", json!("-leading-dash")),
+        ("host", json!("a".repeat(65))),
+        ("phase", json!("Bad Phase")),
+        ("phase", json!("../escape")),
+        ("group", json!("Group/One")),
         ("group", json!(false)),
         ("agentId", json!("someone")),
         ("skillId", json!("spoof")),
+        ("provider", json!("spoof")),
         ("prompt", json!("private-marker")),
         ("source", json!("private-marker")),
         ("path", json!("private-marker")),
@@ -340,23 +413,35 @@ async fn bad_shapes_and_unsafe_fields_cannot_supply_defaults_or_override_identit
     rows.push(placement_row());
     let good = json!({"shortcuts":[placement_row()]});
     let long = "a".repeat(65);
-    let yaml = catalog(vec![
-        ("unknown", json!({"groups":[placement_row()]})),
-        ("wrong-shape", json!({"shortcuts":placement_row()})),
-        (
-            "extra",
-            json!({"shortcuts":[placement_row()],"script":"private-marker"}),
-        ),
-        ("bad--id", good.clone()),
-        ("Upper", good.clone()),
-        (&long, good),
-        ("mixed", json!({"shortcuts":rows})),
-    ]);
-    let body = list(&router(service(&yaml).await), "lead", TOKEN, StatusCode::OK).await;
+    let yaml = serde_yaml::to_string(&json!({
+        "apiVersion":"cuemesh.dev/v1","kind":"Team",
+        "catalogs":{"skills":[
+            {"id":"unknown","prompt_guidance":"p","custom-provider":{"groups":[placement_row()]}},
+            {"id":"wrong-shape","prompt_guidance":"p","custom-provider":{"shortcuts":placement_row()}},
+            {"id":"extra","prompt_guidance":"p","custom-provider":{"shortcuts":[placement_row()],"script":"private-marker"}},
+            {"id":"bad-ns","prompt_guidance":"p","BadNS":{"shortcuts":[placement_row()]}},
+            {"id":"bad--id","prompt_guidance":"p","custom-provider":good},
+            {"id":"Upper","prompt_guidance":"p","custom-provider":good},
+            {"id":long,"prompt_guidance":"p","custom-provider":good},
+            {"id":"mixed","prompt_guidance":"p","custom-provider":{"shortcuts":rows}},
+        ]},
+        "agents":[{"id":"lead","type":"generic","capabilities":{"skills":"supported"},"skills":{"items":[
+            {"ref":"unknown"},{"ref":"wrong-shape"},{"ref":"extra"},{"ref":"bad-ns"},
+            {"ref":"bad--id"},{"ref":"Upper"},{"ref":long},{"ref":"mixed"}
+        ]}}]
+    }))
+    .unwrap();
+    let body = list(
+        &router(service(&yaml).await),
+        "/api/v1/agents/lead/skills",
+        TOKEN,
+        StatusCode::OK,
+    )
+    .await;
     assert_eq!(
         body["home_shortcuts"],
         json!([
-            {"skillId":"mixed","host":"maya","phase":"modeling","group":"gallery"}
+            {"skillId":"mixed","provider":"custom-provider","host":"custom-host","phase":"custom-stage","group":"custom-group"}
         ])
     );
     assert!(!body.to_string().contains("private-"));
@@ -375,11 +460,18 @@ async fn first_32_unique_placements_are_kept_across_the_agent_in_stable_order() 
             })
             .collect(),
     );
-    let result = list(&router(service(&yaml).await), "lead", TOKEN, StatusCode::OK).await;
+    let result = list(
+        &router(service(&yaml).await),
+        "/api/v1/agents/lead/skills",
+        TOKEN,
+        StatusCode::OK,
+    )
+    .await;
     let rows = result["home_shortcuts"].as_array().unwrap();
     assert_eq!(rows.len(), 32);
     for (row, id) in rows.iter().zip(ids) {
         assert_eq!(row["skillId"], id);
-        assert_eq!(row.as_object().unwrap().len(), 4);
+        assert_eq!(row["provider"], "custom-provider");
+        assert_eq!(row.as_object().unwrap().len(), 5);
     }
 }

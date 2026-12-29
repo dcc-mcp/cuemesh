@@ -102,48 +102,53 @@ The feature panels map to these routes.
 
 ### Agent home shortcuts
 
-An optional `buddy.shortcuts` entry in the existing skill catalog describes
-where to offer a draft chip. Bind the skill to each participating agent.
+An optional namespaced `<provider>.shortcuts` entry in the existing skill
+catalog describes where a consumer UI may offer a draft chip. CueMesh stays
+agnostic to product-specific host, stage and group vocabularies; each consumer
+validates its own semantics and defaults. Bind the skill to each participating
+agent.
 
 ```yaml
 apiVersion: cuemesh.dev/v1
 kind: Team
 catalogs:
   skills:
-    - id: maya-scene
+    - id: scene-inspect
       prompt_guidance: "Report selection and scene units."
-      buddy:
+      example-ui:
         shortcuts:
-          - { host: maya, phase: modeling, group: gallery }
+          - { host: custom-host, phase: custom-stage, group: gallery }
 agents:
-  - id: voxy-lead
+  - id: lead-agent
     type: claude
     entrypoints:
       acp: { command: [claude], protocol: claude-cli }
     skills:
-      items: [{ ref: maya-scene, enabled: true }]
+      items: [{ ref: scene-inspect, enabled: true }]
     capabilities: { skills: supported, acp: supported }
 ```
 
-`GET /api/v1/agents/voxy-lead/skills` can return the following top-level
-field alongside `agent_id`, `skills` and `prompt_guidance`.
+`GET /api/v1/agents/lead-agent/skills` (optionally filtered with
+`?provider=example-ui`) can return the following top-level field alongside
+`agent_id`, `skills` and `prompt_guidance`.
 
 ```json
 {
   "home_shortcuts": [
-    {"skillId":"maya-scene","host":"maya","phase":"modeling","group":"gallery"}
+    {"skillId":"scene-inspect","provider":"example-ui","host":"custom-host","phase":"custom-stage","group":"gallery"}
   ]
 }
 ```
 
-The service omits the field when no rows qualify. An ID must occur exactly
-once in this agent's effective inventory, with `source: declared`,
-`enabled: true`, `drift: false`, and be present in the agent's
-`prompt_guidance` list. The catalog supplies `skillId`. The `buddy` object accepts
+The service omits the field when no rows qualify. An invalid `?provider=`
+filter returns 400. An ID must occur exactly once in this agent's effective
+inventory, with `source: declared`, `enabled: true`, `drift: false`, and be
+present in the agent's `prompt_guidance` list. The catalog supplies `skillId`.
+Each namespace key must match `[a-z0-9][a-z0-9_-]{0,63}`, its object accepts
 only `shortcuts`, and each placement accepts exactly `host`, `phase` and
-`group`. Unknown fields invalidate that object or placement. The first 32
-distinct rows follow the agent's guidance order and then placement order.
-IDs, hosts, phases and groups follow the
+`group`. Unknown fields invalidate that namespace object or placement. The
+first 32 distinct rows follow the agent's guidance order, sorted namespace
+order, and placement order. IDs, hosts, phases and groups follow the
 [shared preference rules](inbox-and-settings.md#shared-assistant-skill-shortcuts).
 Listing suggestions never saves pins, installs, enables, loads or runs a skill.
 The client must check the active instance separately.

@@ -96,31 +96,34 @@ profile strings clear the field. An empty locale follows the device language.
 
 `GET /api/v1/settings/preferences` returns `assistant_home` for the authenticated
 account. An unset, cleared or invalid stored value reads as `null` without a
-write. Clients can then show `general` and no pins. An absent key identifies
-an older service. Use the GET response's quoted ETag in `If-Match` when
-patching the same endpoint. Read the new ETag from the PATCH response.
+write. Clients supply their own default stage and empty pin list when reading
+`null`. An absent key identifies an older service. Use the GET response's quoted
+ETag in `If-Match` when patching the same endpoint. Read the new ETag from the
+PATCH response.
 
 ```json
 {
   "assistant_home": {
-    "skillPhase": "modeling",
+    "skillPhase": "custom-stage",
     "skillPins": [
-      {"skillId":"maya-scene","agentId":"voxy-lead","host":"maya","phase":"modeling","group":"shortcuts"}
+      {"skillId":"scene-inspect","agentId":"lead-agent","host":"custom-host","phase":"custom-stage","group":"shortcuts"}
     ]
   }
 }
 ```
 
-PATCH either field or both. Omitted fields keep validated values. A pin
-array replaces the previous list, `[]` clears the list and `assistant_home: null`
-clears both fields. A malformed object rejects the whole patch with 400.
-On 412, reload the current account's preferences before reconciling changes.
+PATCH either field or both. Omitted fields keep validated values (`skillPhase`
+defaults to `null` when no valid preference is stored yet). Setting
+`skillPhase: null` clears only the selected stage. A pin array replaces the
+previous list, `[]` clears the list and `assistant_home: null` clears both
+fields. A malformed object rejects the whole patch with 400. On 412, reload
+the current account's preferences before reconciling changes.
 
-* Both phase fields allow `general`, `concept`, `modeling`, `rigging`, `animation`,
-  `lookdev`, `fx`, `rendering`, `compositing`, `review` and `publish`.
+* `skillPhase` accepts `null` or a consumer-defined slot identifier.
 * Submit up to 32 pins. Exact five-field duplicates collapse in first-seen
-  order. Groups are `shortcuts` and `gallery`. Hosts use `desktop` or a canonical
-  Desktop host ID, such as `maya`, `3dsmax`, `houdini`, `unreal` or `blender`.
+  order. `host`, `phase` and `group` accept lowercase slot identifiers matching
+  `[a-z0-9][a-z0-9_-]{0,63}`. CueMesh does not hard-code product-specific host,
+  stage or group vocabularies; each consumer validates its own semantics.
 * Skill IDs use lowercase ASCII letters and digits separated by single
   hyphens, up to 64 characters. Agent IDs match `[A-Za-z0-9][A-Za-z0-9._:-]{0,95}`
   and exclude `..`. The five identifiers are the only allowed pin fields.

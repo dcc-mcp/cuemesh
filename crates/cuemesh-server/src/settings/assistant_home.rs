@@ -4,87 +4,6 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub(crate) const PIN_LIMIT: usize = 32;
-const PHASES: &[&str] = &[
-    "general",
-    "concept",
-    "modeling",
-    "rigging",
-    "animation",
-    "lookdev",
-    "fx",
-    "rendering",
-    "compositing",
-    "review",
-    "publish",
-];
-
-// Desktop stageSkills/rules.ts accepts desktop or hostKey(id) == id.
-// The canonical HostTheme profile takes precedence over catalog aliases.
-const HOSTS: &[&str] = &[
-    "3dsmax",
-    "aftereffects",
-    "autocad",
-    "blender",
-    "blockbench",
-    "c4d",
-    "capcut",
-    "cascadeur",
-    "clarisse",
-    "clo3d",
-    "comfyui",
-    "davinci",
-    "desktop",
-    "embergen",
-    "epic",
-    "excel",
-    "freecad",
-    "gaea",
-    "gaffer",
-    "gimp",
-    "godot",
-    "houdini",
-    "illustrator",
-    "katana",
-    "kdenlive",
-    "krita",
-    "liquigen",
-    "mari",
-    "marmoset",
-    "marvelous",
-    "material-maker",
-    "maya",
-    "mobu",
-    "modo",
-    "nomad",
-    "nuke",
-    "o3de",
-    "obs",
-    "omniverse",
-    "openscad",
-    "openscreen",
-    "openusd",
-    "photocraft",
-    "photoshop",
-    "powerpoint",
-    "premiere",
-    "renderdoc",
-    "rhino",
-    "roblox-studio",
-    "shogun",
-    "shotgrid",
-    "sketchup",
-    "speedtree",
-    "substance3d_designer",
-    "substance3d_painter",
-    "tiled",
-    "touchdesigner",
-    "tracy",
-    "unity",
-    "unreal",
-    "word",
-    "wwise",
-    "zbrush",
-];
 
 pub(crate) fn valid_skill(id: &str) -> bool {
     id.len() <= 64
@@ -105,20 +24,42 @@ pub(crate) fn valid_agent(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
 }
 
+/// Validates a consumer-defined lowercase slot identifier (host, stage, group,
+/// or extension namespace). CueMesh does not hard-code product vocabularies.
+pub(crate) fn valid_slot(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
+}
+
 pub(crate) fn placement(row: &Value) -> Option<(&str, &str, &str)> {
     let host = row.get("host")?.as_str()?;
     let phase = row.get("phase")?.as_str()?;
     let group = row.get("group")?.as_str()?;
-    (HOSTS.contains(&host) && PHASES.contains(&phase) && matches!(group, "shortcuts" | "gallery"))
-        .then_some((host, phase, group))
+    (valid_slot(host) && valid_slot(phase) && valid_slot(group)).then_some((host, phase, group))
 }
 
 // Validate both ingress and stored data. A malformed historical record
 // must not expose a prefix of a list or unrecognized fields to a client.
 pub(super) fn project(value: &Value) -> Option<Value> {
-    let phase = value.get("skillPhase")?.as_str()?;
-    let rows = value.get("skillPins")?.as_array()?;
-    if value.as_object()?.len() != 2 || !PHASES.contains(&phase) || rows.len() > PIN_LIMIT {
+    let fields = value.as_object()?;
+    if fields
+        .keys()
+        .any(|k| !matches!(k.as_str(), "skillPhase" | "skillPins"))
+    {
+        return None;
+    }
+    let phase = match fields.get("skillPhase") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) if valid_slot(s) => Value::String(s.clone()),
+        _ => return None,
+    };
+    let rows = fields.get("skillPins")?.as_array()?;
+    if rows.len() > PIN_LIMIT {
         return None;
     }
     let mut pins = Vec::with_capacity(rows.len());
@@ -154,8 +95,7 @@ pub(super) fn patch(input: Value, stored: &Value) -> Option<Value> {
     {
         return None;
     }
-    let mut home =
-        project(stored).unwrap_or_else(|| json!({"skillPhase":"general","skillPins":[]}));
+    let mut home = project(stored).unwrap_or_else(|| json!({"skillPhase":null,"skillPins":[]}));
     home.as_object_mut()?.extend(fields);
     let mut clean = project(&home)?;
     if let Some(previous) = stored.as_object() {
