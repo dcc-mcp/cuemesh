@@ -440,24 +440,13 @@ async fn sqlite_append_migration_preserves_existing_settings() {
 #[ignore = "requires disposable non-bypass PostgreSQL database"]
 fn postgres_app_registry_contract() {
     let dsn = std::env::var("CUEMESH_TEST_POSTGRES_DSN").unwrap();
-    // Match the existing migrations fixture: isolate from the other Full
-    // harness contracts in this disposable cluster, not the default schema.
-    let mut raw = postgres::Client::connect(&dsn, postgres::NoTls).unwrap();
-    let schema = format!("app_registry_{}", std::process::id());
-    raw.batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .unwrap();
-    let mut url = url::Url::parse(&dsn).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
+    // Invoke-TenantContracts supplies a dedicated schema owned by its
+    // non-bypass service role in the disposable cluster.
     futures_executor::block_on(async {
-        let store = PostgresStore::open_with_pool_size(url.as_str(), 1)
-            .await
-            .unwrap();
+        let store = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
         store.validate_role().unwrap();
         store.migrate().await.unwrap();
-        let observer = PostgresStore::open_with_pool_size(url.as_str(), 1)
-            .await
-            .unwrap();
+        let observer = PostgresStore::open_with_pool_size(&dsn, 1).await.unwrap();
         lifecycle(&store, &observer).await;
     });
 }

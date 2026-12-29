@@ -101,6 +101,7 @@ function Invoke-TenantContracts {
     # Give each a fresh namespace under the same non-bypass login.
     $cases = @(
         @{ Schema='cm_upgrade'; Target=@('--lib'); Test='postgres_store::tests::postgres_upgrades_notification_history_and_guards_new_tables' }
+        @{ Schema='cm_app_registry'; Target=@('--test','app_registry'); Test='postgres_app_registry_contract' }
         @{ Schema='cm_controls'; Target=@('--test','run_control'); Test='import::postgres_import_keeps_control_and_journal_receipts' }
         @{ Schema='cm_scheduler'; Target=@('--test','scheduler_integration'); Test='postgres_import_keeps_wakes_rewinds_and_sync' }
         @{ Schema='cm_checkpoints'; Target=@('--test','task_checkpoints'); Test='postgres_import_keeps_held_team_receipts' }
@@ -283,7 +284,6 @@ max_connections = 24
         Invoke-RustTest @('--test', 'handoff', 'postgres_handoff_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_handoff_contract'
         return
     }
-    Invoke-RustTest @('--test', 'app_registry', 'postgres_app_registry_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_app_registry_contract'
     Invoke-RustTest @('--test', 'run_control', 'postgres_control_contract', '--', '--ignored', '--exact', '--format=pretty') 'postgres_control_contract'
     Invoke-RustTest @('--lib', 'feed::tests::postgres_feed_memory_contract', '--', '--ignored', '--exact')
     Invoke-RustTest @('--test', 'prompt_recovery', 'postgres_uncertain_prompt_restart', '--', '--ignored', '--exact')
