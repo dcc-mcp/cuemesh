@@ -24,7 +24,7 @@ use cuemesh_core::work_tracker::{
 use cuemesh_persist::{issues::IssueSelection, PersistError};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -37,7 +37,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/v1/issues/import", post(import_external_handler))
         .route(
             "/api/v1/issues/{id}",
-            get(get_issue_handler).patch(patch_issue_handler),
+            get(get_issue_handler)
+                .patch(patch_issue_handler)
+                .delete(delete_issue_handler),
         )
         .route("/api/v1/issues/{id}/sync", post(sync_issue_handler))
         .route("/api/v1/issues/{id}/sessions", post(bind_session_handler))
@@ -876,6 +878,58 @@ async fn patch_issue_handler(
     Ok(Json(
         patch_issue(&state, principal.as_deref(), &id, input).await?,
     ))
+}
+
+async fn delete_issue_handler(
+    ScopedState(state): ScopedState,
+    principal: Option<Extension<Principal>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(delete_issue(&state, principal.as_deref(), &id).await?))
+}
+
+pub(crate) async fn delete_issue(
+    state: &AppState,
+    principal: Option<&Principal>,
+    id: &str,
+) -> Result<Value, ServerError> {
+    let principal = require_write(principal)?;
+    for _ in 0..8 {
+        let current = load_issues_state(state).await?;
+        let resolved =
+            find_issue_id(&current, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+        let mut ids = vec![resolved.clone()];
+        let mut seen = HashSet::from([resolved.clone()]);
+        let mut cursor = 0;
+        while cursor < ids.len() {
+            let parent = ids[cursor].clone();
+            for record in current.records.values() {
+                if record.parent_id.as_deref() == Some(parent.as_str())
+                    && seen.insert(record.id.clone())
+                {
+                    ids.push(record.id.clone());
+                }
+            }
+            cursor += 1;
+        }
+        match state.store.delete_issues(current.revision, ids.clone()).await {
+            Ok(()) => {
+                accounts::record_audit(
+                    state,
+                    &principal,
+                    "issue.delete",
+                    &resolved,
+                    AuditOutcome::Allowed,
+                    BTreeMap::from([("count".into(), json!(ids.len()))]),
+                )
+                .await;
+                return Ok(json!({ "deleted": true, "id": resolved, "count": ids.len() }));
+            }
+            Err(PersistError::StaleRevision) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(PersistError::Conflict("Issue state updated concurrently").into())
 }
 
 pub(crate) async fn patch_issue(

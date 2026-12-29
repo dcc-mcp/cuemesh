@@ -170,6 +170,50 @@ async fn projected_issue_reads_preserve_detail_and_filter_shapes() {
 }
 
 #[tokio::test]
+async fn deleting_an_issue_removes_its_descendants_without_touching_external_bridges() {
+    let (app, _dir) = build_app().await;
+    let (status, parent) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({"title": "Parent issue"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let key = parent["issue"]["key"].as_str().unwrap();
+    let (status, child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({"title": "Child issue", "parent_id": key})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, deleted) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["count"], 2);
+    let (status, list) = send_json(&app, Method::GET, "/api/v1/issues", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["count"], 0);
+    let child_key = child["issue"]["key"].as_str().unwrap();
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{child_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat() {
     // 1. Mock external Jira + TAPD + OpenAI-compatible runtime server
     let mock_router = axum::Router::new()

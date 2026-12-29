@@ -457,6 +457,9 @@ impl Store for PostgresStore {
     ) -> Result<(), PersistError> {
         dispatch!(self, Store::commit_issues, revision, next_seq, changes)
     }
+    async fn delete_issues(&self, revision: i64, ids: Vec<String>) -> Result<(), PersistError> {
+        dispatch!(self, Store::delete_issues, revision, ids)
+    }
     async fn issue_page(
         &self,
         filter: issues::IssueFilter,

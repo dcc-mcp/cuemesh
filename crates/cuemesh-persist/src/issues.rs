@@ -274,6 +274,29 @@ pub(crate) fn commit(
     Ok(())
 }
 
+/// Delete a checked set of local issue records in one optimistic transaction.
+/// External tracker records are deliberately untouched. Callers resolve the
+/// target and any descendants before entering this storage primitive.
+pub(crate) fn delete(
+    connection: &Connection,
+    revision: i64,
+    ids: &[String],
+) -> Result<(), PersistError> {
+    let tx = connection.begin(true)?;
+    if tx.execute(
+        "UPDATE issue_state SET revision=revision+1 WHERE singleton=1 AND revision=?1",
+        [revision],
+    )? != 1
+    {
+        return Err(PersistError::StaleRevision);
+    }
+    for id in ids {
+        tx.execute("DELETE FROM issue_records WHERE id=?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn put(connection: &Connection, r: &IssueRecord) -> Result<(), PersistError> {
     let old_approval_keys = connection
         .prepare("SELECT value FROM issue_terms WHERE issue_id=?1 AND kind='approval_key'")?
