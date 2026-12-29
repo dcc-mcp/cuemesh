@@ -372,6 +372,239 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
 }
 
 #[tokio::test]
+async fn deleting_a_local_issue_skips_unresolved_external_parent_key_collisions() {
+    let mock_tracker = axum::Router::new().route(
+        "/rest/api/3/search",
+        get(|| async {
+            Json(json!({
+                "issues": [
+                    {
+                        "id": "JIRA-601",
+                        "title": "Imported child with colliding parent_key",
+                        "status": "todo",
+                        "priority": "high",
+                        "parent_key": "CM-103"
+                    },
+                    {
+                        "id": "JIRA-602",
+                        "title": "External parent imported later",
+                        "status": "todo",
+                        "priority": "high"
+                    },
+                    {
+                        "id": "JIRA-603",
+                        "title": "Imported child awaiting JIRA-602",
+                        "status": "todo",
+                        "priority": "high",
+                        "parent_key": "JIRA-602"
+                    }
+                ]
+            }))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_tracker).await;
+    });
+
+    let (app, _dir) = build_app().await;
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/custom-runtimes",
+        Some(json!({
+            "id": "collision-test-jira",
+            "name": "Collision Test Jira",
+            "kind": "work-tracker",
+            "enabled": true,
+            "direction": "bidirectional",
+            "config": { "driver": "jira", "base_url": mock_base }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Imported issue whose unresolved external `parent_key` collides with local `CM-103`.
+    let (status, colliding) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/import",
+        Some(json!({
+            "tracker_id": "collision-test-jira",
+            "external_id": "JIRA-601"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{colliding}");
+    assert_eq!(colliding["issue"]["parent_key"], "CM-103");
+    assert_eq!(
+        colliding["issue"]["metadata"]["external_parent_unresolved"],
+        true
+    );
+    let colliding_key = colliding["issue"]["key"].as_str().unwrap().to_owned();
+
+    // Native child linked only by `parent_key` ("CM-103") that also carries an external binding.
+    let (status, bound_native_child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({
+            "title": "Bound native parent_key-only child",
+            "parent_key": "CM-103",
+            "external_binding": {
+                "tracker_id": "collision-test-jira",
+                "driver": "jira",
+                "external_id": "JIRA-900",
+                "external_key": "JIRA-900",
+                "url": "https://example.invalid/browse/JIRA-900",
+                "sync_direction": "bidirectional",
+                "sync_state": "synced",
+                "last_synced_at": null,
+                "remote_status": "todo",
+                "raw_metadata": {}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bound_native_child}");
+    assert!(bound_native_child["issue"]["parent_id"].is_null());
+    assert_eq!(bound_native_child["issue"]["parent_key"], "CM-103");
+    assert!(bound_native_child["issue"]["metadata"]
+        .get("external_parent_unresolved")
+        .is_none());
+    let bound_native_key = bound_native_child["issue"]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Create the unrelated local parent whose key (`CM-103`) collides with `JIRA-601`'s `parent_key`.
+    let (status, local_parent) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({"title": "Unrelated local parent"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let local_parent_key = local_parent["issue"]["key"].as_str().unwrap().to_owned();
+    assert_eq!(local_parent_key, "CM-103");
+
+    // Deleting `CM-103` cascades to the bound native child, but preserves the colliding imported issue.
+    let (status, deleted) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{local_parent_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["count"], 2);
+
+    for gone in [&local_parent_key, &bound_native_key] {
+        let (status, _) =
+            send_json(&app, Method::GET, &format!("/api/v1/issues/{gone}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{gone} should be deleted");
+    }
+
+    let (status, still_here) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{colliding_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        still_here["issue"]["metadata"]["external_parent_unresolved"],
+        true
+    );
+
+    // Reparenting an unresolved imported issue clears `external_parent_unresolved`.
+    let (status, reparented) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/issues/{colliding_key}"),
+        Some(json!({"parent_id": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reparented}");
+    assert!(reparented["issue"]["metadata"]
+        .get("external_parent_unresolved")
+        .is_none());
+
+    // Re-importing an unresolved child after its real external parent is imported resolves it and clears the flag.
+    let (status, ext_child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/import",
+        Some(json!({
+            "tracker_id": "collision-test-jira",
+            "external_id": "JIRA-603"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ext_child}");
+    assert_eq!(
+        ext_child["issue"]["metadata"]["external_parent_unresolved"],
+        true
+    );
+    let ext_child_key = ext_child["issue"]["key"].as_str().unwrap().to_owned();
+
+    let (status, ext_parent) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/import",
+        Some(json!({
+            "tracker_id": "collision-test-jira",
+            "external_id": "JIRA-602"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ext_parent}");
+    let ext_parent_id = ext_parent["issue"]["id"].as_str().unwrap().to_owned();
+    let ext_parent_key = ext_parent["issue"]["key"].as_str().unwrap().to_owned();
+
+    let (status, reimported_child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/import",
+        Some(json!({
+            "tracker_id": "collision-test-jira",
+            "external_id": "JIRA-603"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reimported_child}");
+    assert_eq!(reimported_child["reused"], true);
+    assert_eq!(reimported_child["issue"]["parent_id"], ext_parent_id);
+    assert_eq!(reimported_child["issue"]["parent_key"], ext_parent_key);
+    assert!(reimported_child["issue"]["metadata"]
+        .get("external_parent_unresolved")
+        .is_none());
+
+    // Once resolved locally, deleting the real parent cascades to the imported child.
+    let (status, deleted_resolved) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/issues/{ext_parent_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted_resolved}");
+    assert_eq!(deleted_resolved["count"], 2);
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{ext_child_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn delete_issue_enforces_auth_not_found_and_account_scope_isolation() {
     let owner_token = "issue-delete-owner-token-12345";
     let (app, _dir) = build_app_with_options(Some(owner_token), true).await;

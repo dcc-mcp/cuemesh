@@ -571,11 +571,21 @@ async fn import_external_handler(
     ))
 }
 
+const EXTERNAL_PARENT_UNRESOLVED_KEY: &str = "external_parent_unresolved";
+
+fn is_unresolved_external_parent(record: &IssueRecord) -> bool {
+    record
+        .metadata
+        .get(EXTERNAL_PARENT_UNRESOLVED_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn resolve_local_parent(
     st: &StoredIssuesState,
     tracker_id: &str,
     item: &cuemesh_core::work_tracker::WorkItem,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, bool) {
     if let Some(ext_parent) = item.parent_key.as_deref().or(item.parent_id.as_deref()) {
         if let Some(parent_rec) = st.records.values().find(|rec| {
             rec.external_bindings.iter().any(|b| {
@@ -584,11 +594,15 @@ fn resolve_local_parent(
                         || b.external_key.as_deref() == Some(ext_parent))
             })
         }) {
-            return (Some(parent_rec.id.clone()), Some(parent_rec.key.clone()));
+            return (
+                Some(parent_rec.id.clone()),
+                Some(parent_rec.key.clone()),
+                false,
+            );
         }
-        return (item.parent_id.clone(), item.parent_key.clone());
+        return (item.parent_id.clone(), item.parent_key.clone(), true);
     }
-    (None, None)
+    (None, None, false)
 }
 
 fn binding_project(rec: &IssueRecord, binding: &ExternalIssueBinding) -> Option<String> {
@@ -662,8 +676,9 @@ pub(crate) async fn import_external(
             .collect(),
     };
     let (record, existed) = mutate_issues_state(state, selection, |st| {
-        let (resolved_parent_id, resolved_parent_key) =
+        let (resolved_parent_id, resolved_parent_key, unresolved_external_parent) =
             resolve_local_parent(st, &input.tracker_id, &item);
+        let has_parent_update = resolved_parent_id.is_some() || resolved_parent_key.is_some();
         if let Some(existing_id) = st
             .records
             .iter()
@@ -677,7 +692,7 @@ pub(crate) async fn import_external(
             if let Some(existing) = st.records.get_mut(&existing_id) {
                 existing.kind = item.kind;
                 existing.raw_type = item.raw_type.clone().or_else(|| existing.raw_type.clone());
-                if resolved_parent_id.is_some() || resolved_parent_key.is_some() {
+                if has_parent_update {
                     existing.parent_id = resolved_parent_id.or_else(|| existing.parent_id.clone());
                     existing.parent_key =
                         resolved_parent_key.or_else(|| existing.parent_key.clone());
@@ -692,6 +707,15 @@ pub(crate) async fn import_external(
                 existing.folder = item.folder.clone().or_else(|| existing.folder.clone());
                 for (k, v) in &item.metadata {
                     existing.metadata.insert(k.clone(), v.clone());
+                }
+                if has_parent_update {
+                    if unresolved_external_parent {
+                        existing
+                            .metadata
+                            .insert(EXTERNAL_PARENT_UNRESOLVED_KEY.into(), json!(true));
+                    } else {
+                        existing.metadata.remove(EXTERNAL_PARENT_UNRESOLVED_KEY);
+                    }
                 }
                 for eb in &mut existing.external_bindings {
                     if eb.tracker_id == input.tracker_id && eb.external_id == canonical_external_id
@@ -737,6 +761,12 @@ pub(crate) async fn import_external(
                 bound_at: s.updated_at.clone(),
             });
         }
+        let mut metadata = item.metadata.clone();
+        if unresolved_external_parent {
+            metadata.insert(EXTERNAL_PARENT_UNRESOLVED_KEY.into(), json!(true));
+        } else {
+            metadata.remove(EXTERNAL_PARENT_UNRESOLVED_KEY);
+        }
         let record = IssueRecord {
             id: id.clone(),
             key,
@@ -759,7 +789,7 @@ pub(crate) async fn import_external(
             linked_prs: Vec::new(),
             linked_artifacts: Vec::new(),
             comments: Vec::new(),
-            metadata: item.metadata.clone(),
+            metadata,
             created_at: ts.clone(),
             updated_at: ts.clone(),
         };
@@ -909,7 +939,8 @@ pub(crate) async fn delete_issue(
                 .map(|record| record.key.as_str());
             for record in current.records.values() {
                 let is_child = record.parent_id.as_deref() == Some(parent_id.as_str())
-                    || parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key));
+                    || (!is_unresolved_external_parent(record)
+                        && parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key)));
                 if is_child && seen.insert(record.id.clone()) {
                     ids.push(record.id.clone());
                 }
@@ -996,6 +1027,7 @@ pub(crate) async fn patch_issue(
             if pid.as_deref() != Some(rec.id.as_str()) {
                 rec.parent_id = pid;
                 rec.parent_key = pkey;
+                rec.metadata.remove(EXTERNAL_PARENT_UNRESOLVED_KEY);
             }
         }
         if let Some(st_raw) = input
