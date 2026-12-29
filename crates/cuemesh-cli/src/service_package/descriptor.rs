@@ -129,6 +129,15 @@ impl Trust {
 
 impl Pin {
     pub fn verify(&self, bytes: &[u8]) -> Result<Value> {
+        self.verify_with_host(bytes, env!("CARGO_PKG_VERSION"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_for_host(&self, bytes: &[u8], host_version: &str) -> Result<Value> {
+        self.verify_with_host(bytes, host_version)
+    }
+
+    fn verify_with_host(&self, bytes: &[u8], host_version: &str) -> Result<Value> {
         if hash(bytes) != self.sha256 {
             return Err("descriptor digest mismatch");
         }
@@ -144,7 +153,7 @@ impl Pin {
         {
             return Err("descriptor differs from operator pin");
         }
-        let host = release(env!("CARGO_PKG_VERSION"))?;
+        let host = release(host_version)?;
         if host < release(&p.host_min)? || host >= release(&p.host_before)? {
             return Err("incompatible host version");
         }

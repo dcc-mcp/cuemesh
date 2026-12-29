@@ -7,6 +7,33 @@ const TRUST: &[u8] = include_bytes!("../../../../examples/service-package/trust.
 const REGISTRY: &[u8] = include_bytes!("../../../../examples/service-package/gateway.json");
 const ID: &str = "example-echo";
 
+fn compatible_host_range() -> (String, String) {
+    let host = env!("CARGO_PKG_VERSION");
+    let major: u64 = host.split('.').next().unwrap().parse().unwrap();
+    (host.to_string(), format!("{}.0.0", major + 1))
+}
+
+fn pin_for(base_trust: &[u8], bytes: &[u8], package: &Value) -> Value {
+    let trust: Value = serde_json::from_slice(base_trust).unwrap();
+    let mut p = trust["pins"][0].clone();
+    p["version"] = package["version"].clone();
+    p["id"] = package["connection"]["id"].clone();
+    p["source"] = package["source"].clone();
+    p["sha256"] = json!(hash(bytes));
+    p
+}
+
+fn compatible_package() -> (Vec<u8>, Vec<u8>) {
+    let (host_min, host_before) = compatible_host_range();
+    let mut package: Value = serde_json::from_slice(PACKAGE).unwrap();
+    package["host_min"] = json!(host_min);
+    package["host_before"] = json!(host_before);
+    let bytes = serde_json::to_vec(&package).unwrap();
+    let mut trust: Value = serde_json::from_slice(TRUST).unwrap();
+    trust["pins"] = json!([pin_for(TRUST, &bytes, &package)]);
+    (bytes, serde_json::to_vec(&trust).unwrap())
+}
+
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("routes.json");
@@ -16,16 +43,27 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, path, policy)
 }
 
-fn modified(policy: &Path, update: impl FnOnce(&mut Value)) -> Vec<u8> {
-    let mut package: Value = serde_json::from_slice(PACKAGE).unwrap();
+fn compatible_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+    let (package, trust) = compatible_package();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routes.json");
+    let policy = dir.path().join("trust.json");
+    fs::write(&path, REGISTRY).unwrap();
+    fs::write(&policy, &trust).unwrap();
+    (dir, path, policy, package, trust)
+}
+
+fn modified_from(
+    base_package: &[u8],
+    base_trust: &[u8],
+    policy: &Path,
+    update: impl FnOnce(&mut Value),
+) -> Vec<u8> {
+    let mut package: Value = serde_json::from_slice(base_package).unwrap();
     update(&mut package);
     let bytes = serde_json::to_vec(&package).unwrap();
-    let mut trust: Value = serde_json::from_slice(TRUST).unwrap();
-    let mut p = trust["pins"][0].clone();
-    p["version"] = package["version"].clone();
-    p["id"] = package["connection"]["id"].clone();
-    p["source"] = package["source"].clone();
-    p["sha256"] = json!(hash(&bytes));
+    let mut trust: Value = serde_json::from_slice(base_trust).unwrap();
+    let p = pin_for(base_trust, &bytes, &package);
     if p["version"] == "1.0.0" && p["id"] == ID {
         trust["pins"] = json!([p])
     } else {
@@ -35,12 +73,17 @@ fn modified(policy: &Path, update: impl FnOnce(&mut Value)) -> Vec<u8> {
     bytes
 }
 
+fn modified(policy: &Path, update: impl FnOnce(&mut Value)) -> Vec<u8> {
+    modified_from(PACKAGE, TRUST, policy, update)
+}
+
 #[test]
 fn rejects_incompatible_unsafe_or_ambiguous_packages() {
     let (_dir, path, policy) = fixture();
     let store = Store::open(&path).unwrap();
     for (key, val) in [
         ("host_min", json!("99.0.0")),
+        ("host_before", json!(env!("CARGO_PKG_VERSION"))),
         ("host_before", json!("0.12.0")),
         ("platforms", json!(["unknown"])),
         ("launch", json!("shell")),
@@ -81,8 +124,45 @@ fn rejects_incompatible_unsafe_or_ambiguous_packages() {
 }
 
 #[test]
+fn host_version_bounds_are_half_open_including_1_0_0() {
+    let (_dir, _path, policy) = fixture();
+    let raw_trust = Trust::load(&policy).unwrap();
+    let raw_pin = &raw_trust.pins[0];
+    assert!(raw_pin.verify_for_host(PACKAGE, "0.12.0").is_ok());
+    assert!(raw_pin.verify_for_host(PACKAGE, "0.17.0").is_ok());
+    assert_eq!(
+        raw_pin.verify_for_host(PACKAGE, "0.11.9"),
+        Err("incompatible host version")
+    );
+    assert_eq!(
+        raw_pin.verify_for_host(PACKAGE, "1.0.0"),
+        Err("incompatible host version")
+    );
+    assert_eq!(
+        raw_pin.verify_for_host(PACKAGE, "1.0.1"),
+        Err("incompatible host version")
+    );
+
+    let bytes = modified(&policy, |p| {
+        p["host_min"] = json!("1.0.0");
+        p["host_before"] = json!("2.0.0");
+    });
+    let next_trust = Trust::load(&policy).unwrap();
+    let next_pin = &next_trust.pins[0];
+    assert_eq!(
+        next_pin.verify_for_host(&bytes, "0.17.0"),
+        Err("incompatible host version")
+    );
+    assert!(next_pin.verify_for_host(&bytes, "1.0.0").is_ok());
+    assert_eq!(
+        next_pin.verify_for_host(&bytes, "2.0.0"),
+        Err("incompatible host version")
+    );
+}
+
+#[test]
 fn staged_tampering_and_builtin_collision_fail_closed() {
-    let (_dir, path, policy) = fixture();
+    let (_dir, path, policy, package, _base_trust) = compatible_fixture();
     let trust = Trust::load(&policy).unwrap();
     let p = &trust.pins[0];
     let store = Store::open(&path).unwrap();
@@ -91,7 +171,7 @@ fn staged_tampering_and_builtin_collision_fail_closed() {
         "declared"
     );
     assert!(store.stage(p, b"{}").is_err());
-    store.stage(p, PACKAGE).unwrap();
+    store.stage(p, &package).unwrap();
     assert_eq!(fs::read(&path).unwrap(), REGISTRY);
     let staged = path
         .with_file_name("routes.json.packages")
@@ -101,7 +181,7 @@ fn staged_tampering_and_builtin_collision_fail_closed() {
         store.change(&trust, ID, Some(p), false),
         Err("descriptor digest mismatch")
     );
-    store.stage(p, PACKAGE).unwrap();
+    store.stage(p, &package).unwrap();
     let builtin = json!({"version":1,"connections":[{"id":ID,"protocol":"github","version":"1","target":"org/project"}],"apps":[]});
     fs::write(&path, builtin.to_string()).unwrap();
     assert!(store.change(&trust, ID, Some(p), true).is_err());
@@ -110,8 +190,8 @@ fn staged_tampering_and_builtin_collision_fail_closed() {
 
 #[test]
 fn restart_upgrade_and_rollback_preserve_grants() {
-    let (_dir, path, policy) = fixture();
-    let upgrade = modified(&policy, |p| {
+    let (_dir, path, policy, package, base_trust) = compatible_fixture();
+    let upgrade = modified_from(&package, &base_trust, &policy, |p| {
         p["version"] = json!("2.0.0");
         p["connection"]["name"] = json!("Echo 2")
     });
@@ -119,7 +199,7 @@ fn restart_upgrade_and_rollback_preserve_grants() {
     let first = &trust.pins[0];
     let second = &trust.pins[1];
     let store = Store::open(&path).unwrap();
-    store.stage(first, PACKAGE).unwrap();
+    store.stage(first, &package).unwrap();
     store.stage(second, &upgrade).unwrap();
     store.change(&trust, ID, Some(first), false).unwrap();
     let mut r: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -143,7 +223,7 @@ fn restart_upgrade_and_rollback_preserve_grants() {
         store.inspect(&trust).unwrap()["packages"][1]["enabled"],
         true
     );
-    fs::write(&policy, TRUST).unwrap();
+    fs::write(&policy, &base_trust).unwrap();
     let revoked = Trust::load(&policy).unwrap();
     assert_eq!(
         store.inspect(&revoked).unwrap()["unverified_connections"][0]["state"],
@@ -153,7 +233,7 @@ fn restart_upgrade_and_rollback_preserve_grants() {
         .authorize_read(&revoked, &hash("local-test"), "echo", "echo.read")
         .is_err());
     store.change(&revoked, ID, None, true).unwrap();
-    let incompatible = modified(&policy, |p| {
+    let incompatible = modified_from(&package, &base_trust, &policy, |p| {
         p["version"] = json!("3.0.0");
         p["connection"]["operations"] = json!([]);
         p["connection"]["writes"] = json!(["echo.read"]);
@@ -173,11 +253,13 @@ fn restart_upgrade_and_rollback_preserve_grants() {
 
 #[test]
 fn concurrent_enables_keep_both_connections() {
-    let (_dir, path, policy) = fixture();
-    let other = modified(&policy, |p| p["connection"]["id"] = json!("other"));
+    let (_dir, path, policy, package, base_trust) = compatible_fixture();
+    let other = modified_from(&package, &base_trust, &policy, |p| {
+        p["connection"]["id"] = json!("other")
+    });
     let trust = Trust::load(&policy).unwrap();
     let store = Store::open(&path).unwrap();
-    store.stage(&trust.pins[0], PACKAGE).unwrap();
+    store.stage(&trust.pins[0], &package).unwrap();
     store.stage(&trust.pins[1], &other).unwrap();
     drop(store);
     std::thread::scope(|s| {
@@ -211,11 +293,11 @@ fn concurrent_enables_keep_both_connections() {
 
 #[test]
 fn doctor_and_activation_reject_ambiguous_grants_without_modification() {
-    let (_dir, path, policy) = fixture();
+    let (_dir, path, policy, package, _base_trust) = compatible_fixture();
     let trust = Trust::load(&policy).unwrap();
     let store = Store::open(&path).unwrap();
     let release = &trust.pins[0];
-    store.stage(release, PACKAGE).unwrap();
+    store.stage(release, &package).unwrap();
     let mut r: Value =
         serde_json::from_slice(include_bytes!("../../../../examples/gateway/desktop.json"))
             .unwrap();
@@ -265,10 +347,12 @@ fn builtin_reads_require_exact_grant_and_protocol() {
 #[tokio::test]
 async fn network_install_is_pinned_bounded_and_never_redirects() {
     for status in ["200 OK", "302 Found", "200 oversized"] {
-        let (_dir, path, policy) = fixture();
+        let (_dir, path, policy, package, base_trust) = compatible_fixture();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source = format!("http://{}/descriptor", listener.local_addr().unwrap());
-        let bytes = modified(&policy, |p| p["source"] = json!(source));
+        let bytes = modified_from(&package, &base_trust, &policy, |p| {
+            p["source"] = json!(source)
+        });
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
