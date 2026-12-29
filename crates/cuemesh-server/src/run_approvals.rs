@@ -21,6 +21,10 @@ struct PendingApprovalEntry {
     bound_call: Option<String>,
     title: String,
     detail: String,
+    /// True only when the structured approval contract explicitly declares a
+    /// read-only tool scope (`toolCall.kind` is `read` or `search`). Never
+    /// inferred from presentation title or description text.
+    verified_read_only: bool,
     expires_at: String,
     expires_at_unix: i64,
     options: Vec<ApprovalOptionView>,
@@ -36,6 +40,7 @@ pub(crate) struct PendingApprovalInspect {
     pub(crate) approval_id: String,
     pub(crate) title: String,
     pub(crate) detail: String,
+    pub(crate) verified_read_only: bool,
     pub(crate) allow_option_id: Option<String>,
     pub(crate) deny_option_id: Option<String>,
 }
@@ -189,6 +194,17 @@ pub(super) fn has_allow_option(request: &Value) -> bool {
         .any(is_one_time_allow_option)
 }
 
+fn verified_read_only_scope(params: &Value) -> bool {
+    matches!(
+        params
+            .pointer("/toolCall/kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("read" | "search")
+    )
+}
+
 /// A checked selection; commit still fences expiry, call closure and run cancellation.
 pub(crate) struct PreparedApproval {
     slot: Arc<ApprovalSlot>,
@@ -264,6 +280,7 @@ impl PendingRunApprovals {
                     approval_id: approval_id.clone(),
                     title: entry.title.clone(),
                     detail: entry.detail.clone(),
+                    verified_read_only: entry.verified_read_only,
                     allow_option_id,
                     deny_option_id,
                 }
@@ -716,6 +733,7 @@ pub(super) async fn request_acp_permission(
         .or_else(|| params.get("detail"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    let verified_read_only = verified_read_only_scope(params);
     let (sender, receiver) = tokio::sync::oneshot::channel::<ApprovalReply>();
     let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
@@ -727,6 +745,7 @@ pub(super) async fn request_acp_permission(
             bound_call: task_bound_call(sink.task),
             title: title.to_owned(),
             detail: detail.to_owned(),
+            verified_read_only,
             expires_at: expires_at.clone(),
             expires_at_unix,
             options: options.clone(),
@@ -749,6 +768,7 @@ pub(super) async fn request_acp_permission(
             "approval_id": approval_id,
             "title": redact_secrets(title),
             "detail": redact_secrets(detail),
+            "verified_read_only": verified_read_only,
             "expires_at": expires_at,
             "options": options,
         }),
@@ -1120,6 +1140,7 @@ pub(super) async fn request_pi_ui_request(
             bound_call: task_bound_call(sink.task),
             title: plan.title.clone(),
             detail: plan.detail.clone(),
+            verified_read_only: false,
             expires_at: expires_at.clone(),
             expires_at_unix,
             options: plan.options.clone(),
@@ -1268,6 +1289,7 @@ impl PendingRunApprovals {
             bound_call: bound_call.map(str::to_owned),
             title: "export scene".into(),
             detail: "human approval required".into(),
+            verified_read_only: false,
             expires_at: Utc::now().to_rfc3339(),
             expires_at_unix,
             options: vec![

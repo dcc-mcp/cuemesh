@@ -575,7 +575,7 @@ fn resolve_local_parent(
     st: &StoredIssuesState,
     tracker_id: &str,
     item: &cuemesh_core::work_tracker::WorkItem,
-) -> (Option<String>, Option<String>, bool) {
+) -> (Option<String>, Option<String>) {
     if let Some(ext_parent) = item.parent_key.as_deref().or(item.parent_id.as_deref()) {
         if let Some(parent_rec) = st.records.values().find(|rec| {
             rec.external_bindings.iter().any(|b| {
@@ -584,15 +584,11 @@ fn resolve_local_parent(
                         || b.external_key.as_deref() == Some(ext_parent))
             })
         }) {
-            return (
-                Some(parent_rec.id.clone()),
-                Some(parent_rec.key.clone()),
-                false,
-            );
+            return (Some(parent_rec.id.clone()), Some(parent_rec.key.clone()));
         }
-        return (item.parent_id.clone(), item.parent_key.clone(), true);
+        return (item.parent_id.clone(), item.parent_key.clone());
     }
-    (None, None, false)
+    (None, None)
 }
 
 fn binding_project(rec: &IssueRecord, binding: &ExternalIssueBinding) -> Option<String> {
@@ -666,7 +662,7 @@ pub(crate) async fn import_external(
             .collect(),
     };
     let (record, existed) = mutate_issues_state(state, selection, |st| {
-        let (resolved_parent_id, resolved_parent_key, parent_unresolved) =
+        let (resolved_parent_id, resolved_parent_key) =
             resolve_local_parent(st, &input.tracker_id, &item);
         if let Some(existing_id) = st
             .records
@@ -685,13 +681,6 @@ pub(crate) async fn import_external(
                     existing.parent_id = resolved_parent_id.or_else(|| existing.parent_id.clone());
                     existing.parent_key =
                         resolved_parent_key.or_else(|| existing.parent_key.clone());
-                    if parent_unresolved {
-                        existing
-                            .metadata
-                            .insert("external_parent_unresolved".into(), json!(true));
-                    } else {
-                        existing.metadata.remove("external_parent_unresolved");
-                    }
                 }
                 existing.title = item.title.clone();
                 existing.description = item.description.clone();
@@ -748,10 +737,6 @@ pub(crate) async fn import_external(
                 bound_at: s.updated_at.clone(),
             });
         }
-        let mut metadata = item.metadata.clone();
-        if parent_unresolved {
-            metadata.insert("external_parent_unresolved".into(), json!(true));
-        }
         let record = IssueRecord {
             id: id.clone(),
             key,
@@ -774,7 +759,7 @@ pub(crate) async fn import_external(
             linked_prs: Vec::new(),
             linked_artifacts: Vec::new(),
             comments: Vec::new(),
-            metadata,
+            metadata: item.metadata.clone(),
             created_at: ts.clone(),
             updated_at: ts.clone(),
         };
@@ -923,23 +908,8 @@ pub(crate) async fn delete_issue(
                 .get(&parent_id)
                 .map(|record| record.key.as_str());
             for record in current.records.values() {
-                let has_unresolved_external_parent = record
-                    .metadata
-                    .get("external_parent_unresolved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let is_child = if record.parent_id.as_deref() == Some(parent_id.as_str()) {
-                    true
-                } else if !has_unresolved_external_parent {
-                    // Preserve cascading deletion for native children linked only by parent_key,
-                    // including native issues that also carry external bindings.
-                    parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key))
-                } else {
-                    // Imported tracker issues retain unresolved external parent references in
-                    // parent_key; never cascade-delete them merely because an unrelated local
-                    // issue shares the same key.
-                    false
-                };
+                let is_child = record.parent_id.as_deref() == Some(parent_id.as_str())
+                    || parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key));
                 if is_child && seen.insert(record.id.clone()) {
                     ids.push(record.id.clone());
                 }
@@ -1026,7 +996,6 @@ pub(crate) async fn patch_issue(
             if pid.as_deref() != Some(rec.id.as_str()) {
                 rec.parent_id = pid;
                 rec.parent_key = pkey;
-                rec.metadata.remove("external_parent_unresolved");
             }
         }
         if let Some(st_raw) = input

@@ -67,9 +67,10 @@ pub(crate) async fn post_control(
                 let config = load_live_config(&state)
                     .await
                     .map_err(|_| ServerError::Forbidden)?;
-                let risk = classify_approval_risk(
+                let risk = classify_pending_approval_risk(
                     &pending.title,
                     &pending.detail,
+                    pending.verified_read_only,
                     &config.approval.always_ui,
                 );
                 if !voice_may_approve(&config.approval, risk) {

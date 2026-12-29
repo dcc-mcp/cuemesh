@@ -32,6 +32,7 @@ async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists(
             bound_call: None,
             title: "Read file".into(),
             detail: "Inspect config".into(),
+            verified_read_only: true,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options: vec![
@@ -68,6 +69,7 @@ async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists(
             bound_call: None,
             title: "Read file".into(),
             detail: "Inspect config".into(),
+            verified_read_only: true,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options: vec![ApprovalOptionView {
@@ -116,6 +118,7 @@ async fn register(
             bound_call: None,
             title: "Run command: ls".into(),
             detail: "Inspect workspace".into(),
+            verified_read_only: false,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options,

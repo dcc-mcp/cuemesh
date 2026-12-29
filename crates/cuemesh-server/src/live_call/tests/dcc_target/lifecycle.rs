@@ -76,6 +76,25 @@ async fn pending_options(
     String,
     impl Future<Output = Result<Option<Value>, ServerError>>,
 ) {
+    let params = json!({
+        "toolCall": {
+            "title": "Read scene",
+            "kind": "read"
+        },
+        "options": options
+    });
+    pending_with_params(state, call, params).await
+}
+
+async fn pending_with_params(
+    state: &AppState,
+    call: &ActiveCall,
+    params: Value,
+) -> (
+    String,
+    String,
+    impl Future<Output = Result<Option<Value>, ServerError>>,
+) {
     let (_, Json(turn)) = say(state, call, "first", "inspect the scene")
         .await
         .unwrap();
@@ -90,10 +109,6 @@ async fn pending_options(
     let owner = state.clone();
     let mut waiting = Box::pin(async move {
         let privacy = stream_privacy::Stream::new(&owner);
-        let params = json!({
-            "title":"Read scene",
-            "options":options
-        });
         run_approvals::request_acp_permission(
             DeltaSink {
                 store: owner.store.as_ref(),

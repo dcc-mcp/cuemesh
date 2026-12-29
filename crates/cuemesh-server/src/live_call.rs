@@ -376,47 +376,65 @@ impl ApprovalRisk {
     }
 }
 
-pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -> ApprovalRisk {
-    let combined = format!("{title} {detail}").to_lowercase();
+fn has_always_ui_marker(combined: &str, always_ui: &[String]) -> bool {
     if always_ui
         .iter()
         .any(|kw| !kw.trim().is_empty() && combined.contains(&kw.trim().to_lowercase()))
     {
-        return ApprovalRisk::AlwaysUi;
+        return true;
     }
     const ELEVATED_UI_ONLY_MARKERS: &[&str] = &[
         "elevated permissions",
         "permissions:",
         "open url:",
         "confirm external url",
+        "transmit",
+        "send",
+        "upload",
+        "export",
     ];
-    if ELEVATED_UI_ONLY_MARKERS
+    ELEVATED_UI_ONLY_MARKERS
         .iter()
         .any(|marker| combined.contains(marker))
-    {
-        return ApprovalRisk::AlwaysUi;
-    }
+}
+
+fn has_write_keyword(combined: &str) -> bool {
     const WRITE_KEYWORDS: &[&str] = &[
         "write", "edit", "modify", "create", "save", "exec", "command", "bash", "shell", "install",
         "commit", "push", "patch", "apply", "update", "move", "rename",
     ];
-    if WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+    WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -> ApprovalRisk {
+    let combined = format!("{title} {detail}").to_lowercase();
+    if has_always_ui_marker(&combined, always_ui) {
+        return ApprovalRisk::AlwaysUi;
+    }
+    if has_write_keyword(&combined) {
         return ApprovalRisk::Write;
     }
-    const READ_KEYWORDS: &[&str] = &[
-        "read", "list", "inspect", "view", "get", "query", "search", "find", "show", "check",
-        "status", "describe", "fetch", "stat", "info", "lookup",
-    ];
-    // Match read keywords only in the requested operation title so incidental words
-    // in descriptions (e.g. "View messages before continuing") cannot downgrade risk.
-    let title_lower = title.to_lowercase();
-    if title_lower
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| READ_KEYWORDS.contains(&word))
-    {
+    // A presentation title alone is never an authoritative capability risk;
+    // untyped, ambiguous, or mixed requests require explicit UI confirmation.
+    ApprovalRisk::AlwaysUi
+}
+
+pub fn classify_pending_approval_risk(
+    title: &str,
+    detail: &str,
+    verified_read_only: bool,
+    always_ui: &[String],
+) -> ApprovalRisk {
+    let combined = format!("{title} {detail}").to_lowercase();
+    if has_always_ui_marker(&combined, always_ui) {
+        return ApprovalRisk::AlwaysUi;
+    }
+    if has_write_keyword(&combined) {
+        return ApprovalRisk::Write;
+    }
+    if verified_read_only {
         return ApprovalRisk::Read;
     }
-    // Unknown operations require explicit UI confirmation.
     ApprovalRisk::AlwaysUi
 }
 
@@ -2835,8 +2853,12 @@ async fn submit_live_input(
                 .await?;
         }
         let config = load_live_config(&state).await?;
-        let risk =
-            classify_approval_risk(&pending.title, &pending.detail, &config.approval.always_ui);
+        let risk = classify_pending_approval_risk(
+            &pending.title,
+            &pending.detail,
+            pending.verified_read_only,
+            &config.approval.always_ui,
+        );
         match intent {
             VoiceApprovalIntent::Approve => {
                 let actor = crate::artifacts::mcp_provider::require_scoped_approver(
@@ -4005,7 +4027,17 @@ fn spawn_reply_follower(
                                 )
                             };
                             let cfg = load_live_config(&state).await.unwrap_or_default();
-                            let risk = classify_approval_risk(title, detail, &cfg.approval.always_ui);
+                            let verified_read_only = ev
+                                .data
+                                .get("verified_read_only")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let risk = classify_pending_approval_risk(
+                                title,
+                                detail,
+                                verified_read_only,
+                                &cfg.approval.always_ui,
+                            );
                             let has_allow_option = run_approvals::has_allow_option(&ev.data);
                             let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
                             call.upstream
@@ -4476,10 +4508,39 @@ agents:
         };
         assert_eq!(
             classify_approval_risk("List scene objects", "inspect camera", &cfg.always_ui),
+            ApprovalRisk::AlwaysUi
+        );
+        assert_eq!(
+            classify_pending_approval_risk(
+                "List scene objects",
+                "inspect camera",
+                true,
+                &cfg.always_ui
+            ),
             ApprovalRisk::Read
         );
         assert!(voice_may_approve(&cfg, ApprovalRisk::Read));
         assert!(!voice_may_approve(&cfg, ApprovalRisk::Write));
+
+        // Mixed read + egress titles must never be classified as Read, with or without read scope.
+        assert_eq!(
+            classify_pending_approval_risk(
+                "Read and transmit private records",
+                "Send records to a remote recipient",
+                false,
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
+        assert_eq!(
+            classify_pending_approval_risk(
+                "Read and transmit private records",
+                "Send records to a remote recipient",
+                true,
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
 
         let delete_risk =
             classify_approval_risk("Delete material", "remove shader", &cfg.always_ui);
