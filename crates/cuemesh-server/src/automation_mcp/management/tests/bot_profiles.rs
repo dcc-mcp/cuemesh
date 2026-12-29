@@ -51,7 +51,7 @@ async fn selected_runtime_is_real_and_shared_with_native_profiles_without_inheri
         json!([{"template_id":"buddy"},{"template_id":"worker"},{"template_id":"model"}])
     );
     assert_eq!(list["truncated"], false);
-    assert_eq!(list["profession_catalog"]["version"], 1);
+    assert_eq!(list["profession_catalog"]["version"], 2);
     for item in list["runtimes"].as_array().unwrap() {
         assert!(directory["templates"]
             .as_array()
@@ -127,16 +127,60 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
     let f = Fixture::new().await;
     let scope = f.lead().await;
     let list = call(&scope, "list_bot_runtimes", json!({}), false).await;
+    let categories = list["profession_catalog"]["categories"].as_array().unwrap();
+    let category_ids: Vec<_> = categories
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        category_ids,
+        vec!["art", "qa", "engineering", "game-design"]
+    );
+    for category in categories {
+        for field in ["name", "name_zh", "description", "description_zh"] {
+            assert!(
+                category[field]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty()),
+                "category {} missing {field}",
+                category["id"]
+            );
+        }
+    }
     let recipes = list["profession_catalog"]["templates"].as_array().unwrap();
     let ids: std::collections::BTreeSet<_> =
         recipes.iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 7);
+    assert_eq!(ids.len(), 10);
     assert_eq!(ids.len(), recipes.len());
+    let art_ids: std::collections::BTreeSet<_> = recipes
+        .iter()
+        .filter(|p| p["category"] == "art")
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        art_ids,
+        std::collections::BTreeSet::from([
+            "generalist",
+            "modeling",
+            "material",
+            "rigging-animation",
+            "vfx",
+            "lighting-rendering",
+            "technical-artist-qa",
+        ])
+    );
     assert_eq!(
         list["profession_catalog"]["skill_binding_status"],
         "not_granted_by_template"
     );
+    assert_eq!(list["profession_catalog"]["custom_supported"], true);
     for recipe in recipes {
+        assert!(
+            category_ids.contains(&recipe["category"].as_str().unwrap_or("")),
+            "recipe {} has unknown category {}",
+            recipe["id"],
+            recipe["category"]
+        );
         assert!(recipe["version"].as_u64().is_some_and(|v| v >= 1));
         for field in [
             "name",
@@ -180,7 +224,17 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
     let existing_sessions = f.state.store.list_sessions().await.unwrap().len();
     let existing_tasks = f.state.store.list_tasks().await.unwrap().len();
     let mut bots = Vec::new();
-    for (profession_id, name) in [("modeling", "Modeling Fixture"), ("vfx", "VFX Fixture")] {
+    for (profession_id, expected_category, name) in [
+        ("modeling", "art", "Modeling Fixture"),
+        ("vfx", "art", "VFX Fixture"),
+        ("qa-engineer", "qa", "QA Fixture"),
+        (
+            "engineering-developer",
+            "engineering",
+            "Engineering Fixture",
+        ),
+        ("game-designer", "game-design", "Design Fixture"),
+    ] {
         let receipt = call(
             &scope,
             "create_bot",
@@ -188,6 +242,7 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
             false,
         )
         .await;
+        assert_eq!(receipt["category"], expected_category);
         assert_eq!(receipt["profession_id"], profession_id);
         assert_eq!(receipt["skill_binding_status"], "not_granted_by_template");
         let id = receipt["id"].as_str().unwrap().to_owned();
@@ -229,6 +284,12 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
     let (_, profiles) = f.state.store.settings("custom-agents").await.unwrap();
     assert_eq!(profiles[&bots[0]]["profession_id"], "modeling");
     assert_eq!(profiles[&bots[1]]["profession_id"], "vfx");
+    assert_eq!(profiles[&bots[2]]["profession_id"], "qa-engineer");
+    assert_eq!(profiles[&bots[3]]["profession_id"], "engineering-developer");
+    assert_eq!(profiles[&bots[4]]["profession_id"], "game-designer");
+    // Persisted profiles keep no silent category migration field; previously
+    // saved art profiles load unchanged under the v2 catalog.
+    assert!(profiles[&bots[0]].get("category").is_none());
 
     // Updating a saved Bot via PATCH /api/v1/agents/{id} persists the edit
     // without clearing its profession_id, tag or restricted capabilities.

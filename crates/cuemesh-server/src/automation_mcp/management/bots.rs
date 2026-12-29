@@ -253,6 +253,9 @@ pub(in crate::automation_mcp) async fn call(
             .await?;
             let mut receipt = json!({"id":id,"name":name,"template_id":template_id});
             if let Some(profession_id) = input.profession_id {
+                if let Some(category) = custom_agents::profession_category(&profession_id) {
+                    receipt["category"] = json!(category);
+                }
                 receipt["profession_id"] = json!(profession_id);
                 receipt["skill_binding_status"] = json!("not_granted_by_template");
             }

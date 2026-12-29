@@ -3,7 +3,7 @@ use serde_json::Map;
 use std::borrow::Cow;
 
 mod bots;
-pub(super) use bots::{create_bot, profession_catalog};
+pub(super) use bots::{create_bot, profession_catalog, profession_category};
 
 const KEY: &str = "custom-agents";
 const PREFIX: &str = "custom-";
