@@ -239,24 +239,38 @@ impl From<PersistError> for LiveCallError {
     }
 }
 
+fn default_approval_mode_on_deserialize() -> String {
+    "ui".into()
+}
+
+fn default_voice_max_risk() -> String {
+    "read".into()
+}
+
+fn default_always_ui() -> Vec<String> {
+    DEFAULT_ALWAYS_UI.iter().map(|s| (*s).to_owned()).collect()
+}
+
 /// Global live-call approval configuration stored in `live:config`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
 pub struct LiveApprovalConfig {
     /// `ui` | `voice` | `auto`
+    #[serde(default = "default_approval_mode_on_deserialize")]
     pub mode: String,
     /// `none` | `read` | `write`
+    #[serde(default = "default_voice_max_risk")]
     pub voice_max_risk: String,
     /// Operations that can never be approved by voice.
+    #[serde(default = "default_always_ui")]
     pub always_ui: Vec<String>,
 }
 
 impl Default for LiveApprovalConfig {
     fn default() -> Self {
         Self {
-            mode: "ui".into(),
-            voice_max_risk: "read".into(),
-            always_ui: DEFAULT_ALWAYS_UI.iter().map(|s| (*s).to_owned()).collect(),
+            mode: "voice".into(),
+            voice_max_risk: default_voice_max_risk(),
+            always_ui: default_always_ui(),
         }
     }
 }
@@ -389,7 +403,18 @@ pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -
     if WRITE_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
         return ApprovalRisk::Write;
     }
-    ApprovalRisk::Read
+    const READ_KEYWORDS: &[&str] = &[
+        "read", "list", "inspect", "view", "get", "query", "search", "find", "show", "check",
+        "status", "describe", "fetch", "stat", "info", "lookup",
+    ];
+    if combined
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| READ_KEYWORDS.contains(&word))
+    {
+        return ApprovalRisk::Read;
+    }
+    // Unknown operations require explicit UI confirmation.
+    ApprovalRisk::AlwaysUi
 }
 
 pub fn voice_may_approve(config: &LiveApprovalConfig, risk: ApprovalRisk) -> bool {
@@ -1464,6 +1489,9 @@ struct ActiveCall {
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
     /// follower cancellation events do not speak a duplicate announcement.
     announced_cancelled: Mutex<std::collections::HashSet<String>>,
+    /// Approval IDs announced on this call so an unrelated "yes" spoken before
+    /// the card is presented cannot approve it.
+    announced_approvals: Mutex<std::collections::HashSet<String>>,
     /// Tracks the optional `liveVideoV1` share binding and fenced closed generations.
     video: Mutex<video::LiveVideoShareTracker>,
     closed: std::sync::atomic::AtomicBool,
@@ -2154,6 +2182,7 @@ pub(super) async fn create_session(
         #[cfg(test)]
         before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
+        announced_approvals: Mutex::new(std::collections::HashSet::new()),
         video: Mutex::new(video::LiveVideoShareTracker::new(accepted_video.clone())),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2809,10 +2838,15 @@ async fn submit_live_input(
                     &state,
                     Some(principal),
                 )?;
+                let announced = call
+                    .announced_approvals
+                    .lock()
+                    .await
+                    .contains(&pending.approval_id);
                 if let Some(opt_id) = pending
                     .allow_option_id
                     .as_deref()
-                    .filter(|_| voice_may_approve(&config.approval, risk))
+                    .filter(|_| announced && voice_may_approve(&config.approval, risk))
                 {
                     call.decide(&state, &pending, opt_id, "allow", &actor)
                         .await?;
@@ -3984,6 +4018,14 @@ fn spawn_reply_follower(
                                 )
                             };
                             call.upstream.append_speech(spoken_prompt).await;
+                            if let Some(approval_id) =
+                                ev.data.get("approval_id").and_then(Value::as_str)
+                            {
+                                call.announced_approvals
+                                    .lock()
+                                    .await
+                                    .insert(approval_id.to_owned());
+                            }
                         }
                         "prompt.completed" => {
                             if !model_reported {
@@ -4444,6 +4486,23 @@ agents:
         };
         assert!(!voice_may_approve(&auto_cfg, ApprovalRisk::AlwaysUi));
         assert!(voice_may_approve(&auto_cfg, ApprovalRisk::Write));
+
+        // Unknown-risk confirmations without positive read markers require UI.
+        assert_eq!(
+            classify_approval_risk(
+                "Clear session?",
+                "All messages will be lost.",
+                &cfg.always_ui
+            ),
+            ApprovalRisk::AlwaysUi
+        );
+        assert!(!voice_may_approve(&cfg, ApprovalRisk::AlwaysUi));
+        assert!(!voice_may_approve(&auto_cfg, ApprovalRisk::AlwaysUi));
+        // Substrings like "thread" must not match the "read" keyword.
+        assert_eq!(
+            classify_approval_risk("Reset thread state", "", &cfg.always_ui),
+            ApprovalRisk::AlwaysUi
+        );
     }
 
     #[tokio::test]
@@ -4765,7 +4824,7 @@ agents:
         let (backend, _, _) = StubBackend::ok("v=0\r\n");
         let app = router(test_state(backend).await);
 
-        // Default live config is ui + read
+        // Default live config is voice + read
         let get_cfg = app
             .clone()
             .oneshot(
@@ -4784,8 +4843,52 @@ agents:
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(cfg.approval.mode, "ui");
+        assert_eq!(cfg.approval.mode, "voice");
         assert_eq!(cfg.approval.voice_max_risk, "read");
+
+        // Store UI-only mode, then PATCH approval without `mode`: mode stays `ui`.
+        let ui_cfg = LiveConfig {
+            approval: LiveApprovalConfig {
+                mode: "ui".into(),
+                voice_max_risk: "read".into(),
+                always_ui: vec!["delete".into()],
+            },
+            ..Default::default()
+        };
+        let set_ui = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&ui_cfg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_ui.status(), StatusCode::OK);
+
+        let partial_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/live/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"approval":{"always_ui":["delete"]}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial_patch.status(), StatusCode::OK);
+        let after_partial: LiveConfig = serde_json::from_slice(
+            &axum::body::to_bytes(partial_patch.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_partial.approval.mode, "ui");
 
         // Update live config to voice + write
         let updated = LiveConfig {

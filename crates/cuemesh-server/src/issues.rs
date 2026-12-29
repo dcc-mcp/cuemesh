@@ -908,8 +908,17 @@ pub(crate) async fn delete_issue(
                 .get(&parent_id)
                 .map(|record| record.key.as_str());
             for record in current.records.values() {
-                let is_child = record.parent_id.as_deref() == Some(parent_id.as_str())
-                    || parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key));
+                let is_child = if record.parent_id.as_deref() == Some(parent_id.as_str()) {
+                    true
+                } else if record.external_bindings.is_empty() {
+                    // Preserve cascading deletion for native children linked only by parent_key.
+                    parent_key.is_some_and(|key| record.parent_key.as_deref() == Some(key))
+                } else {
+                    // Imported tracker issues retain unresolved external parent references in
+                    // parent_key; never cascade-delete them merely because an unrelated local
+                    // issue shares the same key.
+                    false
+                };
                 if is_child && seen.insert(record.id.clone()) {
                     ids.push(record.id.clone());
                 }

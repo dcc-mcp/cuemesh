@@ -209,6 +209,15 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
                             "title": "External parent ticket",
                             "status": "todo",
                             "priority": "high"
+                        },
+                        {
+                            "key": "JIRA-502",
+                            "fields": {
+                                "summary": "External child with colliding parent key",
+                                "status": { "name": "To Do" },
+                                "priority": { "name": "Medium" },
+                                "parent": { "id": "ext-unimported-parent", "key": "CM-104" }
+                            }
                         }
                     ]
                 }))
@@ -267,18 +276,34 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     assert_eq!(status, StatusCode::OK, "{imported}");
     let imported_key = imported["issue"]["key"].as_str().unwrap().to_owned();
 
-    // Child created with only `parent_key` referencing the future parent (`CM-103`).
+    // Import a Jira child whose unimported external parent key happens to match the upcoming
+    // local issue key `CM-104`. Deleting local `CM-104` must NOT cascade to this imported issue.
+    let (status, imported_child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues/import",
+        Some(json!({
+            "tracker_id": "delete-test-jira",
+            "external_id": "JIRA-502"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported_child}");
+    let imported_child_key = imported_child["issue"]["key"].as_str().unwrap().to_owned();
+    assert_eq!(imported_child["issue"]["parent_key"], "CM-104");
+
+    // Child created with only `parent_key` referencing the future parent (`CM-104`).
     // `issues::detail` treats `parent_key` matches as subtasks even when `parent_id` is None.
     let (status, key_only_child) = send_json(
         &app,
         Method::POST,
         "/api/v1/issues",
-        Some(json!({"title": "Parent-key linked child", "parent_key": "CM-103"})),
+        Some(json!({"title": "Parent-key linked child", "parent_key": "CM-104"})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert!(key_only_child["issue"]["parent_id"].is_null());
-    assert_eq!(key_only_child["issue"]["parent_key"], "CM-103");
+    assert_eq!(key_only_child["issue"]["parent_key"], "CM-104");
     let key_only_child_key = key_only_child["issue"]["key"].as_str().unwrap().to_owned();
 
     let (status, parent) = send_json(
@@ -290,7 +315,7 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let parent_key = parent["issue"]["key"].as_str().unwrap().to_owned();
-    assert_eq!(parent_key, "CM-103");
+    assert_eq!(parent_key, "CM-104");
 
     let (status, child) = send_json(
         &app,
@@ -347,11 +372,19 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
         assert_eq!(status, StatusCode::NOT_FOUND, "{gone} should be deleted");
     }
 
-    // Unrelated issue with a different `parent_key` and the imported external issue remain untouched.
+    // Unrelated issue with a different `parent_key` and the imported external issues remain untouched.
     let (status, _) = send_json(
         &app,
         Method::GET,
         &format!("/api/v1/issues/{unrelated_key}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{imported_child_key}"),
         None,
     )
     .await;

@@ -144,6 +144,25 @@ fn approval_choice(value: &str) -> Option<&'static str> {
     }
 }
 
+fn is_broad_allow_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "allow_always" | "allow always" | "acceptforsession" | "allow for session"
+    )
+}
+
+fn is_one_time_allow_option(opt: &ApprovalOptionView) -> bool {
+    if classify_approval_option(opt) != Some("allow") {
+        return false;
+    }
+    if let Some(kind) = opt.kind.as_deref() {
+        if approval_choice(kind) == Some("allow") {
+            return !is_broad_allow_value(kind);
+        }
+    }
+    !is_broad_allow_value(&opt.id) && !is_broad_allow_value(&opt.label)
+}
+
 fn classify_entry_option(
     entry: &PendingApprovalEntry,
     opt: &ApprovalOptionView,
@@ -167,7 +186,7 @@ fn task_bound_call(task: &TaskRecord) -> Option<String> {
 pub(super) fn has_allow_option(request: &Value) -> bool {
     parse_permission_options(request)
         .iter()
-        .any(|option| classify_approval_option(option) == Some("allow"))
+        .any(is_one_time_allow_option)
 }
 
 /// A checked selection; commit still fences expiry, call closure and run cancellation.
@@ -229,7 +248,10 @@ impl PendingRunApprovals {
                 let allow_option_id = entry
                     .options
                     .iter()
-                    .find(|o| classify_entry_option(entry, o) == Some("allow"))
+                    .find(|o| {
+                        classify_entry_option(entry, o) == Some("allow")
+                            && is_one_time_allow_option(o)
+                    })
                     .map(|o| o.id.clone());
                 let deny_option_id = entry
                     .options

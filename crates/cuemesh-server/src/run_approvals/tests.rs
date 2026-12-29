@@ -7,6 +7,8 @@ fn spoken_prompt_and_resolution_share_the_same_option_semantics() {
     for (kind, id, label, expected) in [
         ("REJECT_ONCE", "accept", "Approve", false),
         ("allow_once", "decline", "Reject", true),
+        ("allow_always", "allow_always", "Allow always", false),
+        ("acceptForSession", "session", "Allow for session", false),
         ("custom", "unapproved", "Not allowed", false),
         ("custom", "accept", "Deny", false),
         ("custom", "custom", "Approve", true),
@@ -14,6 +16,76 @@ fn spoken_prompt_and_resolution_share_the_same_option_semantics() {
         let request = json!({"options":[{"kind":kind,"id":id,"label":label}]});
         assert_eq!(has_allow_option(&request), expected, "{request}");
     }
+}
+
+#[tokio::test]
+async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists() {
+    let approvals = PendingRunApprovals::default();
+    let (tx1, _rx1) = tokio::sync::oneshot::channel();
+    let slot1 = ApprovalSlot::new(("run_always_first".into(), "appr_1".into()));
+    approvals.0.lock().await.insert(
+        slot1.key.clone(),
+        PendingApprovalEntry {
+            slot: slot1,
+            session_id: "ses_scope".into(),
+            attempt: 1,
+            bound_call: None,
+            title: "Read file".into(),
+            detail: "Inspect config".into(),
+            expires_at: timestamp_after_seconds(120),
+            expires_at_unix: Utc::now().timestamp() + 120,
+            options: vec![
+                ApprovalOptionView {
+                    id: "always".into(),
+                    label: "Allow always".into(),
+                    kind: Some("allow_always".into()),
+                    accepts_text: false,
+                },
+                ApprovalOptionView {
+                    id: "once".into(),
+                    label: "Allow once".into(),
+                    kind: Some("allow_once".into()),
+                    accepts_text: false,
+                },
+            ],
+            value_option_ids: std::collections::HashSet::new(),
+            text_option_ids: std::collections::HashSet::new(),
+            sender: tx1,
+        },
+    );
+    let peek = approvals.peek_for_call("ses_scope", None).await.unwrap();
+    assert_eq!(peek.allow_option_id.as_deref(), Some("once"));
+
+    let approvals_only_broad = PendingRunApprovals::default();
+    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    let slot2 = ApprovalSlot::new(("run_always_only".into(), "appr_2".into()));
+    approvals_only_broad.0.lock().await.insert(
+        slot2.key.clone(),
+        PendingApprovalEntry {
+            slot: slot2,
+            session_id: "ses_scope".into(),
+            attempt: 1,
+            bound_call: None,
+            title: "Read file".into(),
+            detail: "Inspect config".into(),
+            expires_at: timestamp_after_seconds(120),
+            expires_at_unix: Utc::now().timestamp() + 120,
+            options: vec![ApprovalOptionView {
+                id: "always".into(),
+                label: "Allow always".into(),
+                kind: Some("allow_always".into()),
+                accepts_text: false,
+            }],
+            value_option_ids: std::collections::HashSet::new(),
+            text_option_ids: std::collections::HashSet::new(),
+            sender: tx2,
+        },
+    );
+    let peek_broad = approvals_only_broad
+        .peek_for_call("ses_scope", None)
+        .await
+        .unwrap();
+    assert!(peek_broad.allow_option_id.is_none());
 }
 
 async fn register(
