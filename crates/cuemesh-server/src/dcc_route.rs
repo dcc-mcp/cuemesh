@@ -133,6 +133,60 @@ impl Target {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RuntimeQuery {
+    app: String,
+    instance_id: String,
+    host_pid: u32,
+}
+
+/// Preflight a new conversation without starting a runner, loading a skill or
+/// issuing any grant. Dispatch rechecks both the runtime and the registration.
+pub(super) async fn runtime(
+    accounts::ScopedState(state): accounts::ScopedState,
+    Path(id): Path<String>,
+    Query(query): Query<RuntimeQuery>,
+) -> Result<Response, ServerError> {
+    engine_selection::local(&state)?;
+    let RuntimeQuery {
+        app,
+        instance_id,
+        host_pid,
+    } = query;
+    if host_pid == 0
+        || !studio::supports_scene_inventory(&app)
+        || !Uuid::parse_str(&instance_id).is_ok_and(|v| !v.is_nil() && v.to_string() == instance_id)
+    {
+        return Err(invalid());
+    }
+    let directory = custom_agents::for_agent(&state, &id).await?;
+    let agent = directory.agent(&id)?;
+    state.require_provider(agent, Operation::Read)?;
+    require_scoped_runtime(&state, &directory, agent).await?;
+    let entry = &agent.entrypoints["acp"];
+    let protocol = if is_claude_cli(entry) {
+        "claude-cli"
+    } else {
+        "codex-app-server"
+    };
+    Target {
+        app: app.clone(),
+        id: instance_id.clone(),
+        pid: host_pid,
+    }
+    .launch(&state)
+    .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "agent_id":id,"app":app,"instance_id":instance_id,"host_pid":host_pid,
+            "protocol":protocol,"scope":"bound-read"
+        })),
+    )
+        .into_response())
+}
+
 pub(super) async fn require_scoped_runtime(
     state: &AppState,
     directory: &Directory,
@@ -211,14 +265,8 @@ pub(super) async fn require_scoped_runtime(
 /// can use the provider settings behind that catalog. Never read credentials in
 /// CueMesh or project them into argv, manifests, events or the panel.
 fn owner_model_settings(state: &AppState, entry: &cuemesh_manifest::Entrypoint) -> bool {
-    state.mode == "local"
-        && state
-            .bind
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|addr| addr.ip().is_loopback())
+    engine_selection::local(state).is_ok()
         && state.allows_anonymous_owner()
-        && state.scope.account_id == accounts::DEFAULT_ACCOUNT_ID
-        && state.isolation.is_none()
         && state.deployment.as_ref().is_some_and(|contract| {
             let servers = &contract.accessible_resources.mcp_servers;
             contract.read_only() && servers.len() == 1 && servers.contains_key("dcc")

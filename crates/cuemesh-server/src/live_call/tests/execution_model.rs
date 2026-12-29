@@ -18,6 +18,7 @@ async fn open(state: &AppState) -> (String, Arc<ActiveCall>) {
     .await;
     assert_eq!(status, StatusCode::OK, "{initial}");
     assert_eq!(initial["modelRevision"], 0);
+    assert_eq!(initial["voiceModelVerified"], false);
     let id = initial["callId"].as_str().unwrap();
     let call = state.live_calls.calls.lock().await[id].clone();
     (format!("{CALLS}/{id}"), call)
@@ -170,7 +171,8 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
         result({data:["alpha","beta","wrong","hidden"].map(model => ({
             model, displayName:model, isDefault:model === "alpha", hidden:model === "hidden",
             defaultReasoningEffort:"medium",
-            supportedReasoningEfforts:model === "wrong" ? [] : [{reasoningEffort:"medium"}]
+            supportedReasoningEfforts:model === "wrong" ? [] :
+                (model === "alpha" ? ["medium","high"] : ["low","medium"]).map(reasoningEffort => ({reasoningEffort}))
         })), nextCursor:null});
     }
     if (method === "thread/start") {
@@ -232,9 +234,24 @@ agents:
         assert_eq!(error["model"], "alpha");
         assert_eq!(error["modelRevision"], 0);
     }
+    let (status, selected) = request(
+        &state,
+        "PATCH",
+        &path,
+        json!({"model":"alpha","effort":"high"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["modelRevision"], 0);
+    assert_eq!(selected["effort"], "high");
     for model in ["beta", "wrong"] {
         let (status, patch) = request(&state, "PATCH", &path, json!({"model":model})).await;
         assert_eq!(status, StatusCode::OK, "{patch}");
+        if model == "beta" {
+            assert_eq!(patch["effort"], "medium");
+        } else {
+            assert!(patch["effort"].is_null());
+        }
         let turn = say(&state, &path, model, &format!("do work on {model}")).await;
         let task = claim(&state, &turn).await;
         // A native turn includes CLI startup and disposal of the previous
@@ -373,6 +390,9 @@ async fn a_switch_during_execution_pins_both_turns_and_preserves_history_and_aud
     assert_eq!(receipt["modelRevision"], 0);
     assert_eq!(receipt["reportedModel"], "alpha");
     assert_eq!(receipt["status"], "verified");
+    let (_, selected) = request(&state, "GET", &path, Value::Null).await;
+    assert_eq!(selected["model"], "gamma-2");
+    assert!(selected["lastModelReceipt"].is_null());
 
     let third = say(&state, &path, "three", "Describe the cube again").await;
     for (turn, model, revision) in [(&second, "beta", 1), (&third, "gamma-2", 2)] {
@@ -632,6 +652,11 @@ async fn only_owners_may_change_the_model_on_any_route() {
     assert_eq!(error.status(), StatusCode::FORBIDDEN);
     assert!(error.payload()["model"].is_null() || error.payload()["model"] == "gpt-5");
     assert!(error.payload()["modelRevision"].is_null() || error.payload()["modelRevision"] == 0);
+    let audio = serde_json::from_value(json!({"voiceModel":"another"})).unwrap();
+    let denied = patch_session(scope(), principal(), Path(id.to_owned()), Json(audio))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     for value in [
         json!({"text":"switch model to gpt-5.4","utteranceId":"voice"}),
         json!({"text":"read the mesh","model":"gpt-5.4","utteranceId":"inline"}),
@@ -782,7 +807,16 @@ agents:
 "#,
     )
     .await;
+    let defaults = json!({"execution_model":"unrelated","execution_effort":"high"});
+    let (status, _) = request(&state, "PATCH", "/api/v1/live/config", defaults.clone()).await;
+    assert_eq!(status, StatusCode::OK);
     let (path, call) = open(&state).await;
+    let (_, snapshot) = request(&state, "GET", &path, Value::Null).await;
+    assert!(snapshot["model"].is_null());
+    assert!(snapshot["effort"].is_null());
+    let (_, saved) = request(&state, "GET", "/api/v1/live/config", Value::Null).await;
+    assert_eq!(saved["execution_model"], defaults["execution_model"]);
+    assert_eq!(saved["execution_effort"], defaults["execution_effort"]);
     for (method, route, input) in [
         ("PATCH", path.clone(), json!({"model":"other"})),
         (
@@ -806,6 +840,161 @@ agents:
     let reply = say(&state, &path, "regular", "inspect the scene").await;
     assert!(reply["runId"].is_string());
     assert_eq!(state.store.list_tasks().await.unwrap().len(), 1);
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn a_saved_model_from_another_runtime_cannot_override_or_block_the_call() {
+    let state = test_state(StubBackend::ok("v=0\r\n").0).await;
+    let (status, _) = request(
+        &state,
+        "PATCH",
+        "/api/v1/live/config",
+        json!({"execution_model":"other-engine","execution_effort":"ultra"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (path, call) = open(&state).await;
+    let (_, current) = request(&state, "GET", &path, Value::Null).await;
+    assert_eq!(current["model"], "gpt-5");
+    assert!(current["effort"].is_null());
+    let (status, direct) = request(
+        &state,
+        "POST",
+        CALLS,
+        json!({"sdp":"v=0\r\n","model":"gpt-5.4"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    assert_eq!(direct["model"], "gpt-5.4");
+    assert!(direct["effort"].is_null());
+    for (model, effort, code) in [
+        ("other-engine", "low", "unsupported_model"),
+        ("gpt-5\n", "low", "invalid_model"),
+        ("gpt-5", "bad-level", "invalid_effort"),
+    ] {
+        let (status, rejected) = request(
+            &state,
+            "POST",
+            CALLS,
+            json!({
+                "sdp":"v=0\r\n","sessionId":call.session_id,"replaceExisting":true,
+                "model":model,"effort":effort
+            }),
+        )
+        .await;
+        assert!(status.is_client_error(), "{rejected}");
+        assert_eq!(rejected["code"], code);
+    }
+    assert!(!call.closed.load(std::sync::atomic::Ordering::SeqCst));
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn audio_patch_requires_reconnect_without_mutating_or_replaying_the_call() {
+    let (backend, _, stopped) = StubBackend::ok("v=0\r\n");
+    let state = test_state(backend.clone()).await;
+    let (path, call) = open(&state).await;
+    let (_, before) = request(&state, "GET", &path, Value::Null).await;
+    assert_eq!(before["voiceModel"], "speech-model");
+    assert_eq!(before["voiceModelVerified"], false);
+    let mut events = call.events_tx.subscribe();
+    for change in [
+        json!({"voiceModel":"different"}),
+        json!({"voice_model":null}),
+        json!({"voice":"coral"}),
+        json!({"voiceModel":"speech-model","model":"gpt-5.4","effort":"high"}),
+        json!({"voiceModel":false,"liveVideo":{"action":"stop"}}),
+    ] {
+        let (status, error) = request(&state, "PATCH", &path, change).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "voice_model_requires_reconnect");
+        assert_eq!(error["model"], before["model"]);
+        assert_eq!(error["modelRevision"], before["modelRevision"]);
+    }
+    let (_, after) = request(&state, "GET", &path, Value::Null).await;
+    for key in [
+        "voice",
+        "voiceModel",
+        "model",
+        "effort",
+        "modelRevision",
+        "lastSeq",
+    ] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    assert!(events.try_recv().is_err());
+    assert_eq!(backend.prompts.lock().await.len(), 1);
+    assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    let (status, changed) = request(
+        &state,
+        "PATCH",
+        &path,
+        json!({"model":"gpt-5.4","expectedModelRevision":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["modelRevision"], 1);
+    assert!(changed.get("lastModelReceipt").is_none());
+    let (_, selected) = request(&state, "GET", &path, Value::Null).await;
+    assert!(selected["lastModelReceipt"].is_null());
+    assert_eq!(selected["voiceModel"], "speech-model");
+    let (status, _) = request(&state, "DELETE", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = request(&state, "PATCH", &path, json!({"voiceModel":"other"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_runtime_disabled_after_dial_cannot_change_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, "{}").unwrap();
+    let state = test_state(StubBackend::ok("v=0\r\n").0)
+        .await
+        .with_resource_policy(policy.clone())
+        .unwrap();
+    let (path, call) = open(&state).await;
+    std::fs::write(&policy, "runtimes:\n  voxy: disabled\n").unwrap();
+    for (method, url, body) in [
+        ("PATCH", path.clone(), json!({"model":"gpt-5.4"})),
+        (
+            "POST",
+            format!("{path}/utterances"),
+            json!({"text":"switch model to gpt-5.4","utteranceId":"after-disable"}),
+        ),
+    ] {
+        let (status, error) = request(&state, method, &url, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    }
+    assert_eq!(call.execution.lock().await.revision, 0);
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    state.live_calls.stop_all().await;
+}
+
+#[tokio::test]
+async fn interrupted_work_is_not_resubmitted_or_relabelled_by_a_switch() {
+    let state = test_state(StubBackend::ok("v=0\r\n").0).await;
+    let (path, _) = open(&state).await;
+    let first = say(&state, &path, "one", "inspect the scene").await;
+    let (status, stop) = request(&state, "POST", &format!("{path}/interrupt"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{stop}");
+    assert_eq!(stop["interrupted"], true);
+    assert_eq!(stop["runId"], first["runId"]);
+    let (status, updated) = request(&state, "PATCH", &path, json!({"model":"gpt-5.4"})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["modelRevision"], 1);
+    let repeated = say(&state, &path, "one", "inspect the scene").await;
+    assert_eq!(repeated["runId"], first["runId"]);
+    assert_eq!(repeated["modelRevision"], 0);
+    assert_eq!(repeated["model"], "gpt-5");
+    let tasks = state.store.list_tasks().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, "cancelled");
+    let (_, current) = request(&state, "GET", &path, Value::Null).await;
+    assert_eq!(current["model"], "gpt-5.4");
+    assert!(current["lastModelReceipt"].is_null());
     state.live_calls.stop_all().await;
 }
 

@@ -713,6 +713,8 @@ async fn bound_catalog_uses_only_the_local_owners_provider_settings() {
         f._root.path().to_owned(),
         &state,
     ));
+    assert_eq!(settings(&state, &entry), "");
+    state = state.with_owner_pid(Some(std::process::id()));
     assert_eq!(settings(&state, &entry), "user");
     assert_eq!(settings(&state.relay_ingress(), &entry), "");
     for (key, value) in [
@@ -736,6 +738,58 @@ async fn bound_catalog_uses_only_the_local_owners_provider_settings() {
     assert_eq!(settings(&remote, &entry), "");
     state.deployment = None;
     assert_eq!(settings(&state, &entry), "");
+}
+
+#[tokio::test]
+async fn runtime_preflight_only_confirms_one_local_registered_editor_without_a_tool_call() {
+    for protocol in ["claude-cli", "codex-app-server", "acp"] {
+        let f = Fixture::new(protocol).await;
+        let endpoint = |pid: u32| {
+            format!("/api/v1/agents/worker/dcc-runtime?app=maya&instance_id={A}&host_pid={pid}")
+        };
+        let owner = f.state.clone().with_owner_pid(Some(std::process::id()));
+        let get = |state, uri: String| async move {
+            router(state)
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        };
+        assert!(!get(f.state.clone(), endpoint(PID))
+            .await
+            .status()
+            .is_success());
+        assert!(!get(owner.relay_ingress(), endpoint(PID))
+            .await
+            .status()
+            .is_success());
+        assert!(!get(owner.clone(), endpoint(PID + 1))
+            .await
+            .status()
+            .is_success());
+        assert!(!get(owner.clone(), endpoint(0)).await.status().is_success());
+        assert!(!get(owner.clone(), endpoint(PID) + "&extra=1")
+            .await
+            .status()
+            .is_success());
+        let response = get(owner.clone(), endpoint(PID)).await;
+        if protocol == "acp" {
+            assert!(!response.status().is_success());
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let data: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                data,
+                json!({"agent_id":"worker","app":"maya","instance_id":A,
+                "host_pid":PID,"protocol":protocol,"scope":"bound-read"})
+            );
+            f.registry.lock().unwrap().offline = true;
+            assert!(!get(owner, endpoint(PID)).await.status().is_success());
+        }
+        assert!(f.registry.lock().unwrap().calls.is_empty());
+    }
 }
 
 #[test]

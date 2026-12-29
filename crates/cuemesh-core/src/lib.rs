@@ -1,3 +1,4 @@
+pub mod app_registry_contract;
 pub mod bot_template_contract;
 pub mod deployment;
 pub mod harness;

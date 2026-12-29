@@ -593,8 +593,17 @@ pub(super) struct CreateLiveSessionRequest {
 pub(super) struct UpdateLiveSessionRequest {
     #[serde(flatten)]
     options: execution::Changes,
+    #[serde(default, alias = "voice_model", deserialize_with = "field_present")]
+    voice_model: bool,
+    #[serde(default, deserialize_with = "field_present")]
+    voice: bool,
     #[serde(default)]
     pub live_video: Option<Value>,
+}
+
+// Even an explicit null would ask to reset an already negotiated transport.
+fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 /// Request payload for `POST /api/v1/live/sessions/{call_id}/utterances`.
@@ -2221,6 +2230,8 @@ pub(super) async fn create_session(
         "effort": initial_effort,
         "voice": active.voice,
         "voiceModel": active.voice_model,
+        // The SDP handshake only confirms connectivity.
+        "voiceModelVerified": false,
         "source": req.source.as_deref().unwrap_or("unknown"),
         "contextReceipt": context_receipt,
     });
@@ -2373,6 +2384,7 @@ pub(super) async fn create_session(
         "eventsUrl": format!("/api/v1/live/sessions/{call_id}/events"),
         "voice": active.voice,
         "voiceModel": active.voice_model,
+        "voiceModelVerified": false,
         "contextReceipt": context_receipt,
     });
     if let Some(ref accepted) = accepted_video {
@@ -2418,6 +2430,7 @@ pub(super) async fn list_sessions(
             "effort": execution.effort,
             "voice": call.voice,
             "voiceModel": call.voice_model,
+            "voiceModelVerified": false,
             "contextReceipt": call.context_receipt,
             "utteranceCount": utterance_count,
             "lastSeq": last_seq,
@@ -2478,6 +2491,7 @@ pub(super) async fn get_session(
         "permissionMode": execution.permission_mode,
         "voice": call.voice,
         "voiceModel": call.voice_model,
+        "voiceModelVerified": false,
         "contextReceipt": call.context_receipt,
         "promptPreview": call.prompt_preview,
         "utterances": utterances,
@@ -2509,6 +2523,18 @@ pub(super) async fn patch_session(
         return Err(LiveCallError::NotFound(format!(
             "live call '{call_id}' is closed"
         )));
+    }
+
+    // Never partially apply a mixed execution, audio or video change.
+    if req.voice_model || req.voice {
+        accounts::require_owner(&principal)?;
+        let current = call.execution.lock().await;
+        let _admission = call.enter(&state).await?;
+        return Err(current.error(
+            StatusCode::CONFLICT,
+            "voice_model_requires_reconnect",
+            "Voice and realtime model changes require a new call. The current call is unchanged.",
+        ));
     }
 
     // Validate `liveVideo` control command before mutating call options so

@@ -46,6 +46,13 @@ pub(super) struct Execution {
     implicit_effort: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelSource {
+    Saved,
+    Client,
+    Spoken,
+}
+
 impl Execution {
     pub async fn initial(
         state: &AppState,
@@ -69,8 +76,7 @@ impl Execution {
                 None
             },
             revision: 0,
-            effort: normalize_optional_effort(req.effort.as_deref())
-                .or_else(|| normalize_optional_effort(config.execution_effort.as_deref())),
+            effort: None,
             permission_mode: normalize_optional_permission_mode(req.permission_mode.as_deref()),
             last_model_receipt: None,
             per_turn,
@@ -86,27 +92,32 @@ impl Execution {
             initial.model =
                 saved.and_then(|selection| normalize_optional_model(Some(&selection.model)));
         }
-        if let Some(raw) = req.model.as_deref().or(config.execution_model.as_deref()) {
-            if req.model.is_some() {
+        // An account preference can belong to a different runtime. Only
+        // inherit its effort if it also applies to this model.
+        let saved_model = config.execution_model.as_deref().filter(|_| per_turn);
+        let (requested, source) = match req.model.as_deref() {
+            Some(id) => {
                 initial.authorize(principal)?;
-                initial.check_grant(state, &session.id).await?;
+                (Some(id), ModelSource::Client)
             }
-            let (model, implicit_effort) = initial
-                .resolve(
-                    state,
-                    &session.agent_id,
-                    raw,
-                    initial.effort.as_deref(),
-                    false,
-                )
+            None => (saved_model, ModelSource::Saved),
+        };
+        if let Some(raw) = req.effort.as_deref() {
+            initial.set_effort(raw)?;
+        } else if per_turn && (saved_model.is_none() || saved_model == requested.map(str::trim)) {
+            initial.effort = normalize_optional_effort(config.execution_effort.as_deref());
+        }
+        if let Some(raw) = requested {
+            initial.check_grant(state, &session.id).await?;
+            initial
+                .select(state, &session.agent_id, raw, source, req.effort.is_some())
                 .await?;
-            initial.model = Some(model);
-            initial.implicit_effort = implicit_effort;
+            initial.check_grant(state, &session.id).await?;
         }
         Ok(initial)
     }
 
-    fn error(
+    pub(super) fn error(
         &self,
         status: StatusCode,
         code: &'static str,
@@ -162,14 +173,28 @@ impl Execution {
         )
     }
 
-    async fn resolve(
-        &self,
+    fn set_effort(&mut self, raw: &str) -> Result<(), LiveCallError> {
+        let level = normalize_optional_effort(Some(raw));
+        if level.is_none() && !raw.is_empty() && raw != "default" {
+            return Err(self.error(
+                StatusCode::BAD_REQUEST,
+                "invalid_effort",
+                "Choose a supported reasoning effort or 'default'.",
+            ));
+        }
+        self.effort = level;
+        Ok(())
+    }
+
+    // Only called on an unpublished initial selection or a staged copy.
+    async fn select(
+        &mut self,
         state: &AppState,
         agent_id: &str,
         raw: &str,
-        effort: Option<&str>,
-        spoken: bool,
-    ) -> Result<(String, Option<String>), LiveCallError> {
+        source: ModelSource,
+        explicit_effort: bool,
+    ) -> Result<(), LiveCallError> {
         let requested = raw.trim();
         if requested.is_empty() || requested.len() > 128 || raw.chars().any(char::is_control) {
             return Err(self.error(
@@ -192,9 +217,11 @@ impl Execution {
         };
         let directory = custom_agents::for_agent(state, agent_id).await?;
         let agent = directory.agent(agent_id)?;
+        state.require_runtime(agent, crate::Operation::Change)?;
         let entry = agent.entrypoints.get("acp");
         let mut implicit_effort = Some("low".to_owned());
-        let model = if let Some(codex) =
+        let spoken = source == ModelSource::Spoken;
+        let native = if let Some(codex) =
             entry.filter(|e| codex_app_server::matches(e) && !e.extra.contains_key("models"))
         {
             let models = state
@@ -208,25 +235,14 @@ impl Execution {
                         "Refresh the Codex model catalog and retry when it is available.",
                     )
                 })?;
-            let model = match_model(&requested, spoken, models.iter().map(|m| m.model.as_str()))
-                .ok_or_else(|| self.unsupported())?;
-            let choice = models
-                .iter()
-                .find(|m| m.model == model)
-                .ok_or_else(|| self.unsupported())?;
-            if effort.is_some_and(|level| !choice.supports(level)) {
-                return Err(self.error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_effort",
-                    "Choose a reasoning effort advertised for this model.",
-                ));
-            }
-            // Do not inject the usual live-call low effort on a model that
-            // advertises only other levels (or no reasoning control at all).
-            if !choice.supports("low") {
-                implicit_effort = choice.default_effort();
-            }
-            model
+            // Access may have changed while the process was loading its catalog.
+            state.require_runtime(agent, crate::Operation::Change)?;
+            Some(models)
+        } else {
+            None
+        };
+        let model = if let Some(models) = &native {
+            match_model(&requested, spoken, models.iter().map(|m| m.model.as_str()))
         } else {
             let catalog = run_options::catalog_in_team(directory.team(), agent);
             match_model(
@@ -238,13 +254,44 @@ impl Execution {
                     .flatten()
                     .filter_map(Value::as_str),
             )
-            .ok_or_else(|| self.unsupported())?
         };
+        let Some(model) = model else {
+            // Only a confirmed catalog miss for an implicit preference may
+            // retain the agent/session default. Never mask a lookup failure.
+            if source == ModelSource::Saved {
+                if !explicit_effort {
+                    self.effort = None;
+                }
+                return Ok(());
+            }
+            return Err(self.unsupported());
+        };
+        if let Some(models) = native {
+            let choice = models
+                .iter()
+                .find(|m| m.model == model)
+                .ok_or_else(|| self.unsupported())?;
+            if self
+                .effort
+                .as_deref()
+                .is_some_and(|level| !choice.supports(level))
+            {
+                if explicit_effort {
+                    return Err(self.error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "unsupported_effort",
+                        "Choose a reasoning effort advertised for this model.",
+                    ));
+                }
+                self.effort = choice.default_effort();
+            }
+            if !choice.supports("low") {
+                implicit_effort = choice.default_effort();
+            }
+        }
         let options = run_options::RunOptions {
             model: Some(model.clone()),
-            effort: effort
-                .map(str::to_owned)
-                .or_else(|| implicit_effort.clone()),
+            effort: self.effort.clone().or_else(|| implicit_effort.clone()),
             ..Default::default()
         };
         if model_api::is_model_api_agent(agent) {
@@ -272,7 +319,9 @@ impl Execution {
                 .encode_with_skills(entry.ok_or_else(|| self.unsupported())?, &[])
                 .map_err(|_| self.unsupported())?;
         }
-        Ok((model, implicit_effort))
+        self.model = Some(model);
+        self.implicit_effort = implicit_effort;
+        Ok(())
     }
 
     pub fn run_options(&self, default_permission: &str) -> run_options::RunOptions {
@@ -445,14 +494,7 @@ impl ActiveCall {
         }
         let mut next = current.clone();
         if let Some(raw) = changes.effort.as_deref() {
-            next.effort = normalize_optional_effort(Some(raw));
-            if next.effort.is_none() && !raw.is_empty() && raw != "default" {
-                return Err(current.error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_effort",
-                    "Choose a supported reasoning effort or 'default'.",
-                ));
-            }
+            next.set_effort(raw)?;
         }
         if let Some(raw) = changes.permission_mode.as_deref() {
             next.permission_mode = normalize_optional_permission_mode(Some(raw));
@@ -469,14 +511,13 @@ impl ActiveCall {
             // current run receipts, reads, or a different call on its startup.
             let snapshot = current.clone();
             drop(current);
-            let selection = snapshot
-                .resolve(
-                    state,
-                    &self.agent_id,
-                    raw,
-                    next.effort.as_deref(),
-                    spoken.is_some(),
-                )
+            let source = if spoken.is_some() {
+                ModelSource::Spoken
+            } else {
+                ModelSource::Client
+            };
+            let selection = next
+                .select(state, &self.agent_id, raw, source, changes.effort.is_some())
                 .await;
             current = self.execution.lock().await;
             if current.revision != snapshot.revision
@@ -485,7 +526,7 @@ impl ActiveCall {
             {
                 return Err(current.stale());
             }
-            let (model, implicit_effort) = selection?;
+            selection?;
             current.check_grant(state, &self.session_id).await?;
             next.last_model_receipt
                 .clone_from(&current.last_model_receipt);
@@ -493,7 +534,7 @@ impl ActiveCall {
                 && changes
                     .model
                     .as_deref()
-                    .is_some_and(|id| id.trim() != model)
+                    .is_some_and(|id| Some(id.trim()) != next.model.as_deref())
             {
                 return Err(current.error(
                     StatusCode::BAD_REQUEST,
@@ -501,9 +542,7 @@ impl ActiveCall {
                     "The transcript and model field disagree. Send one selection.",
                 ));
             }
-            next.implicit_effort = implicit_effort;
-            if current.model.as_ref() != Some(&model) {
-                next.model = Some(model);
+            if current.model != next.model {
                 next.revision += 1;
                 next.last_model_receipt = None;
             }

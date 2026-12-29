@@ -860,6 +860,7 @@ pub fn router(state: AppState) -> Router {
             get(list_agents).post(custom_agents::create),
         )
         .route("/api/v1/agents/{id}/run-options", get(run_options::get))
+        .route("/api/v1/agents/{id}/dcc-runtime", get(dcc_route::runtime))
         .route(
             "/api/v1/agents/{id}/engine-options",
             get(engine_selection::options),
