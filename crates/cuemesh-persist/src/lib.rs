@@ -184,11 +184,7 @@ pub trait Store:
         next_seq: u64,
         changes: Vec<cuemesh_core::work_tracker::IssueRecord>,
     ) -> Result<(), PersistError>;
-    async fn delete_issues(
-        &self,
-        revision: i64,
-        ids: Vec<String>,
-    ) -> Result<(), PersistError>;
+    async fn delete_issues(&self, revision: i64, ids: Vec<String>) -> Result<(), PersistError>;
     async fn issue_page(
         &self,
         filter: issues::IssueFilter,

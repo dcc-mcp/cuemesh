@@ -896,8 +896,8 @@ pub(crate) async fn delete_issue(
     let principal = require_write(principal)?;
     for _ in 0..8 {
         let current = load_issues_state(state).await?;
-        let resolved =
-            find_issue_id(&current, id).ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
+        let resolved = find_issue_id(&current, id)
+            .ok_or_else(|| ServerError::NotFound(format!("issue '{id}'")))?;
         let mut ids = vec![resolved.clone()];
         let mut seen = HashSet::from([resolved.clone()]);
         let mut cursor = 0;
@@ -912,7 +912,11 @@ pub(crate) async fn delete_issue(
             }
             cursor += 1;
         }
-        match state.store.delete_issues(current.revision, ids.clone()).await {
+        match state
+            .store
+            .delete_issues(current.revision, ids.clone())
+            .await
+        {
             Ok(()) => {
                 accounts::record_audit(
                     state,

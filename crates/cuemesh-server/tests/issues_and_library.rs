@@ -55,17 +55,11 @@ async fn build_app() -> (axum::Router, tempfile::TempDir) {
     let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
     store.migrate().await.expect("migrate");
 
-    let state = AppState::new(
-        Directory::new(set),
-        store,
-        "local",
-        "127.0.0.1:4318",
-        None,
-    )
-    .expect("state")
-    .with_resolved_profile(resolved)
-    .with_manifest_directory(manifest_dir)
-    .with_runtimes_directory(runtimes_dir);
+    let state = AppState::new(Directory::new(set), store, "local", "127.0.0.1:4318", None)
+        .expect("state")
+        .with_resolved_profile(resolved)
+        .with_manifest_directory(manifest_dir)
+        .with_runtimes_directory(runtimes_dir);
 
     (router(state), dir)
 }
@@ -189,13 +183,8 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, deleted) = send_json(
-        &app,
-        Method::DELETE,
-        &format!("/api/v1/issues/{key}"),
-        None,
-    )
-    .await;
+    let (status, deleted) =
+        send_json(&app, Method::DELETE, &format!("/api/v1/issues/{key}"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
     assert_eq!(deleted["count"], 2);
@@ -368,7 +357,10 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
         .iter()
         .find(|t| t["id"] == "studio-jira")
         .unwrap();
-    assert_eq!(jira_tracker["bridge_capabilities"]["bidirectional_sync"], true);
+    assert_eq!(
+        jira_tracker["bridge_capabilities"]["bidirectional_sync"],
+        true
+    );
     assert_eq!(jira_tracker["bridge_capabilities"]["pr_link"], true);
 
     // 3. Import external Jira ticket into unified CM-xxx Issue + bind PR + extensible metadata
@@ -417,7 +409,10 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(pr_linked["issue"]["linked_prs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        pr_linked["issue"]["linked_prs"].as_array().unwrap().len(),
+        1
+    );
 
     // Verify compact projection for Mobile / DCC embedded sidebar
     let (st, compact_list) = send_json(
@@ -481,7 +476,10 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(assigned["issue"]["key"], issue_key);
-    let child_sid = assigned["children"][0]["session_id"].as_str().unwrap().to_owned();
+    let child_sid = assigned["children"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Register 2 generated videos (1 in parent, 1 in subagent) with exact message_id & turn_index
     let (st, _) = send_json(
@@ -548,11 +546,26 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
     assert!(lib_resp["count"].as_u64().unwrap() >= 1);
 
     // Issue detail reflects bound subagent session + linked PR + auto-attached video deliverables!
-    let (st, detail) = send_json(&app, Method::GET, &format!("/api/v1/issues/{issue_id}"), None).await;
+    let (st, detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/issues/{issue_id}"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(detail["issue"]["bound_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        detail["issue"]["bound_sessions"].as_array().unwrap().len(),
+        1
+    );
     assert_eq!(detail["issue"]["linked_prs"].as_array().unwrap().len(), 1);
-    assert!(detail["issue"]["linked_artifacts"].as_array().unwrap().len() >= 1);
+    assert!(
+        detail["issue"]["linked_artifacts"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 1
+    );
 
     // 5. Voice / STT input modality metadata validation on prompt runs (`kind: "voice"` + `attrs.speech`).
     let (st, bad_mod) = send_json(
@@ -569,7 +582,11 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "invalid input_modality should fail: {bad_mod}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "invalid input_modality should fail: {bad_mod}"
+    );
 
     let (st, bad_conf) = send_json(
         &app,
@@ -588,7 +605,11 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "out-of-range confidence should fail: {bad_conf}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "out-of-range confidence should fail: {bad_conf}"
+    );
 
     let (st, accepted_voice) = send_json(
         &app,
@@ -613,5 +634,9 @@ async fn unified_issues_bridge_pr_links_library_outputs_and_custom_runtime_chat(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::ACCEPTED, "valid voice run should be accepted: {accepted_voice}");
+    assert_eq!(
+        st,
+        StatusCode::ACCEPTED,
+        "valid voice run should be accepted: {accepted_voice}"
+    );
 }
