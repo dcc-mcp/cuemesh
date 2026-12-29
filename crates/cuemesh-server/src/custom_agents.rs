@@ -3,7 +3,7 @@ use serde_json::Map;
 use std::borrow::Cow;
 
 mod bots;
-pub(super) use bots::{create_bot, profession_catalog, profession_category};
+pub(super) use bots::{create_bot, template_catalog};
 
 const KEY: &str = "custom-agents";
 const PREFIX: &str = "custom-";
@@ -21,6 +21,10 @@ pub(super) struct CustomAgent {
     instructions: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profession_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_version: Option<u32>,
 }
 
 pub(super) fn template<'a>(
@@ -154,9 +158,12 @@ pub(super) async fn create(
     accounts::ScopedState(state): accounts::ScopedState,
     Json(profile): Json<CustomAgent>,
 ) -> Result<(StatusCode, Json<cuemesh_core::AgentView>), ServerError> {
-    if profile.profession_id.is_some() {
+    if profile.profession_id.is_some()
+        || profile.template_provider.is_some()
+        || profile.template_version.is_some()
+    {
         return Err(ServerError::InvalidRequest(
-            "Profession recipes require the trusted Bot creation path".into(),
+            "Role templates require the trusted Bot creation path".into(),
         ));
     }
     let id = register(&state, profile, PREFIX, || std::future::ready(Ok(()))).await?;

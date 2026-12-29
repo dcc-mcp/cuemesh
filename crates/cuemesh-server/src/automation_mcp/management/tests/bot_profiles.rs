@@ -51,7 +51,18 @@ async fn selected_runtime_is_real_and_shared_with_native_profiles_without_inheri
         json!([{"template_id":"buddy"},{"template_id":"worker"},{"template_id":"model"}])
     );
     assert_eq!(list["truncated"], false);
-    assert_eq!(list["profession_catalog"]["version"], 2);
+    assert_eq!(
+        list["template_catalog"]["contract"],
+        "cuemesh.bot-templates.v1"
+    );
+    assert_eq!(list["template_catalog"]["catalogs"], json!([]));
+    assert_eq!(list["template_catalog"]["categories"], json!([]));
+    assert_eq!(list["template_catalog"]["templates"], json!([]));
+    assert_eq!(list["template_catalog"]["custom_supported"], true);
+    assert_eq!(
+        list["template_catalog"]["skill_binding_status"],
+        "not_granted_by_template"
+    );
     for item in list["runtimes"].as_array().unwrap() {
         assert!(directory["templates"]
             .as_array()
@@ -122,143 +133,250 @@ async fn selected_runtime_is_real_and_shared_with_native_profiles_without_inheri
     assert_eq!(f.state.store.list_sessions().await.unwrap().len(), 1);
 }
 
+fn mount_catalog(state: &AppState, provider: &str, config: Value) {
+    state
+        .harness
+        .kernel
+        .mount_plugin(cuemesh_manifest::profile::PluginEntry {
+            id: provider.into(),
+            name: provider.into(),
+            disabled: false,
+            order: 90,
+            config,
+        })
+        .unwrap();
+}
+
 #[tokio::test]
-async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
+async fn extension_template_catalogs_support_dynamic_lifecycle_and_preserve_saved_profiles() {
     let f = Fixture::new().await;
     let scope = f.lead().await;
-    let list = call(&scope, "list_bot_runtimes", json!({}), false).await;
-    let categories = list["profession_catalog"]["categories"].as_array().unwrap();
-    let category_ids: Vec<_> = categories
-        .iter()
-        .map(|c| c["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        category_ids,
-        vec!["art", "qa", "engineering", "game-design"]
-    );
-    for category in categories {
-        for field in ["name", "name_zh", "description", "description_zh"] {
-            assert!(
-                category[field]
-                    .as_str()
-                    .is_some_and(|value| !value.trim().is_empty()),
-                "category {} missing {field}",
-                category["id"]
-            );
-        }
-    }
-    let recipes = list["profession_catalog"]["templates"].as_array().unwrap();
-    let ids: std::collections::BTreeSet<_> =
-        recipes.iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 10);
-    assert_eq!(ids.len(), recipes.len());
-    let art_ids: std::collections::BTreeSet<_> = recipes
-        .iter()
-        .filter(|p| p["category"] == "art")
-        .map(|p| p["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        art_ids,
-        std::collections::BTreeSet::from([
-            "generalist",
-            "modeling",
-            "material",
-            "rigging-animation",
-            "vfx",
-            "lighting-rendering",
-            "technical-artist-qa",
-        ])
-    );
-    assert_eq!(
-        list["profession_catalog"]["skill_binding_status"],
-        "not_granted_by_template"
-    );
-    assert_eq!(list["profession_catalog"]["custom_supported"], true);
-    for recipe in recipes {
-        assert!(
-            category_ids.contains(&recipe["category"].as_str().unwrap_or("")),
-            "recipe {} has unknown category {}",
-            recipe["id"],
-            recipe["category"]
-        );
-        assert!(recipe["version"].as_u64().is_some_and(|v| v >= 1));
-        for field in [
-            "name",
-            "name_zh",
-            "description",
-            "description_zh",
-            "instructions",
-            "example_task",
-            "expected_evidence",
-        ] {
-            assert!(
-                recipe[field]
-                    .as_str()
-                    .is_some_and(|value| !value.trim().is_empty()),
-                "recipe {} missing {field}",
-                recipe["id"]
-            );
-        }
-        assert!(recipe["capability_hints"]
-            .as_array()
-            .is_some_and(|hints| !hints.is_empty()));
-        let object = recipe.as_object().unwrap();
-        for forbidden in [
-            "token",
-            "secret",
-            "password",
-            "credential",
-            "api_key",
-            "account_id",
-            "permission_mode",
-            "mcp_servers",
-            "skills",
-        ] {
-            assert!(
-                !object.contains_key(forbidden),
-                "recipe {} contains forbidden field {forbidden}",
-                recipe["id"]
-            );
-        }
-    }
-    let existing_sessions = f.state.store.list_sessions().await.unwrap().len();
-    let existing_tasks = f.state.store.list_tasks().await.unwrap().len();
-    let mut bots = Vec::new();
-    for (profession_id, expected_category, name) in [
-        ("modeling", "art", "Modeling Fixture"),
-        ("vfx", "art", "VFX Fixture"),
-        ("qa-engineer", "qa", "QA Fixture"),
-        (
-            "engineering-developer",
-            "engineering",
-            "Engineering Fixture",
-        ),
-        ("game-designer", "game-design", "Design Fixture"),
-    ] {
-        let receipt = call(
-            &scope,
-            "create_bot",
-            json!({"template_id":"worker","name":name,"profession_id":profession_id}),
-            false,
+
+    // 1. Empty registry works and ships zero built-in product roles/categories.
+    let empty = call(&scope, "list_bot_runtimes", json!({}), false).await;
+    assert_eq!(empty["template_catalog"]["catalogs"], json!([]));
+    assert_eq!(empty["template_catalog"]["categories"], json!([]));
+    assert_eq!(empty["template_catalog"]["templates"], json!([]));
+    assert!(empty.get("profession_catalog").is_none());
+    call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"MissingRole","profession_id":"modeling"}),
+        true,
+    )
+    .await;
+
+    // Legacy persisted profiles (without template_provider/version) still reopen
+    // cleanly even when no catalog is registered.
+    let legacy_id = "custom-bot-legacy0001";
+    f.state
+        .store
+        .merge_settings(
+            "custom-agents",
+            0,
+            json!({
+                legacy_id: {
+                    "template_id": "worker",
+                    "name": "Legacy Bot",
+                    "description": "Legacy description",
+                    "instructions": "Legacy instructions",
+                    "profession_id": "legacy-role"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let legacy_reopened = f
+        .http(
+            &format!("{AGENTS}/{legacy_id}"),
+            Value::Null,
+            StatusCode::OK,
         )
         .await;
-        assert_eq!(receipt["category"], expected_category);
-        assert_eq!(receipt["profession_id"], profession_id);
-        assert_eq!(receipt["skill_binding_status"], "not_granted_by_template");
-        let id = receipt["id"].as_str().unwrap().to_owned();
-        let directory = custom_agents::for_agent(&f.state, &id).await.unwrap();
-        let agent = directory.agent(&id).unwrap();
-        let template = recipes
-            .iter()
-            .find(|item| item["id"] == profession_id)
-            .unwrap();
-        assert_eq!(
-            agent.instructions.as_deref(),
-            template["instructions"].as_str()
-        );
-        assert!(agent
-            .tags
-            .contains(&format!("cuemesh:profession:{profession_id}")));
+    assert_eq!(legacy_reopened["instructions"], "Legacy instructions");
+
+    // 2. Register an arbitrary non-DCC catalog and a Desktop-style fixture through
+    // the exact same HarnessKernel extension API.
+    let acme_v1 = json!({
+        "contract": "cuemesh.bot-templates.v1",
+        "provider": "acme.ops",
+        "revision": 1,
+        "categories": [{
+            "id": "operations",
+            "name": "Operations",
+            "description": "Non-DCC operational guidance."
+        }],
+        "templates": [
+            {
+                "id": "triage-helper",
+                "category": "operations",
+                "version": 1,
+                "name": "Triage Helper",
+                "description": "Summarize incoming items.",
+                "instructions": "Summarize authorized inputs without modifying source data.",
+                "capability_hints": ["Read-only inspection"],
+                "example_task": "Summarize open items.",
+                "expected_evidence": "Summary note"
+            },
+            {
+                "id": "shared-reviewer",
+                "category": "operations",
+                "version": 1,
+                "name": "Shared Reviewer (Acme)",
+                "description": "Review checklist items.",
+                "instructions": "Acme review instructions.",
+                "capability_hints": ["Checklist review"]
+            }
+        ]
+    });
+    let desktop_fixture = json!({
+        "contract": "cuemesh.bot-templates.v1",
+        "provider": "desktop.roles",
+        "revision": 1,
+        "categories": [
+            {"id": "art", "name": "Art", "name_zh": "美术", "description": "Art fixture."},
+            {"id": "qa", "name": "QA", "name_zh": "QA", "description": "QA fixture."},
+            {"id": "engineering", "name": "Engineering", "name_zh": "程序", "description": "Engineering fixture."},
+            {"id": "game-design", "name": "Game Design", "name_zh": "策划", "description": "Design fixture."}
+        ],
+        "templates": [
+            {
+                "id": "qa-helper",
+                "category": "qa",
+                "version": 1,
+                "name": "QA Helper",
+                "description": "Verify builds against checklists.",
+                "instructions": "Desktop QA instructions without implicit grants.",
+                "capability_hints": ["Test execution"]
+            },
+            {
+                "id": "shared-reviewer",
+                "category": "engineering",
+                "version": 2,
+                "name": "Shared Reviewer (Desktop)",
+                "description": "Review engineering changes.",
+                "instructions": "Desktop review instructions.",
+                "capability_hints": ["Diff review"]
+            }
+        ]
+    });
+    mount_catalog(&f.state, "acme.ops", acme_v1.clone());
+    mount_catalog(&f.state, "desktop.roles", desktop_fixture.clone());
+
+    // Invalid contract version is never discovered.
+    mount_catalog(
+        &f.state,
+        "invalid.old",
+        json!({
+            "contract": "cuemesh.bot-templates.v0",
+            "provider": "invalid.old",
+            "revision": 1,
+            "templates": []
+        }),
+    );
+
+    let list = call(&scope, "list_bot_runtimes", json!({}), false).await;
+    let catalogs = list["template_catalog"]["catalogs"].as_array().unwrap();
+    assert_eq!(catalogs.len(), 2);
+    let templates = list["template_catalog"]["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 4);
+    assert_eq!(
+        list["template_catalog"]["categories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    // 3. Create from both providers, verify copied profile, provenance, and zero grants.
+    let existing_sessions = f.state.store.list_sessions().await.unwrap().len();
+    let existing_tasks = f.state.store.list_tasks().await.unwrap().len();
+
+    let acme_bot = call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"Acme Triage","profession_id":"triage-helper"}),
+        false,
+    )
+    .await;
+    assert_eq!(acme_bot["template_provider"], "acme.ops");
+    assert_eq!(acme_bot["template_version"], 1);
+    assert_eq!(acme_bot["category"], "operations");
+    assert_eq!(acme_bot["profession_id"], "triage-helper");
+    assert_eq!(acme_bot["skill_binding_status"], "not_granted_by_template");
+    let acme_id = acme_bot["id"].as_str().unwrap().to_owned();
+
+    let desktop_bot = call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"Desktop QA","profession_id":"qa-helper"}),
+        false,
+    )
+    .await;
+    assert_eq!(desktop_bot["template_provider"], "desktop.roles");
+    assert_eq!(desktop_bot["template_version"], 1);
+    assert_eq!(desktop_bot["category"], "qa");
+    assert_eq!(desktop_bot["profession_id"], "qa-helper");
+    assert_eq!(
+        desktop_bot["skill_binding_status"],
+        "not_granted_by_template"
+    );
+    let desktop_id = desktop_bot["id"].as_str().unwrap().to_owned();
+
+    // Ambiguous ID requires explicit template_provider.
+    call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"Ambiguous","profession_id":"shared-reviewer"}),
+        true,
+    )
+    .await;
+    let disambiguated = call(
+        &scope,
+        "create_bot",
+        json!({
+            "template_id":"worker",
+            "name":"Disambiguated",
+            "profession_id":"shared-reviewer",
+            "template_provider":"desktop.roles"
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(disambiguated["template_provider"], "desktop.roles");
+    assert_eq!(disambiguated["template_version"], 2);
+
+    // Generic POST /api/v1/agents rejects template fields.
+    f.http(
+        AGENTS,
+        json!({"template_id":"worker","name":"Generic","profession_id":"triage-helper"}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    f.http(
+        AGENTS,
+        json!({"template_id":"worker","name":"Generic2","template_provider":"acme.ops"}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Verify no implicit grants or auto-started runs.
+    for (id, expected_instructions, expected_tag) in [
+        (
+            &acme_id,
+            "Summarize authorized inputs without modifying source data.",
+            "cuemesh:profession:triage-helper",
+        ),
+        (
+            &desktop_id,
+            "Desktop QA instructions without implicit grants.",
+            "cuemesh:profession:qa-helper",
+        ),
+    ] {
+        let dir = custom_agents::for_agent(&f.state, id).await.unwrap();
+        let agent = dir.agent(id).unwrap();
+        assert_eq!(agent.instructions.as_deref(), Some(expected_instructions));
+        assert!(agent.tags.contains(&expected_tag.to_owned()));
         assert!(agent.mcp_servers.items.is_empty() && agent.skills.items.is_empty());
         assert_eq!(agent.capabilities.mcp, Capability::Unsupported);
         assert_eq!(agent.capabilities.skills, Capability::Unsupported);
@@ -266,13 +384,7 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
         assert!(!agent.entrypoints["acp"]
             .extra
             .contains_key("permission_mode"));
-        let reopened = f
-            .http(&format!("{AGENTS}/{id}"), Value::Null, StatusCode::OK)
-            .await;
-        assert_eq!(reopened["instructions"], template["instructions"]);
-        bots.push(id);
     }
-    assert_ne!(bots[0], bots[1]);
     assert_eq!(
         f.state.store.list_sessions().await.unwrap().len(),
         existing_sessions
@@ -281,47 +393,140 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
         f.state.store.list_tasks().await.unwrap().len(),
         existing_tasks
     );
-    let (_, profiles) = f.state.store.settings("custom-agents").await.unwrap();
-    assert_eq!(profiles[&bots[0]]["profession_id"], "modeling");
-    assert_eq!(profiles[&bots[1]]["profession_id"], "vfx");
-    assert_eq!(profiles[&bots[2]]["profession_id"], "qa-engineer");
-    assert_eq!(profiles[&bots[3]]["profession_id"], "engineering-developer");
-    assert_eq!(profiles[&bots[4]]["profession_id"], "game-designer");
-    // Persisted profiles keep no silent category migration field; previously
-    // saved art profiles load unchanged under the v2 catalog.
-    assert!(profiles[&bots[0]].get("category").is_none());
 
-    // Updating a saved Bot via PATCH /api/v1/agents/{id} persists the edit
-    // without clearing its profession_id, tag or restricted capabilities.
+    // 4. Scoped policy deny/read-only controls discovery & create per provider.
+    f.policy(json!({"tool_providers": {"acme.ops": "disabled"}}));
+    let filtered = call(&scope, "list_bot_runtimes", json!({}), false).await;
+    assert_eq!(
+        filtered["template_catalog"]["catalogs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        filtered["template_catalog"]["catalogs"][0]["provider"],
+        "desktop.roles"
+    );
+    call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"DeniedAcme","profession_id":"triage-helper"}),
+        true,
+    )
+    .await;
+
+    f.policy(json!({"tool_providers": {"desktop.roles": "read_only"}}));
+    let ro_list = call(&scope, "list_bot_runtimes", json!({}), false).await;
+    assert!(ro_list["template_catalog"]["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["provider"] == "desktop.roles"));
+    call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"ReadOnlyDesktop","profession_id":"qa-helper"}),
+        true,
+    )
+    .await;
+    f.policy(json!({}));
+
+    let (_, profiles_before_update) = f.state.store.settings("custom-agents").await.unwrap();
+
+    // 5. Updating a catalog does not overwrite existing saved Bot profiles.
+    f.state
+        .harness
+        .kernel
+        .replace_plugin_config(
+            "acme.ops",
+            json!({
+                "contract": "cuemesh.bot-templates.v1",
+                "provider": "acme.ops",
+                "revision": 2,
+                "categories": [{"id": "operations", "name": "Ops v2", "description": "Updated."}],
+                "templates": [{
+                    "id": "triage-helper",
+                    "category": "operations",
+                    "version": 2,
+                    "name": "Triage Helper v2",
+                    "description": "Updated description.",
+                    "instructions": "Completely different v2 instructions."
+                }]
+            }),
+        )
+        .unwrap();
+    let reopened_acme = f
+        .http(&format!("{AGENTS}/{acme_id}"), Value::Null, StatusCode::OK)
+        .await;
+    assert_eq!(
+        reopened_acme["instructions"],
+        "Summarize authorized inputs without modifying source data."
+    );
+    assert_eq!(
+        f.state.store.settings("custom-agents").await.unwrap().1,
+        profiles_before_update
+    );
+
+    // 6. Unmounting catalogs removes them from discovery/creation while preserving
+    // existing saved profiles untouched.
+    assert!(f.state.harness.kernel.unmount_plugin("acme.ops").unwrap());
+    assert!(f
+        .state
+        .harness
+        .kernel
+        .unmount_plugin("desktop.roles")
+        .unwrap());
+    let after_unmount = call(&scope, "list_bot_runtimes", json!({}), false).await;
+    assert_eq!(after_unmount["template_catalog"]["catalogs"], json!([]));
+    assert_eq!(after_unmount["template_catalog"]["templates"], json!([]));
+    call(
+        &scope,
+        "create_bot",
+        json!({"template_id":"worker","name":"AfterUnmount","profession_id":"qa-helper"}),
+        true,
+    )
+    .await;
+    let reopened_desktop = f
+        .http(
+            &format!("{AGENTS}/{desktop_id}"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(
+        reopened_desktop["instructions"],
+        "Desktop QA instructions without implicit grants."
+    );
+    assert_eq!(
+        f.state.store.settings("custom-agents").await.unwrap().1,
+        profiles_before_update
+    );
+
+    // Reopening with PATCH still preserves provenance tag and restricted capabilities.
     let patch_resp = f
         .app
         .clone()
         .oneshot(
             Request::builder()
                 .method("PATCH")
-                .uri(format!("{AGENTS}/{}", bots[0]))
+                .uri(format!("{AGENTS}/{acme_id}"))
                 .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("if-match", "\"0\"")
                 .body(Body::from(
-                    json!({"instructions":"Edited modeling instructions"}).to_string(),
+                    json!({"instructions":"Edited acme instructions"}).to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(patch_resp.status(), StatusCode::OK);
-    let patched: Value =
-        serde_json::from_slice(&to_bytes(patch_resp.into_body(), 1024 * 1024).await.unwrap())
-            .unwrap();
-    assert_eq!(patched["instructions"], "Edited modeling instructions");
-    let (_, profiles_after_patch) = f.state.store.settings("custom-agents").await.unwrap();
-    assert_eq!(profiles_after_patch, profiles);
-    let dir_after_patch = custom_agents::for_agent(&f.state, &bots[0]).await.unwrap();
-    let agent_after_patch = dir_after_patch.agent(&bots[0]).unwrap();
+    let dir_after_patch = custom_agents::for_agent(&f.state, &acme_id).await.unwrap();
+    let agent_after_patch = dir_after_patch.agent(&acme_id).unwrap();
     assert!(agent_after_patch
         .tags
-        .contains(&"cuemesh:profession:modeling".to_owned()));
+        .contains(&"cuemesh:profession:triage-helper".to_owned()));
     assert_eq!(agent_after_patch.capabilities.mcp, Capability::Unsupported);
     assert_eq!(
         agent_after_patch.capabilities.skills,
@@ -331,52 +536,25 @@ async fn profession_bot_profiles_are_persistent_and_do_not_grant_resources() {
         agent_after_patch.capabilities.channels,
         Capability::Unsupported
     );
-    call(
-        &scope,
-        "create_bot",
-        json!({"template_id":"worker","name":"NoSuchRole","profession_id":"unknown"}),
-        true,
-    )
-    .await;
-    call(
-        &scope,
-        "create_bot",
-        json!({"template_id":"worker","name":"Modeling Fixture","profession_id":"vfx"}),
-        true,
-    )
-    .await;
-    assert_eq!(
-        f.state.store.settings("custom-agents").await.unwrap().1,
-        profiles
-    );
+
+    // Managed child API still refuses unbound skills on template-created Bots.
+    let parent = scope.session_id.as_deref().unwrap();
+    let assign = format!("/api/v1/sessions/{parent}/subagents/assign");
     f.http(
-        AGENTS,
-        json!({"template_id":"worker","name":"Generic","profession_id":"modeling"}),
+        &assign,
+        json!({
+            "key": "denied-skill",
+            "recipient": {
+                "agent_id": desktop_id,
+                "label": "QA",
+                "task": "Inspect fixture",
+                "skill_ids": ["unbound-skill"]
+            },
+            "parent_run_id": scope.run
+        }),
         StatusCode::BAD_REQUEST,
     )
     .await;
-
-    // The operator can use the existing managed child API with this Bot ID.
-    // Its role catalog is not a skill grant; an unbound skill must refuse.
-    let parent = scope.session_id.as_deref().unwrap();
-    let assign = format!("/api/v1/sessions/{parent}/subagents/assign");
-    f.http(&assign, json!({"key":"denied-skill","recipient":{"agent_id":bots[0],"label":"Modeling","task":"Inspect fixture","skill_ids":["unbound-skill"]},"parent_run_id":scope.run}), StatusCode::BAD_REQUEST).await;
-    let request = json!({"key":"modeling-task","recipient":{"agent_id":bots[0],"label":"Modeling","task":"Inspect fixture"},"parent_run_id":scope.run});
-    let first = f.http(&assign, request.clone(), StatusCode::OK).await;
-    let replay = f.http(&assign, request, StatusCode::OK).await;
-    assert_eq!(first["children"][0]["agent_id"], bots[0]);
-    assert_eq!(
-        first["children"][0]["session_id"],
-        replay["children"][0]["session_id"]
-    );
-    assert_eq!(
-        first["children"][0]["run_id"],
-        replay["children"][0]["run_id"]
-    );
-    assert_eq!(
-        f.state.store.settings("custom-agents").await.unwrap().1,
-        profiles
-    );
 }
 #[tokio::test]
 async fn managed_child_keeps_declared_guidance_but_cannot_inject_elevated_options() {
