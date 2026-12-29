@@ -26,3 +26,10 @@ provider, clock mapping, negotiated track, sent and received frame counters,
 model response and confirmed stop. It must exclude raw SDP, frames,
 credentials and transcripts. The default command skips, so ordinary CI never
 claims a real provider qualification.
+
+The negotiated track and confirmed stop must be JSON booleans set to true,
+and sent and received frame counts must be positive JSON integers (not
+strings, floats, or booleans). The successful result is
+`live_video_ledger_schema_validated` with `native_media_verified: false`.
+Ledger validation alone cannot prove that real media traversed a provider;
+the trusted joint harness must independently verify these effects.

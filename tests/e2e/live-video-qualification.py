@@ -25,21 +25,23 @@ def main() -> int:
         require_text(evidence.get(field), field)
     if evidence["mode"] != "webrtc_video":
         raise SystemExit("evidence mode must be webrtc_video")
-    if not evidence.get("track_negotiated"):
+    if evidence.get("track_negotiated") is not True:
         raise SystemExit("provider did not record a negotiated video track")
-    if int(evidence.get("frames_sent", 0)) <= 0 or int(evidence.get("frames_received", 0)) <= 0:
+    if any(type(evidence.get(field)) is not int or evidence[field] <= 0
+           for field in ("frames_sent", "frames_received")):
         raise SystemExit("media counters do not prove bidirectional video")
     if not evidence.get("model_response"):
         raise SystemExit("model response evidence is missing")
-    if not evidence.get("stop_confirmed"):
+    if evidence.get("stop_confirmed") is not True:
         raise SystemExit("video stop was not confirmed")
     if any(key in evidence for key in ("raw_sdp", "frames", "credentials")):
         raise SystemExit("raw media or credentials must not be stored in qualification evidence")
-    print(json.dumps({"status":"real_client_provider_evidence_validated",
+    print(json.dumps({"status":"live_video_ledger_schema_validated",
+                      "native_media_verified":False,
                       "run_id":evidence["run_id"], "call_id":evidence["call_id"],
                       "share_id":evidence["share_id"], "provider":evidence["provider"],
-                      "frames_sent":int(evidence["frames_sent"]),
-                      "frames_received":int(evidence["frames_received"]),
+                      "frames_sent":evidence["frames_sent"],
+                      "frames_received":evidence["frames_received"],
                       "stop_confirmed":True}, sort_keys=True))
     return 0
 
