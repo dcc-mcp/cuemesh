@@ -2264,7 +2264,9 @@ async fn list_skills(
 ) -> Result<Json<Value>, ServerError> {
     if let Some(provider) = query.provider.as_deref() {
         if !settings::assistant_home::valid_slot(provider) {
-            return Err(ServerError::InvalidRequest("invalid provider filter".into()));
+            return Err(ServerError::InvalidRequest(
+                "invalid provider filter".into(),
+            ));
         }
     }
     let directory = custom_agents::for_agent(&state, &id).await?;
