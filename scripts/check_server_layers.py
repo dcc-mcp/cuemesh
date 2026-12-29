@@ -121,6 +121,7 @@ MODULE_LAYERS: Dict[str, str] = {
     "deployment": "shared",
     "evolution_engine": "shared",
     "federation": "shared",
+    "home_shortcuts": "shared",
     "identity": "shared",
     "images": "shared",
     "inbox": "shared",

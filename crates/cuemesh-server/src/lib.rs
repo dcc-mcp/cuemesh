@@ -37,6 +37,7 @@ mod gateway;
 pub use gateway::validate_gateway_registry;
 mod handoff;
 mod harness_runtime;
+mod home_shortcuts;
 mod hotspot_read_state;
 mod identity;
 mod images;
@@ -2252,10 +2253,23 @@ async fn list_agent_manifests(
     ))
 }
 
+#[derive(Deserialize, Default)]
+struct SkillListQuery {
+    provider: Option<String>,
+}
+
 async fn list_skills(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
+    Query(query): Query<SkillListQuery>,
 ) -> Result<Json<Value>, ServerError> {
+    if let Some(provider) = query.provider.as_deref() {
+        if !settings::assistant_home::valid_slot(provider) {
+            return Err(ServerError::InvalidRequest(
+                "invalid provider filter".into(),
+            ));
+        }
+    }
     let directory = custom_agents::for_agent(&state, &id).await?;
     let agent = directory.agent(&id)?;
     state.require_provider(agent, Operation::Read)?;
@@ -2265,11 +2279,22 @@ async fn list_skills(
         .adapter_for(agent.agent_type)
         .list_skills(agent, declared)
         .await?;
-    Ok(Json(json!({
+    let shortcuts = home_shortcuts::project(
+        &directory,
+        agent,
+        &skills,
+        &prompt_guidance,
+        query.provider.as_deref(),
+    );
+    let mut response = json!({
         "agent_id": id,
         "skills": skills,
         "prompt_guidance": prompt_guidance
-    })))
+    });
+    if !shortcuts.is_empty() {
+        response["home_shortcuts"] = Value::Array(shortcuts);
+    }
+    Ok(Json(response))
 }
 
 async fn get_skill(

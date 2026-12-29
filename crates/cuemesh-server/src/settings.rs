@@ -2,6 +2,8 @@ use super::*;
 use cuemesh_core::AgentView;
 use cuemesh_manifest::AgentManifest;
 
+pub(super) mod assistant_home;
+
 async fn profile(state: &AppState, id: &str) -> Result<(i64, AgentView), ServerError> {
     let directory = custom_agents::for_agent(state, id).await?;
     profile_in_directory(state, &directory, id).await
@@ -574,6 +576,10 @@ enum Theme {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WorkspacePreferences {
+    // Omission leaves the field untouched, JSON null clears it. Never
+    // serialize raw client data into the store before validation.
+    #[serde(default, deserialize_with = "present_home", skip_serializing)]
+    assistant_home: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     theme: Option<Theme>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,6 +597,10 @@ pub(super) struct WorkspacePreferences {
         skip_serializing_if = "Option::is_none"
     )]
     scheduler_concurrency: Option<Option<serde_json::Map<String, Value>>>,
+}
+
+fn present_home<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(input).map(Some)
 }
 
 fn present_scheduler_concurrency<'de, D: serde::Deserializer<'de>>(
@@ -622,15 +632,16 @@ fn preferences_response(revision: i64, stored: Value) -> Response {
                 .collect::<serde_json::Map<String, Value>>()
         })
         .unwrap_or_default();
-    inbox::revision_response(
-        revision,
-        json!({
-            "theme": stored["theme"].as_str().unwrap_or("system"),
-            "locale": stored["locale"].as_str().filter(|value| !value.is_empty()),
-            "default_agent_id": stored["default_agent_id"].as_str(),
-            "scheduler_concurrency": scheduler_concurrency,
-        }),
-    )
+    // An omitted field denotes an older server to clients.
+    // Null keeps synchronization available without exposing invalid history.
+    let response = json!({
+        "theme": stored["theme"].as_str().unwrap_or("system"),
+        "locale": stored["locale"].as_str().filter(|value| !value.is_empty()),
+        "default_agent_id": stored["default_agent_id"].as_str(),
+        "scheduler_concurrency": scheduler_concurrency,
+        "assistant_home": stored.get("assistant_home").and_then(assistant_home::project),
+    });
+    inbox::revision_response(revision, response)
 }
 
 pub(super) async fn get_preferences(
@@ -649,9 +660,11 @@ pub(super) async fn patch_preferences(
         && input.locale.is_none()
         && input.default_agent_id.is_none()
         && input.scheduler_concurrency.is_none()
+        && input.assistant_home.is_none()
     {
         return Err(ServerError::InvalidRequest(
-            "provide a theme, locale, default agent or scheduler concurrency".into(),
+            "provide a theme, locale, default agent, scheduler concurrency or assistant_home"
+                .into(),
         ));
     }
     if let Some(Some(concurrency)) = &input.scheduler_concurrency {
@@ -671,13 +684,21 @@ pub(super) async fn patch_preferences(
     }) {
         return Err(ServerError::InvalidRequest("invalid locale".into()));
     }
+    let expected = inbox::revision_header(&headers)?;
+    let mut patch = serde_json::to_value(&input)?;
+    if let Some(home) = input.assistant_home {
+        let (current, stored) = state.store.settings("preferences").await?;
+        if current != expected {
+            return Err(PersistError::StaleRevision.into());
+        }
+        patch["assistant_home"] = assistant_home::patch(home, &stored["assistant_home"])
+            .ok_or_else(|| {
+                ServerError::InvalidRequest("invalid assistant_home preferences".into())
+            })?;
+    }
     let (revision, stored) = state
         .store
-        .merge_settings(
-            "preferences",
-            inbox::revision_header(&headers)?,
-            serde_json::to_value(input)?,
-        )
+        .merge_settings("preferences", expected, patch)
         .await?;
     scheduler::Health::configure(&state).await;
     Ok(preferences_response(revision, stored))
