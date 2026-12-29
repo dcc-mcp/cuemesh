@@ -1,6 +1,7 @@
 //! Exercise real PID-bound inspection and every dispatch against a loopback gateway.
 use axum::{
     http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -497,5 +498,144 @@ async fn read_bound_instance_maps_missing_or_mismatched_host_to_target_changed()
     assert!(
         matches!(err, AdapterError::Failed(_)),
         "expected Failed for gateway error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn read_bound_instance_maps_post_read_identity_failure_to_target_changed() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    for after_call in [
+        vec![],
+        vec![{
+            let mut row = registration();
+            row["host_pid"] = json!(456);
+            row
+        }],
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/v1/instances",
+                get({
+                    let count = count.clone();
+                    let after_call = after_call.clone();
+                    move || {
+                        let count = count.clone();
+                        let after_call = after_call.clone();
+                        async move {
+                            let rows = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                                vec![registration()]
+                            } else {
+                                after_call
+                            };
+                            Json(json!({ "instances": rows }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/call",
+                post(|| async {
+                    Json(json!({
+                        "success": true,
+                        "request_id": "req-1",
+                        "_meta": {
+                            "dcc": {
+                                "instance_id": ID,
+                                "instance_short": &ID[..8],
+                                "dcc_type": "maya"
+                            }
+                        },
+                        "output": { "success": true, "context": {} }
+                    }))
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter =
+            DccMcpAdapter::new(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let err = adapter
+            .read_bound_instance(
+                "maya",
+                ID,
+                123,
+                "maya_scene__get_session_info",
+                &json!({}),
+                |_| true,
+            )
+            .await
+            .unwrap_err();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(
+            matches!(err, AdapterError::TargetChanged(_)),
+            "expected TargetChanged on post-read identity failure, got {err:?}"
+        );
+    }
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/v1/instances",
+            get({
+                let count = count.clone();
+                move || {
+                    let count = count.clone();
+                    async move {
+                        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "instances": [registration()] })),
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/call",
+            post(|| async {
+                Json(json!({
+                    "success": true,
+                    "request_id": "req-2",
+                    "_meta": {
+                        "dcc": {
+                            "instance_id": ID,
+                            "instance_short": &ID[..8],
+                            "dcc_type": "maya"
+                        }
+                    },
+                    "output": { "success": true, "context": {} }
+                }))
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adapter = DccMcpAdapter::new(format!("http://{}", socket.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let err = adapter
+        .read_bound_instance(
+            "maya",
+            ID,
+            123,
+            "maya_scene__get_session_info",
+            &json!({}),
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+    server.abort();
+    let _ = server.await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(err, AdapterError::Failed(_)),
+        "expected Failed for post-read gateway error, got {err:?}"
     );
 }

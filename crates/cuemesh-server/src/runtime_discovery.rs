@@ -330,6 +330,27 @@ impl Discovery {
         Self { shared }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_availability_for_test(
+        workspace: PathBuf,
+        state: &super::AppState,
+        id: &str,
+        availability: Availability,
+    ) -> Self {
+        let discovery = LocalDiscovery::new(workspace, state.runtime_launch().unwrap());
+        {
+            let mut guard = discovery.try_lock().unwrap();
+            guard.started = Some(Instant::now());
+            if let Some(runtime) = guard.runtimes.iter_mut().find(|item| item.id == id) {
+                runtime.availability = availability;
+                runtime.installed = availability != Availability::Missing;
+            }
+        }
+        Self {
+            shared: Some(discovery),
+        }
+    }
+
     pub(super) async fn snapshot(
         &self,
         state: &super::AppState,

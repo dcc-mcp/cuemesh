@@ -164,6 +164,15 @@ pub(super) async fn runtime(
     let agent = directory.agent(&id)?;
     state.require_provider(agent, Operation::Read)?;
     require_scoped_runtime(&state, &directory, agent).await?;
+    if local_runtime_discovery(&state, false)
+        .await
+        .and_then(|item| item.available(&id))
+        == Some(false)
+    {
+        return Err(ServerError::InvalidRequest(
+            "This local runtime is not ready for a new conversation".into(),
+        ));
+    }
     let entry = &agent.entrypoints["acp"];
     let protocol = if is_claude_cli(entry) {
         "claude-cli"

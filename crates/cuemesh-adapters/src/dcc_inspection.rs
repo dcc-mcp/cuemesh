@@ -186,7 +186,11 @@ impl<'a> Inspection<'a> {
             return Ok(());
         }
         let rows = adapter.live_instances().await?;
-        let current = Inspection::resolve(&rows, self.app, self.id, self.pid)?;
+        let current =
+            Inspection::resolve(&rows, self.app, self.id, self.pid).map_err(|err| match err {
+                AdapterError::TargetChanged(_) => err,
+                _ => changed(),
+            })?;
         let current = if matches!(self.route, Route::Full) {
             current.exact()?
         } else {

@@ -878,3 +878,49 @@ async fn normalized_explicit_dcc_lock_is_accepted_and_foreign_lock_is_rejected()
     let (status, accepted) = f.submit(true, normalized).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
 }
+
+#[tokio::test]
+async fn runtime_preflight_rejects_unavailable_local_runtime() {
+    for (agent_id, protocol) in [("claude-code", "claude-cli"), ("codex", "codex-app-server")] {
+        let f = Fixture::new("claude-cli").await;
+        let url = format!("{}/mcp", f.state.dcc_mcp_adapter.base_url());
+        let manifest = json!({"apiVersion":"cuemesh.dev/v1","kind":"Team","metadata":{"name":"fixture"},
+            "catalogs":{"mcpServers":[{"id":"dcc-mcp-gateway","transport":"streamable-http",
+                "endpoint":url}]},
+            "agents":[{"id":agent_id,"type":"generic","entrypoints":{"acp":{
+                "command":["never-start-an-agent"], "protocol":protocol, "cwd":f._root.path()
+            }},"mcpServers":{"items":[{"ref":"dcc-mcp-gateway","enabled":true}]},
+            "capabilities":{"sessions":"supported","acp":"supported"}}]});
+        std::fs::write(
+            f._root.path().join("team.cuemesh.yaml"),
+            manifest.to_string(),
+        )
+        .unwrap();
+        let mut state = f.state.clone().with_owner_pid(Some(std::process::id()));
+        state.directory = Arc::new(Directory::new(ManifestSet::load(f._root.path()).unwrap()));
+        state.local_discovery = Some(
+            crate::runtime_discovery::Discovery::with_availability_for_test(
+                f._root.path().to_owned(),
+                &state,
+                agent_id,
+                crate::runtime_discovery::Availability::Unavailable,
+            ),
+        );
+        let uri = format!(
+            "/api/v1/agents/{agent_id}/dcc-runtime?app=maya&instance_id={A}&host_pid={PID}"
+        );
+        let response = router(state)
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let data: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(
+            data.to_string()
+                .contains("This local runtime is not ready for a new conversation"),
+            "unexpected error body: {data}"
+        );
+        assert!(f.registry.lock().unwrap().calls.is_empty());
+    }
+}
