@@ -216,9 +216,9 @@ impl PeerHandle {
 }
 
 impl LiveUpstreamHandle for PeerHandle {
-    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         // Like direct SDP calls, audio and transcript handoff are client-managed.
-        Box::pin(async {})
+        Box::pin(async { false })
     }
 
     fn pause_video(&self, _: String, _: u64) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {

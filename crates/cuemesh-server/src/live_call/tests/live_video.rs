@@ -27,8 +27,8 @@ struct ControlledPeerHandle {
 }
 
 impl LiveUpstreamHandle for ControlledPeerHandle {
-    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
     }
 
     fn pause_video(

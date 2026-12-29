@@ -216,7 +216,7 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
                                 "summary": "External child with colliding parent key",
                                 "status": { "name": "To Do" },
                                 "priority": { "name": "Medium" },
-                                "parent": { "id": "ext-unimported-parent", "key": "CM-104" }
+                                "parent": { "id": "ext-unimported-parent", "key": "CM-105" }
                             }
                         }
                     ]
@@ -277,7 +277,7 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     let imported_key = imported["issue"]["key"].as_str().unwrap().to_owned();
 
     // Import a Jira child whose unimported external parent key happens to match the upcoming
-    // local issue key `CM-104`. Deleting local `CM-104` must NOT cascade to this imported issue.
+    // local issue key `CM-105`. Deleting local `CM-105` must NOT cascade to this imported issue.
     let (status, imported_child) = send_json(
         &app,
         Method::POST,
@@ -290,21 +290,45 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     .await;
     assert_eq!(status, StatusCode::OK, "{imported_child}");
     let imported_child_key = imported_child["issue"]["key"].as_str().unwrap().to_owned();
-    assert_eq!(imported_child["issue"]["parent_key"], "CM-104");
+    assert_eq!(imported_child["issue"]["parent_key"], "CM-105");
 
-    // Child created with only `parent_key` referencing the future parent (`CM-104`).
+    // Native child created with only `parent_key` referencing the future parent (`CM-105`).
     // `issues::detail` treats `parent_key` matches as subtasks even when `parent_id` is None.
     let (status, key_only_child) = send_json(
         &app,
         Method::POST,
         "/api/v1/issues",
-        Some(json!({"title": "Parent-key linked child", "parent_key": "CM-104"})),
+        Some(json!({"title": "Parent-key linked child", "parent_key": "CM-105"})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert!(key_only_child["issue"]["parent_id"].is_null());
-    assert_eq!(key_only_child["issue"]["parent_key"], "CM-104");
+    assert_eq!(key_only_child["issue"]["parent_key"], "CM-105");
     let key_only_child_key = key_only_child["issue"]["key"].as_str().unwrap().to_owned();
+
+    // Native child with an external binding created before `CM-105` exists:
+    // it retains `parent_id: None` and must still cascade-delete with `CM-105`.
+    let (status, bound_native_child) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/issues",
+        Some(json!({
+            "title": "Bound native parent-key child",
+            "parent_key": "CM-105",
+            "external_binding": {
+                "tracker_id": "delete-test-jira",
+                "driver": "jira",
+                "external_id": "JIRA-900"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bound_native_child}");
+    assert!(bound_native_child["issue"]["parent_id"].is_null());
+    let bound_native_child_key = bound_native_child["issue"]["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let (status, parent) = send_json(
         &app,
@@ -315,7 +339,7 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let parent_key = parent["issue"]["key"].as_str().unwrap().to_owned();
-    assert_eq!(parent_key, "CM-104");
+    assert_eq!(parent_key, "CM-105");
 
     let (status, child) = send_json(
         &app,
@@ -364,9 +388,14 @@ async fn deleting_an_issue_removes_its_descendants_without_touching_external_bri
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
-    assert_eq!(deleted["count"], 3);
+    assert_eq!(deleted["count"], 4);
 
-    for gone in [&parent_key, &child_key, &key_only_child_key] {
+    for gone in [
+        &parent_key,
+        &child_key,
+        &key_only_child_key,
+        &bound_native_child_key,
+    ] {
         let (status, _) =
             send_json(&app, Method::GET, &format!("/api/v1/issues/{gone}"), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{gone} should be deleted");

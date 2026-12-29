@@ -407,7 +407,10 @@ pub fn classify_approval_risk(title: &str, detail: &str, always_ui: &[String]) -
         "read", "list", "inspect", "view", "get", "query", "search", "find", "show", "check",
         "status", "describe", "fetch", "stat", "info", "lookup",
     ];
-    if combined
+    // Match read keywords only in the requested operation title so incidental words
+    // in descriptions (e.g. "View messages before continuing") cannot downgrade risk.
+    let title_lower = title.to_lowercase();
+    if title_lower
         .split(|c: char| !c.is_alphanumeric())
         .any(|word| READ_KEYWORDS.contains(&word))
     {
@@ -668,7 +671,7 @@ pub trait LiveUpstreamHandle: Send + Sync {
         None
     }
 
-    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
     fn append_text(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -1315,7 +1318,7 @@ struct CodexLiveWriter {
 }
 
 impl CodexLiveWriter {
-    async fn send_request(&mut self, session_id: &str, method: &str, params: Value) {
+    async fn send_request(&mut self, session_id: &str, method: &str, params: Value) -> bool {
         let id = self.next_id;
         self.next_id += 1;
         if let Ok(payload) =
@@ -1336,12 +1339,13 @@ impl CodexLiveWriter {
             context_budget::append_wire_frame(session_id, "tx-live", &wire_meta);
             let mut line = payload.into_bytes();
             line.push(b'\n');
-            let _ = timeout(Duration::from_secs(2), async {
-                let _ = self.stdin.write_all(&line).await;
-                let _ = self.stdin.flush().await;
+            return timeout(Duration::from_secs(2), async {
+                self.stdin.write_all(&line).await.is_ok() && self.stdin.flush().await.is_ok()
             })
-            .await;
+            .await
+            .unwrap_or(false);
         }
+        false
     }
 }
 
@@ -1358,11 +1362,11 @@ impl LiveUpstreamHandle for CodexLiveHandle {
         self.transcript_ids.take()
     }
 
-    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
             let mut guard = self.writer.lock().await;
             if let Some(writer) = guard.as_mut() {
-                writer
+                return writer
                     .send_request(
                         &self.session_id,
                         "thread/realtime/appendSpeech",
@@ -1373,6 +1377,7 @@ impl LiveUpstreamHandle for CodexLiveHandle {
                     )
                     .await;
             }
+            false
         })
     }
 
@@ -1431,8 +1436,8 @@ impl LiveUpstreamHandle for CodexLiveHandle {
 struct NoopUpstreamHandle;
 
 impl LiveUpstreamHandle for NoopUpstreamHandle {
-    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
+    fn append_speech(&self, _text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
     }
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
@@ -4017,14 +4022,16 @@ fn spawn_reply_follower(
                                     "[CueMesh Approval Needed — tell the user right now that permission is required and they need to click Allow or Decline in the approval card inside the app UI]: {summary}"
                                 )
                             };
-                            call.upstream.append_speech(spoken_prompt).await;
-                            if let Some(approval_id) =
-                                ev.data.get("approval_id").and_then(Value::as_str)
-                            {
-                                call.announced_approvals
-                                    .lock()
-                                    .await
-                                    .insert(approval_id.to_owned());
+                            let delivered = call.upstream.append_speech(spoken_prompt).await;
+                            if delivered {
+                                if let Some(approval_id) =
+                                    ev.data.get("approval_id").and_then(Value::as_str)
+                                {
+                                    call.announced_approvals
+                                        .lock()
+                                        .await
+                                        .insert(approval_id.to_owned());
+                                }
                             }
                         }
                         "prompt.completed" => {
@@ -4223,9 +4230,10 @@ mod tests {
     }
 
     impl LiveUpstreamHandle for StubUpstream {
-        fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        fn append_speech(&self, text: String) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
             Box::pin(async move {
                 self.spoken.lock().await.push(text);
+                true
             })
         }
         fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -4501,6 +4509,15 @@ agents:
         // Substrings like "thread" must not match the "read" keyword.
         assert_eq!(
             classify_approval_risk("Reset thread state", "", &cfg.always_ui),
+            ApprovalRisk::AlwaysUi
+        );
+        // Incidental read words in the description must not downgrade an unclassified title.
+        assert_eq!(
+            classify_approval_risk(
+                "Clear session?",
+                "View messages before continuing; all messages will be lost.",
+                &cfg.always_ui
+            ),
             ApprovalRisk::AlwaysUi
         );
     }
