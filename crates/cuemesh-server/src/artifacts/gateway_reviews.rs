@@ -12,8 +12,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path as StdPath, PathBuf};
+use tokio::io::AsyncReadExt;
 
 #[derive(Default, Deserialize)]
 pub struct GatewayReviewsQuery {
@@ -308,21 +309,22 @@ pub async fn stream_workspace_file(
     headers: HeaderMap,
     Query(query): Query<FileStreamQuery>,
 ) -> Response {
-    let Some(canonical) = authorize_streamable_path(&state, &query.path) else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                json!({ "error": "file path is outside permitted workspace roots or unsupported" }),
-            ),
-        )
-            .into_response();
-    };
-    let file_name = canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("asset.bin");
-    let mime = guess_mime_from_path(file_name);
-    stream_file_with_range(&canonical, mime, &headers)
+    // Canonicalization, file metadata and initial seek can wait on a slow
+    // project drive. Keep that work off the service's asynchronous workers.
+    tokio::task::spawn_blocking(move || {
+        let Some(canonical) = authorize_streamable_path(&state, &query.path) else {
+            let error = "file path is outside permitted workspace roots or unsupported";
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": error }))).into_response();
+        };
+        let file_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset.bin");
+        let mime = guess_mime_from_path(file_name);
+        stream_file_with_range(&canonical, mime, &headers)
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub fn stream_file_with_range(path: &StdPath, mime: &str, headers: &HeaderMap) -> Response {
@@ -347,77 +349,66 @@ pub fn stream_file_with_range(path: &StdPath, mime: &str, headers: &HeaderMap) -
         }
     };
 
-    if total_len == 0 {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mime.to_string()),
-                (header::ACCEPT_RANGES, "bytes".to_string()),
-                (header::CONTENT_LENGTH, "0".to_string()),
-            ],
-            Vec::<u8>::new(),
-        )
-            .into_response();
-    }
-
-    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some((start, end)) = parse_byte_range(range_hdr, total_len) {
-            let chunk_len = (end - start + 1).min(8 * 1024 * 1024);
-            let actual_end = start + chunk_len - 1;
-            if file.seek(SeekFrom::Start(start)).is_ok() {
-                let mut buf = vec![0u8; chunk_len as usize];
-                if file.read_exact(&mut buf).is_ok() {
-                    return (
-                        StatusCode::PARTIAL_CONTENT,
-                        [
-                            (header::CONTENT_TYPE, mime.to_string()),
-                            (header::ACCEPT_RANGES, "bytes".to_string()),
-                            (
-                                header::CONTENT_RANGE,
-                                format!("bytes {start}-{actual_end}/{total_len}"),
-                            ),
-                            (header::CONTENT_LENGTH, chunk_len.to_string()),
-                            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                        ],
-                        Body::from(buf),
-                    )
-                        .into_response();
-                }
-            }
-        } else {
+    let requested = headers.get(header::RANGE);
+    let (status, start, length) = if let Some(header) = requested {
+        let Some((start, end)) = header
+            .to_str()
+            .ok()
+            .and_then(|range| parse_byte_range(range, total_len))
+        else {
             return (
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 [(header::CONTENT_RANGE, format!("bytes */{total_len}"))],
                 Body::empty(),
             )
                 .into_response();
+        };
+        if start != 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-    }
-
-    // Cap full non-range response at 64 MiB per read to protect server memory.
-    let read_len = total_len.min(64 * 1024 * 1024) as usize;
-    let mut buf = vec![0u8; read_len];
-    if file.read_exact(&mut buf).is_err() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed reading asset stream" })),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
+        (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+    } else {
+        (StatusCode::OK, 0, total_len)
+    };
+    // Keep one handle for the whole response. Each poll reads a bounded chunk
+    // and dropping the body stops future reads, including on a seek or close.
+    let file = tokio::fs::File::from_std(file);
+    let chunks = futures_util::stream::try_unfold((file, length), |(mut file, left)| async move {
+        if left == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let count = left.min(128 * 1024) as usize;
+        let mut bytes = vec![0; count];
+        file.read_exact(&mut bytes).await?;
+        Ok(Some((bytes, (file, left - count as u64))))
+    });
+    let mut response = (
+        status,
         [
             (header::CONTENT_TYPE, mime.to_string()),
             (header::ACCEPT_RANGES, "bytes".to_string()),
-            (header::CONTENT_LENGTH, read_len.to_string()),
+            (header::CONTENT_LENGTH, length.to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
-        Body::from(buf),
+        Body::from_stream(chunks),
     )
-        .into_response()
+        .into_response();
+    if requested.is_some() {
+        let end = start + (length - 1);
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total_len}")
+                .parse()
+                .expect("numeric range"),
+        );
+    }
+    response
 }
 
 fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
     let spec = header_val.trim().strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
     let (start_s, end_s) = first.split_once('-')?;
@@ -440,6 +431,16 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
         };
         (start <= end).then_some((start, end))
     }
+}
+
+// A drive letter is not a list separator. In particular, splitting on
+// both delimiters on Windows can accidentally authorize a relative directory.
+fn stream_roots(value: &str) -> impl Iterator<Item = &str> {
+    #[cfg(windows)]
+    let parts = value.split(';');
+    #[cfg(not(windows))]
+    let parts = value.split([';', ':']);
+    parts.map(str::trim).filter(|part| !part.is_empty())
 }
 
 fn authorize_streamable_path(state: &AppState, raw_path: &str) -> Option<PathBuf> {
@@ -505,11 +506,9 @@ fn authorize_streamable_path(state: &AppState, raw_path: &str) -> Option<PathBuf
         }
     }
     if let Ok(extra) = std::env::var("CUEMESH_STREAM_ROOTS") {
-        for part in extra.split([';', ':']) {
-            if !part.trim().is_empty() {
-                if let Ok(c) = std::fs::canonicalize(part.trim()) {
-                    allowed_roots.push(c);
-                }
+        for part in stream_roots(&extra) {
+            if let Ok(c) = std::fs::canonicalize(part) {
+                allowed_roots.push(c);
             }
         }
     }
@@ -562,3 +561,7 @@ fn extract_gateway_payload(raw: &Value) -> Value {
     }
     raw.clone()
 }
+
+#[cfg(test)]
+#[path = "workspace_stream_tests.rs"]
+mod workspace_stream_tests;
