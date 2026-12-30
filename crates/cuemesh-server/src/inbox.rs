@@ -295,9 +295,7 @@ mod tests {
                 "expected {forbidden:?} to be redacted in: {expected_preview}"
             );
         }
-        assert!(expected_preview.contains("HTTP 400 invalid_request_error:"));
-        assert!(expected_preview.contains("[path]"));
-        assert!(expected_preview.contains("[command]"));
+        assert_eq!(expected_preview, "invalid_request_error");
     }
 
     #[test]
@@ -336,7 +334,7 @@ mod tests {
         });
         sanitize_item_with(&mut delivery, crate::stream_privacy::sanitize_error_diagnostic);
         let preview = delivery["preview"].as_str().unwrap();
-        assert!(preview.contains("HTTP 502"));
+        assert_eq!(preview, "Provider service error");
         assert!(!preview.contains("pwsh.exe"));
         assert!(!preview.contains("send.ps1"));
     }
