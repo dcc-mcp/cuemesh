@@ -28,6 +28,10 @@ pub(crate) fn default_normal_priority() -> String {
     "normal".to_string()
 }
 
+pub(crate) fn default_schedule_revision() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeSummary {
     pub id: String,
@@ -101,6 +105,11 @@ pub struct PersonalScheduleItem {
     )]
     pub runtime_fallback: Option<Vec<String>>,
     pub enabled: bool,
+    /// Monotonic configuration revision. Legacy records without this field
+    /// default to `1`. Only configuration edits increment it; scheduler runtime
+    /// bookkeeping (`last_run_*`, `run_count`) leaves it unchanged.
+    #[serde(default = "default_schedule_revision")]
+    pub revision: u64,
     pub created_at: String,
     pub last_run_at: Option<String>,
     pub last_run_id: Option<String>,

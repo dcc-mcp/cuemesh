@@ -7,6 +7,7 @@ use crate::{
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cuemesh_core::notification::NotificationPolicy;
 use serde::Deserialize;
@@ -23,9 +24,39 @@ pub(crate) async fn list_personal_schedules(
     Ok(Json(json!({ "schedules": load_schedules(&root) })))
 }
 
+#[derive(Debug)]
+pub(crate) enum ScheduleApiError {
+    Server(ServerError),
+    RevisionConflict { message: String, revision: u64 },
+}
+
+impl From<ServerError> for ScheduleApiError {
+    fn from(err: ServerError) -> Self {
+        Self::Server(err)
+    }
+}
+
+impl IntoResponse for ScheduleApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Server(err) => err.into_response(),
+            Self::RevisionConflict { message, revision } => (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": message, "revision": revision })),
+            )
+                .into_response(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SavePersonalScheduleRequest {
     id: Option<String>,
+    /// Optional optimistic-concurrency guard. When provided, updates must match
+    /// the stored `revision` and creates must pass `0`; otherwise HTTP 409 is
+    /// returned with the current `revision`.
+    #[serde(default)]
+    expected_revision: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_optional_value")]
     notification: Option<Option<NotificationPolicy>>,
     name: String,
@@ -62,11 +93,12 @@ pub(crate) async fn save_personal_schedule(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
     Json(req): Json<SavePersonalScheduleRequest>,
-) -> Result<Json<Value>, ServerError> {
+) -> Result<Json<Value>, ScheduleApiError> {
     if !crate::automation_mcp::valid_cron(req.schedule_expr.trim()) {
         return Err(ServerError::InvalidRequest(
             "schedule_expr must be a valid 5-field cron expression".into(),
-        ));
+        )
+        .into());
     }
     let mut timezone = parse_schedule_timezone(req.timezone.as_ref().and_then(|tz| tz.as_deref()))?;
     let mut normalized_fallback: Option<Option<Vec<String>>> = match &req.runtime_fallback {
@@ -87,11 +119,38 @@ pub(crate) async fn save_personal_schedule(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("sched_{}", Uuid::new_v4().simple()));
     if let Some(existing) = items.iter_mut().find(|s| s.id == id) {
-        existing.name = req.name.trim().to_string();
-        let expr_changed = existing.schedule_expr != req.schedule_expr.trim();
-        existing.schedule_expr = req.schedule_expr.trim().to_string();
-        existing.prompt = req.prompt.trim().to_string();
-        existing.target_dcc = req.target_dcc;
+        if let Some(expected) = req.expected_revision {
+            if expected != existing.revision {
+                return Err(ScheduleApiError::RevisionConflict {
+                    message: format!(
+                        "schedule '{id}' revision mismatch: expected {expected}, current {}",
+                        existing.revision
+                    ),
+                    revision: existing.revision,
+                });
+            }
+        }
+        let mut config_changed = false;
+        let next_name = req.name.trim().to_string();
+        if existing.name != next_name {
+            existing.name = next_name;
+            config_changed = true;
+        }
+        let next_expr = req.schedule_expr.trim().to_string();
+        let expr_changed = existing.schedule_expr != next_expr;
+        if expr_changed {
+            existing.schedule_expr = next_expr;
+            config_changed = true;
+        }
+        let next_prompt = req.prompt.trim().to_string();
+        if existing.prompt != next_prompt {
+            existing.prompt = next_prompt;
+            config_changed = true;
+        }
+        if existing.target_dcc != req.target_dcc {
+            existing.target_dcc = req.target_dcc;
+            config_changed = true;
+        }
         let timezone_changed = if req.timezone.is_some() {
             let tz = timezone.take();
             if existing.timezone != tz {
@@ -103,21 +162,49 @@ pub(crate) async fn save_personal_schedule(
         } else {
             false
         };
+        if timezone_changed {
+            config_changed = true;
+        }
         if expr_changed || timezone_changed {
             // The previous minute key was computed under a different schedule.
             existing.last_minute_key = None;
         }
-        if req.ignore_rate_limit_hold.is_some() {
+        if req.ignore_rate_limit_hold.is_some()
+            && existing.ignore_rate_limit_hold != req.ignore_rate_limit_hold
+        {
             existing.ignore_rate_limit_hold = req.ignore_rate_limit_hold;
+            config_changed = true;
         }
         if let Some(policy) = req.notification {
-            existing.notification = policy;
+            if existing.notification != policy {
+                existing.notification = policy;
+                config_changed = true;
+            }
         }
         if let Some(updated_fallback) = normalized_fallback.take() {
-            existing.runtime_fallback = updated_fallback;
+            if existing.runtime_fallback != updated_fallback {
+                existing.runtime_fallback = updated_fallback;
+                config_changed = true;
+            }
         }
-        existing.enabled = req.enabled;
+        if existing.enabled != req.enabled {
+            existing.enabled = req.enabled;
+            config_changed = true;
+        }
+        if config_changed {
+            existing.revision = existing.revision.saturating_add(1);
+        }
     } else {
+        if let Some(expected) = req.expected_revision {
+            if expected != 0 {
+                return Err(ScheduleApiError::RevisionConflict {
+                    message: format!(
+                        "schedule '{id}' does not exist: expected revision {expected}, current 0"
+                    ),
+                    revision: 0,
+                });
+            }
+        }
         items.insert(
             0,
             PersonalScheduleItem {
@@ -131,6 +218,7 @@ pub(crate) async fn save_personal_schedule(
                 ignore_rate_limit_hold: req.ignore_rate_limit_hold,
                 runtime_fallback: normalized_fallback.flatten(),
                 enabled: req.enabled,
+                revision: 1,
                 created_at: now(),
                 last_run_at: None,
                 last_run_id: None,
@@ -154,16 +242,35 @@ pub(crate) async fn save_personal_schedule(
     Ok(Json(json!({ "ok": true, "schedules": items })))
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RunPersonalScheduleRequest {
+    #[serde(default)]
+    pub(crate) expected_revision: Option<u64>,
+}
+
 pub(crate) async fn run_personal_schedule_now(
     State(state): State<AppState>,
     Path((agent_id, sched_id)): Path<(String, String)>,
-) -> Result<Json<Value>, ServerError> {
+    body: Option<Json<RunPersonalScheduleRequest>>,
+) -> Result<Json<Value>, ScheduleApiError> {
+    let expected_revision = body.and_then(|b| b.0.expected_revision);
     let root = workspace_root(&state, &agent_id);
     let _guard = schedules_lock().lock().await;
     let mut items = load_schedules(&root);
     let Some(sched) = items.iter_mut().find(|s| s.id == sched_id) else {
-        return Err(ServerError::NotFound(sched_id));
+        return Err(ServerError::NotFound(sched_id).into());
     };
+    if let Some(expected) = expected_revision {
+        if expected != sched.revision {
+            return Err(ScheduleApiError::RevisionConflict {
+                message: format!(
+                    "schedule '{sched_id}' revision mismatch: expected {expected}, current {}",
+                    sched.revision
+                ),
+                revision: sched.revision,
+            });
+        }
+    }
     let session = ensure_personal_session(&state, &agent_id).await?;
     let prompt = format!(
         "[Scheduled Task · {} ({})]\n{}",
@@ -182,7 +289,14 @@ pub(crate) async fn run_personal_schedule_now(
         TurnRequest {
             content: &prompt,
             context: Some(
-                json!({ "kind": "runtime", "app": "schedule", "attrs": { "schedule_id": sched.id } }),
+                json!({
+                    "kind": "runtime",
+                    "app": "schedule",
+                    "attrs": {
+                        "schedule_id": sched.id,
+                        "schedule_revision": sched.revision
+                    }
+                }),
             ),
             source: "schedule",
             key: None,

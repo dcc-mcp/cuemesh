@@ -699,3 +699,197 @@ fn identity_insert_keeps_undated_file_within_budget_and_archives_displaced_fact(
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn schedule_revision_guards_stale_writes_and_run_now() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (_tmp, state) = pairing_test_state().await;
+    let root = super::workspace::workspace_root(&state, "lead");
+    super::workspace::ensure_workspace_dirs(&root).unwrap();
+    let app = super::routes(&state).with_state(state.clone());
+
+    let post_json = |uri: String, payload: Option<serde_json::Value>| {
+        let app = app.clone();
+        async move {
+            let mut builder = Request::builder().method(Method::POST).uri(uri);
+            let body = if let Some(v) = payload {
+                builder = builder.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&v).unwrap())
+            } else {
+                Body::empty()
+            };
+            let req = builder.body(body).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                panic!(
+                    "expected JSON response (status {status}): {err}; body={}",
+                    String::from_utf8_lossy(&bytes)
+                )
+            });
+            (status, json)
+        }
+    };
+
+    // 1. Legacy record without `revision` deserializes as revision 1.
+    let legacy_raw = serde_json::json!([{
+        "id": "sched_legacy",
+        "name": "legacy",
+        "schedule_expr": "0 9 * * *",
+        "prompt": "legacy check",
+        "target_dcc": null,
+        "enabled": true,
+        "created_at": "2026-01-01T00:00:00Z",
+        "last_run_at": null,
+        "last_run_id": null,
+        "last_minute_key": null,
+        "run_count": 0
+    }]);
+    fs::write(
+        root.join("schedules.json"),
+        serde_json::to_string_pretty(&legacy_raw).unwrap(),
+    )
+    .unwrap();
+    let loaded = super::workspace::load_schedules(&root);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].revision, 1);
+
+    // 2. Creating a new schedule with non-zero expected_revision returns 409 without writing files or trace.
+    let before_bytes = fs::read_to_string(root.join("schedules.json")).unwrap();
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules".into(),
+        Some(json!({
+            "id": "sched_new",
+            "expected_revision": 1,
+            "name": "new",
+            "schedule_expr": "0 10 * * *",
+            "prompt": "hello"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["revision"], 0);
+    assert_eq!(
+        fs::read_to_string(root.join("schedules.json")).unwrap(),
+        before_bytes
+    );
+    let trace_before = fs::read_to_string(root.join("trace.jsonl")).unwrap_or_default();
+    assert!(!trace_before.contains("schedule.saved"));
+
+    // 3. Updating with matching expected_revision increments revision 1 -> 2.
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules".into(),
+        Some(json!({
+            "id": "sched_legacy",
+            "expected_revision": 1,
+            "name": "legacy",
+            "schedule_expr": "0 9 * * *",
+            "prompt": "updated check",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schedules"][0]["revision"], 2);
+    assert_eq!(body["schedules"][0]["enabled"], false);
+
+    // 4. Stale expected_revision returns 409 with current revision, preserves file, and skips schedule.saved trace.
+    let saved_after_v2 = fs::read_to_string(root.join("schedules.json")).unwrap();
+    let trace_after_v2 = fs::read_to_string(root.join("trace.jsonl")).unwrap_or_default();
+    let saved_count_before = trace_after_v2.matches("schedule.saved").count();
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules".into(),
+        Some(json!({
+            "id": "sched_legacy",
+            "expected_revision": 1,
+            "name": "stale overwrite",
+            "schedule_expr": "0 12 * * *",
+            "prompt": "must not persist"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["revision"], 2);
+    assert_eq!(
+        fs::read_to_string(root.join("schedules.json")).unwrap(),
+        saved_after_v2
+    );
+    let trace_after_conflict = fs::read_to_string(root.join("trace.jsonl")).unwrap_or_default();
+    assert_eq!(
+        trace_after_conflict.matches("schedule.saved").count(),
+        saved_count_before
+    );
+
+    // 5. No-op update (omitting expected_revision) stays compatible and does not increment revision.
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules".into(),
+        Some(json!({
+            "id": "sched_legacy",
+            "name": "legacy",
+            "schedule_expr": "0 9 * * *",
+            "prompt": "updated check",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schedules"][0]["revision"], 2);
+
+    // 6. Config edit without expected_revision stays backward-compatible and increments revision 2 -> 3.
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules".into(),
+        Some(json!({
+            "id": "sched_legacy",
+            "name": "legacy-v3",
+            "schedule_expr": "0 9 * * *",
+            "prompt": "updated check",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schedules"][0]["revision"], 3);
+
+    // 7. Manual run-now with stale expected_revision returns 409 without enqueuing a task.
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules/sched_legacy/run".into(),
+        Some(json!({ "expected_revision": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["revision"], 3);
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+
+    // 8. Manual run-now on disabled schedule still succeeds, records schedule_revision, and keeps revision at 3.
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules/sched_legacy/run".into(),
+        Some(json!({ "expected_revision": 3 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let run_id = body["run_id"].as_str().unwrap().to_string();
+    assert_eq!(body["schedules"][0]["revision"], 3);
+    assert_eq!(body["schedules"][0]["run_count"], 1);
+    let tasks = state.store.list_tasks().await.unwrap();
+    let task = tasks.iter().find(|t| t.id == run_id).unwrap();
+    assert_eq!(
+        task.context.as_ref().unwrap()["attrs"]["schedule_revision"],
+        3
+    );
+
+    // 9. Manual run-now with empty body stays backward-compatible and keeps revision unchanged.
+    let (status, body) = post_json(
+        "/api/v1/personal/lead/schedules/sched_legacy/run".into(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schedules"][0]["revision"], 3);
+    assert_eq!(body["schedules"][0]["run_count"], 2);
+}

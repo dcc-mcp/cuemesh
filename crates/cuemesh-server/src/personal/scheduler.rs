@@ -207,12 +207,9 @@ pub async fn tick_scheduler_for(state: &AppState) {
                     continue;
                 }
                 if matches_cron_5field(&sched.schedule_expr, &scheduled_now) {
+                    let expected_revision = sched.revision;
                     sched.last_minute_key = Some(minute_key);
                     if let Ok(session) = ensure_personal_session(state, &agent_id).await {
-                        let prompt = format!(
-                            "[Scheduled Task · {} ({})]\n{}",
-                            sched.name, sched.schedule_expr, sched.prompt
-                        );
                         let fallback = match sched.runtime_fallback.as_ref() {
                             Some(runtimes) if !runtimes.is_empty() => {
                                 let all_agents =
@@ -227,6 +224,17 @@ pub async fn tick_scheduler_for(state: &AppState) {
                             }
                             _ => None,
                         };
+                        let current = load_schedules(&root);
+                        let Some(fresh) = current.iter().find(|s| s.id == sched.id) else {
+                            continue;
+                        };
+                        if !fresh.enabled || fresh.revision != expected_revision {
+                            continue;
+                        }
+                        let prompt = format!(
+                            "[Scheduled Task · {} ({})]\n{}",
+                            fresh.name, fresh.schedule_expr, fresh.prompt
+                        );
                         if let Ok(task) = enqueue_turn(
                             state,
                             &session,
@@ -235,13 +243,17 @@ pub async fn tick_scheduler_for(state: &AppState) {
                                 context: Some(json!({
                                     "kind": "runtime",
                                     "app": "schedule",
-                                    "attrs": { "schedule_id": sched.id, "schedule_name": sched.name }
+                                    "attrs": {
+                                        "schedule_id": fresh.id,
+                                        "schedule_name": fresh.name,
+                                        "schedule_revision": expected_revision
+                                    }
                                 })),
                                 source: "schedule",
                                 key: None,
                                 options: crate::run_options::RunOptions {
-                                    notification: sched.notification.clone(),
-                                    ignore_rate_limit_hold: sched.ignore_rate_limit_hold,
+                                    notification: fresh.notification.clone(),
+                                    ignore_rate_limit_hold: fresh.ignore_rate_limit_hold,
                                     ..Default::default()
                                 },
                                 thread_id: None,
