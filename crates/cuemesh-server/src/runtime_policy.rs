@@ -1280,6 +1280,57 @@ pub(crate) async fn resolve_codex_turn_policy(
     run_opts: Option<&run_options::RunOptions>,
     is_resume: bool,
 ) -> Result<EffectivePolicyPlan, ServerError> {
+    resolve_codex_dispatch_policy(
+        store, session_id, account_id, entry, run_opts, is_resume, None,
+    )
+    .await
+}
+
+// A live turn carries a sandbox ceiling even when the user never changed
+// permissions. Only the matching saved session can supply its approval rule.
+fn inherits_call_scope(task: &TaskRecord, saved: &SessionPolicyRecord, requested: &str) -> bool {
+    let matching = |p: &NormalizedPolicy| {
+        p.sandbox.as_deref() == Some(requested)
+            && foreground::is_scoped_non_interactive(p)
+            && p.permission_mode.as_deref().is_none_or(|mode| {
+                map_codex_permission_mode(mode).is_ok_and(|(scope, _)| scope == requested)
+            })
+    };
+    task.source == "live"
+        && task.kind == "prompt"
+        && task.session_id.as_deref() == Some(&saved.session_id)
+        && task.context.as_ref().is_some_and(|context| {
+            let attrs = &context["attrs"];
+            attrs["input_modality"] == "voice_live_call"
+                && attrs["call_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+        })
+        && saved.provider == PolicyProvider::CodexAppServer
+        && saved.foreground_agent_id.is_none()
+        && !saved.revoked
+        && saved.desired.as_ref().is_some_and(matching)
+        && saved.configured.as_ref().is_some_and(matching)
+        && match saved.sync_state {
+            PolicySyncState::Configured => saved.effective.is_none(),
+            PolicySyncState::Effective => {
+                saved.proven_callable
+                    && saved.readback_provider() == Some(saved.provider)
+                    && saved.effective.as_ref().is_some_and(matching)
+            }
+            _ => false,
+        }
+}
+
+pub(crate) async fn resolve_codex_dispatch_policy(
+    store: &dyn Store,
+    session_id: &str,
+    account_id: &str,
+    entry: &cuemesh_manifest::Entrypoint,
+    run_opts: Option<&run_options::RunOptions>,
+    is_resume: bool,
+    task: Option<&TaskRecord>,
+) -> Result<EffectivePolicyPlan, ServerError> {
     let saved = ensure_session_not_revoked(store, session_id, account_id).await?;
     let saved_cfg = saved.as_ref().and_then(|r| r.configured.as_ref());
     let saved_mapped = saved_cfg
@@ -1296,14 +1347,30 @@ pub(crate) async fn resolve_codex_turn_policy(
             .or_else(|| saved_mapped.map(|(_, a)| a.to_owned()))
     });
 
-    let run_sandbox = match run_opts.and_then(|o| o.permission_mode.as_deref()) {
-        Some(raw) => Some(map_codex_permission_mode(raw)?.0.to_owned()),
-        None => None,
-    };
-    let run_approval = match run_opts.and_then(|o| o.permission_mode.as_deref()) {
-        Some(raw) => Some(map_codex_permission_mode(raw)?.1.to_owned()),
-        None => None,
-    };
+    let mode = run_opts.and_then(|options| options.permission_mode.as_deref());
+    let mapped = mode.map(map_codex_permission_mode).transpose()?;
+    let run_sandbox = mapped.map(|(sandbox, _)| sandbox.to_owned());
+    let mut run_approval = mapped.map(|(_, approval)| approval.to_owned());
+    if let (Some(task), Some(record), Some(requested @ ("workspace-write" | "read-only"))) =
+        (task, saved.as_ref(), mode)
+    {
+        if inherits_call_scope(task, record, requested) {
+            let session = store
+                .get_session(session_id)
+                .await?
+                .ok_or(ServerError::Forbidden)?;
+            if record.session_id != session_id
+                || record.account_id != account_id
+                || session.agent_id != task.agent_id
+                || PolicyProvider::for_entrypoint(entry) != record.provider
+            {
+                return Err(ServerError::Forbidden);
+            }
+            // Keep the explicit sandbox. Resolve only the redundant approval
+            // override from the same revision validated again before dispatch.
+            run_approval = None;
+        }
+    }
     let entry_sandbox = match entry.extra.get("sandbox").and_then(Value::as_str) {
         Some(raw) => Some(validate_codex_sandbox(raw)?.to_owned()),
         None => None,

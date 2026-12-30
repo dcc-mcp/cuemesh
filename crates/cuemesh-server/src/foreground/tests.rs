@@ -1085,6 +1085,195 @@ async fn cross_provider_fallback_readback_and_failure_preserve_primary_provider(
         .is_ok());
 }
 
+async fn prepared_voice(f: &Fixture, sandbox: &str) -> TaskRecord {
+    let session = ensure_session(&f.state, ID).await.unwrap();
+    let request = conversations::TurnRequest {
+        content: "Check the session permission receipt",
+        context: Some(json!({"kind":"voice","app":"live_voice","attrs":{
+            "call_id":"live-test","input_modality":"voice_live_call"
+        }})),
+        options: run_options::RunOptions {
+            permission_mode: Some(sandbox.into()),
+            ..Default::default()
+        },
+        source: "live",
+        key: Some("voice-input"),
+        thread_id: None,
+        max_attempts: 1,
+        run_after: None,
+        runtime_fallback: None,
+    };
+    conversations::prepare_turn(
+        &f.state,
+        &session,
+        request,
+        &cuemesh_persist::Admission::default(),
+    )
+    .await
+    .unwrap()
+    .task
+}
+
+async fn plan_for_task(
+    f: &Fixture,
+    task: &TaskRecord,
+    resume: bool,
+) -> Result<EffectivePolicyPlan, ServerError> {
+    let entry = &f.state.directory.agent(AGENT).unwrap().entrypoints["acp"];
+    let options = task
+        .options_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .unwrap();
+    runtime_policy::resolve_codex_dispatch_policy(
+        f.state.store.as_ref(),
+        ID,
+        &f.state.account_id,
+        entry,
+        options.as_ref(),
+        resume,
+        Some(task),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn live_matching_session_inherits_bounded_approval_but_not_a_wider_grant() {
+    for sandbox in ["read-only", "workspace-write"] {
+        let f = Fixture::new().await;
+        let (status, saved) = send(
+            &f.state,
+            request(
+                "PUT",
+                POLICY,
+                json!({
+                    "expected_revision":0, "sandbox": sandbox, "approval_policy":"never"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let mut task = prepared_voice(&f, sandbox).await;
+        for resume in [false, true] {
+            let plan = plan_for_task(&f, &task, resume).await.unwrap();
+            assert_eq!(plan.expected_sandbox.as_deref(), Some(sandbox));
+            assert_eq!(plan.expected_approval_policy.as_deref(), Some("never"));
+            assert_eq!(plan.revision, saved["revision"].as_u64());
+            runtime_policy::validate_plan_for_dispatch(
+                f.state.store.as_ref(),
+                &task,
+                &f.state.account_id,
+                &plan,
+            )
+            .await
+            .unwrap();
+        }
+        task.source = "session".into();
+        let other = plan_for_task(&f, &task, false).await.unwrap();
+        assert_eq!(
+            other.expected_approval_policy.as_deref(),
+            Some("on-request")
+        );
+        task.source = "live".into();
+        let voice = plan_for_task(&f, &task, false).await.unwrap();
+        let (status, updated) = send(&f.state, request("PUT", POLICY, json!({
+            "expected_revision":saved["revision"], "sandbox":sandbox, "approval_policy":"on-request"
+        }))).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert!(runtime_policy::validate_plan_for_dispatch(
+            f.state.store.as_ref(),
+            &task,
+            &f.state.account_id,
+            &voice
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            plan_for_task(&f, &task, false)
+                .await
+                .unwrap()
+                .expected_approval_policy
+                .as_deref(),
+            Some("on-request")
+        );
+        let (status, revoked) = send(
+            &f.state,
+            request(
+                "POST",
+                "/api/v1/sessions/ses_synthetic/policy/revoke",
+                json!({"expected_revision":updated["revision"],"reason":"End test grant"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{revoked}");
+        assert!(plan_for_task(&f, &task, false).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn live_approval_requires_matching_scope_origin_and_readback() {
+    let f = Fixture::new().await;
+    let (status, grant) = send(
+        &f.state,
+        request(
+            "PUT",
+            POLICY,
+            json!({
+                "expected_revision":0, "sandbox":"workspace-write", "approval_policy":"never"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let task = prepared_voice(&f, "workspace-write").await;
+    let mut no_context = task.clone();
+    no_context.context = None;
+    let mut no_call = task.clone();
+    no_call.context.as_mut().unwrap()["attrs"]["call_id"] = Value::Null;
+    let mut other_session = task.clone();
+    other_session.session_id = Some("second".into());
+    let mut ask = task.clone();
+    ask.options_json = Some(json!({"permission_mode":"approval"}).to_string());
+    let narrow = prepared_voice(&f, "read-only").await;
+    for ordinary in [&no_context, &no_call, &other_session, &ask, &narrow] {
+        let plan = plan_for_task(&f, ordinary, false).await.unwrap();
+        assert_eq!(plan.expected_approval_policy.as_deref(), Some("on-request"));
+    }
+    let mut foreign = task.clone();
+    foreign.agent_id = "other".into();
+    assert!(matches!(
+        plan_for_task(&f, &foreign, false).await,
+        Err(ServerError::Forbidden)
+    ));
+
+    let mut revision = grant["revision"].as_u64();
+    for (sandbox, expected) in [("workspace-write", "never"), ("read-only", "on-request")] {
+        let record = runtime_policy::record_native_readback(
+            f.state.store.as_ref(),
+            ID,
+            &f.state.account_id,
+            PolicyProvider::CodexAppServer,
+            revision,
+            Some("run_permission_receipt"),
+            NormalizedPolicy {
+                sandbox: Some(sandbox.into()),
+                approval_policy: Some("never".into()),
+                ..Default::default()
+            },
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        revision = Some(record.revision);
+        let plan = plan_for_task(&f, &task, false).await.unwrap();
+        assert_eq!(plan.expected_approval_policy.as_deref(), Some(expected));
+        assert_eq!(plan.revision, revision);
+    }
+}
+
 #[tokio::test]
 async fn scoped_non_interactive_is_distinct_from_elevated_bypass_and_provider_gated() {
     let f = Fixture::new().await;

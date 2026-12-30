@@ -900,25 +900,27 @@ pub(super) async fn prompt<'a>(
             if plan.is_resume == is_resume_turn {
                 plan
             } else {
-                runtime_policy::resolve_codex_turn_policy(
+                runtime_policy::resolve_codex_dispatch_policy(
                     sink.store,
                     &session_id_owned,
                     account_id,
                     entry,
                     run_opts.as_ref(),
                     is_resume_turn,
+                    Some(sink.task),
                 )
                 .await?
             }
         }
         None => {
-            runtime_policy::resolve_codex_turn_policy(
+            runtime_policy::resolve_codex_dispatch_policy(
                 sink.store,
                 &session_id_owned,
                 account_id,
                 entry,
                 run_opts.as_ref(),
                 is_resume_turn,
+                Some(sink.task),
             )
             .await?
         }

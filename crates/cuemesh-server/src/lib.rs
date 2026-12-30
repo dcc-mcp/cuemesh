@@ -3602,7 +3602,7 @@ async fn prompt_acp_session(
     let receipt_base_url = format!("http://{}", state.bind);
     let mut codex_policy_plan = if codex_app_server::matches(entrypoint) {
         Some(
-            runtime_policy::resolve_codex_turn_policy(
+            runtime_policy::resolve_codex_dispatch_policy(
                 state.store.as_ref(),
                 session_id,
                 &state.scope.account_id,
@@ -3612,6 +3612,7 @@ async fn prompt_acp_session(
                     .and_then(|raw| serde_json::from_str::<run_options::RunOptions>(raw).ok())
                     .as_ref(),
                 resolved_external_resume.is_some(),
+                Some(task),
             )
             .await?,
         )
