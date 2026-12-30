@@ -3237,24 +3237,35 @@ struct DeltaSink<'a> {
 
 impl DeltaSink<'_> {
     /// Only a definitive provider result can clear dispatch uncertainty.
-    async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
-        let message = self.privacy.complete(message);
+    async fn provider_failure(&self, provider: &'static str, message: &str) -> ServerError {
+        self.record_provider_failure(provider, "failed", message, None)
+            .await
+    }
+
+    async fn record_provider_failure(
+        &self,
+        provider: &'static str,
+        status: &'static str,
+        message: &str,
+        codex_error_info: Option<&'static str>,
+    ) -> ServerError {
+        let message = stream_privacy::failure::diagnostic(message, codex_error_info);
         if let Some(session) = self.task.session_id.as_deref() {
-            let ev = event(
-                session,
-                "prompt.provider_failed",
-                json!({
-                    "run_id": self.task.id,
-                    "attempt": self.task.attempts,
-                    "provider": provider,
-                    "status": "failed",
-                    "error": message,
-                }),
-            );
+            let mut data = json!({
+                "run_id": self.task.id,
+                "attempt": self.task.attempts,
+                "provider": provider,
+                "status": status,
+                "error": message,
+            });
+            if let Some(info) = codex_error_info {
+                data["codex_error_info"] = json!(info);
+            }
+            let ev = event(session, "prompt.provider_failed", data);
             // A rejected write leaves the store's reconciliation fence intact.
             let _ = self.store.append_prompt_delta(self.task, &ev).await;
         }
-        ServerError::ProviderTurnFailed(message)
+        ServerError::ProviderTurnFailed(message.to_owned())
     }
 
     /// Stage the user message and its `prompt.started` marker as the last durable

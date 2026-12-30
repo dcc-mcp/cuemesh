@@ -197,6 +197,52 @@ pub(super) async fn wait_for_runtime_event(
 }
 
 #[tokio::test]
+async fn confirmed_rejections_keep_only_public_diagnostics_across_reopen() {
+    for scenario in ["initial-rejection", "terminal-rejection"] {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fixture::open(dir.path()).await;
+        let session = f.api("sessions", json!({"agent_id":"codex"})).await;
+        let sid = session["id"].as_str().unwrap();
+        let queued = f
+            .api(&format!("sessions/{sid}/runs"), json!({"content":scenario}))
+            .await;
+        let run = f.claim().await;
+        assert_eq!(queued["id"], run.id);
+        let path = format!("runs/{}", run.id);
+        timeout(Duration::from_secs(15), execute_task(&f.state, run))
+            .await
+            .unwrap();
+        let first = f.api(&path, Value::Null).await;
+        assert_eq!(first["status"], "failed");
+        assert_eq!(first["error"], "invalid_request_error");
+        assert_eq!(first["needs_reconciliation"], false);
+        let wire = context_budget::get_session_wire_log(sid);
+        drop(f);
+        let reopened = Fixture::open(dir.path()).await;
+        let restored = reopened.api(&path, Value::Null).await;
+        assert_eq!(restored["error"], first["error"]);
+        let events = reopened
+            .state
+            .store
+            .event_page(sid, None, -1)
+            .await
+            .unwrap();
+        for kind in ["prompt.provider_failed", "prompt.failed"] {
+            let records: Vec<_> = events
+                .iter()
+                .filter(|event| event.event_type == kind)
+                .collect();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].data["error"], first["error"]);
+        }
+        let public = json!([first, restored, events, wire]).to_string();
+        for marker in ["sample.scene", "private-input", "untrusted-detail"] {
+            assert!(!public.contains(marker));
+        }
+    }
+}
+
+#[tokio::test]
 async fn dispatcher_is_separate_and_parent_cancellation_stops_only_linked_work() {
     let dir = tempfile::tempdir().unwrap();
     let f = Fixture::open(dir.path()).await;
