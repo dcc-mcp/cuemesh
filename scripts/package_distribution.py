@@ -30,6 +30,29 @@ def write_checksum(archive):
     sidecar.write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii", newline="\n")
 
 
+def cleanup_workspace(workspace):
+    # A terminated Windows process or a scanner may briefly keep the freshly
+    # extracted executable mapped. Retry only cleanup, never the smoke test.
+    for pause in (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0):
+        try:
+            workspace.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (32, 33):
+                raise
+            time.sleep(pause)
+    workspace.cleanup()
+
+
+@contextmanager
+def distribution_workspace():
+    workspace = tempfile.TemporaryDirectory(prefix="cuemesh-distribution-")
+    try:
+        yield Path(workspace.name)
+    finally:
+        cleanup_workspace(workspace)
+
+
 def verify_build_paths(binary):
     contents = binary.read_bytes().lower()
     for root in (Path.home(), Path.cwd()):
@@ -167,8 +190,7 @@ def main():
     stem = f"cuemesh-v{version}-{args.target}"
     windows = system == "windows"
     archive = output / f"{stem}{'.zip' if windows else '.tar.gz'}"
-    with tempfile.TemporaryDirectory(prefix="cuemesh-distribution-") as work:
-        root = Path(work)
+    with distribution_workspace() as root:
         staged = root / "package"
         staged.mkdir()
         shutil.copy2(source, staged / binary_name)

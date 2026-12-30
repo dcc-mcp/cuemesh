@@ -47,6 +47,54 @@ async fn local_acp_modes_and_command_memory_follow_the_owning_native_session() {
         .with_accounts_directory(dir.path().join("accounts"))
         .with_personal_directory(dir.path().join("personal"))
         .with_runtimes_directory(dir.path().join("runtimes"));
+        // A standalone caller need not PUT a policy before the very first
+        // one-time decision. The peer must actually receive its approval.
+        let standalone = Fixture {
+            app: router(state.clone()),
+            state: state.clone(),
+        };
+        let fresh = standalone
+            .api("sessions", json!({"agent_id":"local"}))
+            .await;
+        let sid = fresh["id"].as_str().unwrap();
+        let submitted = standalone
+            .api(
+                &format!("sessions/{sid}/runs"),
+                json!({"content":"Read once"}),
+            )
+            .await;
+        let task = standalone.claim().await;
+        assert_eq!(task.id, submitted["id"]);
+        let run = task.clone();
+        let worker = state.clone();
+        let handle = tokio::spawn(async move { execute_task(&worker, run).await });
+        let request = wait_for_runtime_event(&state, &task, "prompt.approval.requested").await;
+        let id = request["approval_id"].as_str().unwrap();
+        let reply = standalone
+            .api(
+                &format!("runs/{}/approvals/{id}", task.id),
+                json!({"session_id":sid,"option_id":"once"}),
+            )
+            .await;
+        assert_eq!(reply["status"], "resolved");
+        timeout(Duration::from_secs(15), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run_output(&state, &task).await.unwrap().as_deref(),
+            Some("once")
+        );
+        state
+            .runtime_sessions
+            .get(sid)
+            .await
+            .session
+            .lock()
+            .await
+            .disconnect(&state, "local", sid)
+            .await;
+
         let (state, _host) = state.with_desktop_foreground_policy(&[]).unwrap();
         let f = Fixture {
             app: router(state.clone()),

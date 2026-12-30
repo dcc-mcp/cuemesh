@@ -141,7 +141,11 @@ createInterface({input:process.stdin}).on('line', line => {
   }
   if (id === 94) {
     assert(['accept','decline'].includes(msg.result.decision))
-    send({method:'item/agentMessage/delta',params:{...params,delta:msg.result.decision}})
+    const item = {type:'agentMessage',id:'reply',text:msg.result.decision,phase:null}
+    if(msg.result.decision==='decline'){
+      send({method:'item/agentMessage/delta',params:{...params,itemId:item.id,delta:item.text}})
+    }
+    send({method:'item/completed',params:{...params,item}})
     return finish()
   }
   if (id === 93) {

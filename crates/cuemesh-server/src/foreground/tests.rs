@@ -928,6 +928,91 @@ fn managed_acp_checks_the_dialect_and_the_ceiling_on_every_turn() {
 }
 
 #[tokio::test]
+async fn fallback_uses_the_run_receipt_without_replacing_the_session_owner() {
+    use run_approvals::interactive::Binding;
+    let f = Fixture::new().await;
+    let primary = PolicyProvider::AntigravityAcp;
+    let target = PolicyProvider::WorkbuddyCode;
+    let plan = NormalizedPolicy {
+        permission_mode: Some("plan".into()),
+        ..Default::default()
+    };
+    let initial = runtime_policy::record_native_readback(
+        f.state.store.as_ref(),
+        ID,
+        &f.state.account_id,
+        primary,
+        None,
+        Some("original"),
+        plan.clone(),
+        true,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let fallback = runtime_policy::record_native_readback(
+        f.state.store.as_ref(),
+        ID,
+        &f.state.account_id,
+        target,
+        Some(initial.revision),
+        Some("retry"),
+        plan,
+        false,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let binding = Binding::new(
+        &f.state.account_id,
+        primary,
+        target,
+        fallback.revision,
+        "plan",
+    );
+    assert!(binding.matches(&fallback, ID, "retry"));
+    assert!(!binding.matches(&fallback, ID, "original"));
+    assert!(!binding.matches(&fallback, "different", "retry"));
+    let mut stale = fallback.clone();
+    stale.provider = target;
+    assert!(!binding.matches(&stale, ID, "retry"));
+    let mut stale = fallback.clone();
+    stale.last_receipt.as_mut().unwrap().provider = primary.as_str().into();
+    assert!(!binding.matches(&stale, ID, "retry"));
+    let codex = runtime_policy::record_native_readback(
+        f.state.store.as_ref(),
+        ID,
+        &f.state.account_id,
+        PolicyProvider::CodexAppServer,
+        Some(fallback.revision),
+        Some("next"),
+        NormalizedPolicy {
+            sandbox: Some("read-only".into()),
+            approval_policy: Some("on-request".into()),
+            permission_mode: Some("read-only".into()),
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(codex.provider, primary);
+    assert!(bounded_record(&codex));
+    assert!(supports_fallback(&codex, target, None));
+    assert!(!binding.matches(&codex, ID, "retry"));
+    let mut invalid = codex.clone();
+    invalid.last_receipt.as_mut().unwrap().revision -= 1;
+    assert!(!bounded_record(&invalid));
+    let mut invalid = codex;
+    invalid.effective.as_mut().unwrap().sandbox = Some("danger-full-access".into());
+    assert!(!bounded_record(&invalid));
+}
+
+#[tokio::test]
 async fn cross_provider_fallback_readback_and_failure_preserve_primary_provider() {
     let f = Fixture::new().await;
     let bounded = json!({"expected_revision":0,"permission_mode":"read-only"});

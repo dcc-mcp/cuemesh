@@ -215,10 +215,19 @@ pub(crate) async fn prepare(
     {
         return Err(ServerError::Forbidden);
     }
-    if configured.is_none() && one.is_none() && !foreground::protected(state) {
-        return Ok(None);
-    }
-    let mode = provider.acp_mode(one.or(configured).unwrap_or("default"))?;
+    // Standalone ACP also needs a verified binding for an allow-once reply.
+    // Preserve a reported bounded mode instead of overwriting a native plan.
+    let requested = match one.or(configured) {
+        Some(value) => value,
+        None if foreground::protected(state) => "default",
+        None => process
+            .config_options
+            .iter()
+            .find(|row| row["id"] == "mode")
+            .and_then(|row| row["currentValue"].as_str())
+            .ok_or_else(mismatch)?,
+    };
+    let mode = provider.acp_mode(requested)?;
     if (!direct && !provider.bounded_acp_mode(mode))
         || (one.is_some()
             && configured.is_some_and(|old| !provider.permits_acp_override(old, mode)))
@@ -259,6 +268,7 @@ pub(crate) async fn prepare(
         check.record(state, task, false).await?;
         process.approval_binding = Some(run_approvals::interactive::Binding::new(
             &state.account_id,
+            saved.as_ref().map_or(provider, |record| record.provider),
             provider,
             check.revision.ok_or_else(mismatch)?,
             mode,

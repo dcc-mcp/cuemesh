@@ -405,6 +405,16 @@ fn adapt_configured(target: PolicyProvider, configured: &NormalizedPolicy) -> No
     }
 }
 
+fn bounded_record(saved: &SessionPolicyRecord) -> bool {
+    [saved.configured.as_ref(), saved.desired.as_ref()]
+        .into_iter()
+        .flatten()
+        .all(|value| bounded_for(saved.provider, value))
+        && saved.effective.as_ref().is_none_or(|value| {
+            bounded_for(saved.readback_provider().unwrap_or(saved.provider), value)
+        })
+}
+
 /// A sandbox, automatic approvals and editing modes are not portable
 /// capabilities. Only a bounded read-only plan is shared across dialects.
 pub(super) fn supports_fallback(
@@ -451,14 +461,7 @@ pub(super) fn supports_fallback(
             .approval_policy
             .as_deref()
             .is_none_or(|s| s == "on-request")
-        && [
-            saved.configured.as_ref(),
-            saved.desired.as_ref(),
-            saved.effective.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|value| bounded_for(saved.provider, value))
+        && bounded_record(saved)
 }
 
 /// Common admission and worker gate, including old tasks with no receipt.
@@ -499,18 +502,7 @@ pub(super) async fn ordinary(
             || p.account_id != state.account_id
             || (p.provider != agent_provider
                 && (!fallback || !supports_fallback(&p, agent_provider, mode)))
-            || !p
-                .configured
-                .as_ref()
-                .is_none_or(|v| bounded_for(p.provider, v))
-            || !p
-                .desired
-                .as_ref()
-                .is_none_or(|v| bounded_for(p.provider, v))
-            || !p
-                .effective
-                .as_ref()
-                .is_none_or(|v| bounded_for(p.provider, v))
+            || !bounded_record(&p)
         {
             return Err(denied());
         }
@@ -707,9 +699,7 @@ impl Proof {
                         | PolicySyncState::Configured
                         | PolicySyncState::Effective
                 ) || p.last_error.is_some()
-                    || ![&p.desired, &p.configured, &p.effective]
-                        .into_iter()
-                        .all(|v| v.as_ref().is_none_or(|item| bounded_for(provider, item))))
+                    || !bounded_record(p))
             {
                 return Err(denied());
             }

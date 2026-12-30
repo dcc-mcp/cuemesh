@@ -261,6 +261,32 @@ pub(crate) struct SessionPolicyRecord {
     pub(crate) verified_at: Option<String>,
 }
 
+impl SessionPolicyRecord {
+    /// A retry keeps the original session provider. Only a matching native
+    /// receipt identifies the runtime that actually supplied the readback.
+    pub(crate) fn readback_provider(&self) -> Option<PolicyProvider> {
+        let receipt = self.last_receipt.as_ref()?;
+        if receipt.revision != self.revision
+            || receipt.sync_state != self.sync_state
+            || receipt.source != "native_readback"
+            || self.last_source.as_deref() != Some("native_readback")
+            || receipt.run_id.as_deref().is_none_or(str::is_empty)
+            || self.effective.is_none()
+            || receipt.effective != self.effective
+        {
+            return None;
+        }
+        [
+            PolicyProvider::CodexAppServer,
+            PolicyProvider::ClaudeCli,
+            PolicyProvider::AntigravityAcp,
+            PolicyProvider::WorkbuddyCode,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == receipt.provider)
+    }
+}
+
 /// Resolved policy contract applied to a single turn execution and checked
 /// against native runtime readback.
 #[derive(Debug, Clone, Default)]
@@ -1711,9 +1737,14 @@ pub(super) async fn get_policy_handler(
             let execution_class = record
                 .effective
                 .as_ref()
-                .or(record.configured.as_ref())
-                .or(record.desired.as_ref())
-                .map(|p| classify_policy(provider, p));
+                .map(|p| classify_policy(record.readback_provider().unwrap_or(provider), p))
+                .or_else(|| {
+                    record
+                        .configured
+                        .as_ref()
+                        .or(record.desired.as_ref())
+                        .map(|p| classify_policy(provider, p))
+                });
             Ok(Json(json!({
                 "session_id": session.id,
                 "account_id": target.scope.account_id,

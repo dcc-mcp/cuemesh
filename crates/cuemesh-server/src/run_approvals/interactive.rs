@@ -54,15 +54,23 @@ pub(crate) fn interactive_chat(task: &TaskRecord) -> bool {
 /// committed readback for this exact run at the final write boundary.
 pub(crate) struct Binding {
     account: String,
+    primary: PolicyProvider,
     provider: PolicyProvider,
     revision: u64,
     mode: String,
 }
 
 impl Binding {
-    pub(crate) fn new(account: &str, provider: PolicyProvider, revision: u64, mode: &str) -> Self {
+    pub(crate) fn new(
+        account: &str,
+        primary: PolicyProvider,
+        provider: PolicyProvider,
+        revision: u64,
+        mode: &str,
+    ) -> Self {
         Self {
             account: account.to_owned(),
+            primary,
             provider,
             revision,
             mode: mode.to_owned(),
@@ -78,10 +86,22 @@ impl Binding {
         else {
             return false;
         };
+        self.matches(&record, session, &sink.task.id)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        record: &runtime_policy::SessionPolicyRecord,
+        session: &str,
+        run: &str,
+    ) -> bool {
         record.revision == self.revision
+            && !record.revoked
+            && !record.proven_callable
             && record.session_id == session
             && record.account_id == self.account
-            && record.provider == self.provider
+            && record.provider == self.primary
+            && record.readback_provider() == Some(self.provider)
             && record.sync_state == PolicySyncState::Effective
             && record.foreground_agent_id.is_none()
             && record
@@ -89,11 +109,10 @@ impl Binding {
                 .as_ref()
                 .and_then(|p| p.permission_mode.as_deref())
                 == Some(self.mode.as_str())
-            && record.last_receipt.as_ref().is_some_and(|r| {
-                r.revision == self.revision
-                    && r.provider == self.provider.as_str()
-                    && r.run_id.as_ref() == Some(&sink.task.id)
-            })
+            && record
+                .last_receipt
+                .as_ref()
+                .is_some_and(|r| r.run_id.as_deref() == Some(run))
     }
 }
 
@@ -382,6 +401,13 @@ fn tool_review(name: &str, input: &Value, privacy: &stream_privacy::Stream<'_>) 
     let target = match name {
         "Bash" | "PowerShell" => command(&clean),
         "Read" | "Write" | "Edit" | "MultiEdit" => identifier(&clean["file_path"]),
+        "Glob" | "Grep"
+            if !clean
+                .as_object()
+                .is_some_and(|object| object.contains_key("path")) =>
+        {
+            identifier(&clean["pattern"]).map(|_| "Current working directory")
+        }
         "Glob" | "Grep" | "LS" => identifier(&clean["path"]),
         _ => None,
     }
@@ -397,13 +423,15 @@ fn tool_review(name: &str, input: &Value, privacy: &stream_privacy::Stream<'_>) 
         "Review tool request".to_owned()
     };
     let mut options = vec![json!({"optionId":"decline","name":"Decline","kind":"reject_once"})];
-    if target.is_some() && clean == *input {
+    let safe = target.is_some() && clean == *input;
+    if safe {
         options.insert(
             0,
             json!({"optionId":"accept","name":"Allow once","kind":"allow_once"}),
         );
     }
-    json!({"title":title,"detail":target.unwrap_or("The action cannot be safely previewed."),"options":options})
+    json!({"title":if safe {title} else {"Unsafe tool preview — decline only".to_owned()},
+        "detail":target.unwrap_or("The action cannot be safely previewed."),"options":options})
 }
 
 pub(crate) async fn claude(
@@ -495,6 +523,14 @@ mod tests {
     #[test]
     fn review_discloses_only_a_safe_file_target() {
         let privacy = stream_privacy::Stream::default();
+        for name in ["Glob", "Grep"] {
+            let query = tool_review(name, &json!({"pattern":"example"}), &privacy);
+            assert_eq!(query["detail"], "Current working directory");
+            assert_eq!(query["options"][0]["kind"], "allow_once");
+            let invalid = tool_review(name, &json!({"path":null,"pattern":"example"}), &privacy);
+            assert_eq!(invalid["options"][0]["kind"], "reject_once");
+            assert!(invalid["title"].as_str().unwrap().contains("decline only"));
+        }
         let question = tool_review(
             "Write",
             &json!({"file_path":"example.txt","content":"private draft"}),

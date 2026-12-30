@@ -5770,6 +5770,7 @@ async fn claude_cli_send_prompt(
     let mut verified_claude_policy: Option<runtime_policy::NormalizedPolicy> = None;
     let mut effective_policy_revision: Option<u64> = policy_plan.revision;
     let mut policy_readback_committed = false;
+    let mut approval_binding = None;
     let request = json!({
         "type": "user",
         "message": { "role": "user", "content": prompt },
@@ -5848,26 +5849,13 @@ async fn claude_cli_send_prompt(
                 activity.notify();
 
                 if response["type"] == "control_request" {
-                    let binding = verified_claude_policy
-                        .as_ref()
-                        .and_then(|policy| policy.permission_mode.as_deref())
-                        .zip(effective_policy_revision)
-                        .filter(|_| policy_readback_committed)
-                        .map(|(mode, revision)| {
-                            run_approvals::interactive::Binding::new(
-                                account_id,
-                                runtime_policy::PolicyProvider::ClaudeCli,
-                                revision,
-                                mode,
-                            )
-                        });
                     run_approvals::interactive::claude(
                         process,
                         &response,
                         delta_sink,
                         activity,
                         native_session_id.as_deref(),
-                        binding.as_ref(),
+                        approval_binding.as_ref(),
                     )
                     .await?;
                     continue;
@@ -6240,9 +6228,20 @@ async fn claude_cli_send_prompt(
                                 } else {
                                     None
                                 };
+                                approval_binding = None;
                                 if let Some(rec) = synced {
                                     effective_policy_revision = Some(rec.revision);
                                     policy_readback_committed = has_authoritative_policy;
+                                    approval_binding =
+                                        verified_policy.permission_mode.as_deref().map(|mode| {
+                                            run_approvals::interactive::Binding::new(
+                                                account_id,
+                                                rec.provider,
+                                                runtime_policy::PolicyProvider::ClaudeCli,
+                                                rec.revision,
+                                                mode,
+                                            )
+                                        });
                                     if let Some(memory) = &mut process.permissions {
                                         memory.verified(rec.revision);
                                     }
