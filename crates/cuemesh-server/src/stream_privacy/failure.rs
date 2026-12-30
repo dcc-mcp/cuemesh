@@ -74,11 +74,14 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
         || lower.contains("please sign in")
     {
         "Provider authentication failed"
-    } else if lower.contains("model_not_found")
-        || lower.contains("model is not supported")
-        || lower.contains("did not start with the selected model")
-    {
+    } else if lower.contains("no conversation found") || lower.contains("resume_target_not_found") {
+        "No conversation found"
+    } else if lower.contains("model_not_found") {
         "model_not_found"
+    } else if lower.contains("model is not supported") {
+        "The selected model is not supported"
+    } else if lower.contains("did not start with the selected model") {
+        "The provider did not start with the selected model"
     } else if lower.contains("invalid_request_error") {
         "invalid_request_error"
     } else if info == Some("badRequest")
@@ -107,11 +110,20 @@ mod tests {
             ("OAuth session expired", "Provider authentication failed"),
             ("usage limit", "Provider rate limit exceeded"),
             ("model_not_found", "model_not_found"),
+            (
+                "No conversation found with session ID",
+                "No conversation found",
+            ),
+            (
+                "model is not supported",
+                "The selected model is not supported",
+            ),
             ("timeout", "Provider request timed out"),
             ("unrecognized", "Provider turn failed"),
         ] {
             let message = format!("{cause} · sample.asset · command --private-input");
             assert_eq!(diagnostic(&message, None), expected);
+            assert_eq!(diagnostic(expected, None), expected);
         }
         let quota = codex_info(&json!({"UsageLimitExceeded":{"message":"private"}}));
         assert_eq!(quota, Some("usageLimitExceeded"));

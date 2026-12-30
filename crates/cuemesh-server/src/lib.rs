@@ -5579,10 +5579,7 @@ elif mode == "error_list":
         for (mode, expected_substr) in [
             ("mismatch_init", "unexpected session_id"),
             ("mismatch_result", "unexpected session_id"),
-            (
-                "error_list",
-                "No conversation found with session ID: claude-missing",
-            ),
+            ("error_list", "No conversation found"),
         ] {
             let (state, store) = build_state_with_agents(
                 dir.path(),
@@ -5631,6 +5628,9 @@ elif mode == "error_list":
                 err.to_string().contains(expected_substr),
                 "mode={mode}: expected '{expected_substr}' in '{err}'"
             );
+            for identifier in ["claude-missing", "claude-other-99", "claude-native-42"] {
+                assert!(!err.to_string().contains(identifier));
+            }
         }
     }
 
@@ -6159,9 +6159,9 @@ async fn claude_cli_send_prompt(
                         {
                             if let Some(expected_sid) = resume_session_id {
                                 if sid != expected_sid {
-                                    return Err(ServerError::InvalidRequest(format!(
-                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
-                                    )));
+                                    return Err(ServerError::InvalidRequest(
+                                        "Claude CLI resumed unexpected session_id".into(),
+                                    ));
                                 }
                             }
                             native_session_id = Some(sid.to_owned());
@@ -6361,7 +6361,9 @@ async fn claude_cli_send_prompt(
                     if let Some(sink) = delta_sink {
                         return Err(sink.provider_failure("claude-cli", message).await);
                     }
-                    return Err(ServerError::InvalidRequest(message.to_string()));
+                    return Err(ServerError::InvalidRequest(
+                        stream_privacy::failure::diagnostic(message, None).into(),
+                    ));
                 }
                 let text = response
                     .get("result")
@@ -6404,9 +6406,9 @@ async fn claude_cli_send_prompt(
                 {
                     if let Some(expected_sid) = resume_session_id {
                         if result_sid != expected_sid {
-                            return Err(ServerError::InvalidRequest(format!(
-                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
-                            )));
+                            return Err(ServerError::InvalidRequest(
+                                "Claude CLI returned unexpected session_id".into(),
+                            ));
                         }
                     }
                     native_session_id = Some(result_sid.to_owned());

@@ -1114,9 +1114,9 @@ pub(super) async fn prompt<'a>(
         if let Some(expected_tid) = target_resume_id.as_deref() {
             if tid != expected_tid {
                 proc.terminate().await;
-                return Err(ServerError::InvalidRequest(format!(
-                    "Codex resumed unexpected thread_id '{tid}' (expected '{expected_tid}')"
-                )));
+                return Err(ServerError::InvalidRequest(
+                    "Codex resumed unexpected thread_id".into(),
+                ));
             }
         }
         if enforce_selection_model {
@@ -4972,6 +4972,8 @@ for raw in sys.stdin:
             err.to_string().contains("unexpected thread_id"),
             "expected mismatched thread_id rejection, got {err}"
         );
+        assert!(!err.to_string().contains("thr-expected"));
+        assert!(!err.to_string().contains("thr-wrong"));
     }
 
     #[tokio::test]
