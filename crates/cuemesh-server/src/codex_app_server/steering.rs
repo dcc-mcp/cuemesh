@@ -4,13 +4,28 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Calls {
-    ids: std::collections::HashSet<String>,
+    ids: std::collections::HashMap<String, Option<ToolKind>>,
     anonymous: usize,
 }
 
 impl Calls {
     pub(super) fn settled(&self, withheld: Option<&str>) -> bool {
-        self.anonymous == 0 && self.ids.iter().all(|id| Some(id.as_str()) == withheld)
+        self.anonymous == 0 && self.ids.keys().all(|id| Some(id.as_str()) == withheld)
+    }
+
+    // Only the first approval of a live, uniquely identified item can
+    // establish that execution was withheld. A retry may have side effects.
+    pub(super) fn take_approval(&mut self, id: &str, method: &str) -> bool {
+        matches!(
+            (self.ids.get_mut(id).and_then(Option::take), method),
+            (
+                Some(ToolKind::FileChange),
+                "item/fileChange/requestApproval"
+            ) | (
+                Some(ToolKind::CommandExecution),
+                "item/commandExecution/requestApproval"
+            )
+        )
     }
 
     /// A duplicate result cannot close a different call. Dynamic and delegated
@@ -23,7 +38,10 @@ impl Calls {
         {
             match item["id"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) if started => {
-                    self.ids.insert(id.to_owned());
+                    self.ids
+                        .entry(id.to_owned())
+                        .and_modify(|kind| *kind = None)
+                        .or_insert_with(|| ToolKind::codex(item));
                 }
                 Some(id) => {
                     self.ids.remove(id);
