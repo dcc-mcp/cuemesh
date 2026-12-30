@@ -655,6 +655,7 @@ fn schedule_view(item: &PersonalScheduleItem) -> Value {
     let mut view = json!({
         "id": item.id, "name": item.name, "cron": item.schedule_expr, "prompt": item.prompt,
         "target_dcc": item.target_dcc, "enabled": item.enabled,
+        "revision": item.revision,
         "timezone": item.timezone,
         "runtime_fallback": item.runtime_fallback,
         "last_run_at": item.last_run_at, "last_run_id": item.last_run_id, "run_count": item.run_count,
@@ -747,6 +748,7 @@ async fn create(scope: &Scope, args: Value) -> Result<Value, ServerError> {
         notification: request.notification,
         runtime_fallback,
         enabled: true,
+        revision: 1,
         created_at: now(),
         last_run_at: None,
         last_run_id: None,

@@ -623,3 +623,64 @@ async fn voice_planning_cannot_create_or_complete_autonomy() {
     crate::personal::record_turn_diary(&state, &task, None);
     assert_eq!(load_autonomy_tasks(&root).len(), 2);
 }
+
+#[tokio::test]
+async fn cron_tick_writes_schedule_revision_without_incrementing_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = fixture(tmp.path()).await;
+    if let Some(mtx) = LAST_PERSONAL_TICK_MS.get() {
+        mtx.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&state.account_id);
+    }
+    let root = workspace_root(&state, "lead");
+    save_schedules(
+        &root,
+        &[PersonalScheduleItem {
+            id: "sched_tick".into(),
+            notification: None,
+            name: "every-minute".into(),
+            schedule_expr: "* * * * *".into(),
+            prompt: "ping".into(),
+            target_dcc: None,
+            timezone: None,
+            ignore_rate_limit_hold: None,
+            runtime_fallback: None,
+            enabled: true,
+            revision: 4,
+            created_at: now(),
+            last_run_at: None,
+            last_run_id: None,
+            last_minute_key: None,
+            run_count: 0,
+        }],
+    )
+    .unwrap();
+
+    tick_scheduler_for(&state).await;
+
+    let tasks = state.store.list_tasks().await.unwrap();
+    let task = tasks
+        .iter()
+        .find(|t| {
+            t.context
+                .as_ref()
+                .and_then(|c| c.get("attrs"))
+                .and_then(|a| a.get("schedule_id"))
+                .and_then(Value::as_str)
+                == Some("sched_tick")
+        })
+        .expect("cron tick should enqueue the matching schedule");
+    assert_eq!(
+        task.context.as_ref().unwrap()["attrs"]["schedule_revision"],
+        4
+    );
+
+    let updated = load_schedules(&root);
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].revision, 4);
+    assert_eq!(updated[0].run_count, 1);
+    assert!(updated[0].last_run_at.is_some());
+    assert_eq!(updated[0].last_run_id.as_deref(), Some(task.id.as_str()));
+    assert!(updated[0].last_minute_key.is_some());
+}
