@@ -759,20 +759,31 @@ pub(super) async fn request_acp_permission(
         slot,
     };
 
-    let requested = event(
-        session_id,
-        "prompt.approval.requested",
-        json!({
-            "run_id": sink.task.id,
-            "attempt": sink.task.attempts,
-            "approval_id": approval_id,
-            "title": redact_secrets(title),
-            "detail": redact_secrets(detail),
-            "verified_read_only": verified_read_only,
-            "expires_at": expires_at,
-            "options": options,
-        }),
-    );
+    let mut payload = json!({
+        "run_id": sink.task.id,
+        "attempt": sink.task.attempts,
+        "approval_id": approval_id,
+        "title": redact_secrets(title),
+        "detail": redact_secrets(detail),
+        "verified_read_only": verified_read_only,
+        "expires_at": expires_at,
+        "options": options,
+    });
+    if let Some(kind) = params.get("approval_kind").and_then(Value::as_str) {
+        payload["approval_kind"] = json!(kind);
+    }
+    if let Some(cmd_exec) = params.get("command_execution").and_then(Value::as_object) {
+        let mut sanitized = serde_json::Map::new();
+        for (k, v) in cmd_exec {
+            let value = match (k.as_str(), v.as_str()) {
+                ("command" | "cwd" | "reason", Some(text)) => json!(redact_secrets(text)),
+                _ => v.clone(),
+            };
+            sanitized.insert(k.clone(), value);
+        }
+        payload["command_execution"] = Value::Object(sanitized);
+    }
+    let requested = event(session_id, "prompt.approval.requested", payload);
     if !sink
         .store
         .append_prompt_delta(sink.task, &requested)

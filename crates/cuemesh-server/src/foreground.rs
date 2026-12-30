@@ -115,7 +115,32 @@ fn bounded_mode(mode: &str) -> bool {
     )
 }
 
+/// True only when a provider-enforced bounded sandbox (`read-only` or
+/// `workspace-write`) is explicitly paired with `approval_policy: "never"`
+/// (no escalation out of sandbox, never equivalent to `danger-full-access`).
+pub(super) fn is_scoped_non_interactive(policy: &NormalizedPolicy) -> bool {
+    let bounded_sandbox = matches!(
+        policy
+            .sandbox
+            .as_deref()
+            .map(runtime_policy::validate_codex_sandbox),
+        Some(Ok("read-only" | "workspace-write"))
+    );
+    let never_approval = matches!(
+        policy
+            .approval_policy
+            .as_deref()
+            .map(runtime_policy::validate_codex_approval_policy),
+        Some(Ok("never"))
+    );
+    let bounded_perm = policy.permission_mode.as_deref().is_none_or(bounded_mode);
+    bounded_sandbox && never_approval && bounded_perm
+}
+
 pub(super) fn bounded(policy: &NormalizedPolicy) -> bool {
+    if is_scoped_non_interactive(policy) {
+        return true;
+    }
     policy.permission_mode.as_deref().is_none_or(bounded_mode)
         && policy.sandbox.as_deref().is_none_or(|s| {
             matches!(

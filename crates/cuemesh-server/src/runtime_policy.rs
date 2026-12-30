@@ -17,6 +17,7 @@ use axum::extract::{Path, Query};
 
 pub(crate) const CODEX_SANDBOX_MODES: &[&str] =
     &["read-only", "workspace-write", "danger-full-access"];
+pub(crate) const SCOPED_NON_INTERACTIVE_SANDBOXES: &[&str] = &["read-only", "workspace-write"];
 pub(crate) const CODEX_APPROVAL_POLICIES: &[&str] =
     &["untrusted", "on-failure", "on-request", "never"];
 pub(crate) const CLAUDE_PERMISSION_MODES: &[&str] =
@@ -88,6 +89,10 @@ impl PolicyProvider {
         matches!(self, Self::CodexAppServer | Self::ClaudeCli)
     }
 
+    pub(crate) fn supports_scoped_non_interactive(self) -> bool {
+        matches!(self, Self::CodexAppServer)
+    }
+
     pub(crate) fn capabilities(self) -> Value {
         json!({
             "provider": self.as_str(),
@@ -95,6 +100,12 @@ impl PolicyProvider {
             "can_apply_sandbox": self.supports_sandbox(),
             "can_apply_approval_policy": self.supports_approval_policy(),
             "can_readback_native": self.supports_native_readback(),
+            "can_apply_scoped_non_interactive": self.supports_scoped_non_interactive(),
+            "supported_scoped_non_interactive_sandboxes": if self.supports_scoped_non_interactive() {
+                SCOPED_NON_INTERACTIVE_SANDBOXES
+            } else {
+                &[][..]
+            },
             "supported_permission_modes": match self {
                 Self::CodexAppServer => CODEX_SANDBOX_MODES,
                 Self::ClaudeCli => CLAUDE_PERMISSION_MODES,
@@ -418,6 +429,47 @@ fn claude_mode_rank(mode: &str) -> Option<u8> {
         "acceptEdits" => Some(2),
         "bypassPermissions" => Some(3),
         _ => None,
+    }
+}
+
+pub(crate) fn classify_policy(provider: PolicyProvider, policy: &NormalizedPolicy) -> &'static str {
+    match provider {
+        PolicyProvider::CodexAppServer => {
+            let elevated_mode = matches!(
+                policy.permission_mode.as_deref().map(str::trim),
+                Some("auto" | "danger-full-access" | "bypassPermissions")
+            );
+            let elevated_sandbox = matches!(
+                policy.sandbox.as_deref().map(validate_codex_sandbox),
+                Some(Ok("danger-full-access"))
+            );
+            if elevated_mode || elevated_sandbox {
+                "elevated_bypass"
+            } else if foreground::is_scoped_non_interactive(policy) {
+                "scoped_non_interactive"
+            } else if matches!(
+                policy
+                    .approval_policy
+                    .as_deref()
+                    .map(validate_codex_approval_policy),
+                Some(Ok("never"))
+            ) {
+                "elevated_bypass"
+            } else {
+                "interactive_bounded"
+            }
+        }
+        PolicyProvider::ClaudeCli => {
+            if matches!(
+                policy.permission_mode.as_deref().map(str::trim),
+                Some("bypassPermissions" | "auto" | "danger-full-access")
+            ) {
+                "elevated_bypass"
+            } else {
+                "interactive_bounded"
+            }
+        }
+        PolicyProvider::GenericAcp | PolicyProvider::ModelApi => "unsupported",
     }
 }
 
@@ -1299,31 +1351,41 @@ pub(super) async fn get_policy_handler(
         PolicySyncState::Unsupported
     };
     match stored {
-        Some(record) => Ok(Json(json!({
-            "session_id": session.id,
-            "account_id": target.scope.account_id,
-            "provider": provider.as_str(),
-            "revision": record.revision,
-            "sync_state": record.sync_state.as_str(),
-            "desired": record.desired,
-            "configured": record.configured,
-            "effective": record.effective,
-            "proven_callable": record.proven_callable,
-            "revoked": record.revoked,
-            "last_actor": record.last_actor,
-            "last_source": record.last_source,
-            "last_receipt": record.last_receipt,
-            "last_error": record.last_error,
-            "updated_at": record.updated_at,
-            "verified_at": record.verified_at,
-            "capabilities": capabilities,
-        }))),
+        Some(record) => {
+            let execution_class = record
+                .effective
+                .as_ref()
+                .or(record.configured.as_ref())
+                .or(record.desired.as_ref())
+                .map(|p| classify_policy(provider, p));
+            Ok(Json(json!({
+                "session_id": session.id,
+                "account_id": target.scope.account_id,
+                "provider": provider.as_str(),
+                "revision": record.revision,
+                "sync_state": record.sync_state.as_str(),
+                "execution_class": execution_class,
+                "desired": record.desired,
+                "configured": record.configured,
+                "effective": record.effective,
+                "proven_callable": record.proven_callable,
+                "revoked": record.revoked,
+                "last_actor": record.last_actor,
+                "last_source": record.last_source,
+                "last_receipt": record.last_receipt,
+                "last_error": record.last_error,
+                "updated_at": record.updated_at,
+                "verified_at": record.verified_at,
+                "capabilities": capabilities,
+            })))
+        }
         None => Ok(Json(json!({
             "session_id": session.id,
             "account_id": target.scope.account_id,
             "provider": provider.as_str(),
             "revision": 0,
             "sync_state": default_state.as_str(),
+            "execution_class": Value::Null,
             "desired": Value::Null,
             "configured": Value::Null,
             "effective": Value::Null,
@@ -1482,12 +1544,18 @@ pub(super) async fn update_policy_handler(
         serde_json::to_value(&receipt).unwrap_or(Value::Null),
     );
     let _ = target.store.append_event(&ev).await;
+    let execution_class = record
+        .configured
+        .as_ref()
+        .or(record.desired.as_ref())
+        .map(|p| classify_policy(record.provider, p));
     Ok(Json(json!({
         "session_id": record.session_id,
         "account_id": record.account_id,
         "provider": record.provider.as_str(),
         "revision": record.revision,
         "sync_state": record.sync_state.as_str(),
+        "execution_class": execution_class,
         "desired": record.desired,
         "configured": record.configured,
         "effective": record.effective,

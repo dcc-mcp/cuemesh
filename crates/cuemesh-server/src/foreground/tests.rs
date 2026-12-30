@@ -851,3 +851,134 @@ async fn cross_provider_fallback_readback_and_failure_preserve_primary_provider(
         .await
         .is_ok());
 }
+
+#[tokio::test]
+async fn scoped_non_interactive_is_distinct_from_elevated_bypass_and_provider_gated() {
+    let f = Fixture::new().await;
+
+    // 1. Capabilities expose scoped non-interactive only for Codex app-server.
+    let (status, codex_view) = send(&f.state, request("GET", POLICY, Value::Null)).await;
+    assert_eq!(status, StatusCode::OK, "{codex_view}");
+    assert_eq!(
+        codex_view["capabilities"]["can_apply_scoped_non_interactive"],
+        true
+    );
+    assert_eq!(
+        codex_view["capabilities"]["supported_scoped_non_interactive_sandboxes"],
+        json!(["read-only", "workspace-write"])
+    );
+
+    let (status, claude_view) = send(
+        &f.state,
+        request("GET", "/api/v1/sessions/unsupported/policy", Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claude_view}");
+    assert_eq!(
+        claude_view["capabilities"]["can_apply_scoped_non_interactive"],
+        false
+    );
+    assert_eq!(
+        claude_view["capabilities"]["supported_scoped_non_interactive_sandboxes"],
+        json!([])
+    );
+
+    // 2. Explicit bounded sandbox + approval_policy=never is accepted without elevated proof.
+    let (status, updated) = send(
+        &f.state,
+        request(
+            "PUT",
+            POLICY,
+            json!({
+                "expected_revision": 0,
+                "sandbox": "workspace-write",
+                "approval_policy": "never"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["execution_class"], "scoped_non_interactive");
+    assert_eq!(updated["configured"]["sandbox"], "workspace-write");
+    assert_eq!(updated["configured"]["approval_policy"], "never");
+
+    // 3. Narrowing override is permitted; widening or elevated override is rejected.
+    assert!(ordinary(
+        &f.state,
+        ID,
+        f.state.directory.agent(AGENT).unwrap(),
+        Some(r#"{"permission_mode":"read-only"}"#),
+        false,
+    )
+    .await
+    .is_ok());
+    assert!(ordinary(
+        &f.state,
+        ID,
+        f.state.directory.agent(AGENT).unwrap(),
+        Some(r#"{"permission_mode":"danger-full-access"}"#),
+        false,
+    )
+    .await
+    .is_err());
+
+    // 4. Classification distinguishes scoped_non_interactive from elevated_bypass.
+    let scoped_ro = NormalizedPolicy {
+        sandbox: Some("read-only".into()),
+        approval_policy: Some("never".into()),
+        ..Default::default()
+    };
+    assert!(is_scoped_non_interactive(&scoped_ro));
+    assert!(bounded(&scoped_ro));
+    assert_eq!(
+        runtime_policy::classify_policy(PolicyProvider::CodexAppServer, &scoped_ro),
+        "scoped_non_interactive"
+    );
+
+    for elevated in [
+        NormalizedPolicy {
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        NormalizedPolicy {
+            permission_mode: Some("read-only".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        NormalizedPolicy {
+            sandbox: Some("danger-full-access".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+        NormalizedPolicy {
+            permission_mode: Some("auto".into()),
+            sandbox: Some("workspace-write".into()),
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(!is_scoped_non_interactive(&elevated), "{elevated:?}");
+        assert!(!bounded(&elevated), "{elevated:?}");
+        assert_eq!(
+            runtime_policy::classify_policy(PolicyProvider::CodexAppServer, &elevated),
+            "elevated_bypass",
+            "{elevated:?}"
+        );
+    }
+
+    // 5. Claude provider refuses Codex-only sandbox/approval_policy knobs.
+    let (status, rejected) = send(
+        &f.state,
+        request(
+            "PUT",
+            "/api/v1/sessions/unsupported/policy",
+            json!({
+                "expected_revision": 0,
+                "sandbox": "workspace-write",
+                "approval_policy": "never"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+}
