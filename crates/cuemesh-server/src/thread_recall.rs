@@ -464,23 +464,68 @@ pub(super) async fn reset_session_handler(
     })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ReconcileSessionBody {
+    note: Option<String>,
+    run_id: Option<String>,
+}
+
 /// One-click recovery for fenced sessions (`POST /api/v1/sessions/{id}/reconcile`).
 pub(super) async fn reconcile_session_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
-    body: Option<Json<ResetSessionBody>>,
+    body: Option<Json<ReconcileSessionBody>>,
 ) -> Result<Json<Value>, ServerError> {
     let _session = state
         .store
         .get_session(&id)
         .await?
         .ok_or_else(|| ServerError::NotFound(format!("session '{id}' not found")))?;
+    let run_id = body.as_ref().and_then(|Json(b)| b.run_id.as_deref());
     let note = body
-        .and_then(|Json(b)| b.note)
-        .map(|s| s.trim().to_owned())
+        .as_ref()
+        .and_then(|Json(b)| b.note.as_deref())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Verified safe to continue from desktop workbench".into());
-    let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, &note).await;
+        .unwrap_or("Verified safe to continue from desktop workbench");
+    // A review can race another client. Never clear a replacement run that
+    // was not part of the operator's decision.
+    if let Some(run) = run_id {
+        // Token-protected and shared servers keep the authenticated
+        // per-run endpoint. Only a private, in-process Desktop may use this
+        // local review action. Coding subthreads use their own review flow.
+        if !state.allows_anonymous_owner()
+            || state.mode != "local"
+            || state.owner_pid != Some(std::process::id())
+            || !state
+                .bind
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return Err(ServerError::Forbidden);
+        }
+        if run.trim().is_empty() {
+            return Err(ServerError::InvalidRequest("missing run ID".into()));
+        }
+        let task = state.store.get_task(run).await?;
+        if !task.is_some_and(|t| {
+            t.session_id.as_deref() == Some(id.as_str())
+                && t.source != cuemesh_persist::coding_thread::SOURCE
+        }) {
+            return Err(ServerError::Forbidden);
+        }
+        state
+            .store
+            .acknowledge_uncertain(&id, run, &redact_secrets(note))
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "session_id": id,
+            "run_id": run,
+            "acknowledged_runs": 1,
+        })));
+    }
+    let acknowledged_runs = reconcile_all_uncertain_runs(&state, &id, note).await;
     Ok(Json(json!({
         "ok": true,
         "session_id": id,

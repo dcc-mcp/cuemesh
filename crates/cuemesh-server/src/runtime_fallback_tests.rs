@@ -577,6 +577,52 @@ async fn uncertain_mid_stream_drop_is_parked_for_reconciliation_and_never_replay
     .await;
     assert_eq!(resumed_status, StatusCode::CONFLICT);
 
+    // Task-backed runs cannot be covered by a blanket session acknowledgement.
+    // Only a private desktop can review exactly the displayed run here.
+    let route = format!("sessions/{}/reconcile", session.id);
+    let review = json!({"run_id":run_id, "note":"Checked the interrupted operation."});
+    let mut desktop = state.clone();
+    desktop.token = None;
+    desktop.mode = "local".into();
+    desktop.bind = "127.0.0.1:7474".into();
+    desktop.owner_pid = None;
+    assert_eq!(
+        post(&desktop, &route, review.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    desktop.owner_pid = Some(std::process::id());
+    desktop.bind = "0.0.0.0:7474".into();
+    assert_eq!(
+        post(&desktop, &route, review.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    desktop.bind = "127.0.0.1:7474".into();
+    assert_eq!(
+        post(&desktop, &route, json!({"run_id":"other"})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        state.store.session_resume(&session.id).await.unwrap()["needs_reconciliation"],
+        true
+    );
+    let (status, receipt) = post(&desktop, &route, review).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["run_id"], run_id);
+    assert_eq!(receipt["acknowledged_runs"], 1);
+    assert_eq!(
+        state.store.session_resume(&session.id).await.unwrap()["needs_reconciliation"],
+        false
+    );
+    let (status, _) = post(
+        &state,
+        &format!("sessions/{}/runs", session.id),
+        json!({"content":"new message after explicit review"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(dropping_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 0);
+
     dropping_srv.abort();
     backup_srv.abort();
 }

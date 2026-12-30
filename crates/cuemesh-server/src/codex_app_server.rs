@@ -1560,7 +1560,8 @@ pub(super) async fn prompt<'a>(
                     && value["params"]["turnId"]
                         .as_str()
                         .is_none_or(|id| id == turn_id);
-                awaiting_approval = interrupt::pending_gateway_request(&value, &active_mcp_calls);
+                awaiting_approval =
+                    interrupt::pending_request(&value, &active_mcp_calls, &mut tool_calls);
                 handle_approval(
                     &mut process,
                     &value,
