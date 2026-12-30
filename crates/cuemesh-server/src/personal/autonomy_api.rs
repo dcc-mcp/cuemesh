@@ -288,16 +288,14 @@ pub(crate) async fn run_personal_schedule_now(
         &session,
         TurnRequest {
             content: &prompt,
-            context: Some(
-                json!({
-                    "kind": "runtime",
-                    "app": "schedule",
-                    "attrs": {
-                        "schedule_id": sched.id,
-                        "schedule_revision": sched.revision
-                    }
-                }),
-            ),
+            context: Some(json!({
+                "kind": "runtime",
+                "app": "schedule",
+                "attrs": {
+                    "schedule_id": sched.id,
+                    "schedule_revision": sched.revision
+                }
+            })),
             source: "schedule",
             key: None,
             options: crate::run_options::RunOptions {
