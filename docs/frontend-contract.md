@@ -274,7 +274,7 @@ receive a status that matches the outcome, so a client never has to parse text:
 | Status | Meaning | What a client should do |
 | --- | --- | --- |
 | 409 + `needs_reconciliation: true` and `run_id` | The runtime was dispatched and its outcome is unconfirmed | Inspect that run and acknowledge it; a retry is not a fix |
-| 502 | The runtime ran and reported a failure | Retry the request, or show the runtime's error |
+| 502 | The runtime reported a failure | Show a recognized diagnostic and offer a manual retry when safe |
 | 504 | The runtime did not finish: no output within the idle limit, or past the absolute limit | Retry; long tool work is not killed while it keeps reporting progress |
 | 400 | The request itself is invalid | Fix the request |
 
@@ -284,6 +284,10 @@ any event and 30 minutes absolute; `CUEMESH_CODEX_IDLE_TIMEOUT_MS` and
 call's start and completion, so while a command, MCP, file or web-search call is
 open the silence limit is 15 minutes (`CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS`,
 never below the idle limit and never above the absolute limit).
+
+While Codex waits for an approval or form response, the request's own expiry
+applies. Execution and idle timers pause. Resolving the request renews the idle
+window while retaining the active time spent before the decision.
 
 Managed stdio ACP and Claude CLI turns use the same activity-aware model:
 120 s idle, 30 minutes absolute, and 15 minutes silence while a tool call is
