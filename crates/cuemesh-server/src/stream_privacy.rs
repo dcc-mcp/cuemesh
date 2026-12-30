@@ -168,18 +168,25 @@ impl<'a> Stream<'a> {
     }
 
     pub(super) fn complete_error(&self, text: &str) -> String {
-        sanitize_error_diagnostic(text)
+        if text == cuemesh_core::RECONCILIATION_REQUIRED_ERROR {
+            return text.to_owned();
+        }
+        failure::diagnostic(text, None).to_owned()
     }
 }
 
-/// Map any failure diagnostic to a fixed allowlisted category string so
-/// arbitrary upstream paths, filenames, commands, flags, or echoed prompts
-/// never cross the persistence or readback boundary.
+/// Collapse untrusted upstream or path/command-bearing failure strings to a
+/// fixed allowlisted category while preserving trusted local structured errors
+/// (after secret masking) and the `needs_reconciliation` sentinel.
 pub(super) fn sanitize_error_diagnostic(text: &str) -> String {
     if text == cuemesh_core::RECONCILIATION_REQUIRED_ERROR {
         return text.to_owned();
     }
-    failure::diagnostic(text, None).to_owned()
+    if failure::is_upstream_or_sensitive(text) {
+        failure::diagnostic(text, None).to_owned()
+    } else {
+        crate::redact_secrets(text)
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +262,22 @@ mod tests {
     // `[redacted]` into key detection (which sets `other` and hides `=`).
     // Covers a whole delta and every cross-delta split, including splits
     // inside the marker and the key name, for both reply and thought streams.
+    #[test]
+    fn sanitize_error_diagnostic_preserves_local_errors_and_redacts_upstream_text() {
+        let local = "deployment contract changed after admission for selected project";
+        assert_eq!(sanitize_error_diagnostic(local), local);
+        assert_eq!(
+            sanitize_error_diagnostic(cuemesh_core::RECONCILIATION_REQUIRED_ERROR),
+            cuemesh_core::RECONCILIATION_REQUIRED_ERROR
+        );
+        let upstream = r"Codex turn/start failed: HTTP 400 invalid_request_error: C:\Users\demo\notes.txt pwsh.exe";
+        assert_eq!(sanitize_error_diagnostic(upstream), "invalid_request_error");
+        assert_eq!(
+            sanitize_error_diagnostic(&sanitize_error_diagnostic(upstream)),
+            "invalid_request_error"
+        );
+    }
+
     #[test]
     fn marker_matching_a_credential_key_never_leaks_the_value() {
         let text = "before token=do_not_show after!";

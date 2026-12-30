@@ -6162,9 +6162,9 @@ async fn claude_cli_send_prompt(
                         {
                             if let Some(expected_sid) = resume_session_id {
                                 if sid != expected_sid {
-                                    return Err(ServerError::InvalidRequest(format!(
-                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
-                                    )));
+                                    return Err(ServerError::InvalidRequest(
+                                        "Claude CLI resumed unexpected session_id".into(),
+                                    ));
                                 }
                             }
                             native_session_id = Some(sid.to_owned());
@@ -6407,9 +6407,9 @@ async fn claude_cli_send_prompt(
                 {
                     if let Some(expected_sid) = resume_session_id {
                         if result_sid != expected_sid {
-                            return Err(ServerError::InvalidRequest(format!(
-                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
-                            )));
+                            return Err(ServerError::InvalidRequest(
+                                "Claude CLI returned unexpected session_id".into(),
+                            ));
                         }
                     }
                     native_session_id = Some(result_sid.to_owned());

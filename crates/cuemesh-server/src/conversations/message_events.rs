@@ -13,12 +13,14 @@ pub(super) fn filter_metadata(state: &AppState, event: &mut EventRecord) {
     if let Some(Value::String(text)) = event.data.pointer_mut("/context/attrs/composer_text") {
         *text = stream_privacy::Stream::new(state).complete(text);
     }
-    if matches!(
-        event.event_type.as_str(),
-        "prompt.provider_failed" | "prompt.failed"
-    ) {
+    if event.event_type == "prompt.provider_failed" {
         if let Some(Value::String(text)) = event.data.get_mut("error") {
             *text = stream_privacy::Stream::new(state).complete_error(text);
+        }
+    } else if event.event_type == "prompt.failed" {
+        if let Some(Value::String(text)) = event.data.get_mut("error") {
+            let masked = stream_privacy::Stream::new(state).complete(text);
+            *text = stream_privacy::sanitize_error_diagnostic(&masked);
         }
     }
 }

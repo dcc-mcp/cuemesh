@@ -63,8 +63,7 @@ pub(super) async fn list(
 fn sanitize_item_with(item: &mut Value, redact: impl FnOnce(&str) -> String) {
     let is_failure_preview = matches!(
         (item["kind"].as_str(), item["title"].as_str()),
-        (Some("delivery_issue"), _)
-            | (Some("run_outcome"), Some("Run failed" | "Team run failed"))
+        (Some("delivery_issue"), _) | (Some("run_outcome"), Some("Run failed" | "Team run failed"))
     );
     if !is_failure_preview {
         return;
@@ -79,7 +78,8 @@ fn sanitize_item_with(item: &mut Value, redact: impl FnOnce(&str) -> String) {
 
 fn sanitize_item(state: &AppState, item: &mut Value) {
     sanitize_item_with(item, |preview| {
-        crate::stream_privacy::Stream::new(state).complete_error(preview)
+        let masked = crate::stream_privacy::Stream::new(state).complete(preview);
+        crate::stream_privacy::sanitize_error_diagnostic(&masked)
     });
 }
 
@@ -207,7 +207,9 @@ pub(super) async fn events(
                     for (seq, payload) in batch {
                         after = seq;
                         let payload = sanitize_change_payload_with(payload, |preview| {
-                            crate::stream_privacy::Stream::new(&state).complete_error(preview)
+                            let masked =
+                                crate::stream_privacy::Stream::new(&state).complete(preview);
+                            crate::stream_privacy::sanitize_error_diagnostic(&masked)
                         });
                         let event = Event::default()
                             .event("inbox.changed")
@@ -250,7 +252,10 @@ mod tests {
         });
 
         let mut detail_item = raw_item.clone();
-        sanitize_item_with(&mut detail_item, crate::stream_privacy::sanitize_error_diagnostic);
+        sanitize_item_with(
+            &mut detail_item,
+            crate::stream_privacy::sanitize_error_diagnostic,
+        );
 
         let mut page = json!({ "items": [raw_item.clone()] });
         if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
@@ -271,8 +276,14 @@ mod tests {
         .unwrap();
 
         let expected_preview = detail_item["preview"].as_str().unwrap();
-        assert_eq!(page["items"][0]["preview"].as_str().unwrap(), expected_preview);
-        assert_eq!(clean_change["item"]["preview"].as_str().unwrap(), expected_preview);
+        assert_eq!(
+            page["items"][0]["preview"].as_str().unwrap(),
+            expected_preview
+        );
+        assert_eq!(
+            clean_change["item"]["preview"].as_str().unwrap(),
+            expected_preview
+        );
         assert_eq!(detail_item["id"], "run_outcome:run_syn_1");
         assert_eq!(detail_item["revision"], 7);
         assert_eq!(clean_change["item"]["id"], "run_outcome:run_syn_1");
@@ -308,7 +319,10 @@ mod tests {
             "preview": r"Checked C:\Users\demo\project\README.md",
         });
         let original = completed["preview"].clone();
-        sanitize_item_with(&mut completed, crate::stream_privacy::sanitize_error_diagnostic);
+        sanitize_item_with(
+            &mut completed,
+            crate::stream_privacy::sanitize_error_diagnostic,
+        );
         assert_eq!(completed["preview"], original);
 
         let mut conversation = json!({
@@ -319,7 +333,10 @@ mod tests {
             "preview": r"Please read C:\Users\demo\notes.txt",
         });
         let original_conv = conversation["preview"].clone();
-        sanitize_item_with(&mut conversation, crate::stream_privacy::sanitize_error_diagnostic);
+        sanitize_item_with(
+            &mut conversation,
+            crate::stream_privacy::sanitize_error_diagnostic,
+        );
         assert_eq!(conversation["preview"], original_conv);
     }
 
@@ -332,9 +349,12 @@ mod tests {
             "revision": 4,
             "preview": r"HTTP 502 error invoking pwsh.exe on C:\Users\demo\send.ps1",
         });
-        sanitize_item_with(&mut delivery, crate::stream_privacy::sanitize_error_diagnostic);
+        sanitize_item_with(
+            &mut delivery,
+            crate::stream_privacy::sanitize_error_diagnostic,
+        );
         let preview = delivery["preview"].as_str().unwrap();
-        assert_eq!(preview, "Provider service error");
+        assert_eq!(preview, "HTTP 502");
         assert!(!preview.contains("pwsh.exe"));
         assert!(!preview.contains("send.ps1"));
     }

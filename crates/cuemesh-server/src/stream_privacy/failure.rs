@@ -89,16 +89,33 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
     } else if lower.contains("no conversation found")
         || lower.contains("conversation not found")
         || lower.contains("session not found")
+        || lower.contains("resume_target_not_found")
     {
         "Session not found"
-    } else if lower.contains("http 500")
-        || lower.contains("http 502")
-        || lower.contains("http 503")
-        || lower.contains("http 504")
-        || lower.contains("bad gateway")
+    } else if lower.contains("http 503")
+        || lower.contains("returned 503")
+        || lower.contains("status 503")
         || lower.contains("service unavailable")
     {
-        "Provider service error"
+        "HTTP 503"
+    } else if lower.contains("http 502")
+        || lower.contains("returned 502")
+        || lower.contains("status 502")
+        || lower.contains("bad gateway")
+    {
+        "HTTP 502"
+    } else if lower.contains("http 504")
+        || lower.contains("returned 504")
+        || lower.contains("status 504")
+        || lower.contains("gateway timeout")
+    {
+        "HTTP 504"
+    } else if lower.contains("http 500")
+        || lower.contains("returned 500")
+        || lower.contains("status 500")
+        || lower.contains("internal server error")
+    {
+        "HTTP 500"
     } else if lower.contains("timed out") || lower.contains("timeout") {
         "Provider request timed out"
     } else if lower.contains("permission denied") {
@@ -106,6 +123,59 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
     } else {
         "Provider turn failed"
     }
+}
+
+/// Returns true when a persisted error string looks like untrusted upstream
+/// provider output or carries local path/shell markers that must be collapsed
+/// to a fixed diagnostic category on readback. Trusted local structured errors
+/// (e.g. deployment, workspace, integration, quota, or approval checks) return
+/// false so their recoverable category survives readback.
+pub(crate) fn is_upstream_or_sensitive(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.starts_with("codex ")
+        || lower.starts_with("provider ")
+        || lower.starts_with("upstream ")
+        || lower.contains("invalid_request_error")
+        || lower.contains("http 400")
+        || lower.contains("status 400")
+        || lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("returned 503")
+        || lower.contains("returned 502")
+        || lower.contains("returned 504")
+        || lower.contains("returned 500")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("no conversation found")
+        || lower.contains("model_not_found")
+        || lower.contains("oauth session expired")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("usage limit")
+        || lower.contains("insufficient_quota")
+        || lower.contains("pwsh")
+        || lower.contains("powershell")
+        || lower.contains("cmd.exe")
+        || lower.contains("get-content")
+        || lower.contains("c:\\")
+        || lower.contains("c:/")
+        || lower.contains("d:\\")
+        || lower.contains("d:/")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || lower.contains("/tmp/")
+    {
+        return true;
+    }
+    let bytes = message.as_bytes();
+    for win in bytes.windows(3) {
+        if win[0].is_ascii_alphabetic() && win[1] == b':' && (win[2] == b'\\' || win[2] == b'/') {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -124,7 +194,8 @@ mod tests {
                 "No conversation found with session ID: claude-missing",
                 "Session not found",
             ),
-            ("HTTP 502 bad gateway", "Provider service error"),
+            ("HTTP 502 bad gateway", "HTTP 502"),
+            ("upstream gateway returned 503", "HTTP 503"),
             ("timeout", "Provider request timed out"),
             ("unrecognized", "Provider turn failed"),
         ] {
