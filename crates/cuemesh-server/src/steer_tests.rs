@@ -610,6 +610,7 @@ async fn native_session_approval_survives_a_second_turn_but_not_a_policy_save() 
     exercise_session_approval(
         "session-scope-probe",
         "native_thread",
+        false,
         &[
             (true, "", Some("acceptForSession"), "granted"),
             (false, "", None, "reused"),
@@ -625,6 +626,7 @@ async fn local_session_approval_only_reuses_an_exact_command_from_the_owner_card
     exercise_session_approval(
         "command-memory-probe",
         "cuemesh_command",
+        false,
         &[
             (true, "", grant, "accept"),
             (false, "", None, "accept"),
@@ -640,14 +642,39 @@ async fn local_session_approval_only_reuses_an_exact_command_from_the_owner_card
     .await;
 }
 
+#[tokio::test]
+async fn desktop_personal_session_approval_reaches_the_native_command() {
+    exercise_session_approval(
+        "command-memory-probe",
+        "cuemesh_command",
+        true,
+        &[
+            (
+                true,
+                "",
+                Some(run_approvals::SESSION_COMMAND_OPTION),
+                "accept",
+            ),
+            (false, "", None, "accept"),
+            (false, "alternate", Some("decline"), "decline"),
+        ],
+    )
+    .await;
+}
+
 async fn exercise_session_approval(
     probe: &str,
     scope: &str,
+    desktop: bool,
     cases: &[(bool, &str, Option<&str>, &str)],
 ) {
     let dir = tempfile::tempdir().unwrap();
     let f = Fixture::open(dir.path()).await;
-    let session = f.api("sessions", json!({"agent_id":"codex"})).await;
+    let session = if desktop {
+        json!({"id":personal::ensure_personal_session(&f.state, "codex").await.unwrap().id})
+    } else {
+        f.api("sessions", json!({"agent_id":"codex"})).await
+    };
     let sid = session["id"].as_str().unwrap();
     let base = format!("sessions/{sid}");
     let save = || async {
@@ -671,14 +698,45 @@ async fn exercise_session_approval(
         if reset {
             save().await;
         }
-        let queued = f
-            .api(
-                &format!("{base}/runs"),
-                json!({"content":format!("{probe} {variant}")}),
+        let content = format!("{probe} {variant}");
+        let queued = if desktop {
+            f.api(
+                "personal/codex/runs",
+                json!({"content":content,"source":"desktop","lane":"auto",
+                "context":{"kind":"other","app":"desktop","origin_source":"desktop","attrs":{}}}),
             )
-            .await;
+            .await
+        } else {
+            f.api(&format!("{base}/runs"), json!({"content":content}))
+                .await
+        };
         let task = f.claim().await;
         assert_eq!(queued["id"], task.id);
+        assert!(run_approvals::interactive::interactive_chat(&task));
+        if desktop {
+            for variant in [
+                "worker", "voice", "schedule", "parent", "foreign", "override", "later",
+            ] {
+                let mut other = task.clone();
+                match variant {
+                    "worker" => other.thread_id = Some(format!("{sid}:lane:worker_1")),
+                    "voice" => other.context.as_mut().unwrap()["kind"] = json!("voice"),
+                    "schedule" => other.source = "schedule".into(),
+                    "parent" => {
+                        other.context.as_mut().unwrap()["attrs"]["parent_run_id"] = json!("parent")
+                    }
+                    "foreign" => other.context.as_mut().unwrap()["origin_source"] = json!("relay"),
+                    "override" => {
+                        other.options_json = Some(json!({"permission_mode":"plan"}).to_string())
+                    }
+                    _ => other.run_after = timestamp_after_seconds(60),
+                }
+                assert!(
+                    !run_approvals::interactive::interactive_chat(&other),
+                    "{variant}"
+                );
+            }
+        }
         let state = f.state.clone();
         let run = task.clone();
         let exec = tokio::spawn(async move { execute_task(&state, run).await });

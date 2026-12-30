@@ -793,18 +793,7 @@ pub(super) fn session_approvals(
     task: &TaskRecord,
     plan: &runtime_policy::EffectivePolicyPlan,
 ) -> bool {
-    task.source == "web"
-        && task.run_after == task.created_at
-        && task.session_id.as_deref().is_some_and(|s| !s.is_empty())
-        && task
-            .context
-            .as_ref()
-            .and_then(speech_modality_prompt_notice)
-            .is_none()
-        && task.options_json.as_deref().is_none_or(|raw| {
-            serde_json::from_str::<run_options::RunOptions>(raw)
-                .is_ok_and(|options| options.permission_mode.is_none())
-        })
+    run_approvals::interactive::interactive_chat(task)
         && !plan.is_resume
         && plan.revision.is_some()
         && plan.explicit_approval_policy

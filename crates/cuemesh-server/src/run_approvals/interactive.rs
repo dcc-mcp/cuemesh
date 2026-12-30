@@ -3,6 +3,53 @@
 use super::*;
 use runtime_policy::{PolicyProvider, PolicySyncState};
 
+/// The main desktop composer uses the personal runs endpoint while a
+/// separate chat uses the sessions endpoint. Only the serial surface lane
+/// can retain an approval. A source label alone is not sufficient.
+pub(crate) fn interactive_chat(task: &TaskRecord) -> bool {
+    let Some(session) = task.session_id.as_deref().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    if task.run_after != task.created_at
+        || task.kind != "prompt"
+        || task.context.as_ref().is_some_and(|context| {
+            speech_modality_prompt_notice(context).is_some()
+                || matches!(
+                    context["kind"].as_str(),
+                    Some("channel" | "voice" | "dcc" | "runtime")
+                )
+                || !context["external_resume"].is_null()
+                || !context["fallback_runtime"].is_null()
+                || !context["attrs"]["parent_run_id"].is_null()
+                || !context["attrs"]["dcc_lock"].is_null()
+        })
+        || task.options_json.as_deref().is_some_and(|raw| {
+            !serde_json::from_str::<run_options::RunOptions>(raw).is_ok_and(|options| {
+                options.permission_mode.is_none() && options.execution.is_none()
+            })
+        })
+    {
+        return false;
+    }
+    match task.source.as_str() {
+        "web" => task
+            .thread_id
+            .as_deref()
+            .is_none_or(|thread| thread == session),
+        "desktop" if session == personal::personal_session_id(&task.agent_id) => {
+            let lane = format!("{session}:lane:desktop");
+            task.thread_id.as_deref() == Some(lane.as_str())
+                && task.context.as_ref().is_some_and(|context| {
+                    context["kind"] == "other"
+                        && context["app"] == "desktop"
+                        && context["origin_source"] == "desktop"
+                        && context["attrs"]["lane_id"] == lane
+                })
+        }
+        _ => false,
+    }
+}
+
 /// A native reply may arrive after a pause or a policy change. Match the
 /// committed readback for this exact run at the final write boundary.
 pub(crate) struct Binding {
@@ -96,15 +143,7 @@ impl Turn {
             .get(&session_runtime::key(session, task))
             .await;
         let previous = lane.command_memory.lock().await.grant.take();
-        if !runtime_policy::local_policy_environment(state)
-            || task.source != "web"
-            || task.created_at != task.run_after
-            || task.context.as_ref().is_some_and(|context| {
-                speech_modality_prompt_notice(context).is_some()
-                    || matches!(context["kind"].as_str(), Some("channel" | "dcc"))
-                    || !context["external_resume"].is_null()
-            })
-        {
+        if !runtime_policy::local_policy_environment(state) || !interactive_chat(task) {
             return None;
         }
         let directory = cwd
