@@ -2199,3 +2199,234 @@ async fn cross_provider_fallback_preserves_saved_read_only_without_override() {
     .unwrap();
     assert_eq!(claude_plan.expected_claude_mode.as_deref(), Some("plan"));
 }
+
+#[test]
+fn codex_readback_rejects_extra_writable_roots_and_allows_workspace_subpaths() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let subpath = workspace.join("sub");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&subpath).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let ws_str = workspace.to_string_lossy().to_string();
+    let sub_str = subpath.to_string_lossy().to_string();
+    let outside_str = outside.to_string_lossy().to_string();
+
+    // Empty writableRoots and subpath within verified workspace pass.
+    for sandbox in [
+        json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false}),
+        json!({"type": "workspaceWrite", "writableRoots": [&ws_str], "networkAccess": false}),
+        json!({"type": "workspaceWrite", "writableRoots": [&sub_str], "networkAccess": false}),
+        json!({"type": "workspaceWrite", "writable_roots": [&sub_str], "networkAccess": false}),
+    ] {
+        assert!(
+            verify_codex_readback_with_workspace(
+                &sandbox,
+                &json!("never"),
+                &json!("gpt-5.4"),
+                &Value::Null,
+                Some("workspace-write"),
+                true,
+                Some("never"),
+                true,
+                Some(&ws_str),
+            )
+            .is_ok(),
+            "expected valid workspace-scoped readback: {sandbox}"
+        );
+    }
+
+    // Extra writable root outside workspace (camelCase & snake_case) is rejected.
+    for sandbox in [
+        json!({"type": "workspaceWrite", "writableRoots": [&outside_str], "networkAccess": false}),
+        json!({"type": "workspaceWrite", "writable_roots": [&outside_str], "networkAccess": false}),
+        json!({"type": "workspaceWrite", "writableRoots": [&sub_str, &outside_str]}),
+        json!({"type": "readOnly", "writableRoots": [&ws_str]}),
+        json!({"type": "workspaceWrite", "writableRoots": "not-an-array"}),
+        json!({"type": "workspaceWrite", "writableRoots": [123]}),
+    ] {
+        let err = verify_codex_readback_with_workspace(
+            &sandbox,
+            &json!("never"),
+            &json!("gpt-5.4"),
+            &Value::Null,
+            None,
+            false,
+            None,
+            false,
+            Some(&ws_str),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.0,
+            PolicySyncState::Rejected,
+            "sandbox={sandbox} err={err:?}"
+        );
+    }
+
+    // Without a verified session workspace, any non-empty writable root fails closed.
+    let err = verify_codex_readback(
+        &json!({"type": "workspaceWrite", "writableRoots": [&sub_str]}),
+        &json!("never"),
+        &json!("gpt-5.4"),
+        &Value::Null,
+        Some("workspace-write"),
+        true,
+        Some("never"),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err.0, PolicySyncState::Rejected);
+}
+
+#[tokio::test]
+async fn codex_extra_writable_root_is_rejected_before_turn_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let script = dir.path().join("mock_codex_scope.cjs");
+    let capture = dir.path().join("captured_turn.json");
+    std::fs::write(
+        &script,
+        r#"
+const fs = require('fs');
+const readline = require('readline');
+const outside = process.env.MOCK_OUTSIDE_ROOT;
+const capture = process.env.MOCK_TURN_CAPTURE;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { protocolVersion: '2025-11-25' } }) + '\n');
+  } else if (msg.method === 'thread/start') {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        thread: { id: 'thr-extra-root' },
+        model: 'gpt-5.4',
+        cwd: msg.params.cwd,
+        sandbox: { type: 'workspaceWrite', writableRoots: [outside], networkAccess: false },
+        approvalPolicy: 'never'
+      }
+    }) + '\n');
+  } else if (msg.method === 'turn/start') {
+    fs.writeFileSync(capture, JSON.stringify(msg));
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-should-not-run' } } }) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    store.migrate().await.unwrap();
+    let approvals = run_approvals::PendingRunApprovals::default();
+    let pool = codex_app_server::WarmSessions::default();
+    let session = new_session("codex-agent");
+    store.upsert_session(&session).await.unwrap();
+    let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": ["node", script.to_string_lossy()],
+        "protocol": "codex-app-server",
+        "cwd": workspace.to_string_lossy(),
+        "env": {
+            "MOCK_OUTSIDE_ROOT": outside.to_string_lossy(),
+            "MOCK_TURN_CAPTURE": capture.to_string_lossy(),
+        }
+    }))
+    .unwrap();
+    // Explicitly configure scoped non-interactive policy (workspace-write + never).
+    save_record(
+        store.as_ref(),
+        &session.id,
+        0,
+        &SessionPolicyRecord {
+            revision: 1,
+            foreground_agent_id: None,
+            session_id: session.id.clone(),
+            account_id: accounts::DEFAULT_ACCOUNT_ID.into(),
+            provider: PolicyProvider::CodexAppServer,
+            sync_state: PolicySyncState::Configured,
+            desired: Some(NormalizedPolicy {
+                sandbox: Some("workspace-write".into()),
+                approval_policy: Some("never".into()),
+                ..Default::default()
+            }),
+            configured: Some(NormalizedPolicy {
+                permission_mode: Some("workspace-write".into()),
+                sandbox: Some("workspace-write".into()),
+                approval_policy: Some("never".into()),
+                ..Default::default()
+            }),
+            effective: None,
+            proven_callable: false,
+            revoked: false,
+            last_actor: Some("owner".into()),
+            last_source: Some("http".into()),
+            last_receipt: None,
+            last_error: None,
+            updated_at: now(),
+            verified_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let at = now();
+    let mut task: TaskRecord = serde_json::from_value(json!({
+        "id": "codex-extra-root-run",
+        "agent_id": "codex-agent",
+        "session_id": session.id,
+        "source": "web",
+        "kind": "prompt",
+        "prompt": "inspect workspace",
+        "status": "queued",
+        "attempts": 0,
+        "max_attempts": 1,
+        "run_after": at,
+        "created_at": at,
+        "updated_at": at,
+    }))
+    .unwrap();
+    store.enqueue_task(&task, None).await.unwrap();
+    task = store
+        .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_msg = conversations::message_record(&session.id, "user", "inspect workspace");
+    assert!(store
+        .prepare_prompt_attempt(&task, &user_msg)
+        .await
+        .unwrap());
+
+    let res = codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
+        None,
+        None,
+        &entry,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "inspect workspace"}]),
+        DeltaSink {
+            store: store.as_ref(),
+            task: &task,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user_msg,
+        Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+        None,
+        None,
+    )
+    .await;
+    assert!(res.is_err(), "extra writableRoot must be rejected: {res:?}");
+    assert!(
+        !capture.exists(),
+        "turn/start must never be sent when native sandbox broadens writableRoots"
+    );
+}

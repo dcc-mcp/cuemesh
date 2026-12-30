@@ -33,6 +33,8 @@ async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists(
             title: "Read file".into(),
             detail: "Inspect config".into(),
             verified_read_only: true,
+            approval_kind: None,
+            command_execution: None,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options: vec![
@@ -70,6 +72,8 @@ async fn peek_skips_broad_allow_options_and_requires_ui_when_only_always_exists(
             title: "Read file".into(),
             detail: "Inspect config".into(),
             verified_read_only: true,
+            approval_kind: None,
+            command_execution: None,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options: vec![ApprovalOptionView {
@@ -119,6 +123,8 @@ async fn register(
             title: "Run command: ls".into(),
             detail: "Inspect workspace".into(),
             verified_read_only: false,
+            approval_kind: None,
+            command_execution: None,
             expires_at: timestamp_after_seconds(120),
             expires_at_unix: Utc::now().timestamp() + 120,
             options,
@@ -694,4 +700,125 @@ async fn pi_input_and_editor_accept_explicit_text_without_persisting_value() {
         !serialized.contains(secret_text),
         "entered text leaked into events: {serialized}"
     );
+}
+
+#[tokio::test]
+async fn command_execution_approval_preserves_identity_across_summary_inspect_and_resolved_events()
+{
+    let state = approval_state(SqliteStore::open_memory().unwrap()).await;
+    let task: TaskRecord = serde_json::from_value(json!({
+        "id": "run_cmd_id", "session_id": "ses_1", "agent_id": "agent",
+        "kind": "prompt", "source": "web", "prompt": "test", "status": "running",
+        "attempts": 1, "max_attempts": 1, "lease_owner": "worker",
+        "lease_until": timestamp_after_seconds(120), "run_after": now(),
+        "created_at": now(), "updated_at": now()
+    }))
+    .unwrap();
+    state.store.upsert_task(&task).await.unwrap();
+    let privacy = stream_privacy::Stream::new(&state);
+    let sink = DeltaSink {
+        store: state.store.as_ref(),
+        task: &task,
+        approvals: &state.pending_run_approvals,
+        media: None,
+        privacy: &privacy,
+        receipts: None,
+    };
+    let secret = "secret-value-1234567890abcdef";
+    let params = json!({
+        "title": "Run command: echo ok",
+        "detail": "Inspect repo",
+        "approval_kind": "command_execution",
+        "command_execution": {
+            "thread_id": "thr_cmd_1",
+            "turn_id": "turn_cmd_1",
+            "item_id": "item_cmd_1",
+            "approval_id": "appr_native_retry_7",
+            "kind": "command",
+            "environment_id": "env_local",
+            "command": format!("echo api_key={secret}"),
+            "cwd": "/workspace",
+            "reason": "Inspect workspace",
+            "identity_source": "correlated_item"
+        },
+        "options": [
+            { "optionId": "accept", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "decline", "name": "Decline", "kind": "reject_once" }
+        ]
+    });
+
+    let state_clone = state.clone();
+    let handle = tokio::spawn(async move {
+        for _ in 0..100 {
+            let cards = state_clone.pending_run_approvals.for_session("ses_1").await;
+            if let Some(card) = cards.iter().find(|c| c.run_id == "run_cmd_id") {
+                assert_eq!(card.approval_kind.as_deref(), Some("command_execution"));
+                let ce = card.command_execution.as_ref().expect("summary identity");
+                assert_eq!(ce["thread_id"], "thr_cmd_1");
+                assert_eq!(ce["turn_id"], "turn_cmd_1");
+                assert_eq!(ce["item_id"], "item_cmd_1");
+                assert_eq!(ce["approval_id"], "appr_native_retry_7");
+                assert_eq!(ce["environment_id"], "env_local");
+                assert_eq!(ce["identity_source"], "correlated_item");
+                assert!(!ce["command"].as_str().unwrap().contains(secret));
+
+                let peek = state_clone
+                    .pending_run_approvals
+                    .peek_for_call("ses_1", None)
+                    .await
+                    .expect("inspect pending card");
+                assert_eq!(peek.approval_kind.as_deref(), Some("command_execution"));
+                assert_eq!(
+                    peek.command_execution.as_ref().unwrap()["item_id"],
+                    "item_cmd_1"
+                );
+
+                state_clone
+                    .pending_run_approvals
+                    .resolve_pending_with_decision(
+                        &state_clone,
+                        "run_cmd_id",
+                        &card.approval_id,
+                        Some("accept"),
+                        Some("allow"),
+                        "http",
+                        "owner",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("command execution approval card never appeared");
+    });
+
+    let outcome = request_acp_permission(sink, &params, None)
+        .await
+        .unwrap()
+        .unwrap();
+    handle.await.unwrap();
+    assert_eq!(outcome["optionId"], "accept");
+
+    let events = state.store.list_events("ses_1", -1).await.unwrap();
+    let requested = events
+        .iter()
+        .find(|e| e.event_type == "prompt.approval.requested")
+        .expect("requested event");
+    let resolved = events
+        .iter()
+        .find(|e| e.event_type == "prompt.approval.resolved")
+        .expect("resolved event");
+    for ev in [requested, resolved] {
+        assert_eq!(ev.data["approval_kind"], "command_execution");
+        let ce = &ev.data["command_execution"];
+        assert_eq!(ce["thread_id"], "thr_cmd_1");
+        assert_eq!(ce["turn_id"], "turn_cmd_1");
+        assert_eq!(ce["item_id"], "item_cmd_1");
+        assert_eq!(ce["approval_id"], "appr_native_retry_7");
+        assert_eq!(ce["environment_id"], "env_local");
+        assert_eq!(ce["identity_source"], "correlated_item");
+        assert!(!ce["command"].as_str().unwrap().contains(secret));
+    }
 }

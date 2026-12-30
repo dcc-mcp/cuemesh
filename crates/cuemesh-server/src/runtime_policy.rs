@@ -608,10 +608,131 @@ pub(crate) fn normalize_requested_policy(
     Ok((desired, configured))
 }
 
+fn normalize_path_for_scope(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let p = std::path::Path::new(stripped);
+    let mut out = std::path::PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_scope_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(normalize_path_for_scope(&resolved))
+}
+
+fn path_within_scope(candidate: &std::path::Path, workspace: &std::path::Path) -> bool {
+    let mut cand = candidate.components();
+    for ws_comp in workspace.components() {
+        let Some(c_comp) = cand.next() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let eq = c_comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&ws_comp.as_os_str().to_string_lossy());
+        #[cfg(not(windows))]
+        let eq = c_comp == ws_comp;
+        if !eq {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reject extra writable directories on a bounded Codex sandbox object
+/// (`readOnly` / `workspaceWrite`). String readbacks, `null`, and
+/// `danger-full-access` pass this check unchanged.
+pub(crate) fn validate_codex_sandbox_scope(
+    raw_sandbox: &Value,
+    actual_sandbox: &str,
+    expected_workspace: Option<&str>,
+) -> Result<(), (PolicySyncState, String)> {
+    let Some(obj) = raw_sandbox.as_object() else {
+        return Ok(());
+    };
+    if actual_sandbox == "danger-full-access" {
+        return Ok(());
+    }
+    let workspace = expected_workspace.and_then(canonicalize_scope_path);
+    for key in ["writableRoots", "writable_roots"] {
+        let Some(val) = obj.get(key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let Some(roots) = val.as_array() else {
+            return Err((
+                PolicySyncState::Rejected,
+                format!("Codex returned invalid {key} readback on sandbox '{actual_sandbox}'"),
+            ));
+        };
+        for entry in roots {
+            let Some(root_str) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!("Codex returned invalid {key} entry on sandbox '{actual_sandbox}'"),
+                ));
+            };
+            if actual_sandbox == "read-only" {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!("Codex broadened read-only sandbox with writable root '{root_str}'"),
+                ));
+            }
+            let Some(root_canon) = canonicalize_scope_path(root_str) else {
+                return Err((
+                    PolicySyncState::Rejected,
+                    format!(
+                        "Codex returned unverifiable writable root '{root_str}' on sandbox '{actual_sandbox}'"
+                    ),
+                ));
+            };
+            match &workspace {
+                Some(ws) if path_within_scope(&root_canon, ws) => {}
+                Some(_) => {
+                    return Err((
+                        PolicySyncState::Rejected,
+                        format!(
+                            "Codex broadened workspace-write sandbox with extra writable root '{root_str}'"
+                        ),
+                    ));
+                }
+                None => {
+                    return Err((
+                        PolicySyncState::Rejected,
+                        format!(
+                            "Codex returned extra writable root '{root_str}' without a verified session workspace"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify Codex readback from `thread/start` or `thread/resume`.
 /// Returns `Ok(NormalizedPolicy)` when valid, or `Err(reason)` when the
 /// runtime returned an unknown, mismatched, or broadened value for an
 /// explicitly requested policy knob.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_codex_readback(
     raw_sandbox: &Value,
     raw_approval: &Value,
@@ -621,6 +742,33 @@ pub(crate) fn verify_codex_readback(
     verify_sandbox: bool,
     expected_approval: Option<&str>,
     verify_approval: bool,
+) -> Result<NormalizedPolicy, (PolicySyncState, String)> {
+    verify_codex_readback_with_workspace(
+        raw_sandbox,
+        raw_approval,
+        raw_model,
+        raw_effort,
+        expected_sandbox,
+        verify_sandbox,
+        expected_approval,
+        verify_approval,
+        None,
+    )
+}
+
+/// Verify Codex readback including exact writable-root containment checks
+/// against the session's verified workspace path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_codex_readback_with_workspace(
+    raw_sandbox: &Value,
+    raw_approval: &Value,
+    raw_model: &Value,
+    raw_effort: &Value,
+    expected_sandbox: Option<&str>,
+    verify_sandbox: bool,
+    expected_approval: Option<&str>,
+    verify_approval: bool,
+    expected_workspace: Option<&str>,
 ) -> Result<NormalizedPolicy, (PolicySyncState, String)> {
     let actual_sandbox = if raw_sandbox.is_null() {
         None
@@ -648,6 +796,10 @@ pub(crate) fn verify_codex_readback(
             }
         }
     };
+
+    if let Some(actual) = actual_sandbox {
+        validate_codex_sandbox_scope(raw_sandbox, actual, expected_workspace)?;
+    }
 
     if verify_sandbox {
         if let Some(expected) = expected_sandbox {

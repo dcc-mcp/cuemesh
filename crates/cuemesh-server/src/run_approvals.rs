@@ -25,6 +25,8 @@ struct PendingApprovalEntry {
     /// read-only tool scope (`toolCall.kind` is `read` or `search`). Never
     /// inferred from presentation title or description text.
     verified_read_only: bool,
+    approval_kind: Option<String>,
+    command_execution: Option<Value>,
     expires_at: String,
     expires_at_unix: i64,
     options: Vec<ApprovalOptionView>,
@@ -41,6 +43,8 @@ pub(crate) struct PendingApprovalInspect {
     pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) verified_read_only: bool,
+    pub(crate) approval_kind: Option<String>,
+    pub(crate) command_execution: Option<Value>,
     pub(crate) allow_option_id: Option<String>,
     pub(crate) deny_option_id: Option<String>,
 }
@@ -52,6 +56,10 @@ pub(crate) struct PendingApprovalSummary {
     pub(crate) run_id: String,
     pub(crate) title: String,
     pub(crate) detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) command_execution: Option<Value>,
     pub(crate) options: Vec<ApprovalOptionView>,
     pub(crate) expires_at: String,
 }
@@ -205,6 +213,19 @@ fn verified_read_only_scope(params: &Value) -> bool {
     )
 }
 
+fn sanitize_command_execution(params: &Value) -> Option<Value> {
+    let cmd_exec = params.get("command_execution").and_then(Value::as_object)?;
+    let mut sanitized = serde_json::Map::new();
+    for (k, v) in cmd_exec {
+        let value = match (k.as_str(), v.as_str()) {
+            ("command" | "cwd" | "reason", Some(text)) => json!(redact_secrets(text)),
+            _ => v.clone(),
+        };
+        sanitized.insert(k.clone(), value);
+    }
+    Some(Value::Object(sanitized))
+}
+
 /// A checked selection; commit still fences expiry, call closure and run cancellation.
 pub(crate) struct PreparedApproval {
     slot: Arc<ApprovalSlot>,
@@ -214,6 +235,8 @@ pub(crate) struct PreparedApproval {
     value: Option<String>,
     source: String,
     decided_by: String,
+    approval_kind: Option<String>,
+    command_execution: Option<Value>,
 }
 
 impl PendingRunApprovals {
@@ -281,6 +304,8 @@ impl PendingRunApprovals {
                     title: entry.title.clone(),
                     detail: entry.detail.clone(),
                     verified_read_only: entry.verified_read_only,
+                    approval_kind: entry.approval_kind.clone(),
+                    command_execution: entry.command_execution.clone(),
                     allow_option_id,
                     deny_option_id,
                 }
@@ -454,6 +479,8 @@ impl PendingRunApprovals {
         let attempt = existing.attempt;
         let expires_at_unix = existing.expires_at_unix;
         let slot = existing.slot.clone();
+        let approval_kind = existing.approval_kind.clone();
+        let command_execution = existing.command_execution.clone();
         drop(guard);
 
         let task = state
@@ -473,6 +500,8 @@ impl PendingRunApprovals {
             value: accepted_value,
             source: source.into(),
             decided_by: actor.to_owned(),
+            approval_kind,
+            command_execution,
         }))
     }
 
@@ -486,7 +515,7 @@ impl PendingRunApprovals {
     ) -> Result<(), ServerError> {
         let key = (pending.run_id.clone(), pending.approval_id.clone());
         let missing = || ServerError::NotFound(pending.approval_id.clone());
-        let (slot, attempt, expires_at_unix) = {
+        let (slot, attempt, expires_at_unix, approval_kind, command_execution) = {
             let map = self.0.lock().await;
             let entry = map.get(&key).ok_or_else(missing)?;
             if entry.bound_call != pending.bound_call
@@ -497,7 +526,13 @@ impl PendingRunApprovals {
             {
                 return Err(missing());
             }
-            (entry.slot.clone(), entry.attempt, entry.expires_at_unix)
+            (
+                entry.slot.clone(),
+                entry.attempt,
+                entry.expires_at_unix,
+                entry.approval_kind.clone(),
+                entry.command_execution.clone(),
+            )
         };
         let task = state
             .store
@@ -515,6 +550,8 @@ impl PendingRunApprovals {
                 value: None,
                 source: "voice".into(),
                 decided_by: actor.into(),
+                approval_kind,
+                command_execution,
             },
         )
         .await?;
@@ -559,18 +596,21 @@ impl PendingRunApprovals {
             .as_deref()
             .ok_or_else(|| ServerError::NotFound(slot.key.1.clone()))?;
         let write = async {
-            let mut resolved = event(
-                session_id,
-                "prompt.approval.resolved",
-                json!({
-                    "run_id": slot.key.0,
-                    "attempt": prepared.task.attempts,
-                    "approval_id": slot.key.1,
-                    "option_id": prepared.chosen,
-                    "source": prepared.source,
-                    "decided_by": prepared.decided_by,
-                }),
-            );
+            let mut resolved_payload = json!({
+                "run_id": slot.key.0,
+                "attempt": prepared.task.attempts,
+                "approval_id": slot.key.1,
+                "option_id": prepared.chosen,
+                "source": prepared.source,
+                "decided_by": prepared.decided_by,
+            });
+            if let Some(ref kind) = prepared.approval_kind {
+                resolved_payload["approval_kind"] = json!(kind);
+            }
+            if let Some(ref cmd_exec) = prepared.command_execution {
+                resolved_payload["command_execution"] = cmd_exec.clone();
+            }
+            let mut resolved = event(session_id, "prompt.approval.resolved", resolved_payload);
             // A lost receipt must not produce a second durable decision on retry.
             resolved.id = format!("evt_{}", slot.resolution_id.simple());
             let result = state
@@ -654,6 +694,8 @@ impl PendingRunApprovals {
                 run_id: run_id.clone(),
                 title: entry.title.clone(),
                 detail: entry.detail.clone(),
+                approval_kind: entry.approval_kind.clone(),
+                command_execution: entry.command_execution.clone(),
                 options: entry.options.clone(),
                 expires_at: entry.expires_at.clone(),
             })
@@ -734,6 +776,11 @@ pub(super) async fn request_acp_permission(
         .and_then(Value::as_str)
         .unwrap_or("");
     let verified_read_only = verified_read_only_scope(params);
+    let approval_kind = params
+        .get("approval_kind")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let command_execution = sanitize_command_execution(params);
     let (sender, receiver) = tokio::sync::oneshot::channel::<ApprovalReply>();
     let slot = ApprovalSlot::new((sink.task.id.clone(), approval_id.clone()));
     sink.approvals.0.lock().await.insert(
@@ -746,6 +793,8 @@ pub(super) async fn request_acp_permission(
             title: title.to_owned(),
             detail: detail.to_owned(),
             verified_read_only,
+            approval_kind: approval_kind.clone(),
+            command_execution: command_execution.clone(),
             expires_at: expires_at.clone(),
             expires_at_unix,
             options: options.clone(),
@@ -769,19 +818,11 @@ pub(super) async fn request_acp_permission(
         "expires_at": expires_at,
         "options": options,
     });
-    if let Some(kind) = params.get("approval_kind").and_then(Value::as_str) {
+    if let Some(ref kind) = approval_kind {
         payload["approval_kind"] = json!(kind);
     }
-    if let Some(cmd_exec) = params.get("command_execution").and_then(Value::as_object) {
-        let mut sanitized = serde_json::Map::new();
-        for (k, v) in cmd_exec {
-            let value = match (k.as_str(), v.as_str()) {
-                ("command" | "cwd" | "reason", Some(text)) => json!(redact_secrets(text)),
-                _ => v.clone(),
-            };
-            sanitized.insert(k.clone(), value);
-        }
-        payload["command_execution"] = Value::Object(sanitized);
+    if let Some(ref cmd_exec) = command_execution {
+        payload["command_execution"] = cmd_exec.clone();
     }
     let requested = event(session_id, "prompt.approval.requested", payload);
     if !sink
@@ -802,12 +843,15 @@ pub(super) async fn request_acp_permission(
         }))),
         Ok(Err(_)) => Err(ServerError::InvalidRequest("run stopped".into())),
         Err(_) => {
-            let expired = event(
-                session_id,
-                "prompt.approval.resolved",
-                json!({"run_id":sink.task.id,"attempt":sink.task.attempts,
-                    "approval_id":approval_id,"outcome":"expired"}),
-            );
+            let mut expired_payload = json!({"run_id":sink.task.id,"attempt":sink.task.attempts,
+                "approval_id":approval_id,"outcome":"expired"});
+            if let Some(ref kind) = approval_kind {
+                expired_payload["approval_kind"] = json!(kind);
+            }
+            if let Some(ref cmd_exec) = command_execution {
+                expired_payload["command_execution"] = cmd_exec.clone();
+            }
+            let expired = event(session_id, "prompt.approval.resolved", expired_payload);
             if !sink.store.append_prompt_delta(sink.task, &expired).await? {
                 return Err(ServerError::InvalidRequest("run stopped".into()));
             }
@@ -1152,6 +1196,8 @@ pub(super) async fn request_pi_ui_request(
             title: plan.title.clone(),
             detail: plan.detail.clone(),
             verified_read_only: false,
+            approval_kind: None,
+            command_execution: None,
             expires_at: expires_at.clone(),
             expires_at_unix,
             options: plan.options.clone(),
@@ -1301,6 +1347,8 @@ impl PendingRunApprovals {
             title: "export scene".into(),
             detail: "human approval required".into(),
             verified_read_only: false,
+            approval_kind: None,
+            command_execution: None,
             expires_at: Utc::now().to_rfc3339(),
             expires_at_unix,
             options: vec![

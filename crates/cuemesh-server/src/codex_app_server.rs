@@ -1097,7 +1097,8 @@ pub(super) async fn prompt<'a>(
 
     let verify_sandbox = !was_resumed || policy_plan.explicit_sandbox;
     let verify_approval = !was_resumed || policy_plan.explicit_approval_policy;
-    let verified_policy = match runtime_policy::verify_codex_readback(
+    let expected_workspace = effective_cwd.as_deref().or_else(|| thread_cwd.as_str());
+    let verified_policy = match runtime_policy::verify_codex_readback_with_workspace(
         &thread_sandbox,
         &thread_approval,
         &thread_model,
@@ -1106,6 +1107,7 @@ pub(super) async fn prompt<'a>(
         verify_sandbox,
         policy_plan.expected_approval_policy.as_deref(),
         verify_approval,
+        expected_workspace,
     ) {
         Ok(policy) => policy,
         Err((sync_state, reason)) => {
