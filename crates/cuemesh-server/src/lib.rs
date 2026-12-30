@@ -3238,7 +3238,7 @@ struct DeltaSink<'a> {
 impl DeltaSink<'_> {
     /// Only a definitive provider result can clear dispatch uncertainty.
     async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
-        let message = self.privacy.complete(message);
+        let message = self.privacy.complete_error(message);
         if let Some(session) = self.task.session_id.as_deref() {
             let ev = event(
                 session,

@@ -1364,6 +1364,7 @@ pub(super) async fn prompt<'a>(
         Err(err) => {
             process.terminate().await;
             if let ServerError::ProviderTurnFailed(ref detail) = err {
+                let clean_detail = sink.privacy.complete_error(detail);
                 if !session_id_owned.is_empty() {
                     let ev = super::event(
                         &session_id_owned,
@@ -1373,11 +1374,12 @@ pub(super) async fn prompt<'a>(
                             "attempt": sink.task.attempts,
                             "provider": "codex-app-server",
                             "status": "rejected",
-                            "error": detail,
+                            "error": clean_detail,
                         }),
                     );
                     let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
                 }
+                return Err(ServerError::ProviderTurnFailed(clean_detail));
             }
             return Err(err);
         }
@@ -1901,7 +1903,7 @@ pub(super) async fn prompt<'a>(
                             .or(last_turn_error.take())
                             .or(retry_error.take())
                             .unwrap_or_else(|| format!("Codex turn ended with status '{status}'"));
-                        let clean_detail = redact_secrets(&detail);
+                        let clean_detail = sink.privacy.complete_error(&detail);
                         // Provider explicitly confirmed terminal failure: record `prompt.provider_failed`
                         // so `turns::finish` preserves the real cause instead of masking it as an
                         // unconfirmed crash (`needs_reconciliation`) and fencing the entire session.
@@ -2118,7 +2120,7 @@ async fn exchange(
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(redact_secrets);
+                        .map(stream_privacy::sanitize_error_diagnostic);
                     if let Some(msg) = rpc_msg {
                         return ServerError::ProviderTurnFailed(format!(
                             "Codex {method} failed: {msg}"
