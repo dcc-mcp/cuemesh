@@ -822,3 +822,72 @@ async fn command_execution_approval_preserves_identity_across_summary_inspect_an
         assert!(!ce["command"].as_str().unwrap().contains(secret));
     }
 }
+
+#[test]
+fn sanitize_command_execution_allowlists_known_string_fields_and_redacts_quoted_secrets() {
+    let input = json!({
+        "command_execution": {
+            "thread_id": "thr_1",
+            "turn_id": "turn_1",
+            "item_id": "item_1",
+            "approval_id": null,
+            "kind": "command",
+            "environment_id": "env_1",
+            "command": r#"curl api_key="alpha beta \"gamma\"" token='one two three' --ok"#,
+            "cwd": r#"/work/dir password="my secret pass""#,
+            "reason": "Run with API_KEY='spaced secret' && continue",
+            "identity_source": "correlated_item",
+            "extra_secret": "must-be-dropped",
+            "nested": { "token": "must-be-dropped" },
+            "args": ["must-be-dropped"]
+        }
+    });
+    let sanitized = sanitize_command_execution(&input).expect("sanitized object");
+    let obj = sanitized.as_object().expect("object");
+    assert_eq!(obj.len(), 10);
+    for dropped in ["extra_secret", "nested", "args"] {
+        assert!(!obj.contains_key(dropped), "should drop {dropped}");
+    }
+    assert_eq!(obj["approval_id"], Value::Null);
+    assert_eq!(
+        obj["command"],
+        "curl api_key=[REDACTED] token=[REDACTED] --ok"
+    );
+    assert_eq!(obj["cwd"], "/work/dir password=[REDACTED]");
+    assert_eq!(obj["reason"], "Run with API_KEY=[REDACTED] && continue");
+
+    // Non-string/non-null values on known keys are also dropped.
+    let typed = json!({
+        "command_execution": {
+            "thread_id": "thr_1",
+            "command": { "raw": "hidden" },
+            "reason": ["hidden"],
+            "environment_id": 42
+        }
+    });
+    let sanitized_typed = sanitize_command_execution(&typed).unwrap();
+    let typed_obj = sanitized_typed.as_object().unwrap();
+    assert_eq!(typed_obj.len(), 1);
+    assert_eq!(typed_obj["thread_id"], "thr_1");
+}
+
+#[test]
+fn redact_secrets_masks_quoted_and_unquoted_values_safely() {
+    assert_eq!(
+        redact_secrets(r#"api_key="foo bar baz" token='x y z' plain=ok"#),
+        "api_key=[REDACTED] token=[REDACTED] plain=ok"
+    );
+    assert_eq!(
+        redact_secrets(r#"password="a\"b c" next=visible"#),
+        "password=[REDACTED] next=visible"
+    );
+    assert_eq!(
+        redact_secrets("token=\"unterminated secret value"),
+        "token=[REDACTED]"
+    );
+    // Multi-byte UTF-8 after backslash inside quotes must not panic.
+    assert_eq!(
+        redact_secrets("password=\"a\\中 b\" ok"),
+        "password=[REDACTED] ok"
+    );
+}

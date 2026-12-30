@@ -213,15 +213,36 @@ fn verified_read_only_scope(params: &Value) -> bool {
     )
 }
 
+const COMMAND_EXECUTION_FIELDS: &[&str] = &[
+    "thread_id",
+    "turn_id",
+    "item_id",
+    "approval_id",
+    "kind",
+    "environment_id",
+    "command",
+    "cwd",
+    "reason",
+    "identity_source",
+];
+
 fn sanitize_command_execution(params: &Value) -> Option<Value> {
     let cmd_exec = params.get("command_execution").and_then(Value::as_object)?;
     let mut sanitized = serde_json::Map::new();
-    for (k, v) in cmd_exec {
-        let value = match (k.as_str(), v.as_str()) {
-            ("command" | "cwd" | "reason", Some(text)) => json!(redact_secrets(text)),
-            _ => v.clone(),
+    for &key in COMMAND_EXECUTION_FIELDS {
+        let Some(val) = cmd_exec.get(key) else {
+            continue;
         };
-        sanitized.insert(k.clone(), value);
+        let value = match val {
+            Value::String(text) if matches!(key, "command" | "cwd" | "reason") => {
+                json!(redact_secrets(text))
+            }
+            Value::String(text) => json!(text),
+            Value::Null => Value::Null,
+            // Drop nested objects, arrays, numbers, and booleans (CWE-312).
+            _ => continue,
+        };
+        sanitized.insert(key.to_owned(), value);
     }
     Some(Value::Object(sanitized))
 }

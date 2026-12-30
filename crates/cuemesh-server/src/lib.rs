@@ -8857,18 +8857,58 @@ async fn ensure_session(state: &AppState, id: &str) -> Result<SessionRecord, Ser
 
 fn redact_secrets(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
-    for part in value.split_inclusive(char::is_whitespace) {
-        let word = part.trim_end_matches(char::is_whitespace);
-        if let Some((key, _)) = word.split_once('=').filter(|(key, _)| {
-            stream_privacy::KEYS
+    let mut idx = 0;
+    let bytes = value.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            output.push_str(&value[start..idx]);
+            continue;
+        }
+        let tok_start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'=' {
+            idx += 1;
+        }
+        let has_eq = idx < bytes.len() && bytes[idx] == b'=';
+        let key = &value[tok_start..idx];
+        let is_secret_key = has_eq
+            && stream_privacy::KEYS
                 .iter()
-                .any(|name| key.eq_ignore_ascii_case(name))
-        }) {
+                .any(|name| key.eq_ignore_ascii_case(name));
+        if is_secret_key {
+            idx += 1;
+            if idx < bytes.len() && (bytes[idx] == b'"' || bytes[idx] == b'\'') {
+                let quote = bytes[idx];
+                idx += 1;
+                while idx < bytes.len() {
+                    if quote == b'"' && bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                        idx += 1;
+                        if let Some(ch) = value[idx..].chars().next() {
+                            idx += ch.len_utf8();
+                        }
+                        continue;
+                    }
+                    let ch = bytes[idx];
+                    idx += 1;
+                    if ch == quote {
+                        break;
+                    }
+                }
+            } else {
+                while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+            }
             output.push_str(key);
             output.push_str("=[REDACTED]");
-            output.push_str(&part[word.len()..]);
         } else {
-            output.push_str(part);
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            output.push_str(&value[tok_start..idx]);
         }
     }
     output
