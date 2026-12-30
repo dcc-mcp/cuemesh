@@ -76,6 +76,28 @@ pub(super) async fn inherit(
                     .unwrap_or_else(|| "default".into()),
             );
         }
+        PolicyProvider::AntigravityAcp | PolicyProvider::WorkbuddyCode => {
+            // Detached work never inherits a local interactive or unrestricted grant.
+            let policy = runtime_policy::ensure_session_not_revoked(store, origin, account).await?;
+            let configured = policy
+                .as_ref()
+                .and_then(|record| record.configured.as_ref())
+                .and_then(|config| config.permission_mode.as_deref());
+            let requested = options.as_ref().and_then(|o| o.permission_mode.as_deref());
+            if policy
+                .as_ref()
+                .is_some_and(|p| p.provider != provider || p.foreground_agent_id.is_some())
+                || [configured, requested].into_iter().flatten().any(|value| {
+                    !matches!(
+                        provider.acp_mode(value),
+                        Ok("default" | "plan" | "acceptEdits" | "accept-edits")
+                    )
+                })
+            {
+                return Err(ServerError::Forbidden);
+            }
+            inherited.permission_mode = Some("plan".into());
+        }
         PolicyProvider::GenericAcp => {
             inherited.permission_mode = options.and_then(|o| o.permission_mode);
         }

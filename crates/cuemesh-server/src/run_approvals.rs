@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod interactive;
 
 const APPROVAL_TTL_SECS: i64 = 300;
 const MAX_APPROVAL_TEXT_BYTES: usize = 64 * 1024;
@@ -817,7 +818,7 @@ async fn request_permission(
     sink: DeltaSink<'_>,
     params: &Value,
     activity: Option<&turn_timeouts::TurnActivity>,
-    native_codex: bool,
+    native_identity: bool,
 ) -> Result<Option<Value>, ServerError> {
     let options = parse_permission_options(params);
     let mut seen = std::collections::HashSet::new();
@@ -856,7 +857,7 @@ async fn request_permission(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let mut command_execution = sanitize_command_execution(params);
-    if !native_codex {
+    if !native_identity {
         if let Some(Value::Object(identity)) = &mut command_execution {
             identity.remove("session_scope");
             identity.remove("network_target");

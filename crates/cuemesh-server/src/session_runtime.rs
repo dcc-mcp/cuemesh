@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod permissions;
 use std::borrow::Cow;
 
 /// A workflow can give multiple child sessions the same thread ID. Scope
@@ -33,6 +34,7 @@ pub(super) struct Sessions(Arc<Mutex<HashMap<String, Arc<Handle>>>>);
 
 #[derive(Default)]
 pub(super) struct Handle {
+    pub(crate) command_memory: Mutex<run_approvals::interactive::Memory>,
     pub(super) session: Mutex<RuntimeSession>,
     pub(super) admission: Arc<Mutex<()>>,
     last_options: Mutex<Option<Value>>,
@@ -124,6 +126,16 @@ impl RuntimeSession {
             deployment_key = Some(digest(&json!([deployment_key, revisions])));
         }
         let bound_cwd = state.runtime_sessions.bound_worktree_cwd(session).await;
+        if let Some(task) = bound
+            .as_ref()
+            .filter(|task| task.source == foreground::SOURCE)
+        {
+            deployment_key = Some(digest(&json!([
+                deployment_key,
+                task.id,
+                task.lease_generation
+            ])));
+        }
         let cwd = state
             .task_cwd(bound.as_ref(), bound_cwd.as_deref(), entry)
             .await?
@@ -181,6 +193,11 @@ impl RuntimeSession {
                 let confirmation = state.runtime_options.confirmation(agent, entry);
                 let (_, saved) = saved_options(state, session, &agent.id).await?;
                 for option in saved {
+                    if option.config_id == "mode"
+                        && runtime_policy::PolicyProvider::for_agent(agent).managed_acp()
+                    {
+                        continue;
+                    }
                     validate_option(&process.config_options, &option)?;
                     apply_option(&mut process, &upstream, &option, confirmation.as_ref()).await?;
                 }
@@ -257,11 +274,18 @@ pub(super) fn managed_stdio(entry: &cuemesh_manifest::Entrypoint) -> bool {
         && !pi_rpc::matches(entry)
 }
 
+#[derive(Deserialize)]
+pub(super) struct OptionsQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
 pub(super) async fn get_options(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
+    Query(query): Query<OptionsQuery>,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(options(&state, &id, None).await?))
+    Ok(Json(options(&state, &id, None, query.refresh).await?))
 }
 
 pub(super) async fn set_option(
@@ -271,13 +295,14 @@ pub(super) async fn set_option(
 ) -> Result<Json<Value>, ServerError> {
     conversations::identifier(&option.config_id, "configId")?;
     conversations::identifier(&option.value, "option value")?;
-    Ok(Json(options(&state, &id, Some(option)).await?))
+    Ok(Json(options(&state, &id, Some(option), false).await?))
 }
 
 async fn options(
     state: &AppState,
     id: &str,
     update: Option<SetAcpOption>,
+    refresh: bool,
 ) -> Result<Value, ServerError> {
     let session = ensure_session(state, id).await?;
     let directory = custom_agents::for_agent(state, &session.agent_id).await?;
@@ -296,7 +321,7 @@ async fn options(
     let handle = state.runtime_sessions.get(id).await;
     let mut runtime = if let Ok(runtime) = handle.session.try_lock() {
         runtime
-    } else if update.is_none() {
+    } else if update.is_none() && !refresh {
         if let Some(options) = handle.last_options.lock().await.clone() {
             return Ok(options);
         }
@@ -308,6 +333,24 @@ async fn options(
     };
     if let Some(entry) = agent.entrypoints.get("acp") {
         if let Some(adapter) = state.runtime_options.resolve(agent, entry) {
+            if refresh {
+                state.require_runtime(agent, Operation::Change)?;
+                state.require_provider(agent, Operation::Read)?;
+                if !state.pending_run_approvals.for_session(id).await.is_empty()
+                    || handle.task.lock().await.is_some()
+                {
+                    return Err(ServerError::Conflict("Session runtime is busy".into()));
+                }
+                if codex_app_server::matches(entry) {
+                    codex_app_server::preview_models(state, entry, true).await?;
+                } else if managed_stdio(entry) {
+                    // ACP provides a complete model list at session/new. Only
+                    // an explicit idle refresh may replace the upstream process.
+                    // The CueMesh session, messages and saved choices stay intact.
+                    *handle.last_options.lock().await = None;
+                    runtime.disconnect(state, &agent.id, id).await;
+                }
+            }
             let options = adapter
                 .options(runtime_options::Context {
                     state,
@@ -346,6 +389,18 @@ pub(super) async fn stdio_options(
     let mut process = process.lock().await;
     let confirmation = state.runtime_options.confirmation(agent, entry);
     if let Some(option) = update {
+        let provider = runtime_policy::PolicyProvider::for_agent(agent);
+        if provider.managed_acp()
+            && (option.config_id == "mode"
+                || process
+                    .config_options
+                    .iter()
+                    .any(|row| row["id"] == option.config_id && row["category"] == "mode"))
+        {
+            return Err(ServerError::Conflict(
+                "Use the session permission policy to change this mode".into(),
+            ));
+        }
         validate_option(&process.config_options, &option)?;
         let updated = async {
             let (revision, mut saved) = saved_options(state, id, &agent.id).await?;

@@ -9,6 +9,8 @@ use tower::ServiceExt;
 mod dispatch;
 #[path = "dispatcher_tests.rs"]
 mod dispatcher_tests;
+#[path = "steer/tests/permissions.rs"]
+mod permissions;
 #[path = "steer/tests/runtime.rs"]
 mod runtime;
 

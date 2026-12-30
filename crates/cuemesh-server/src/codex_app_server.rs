@@ -3385,6 +3385,15 @@ impl Catalogs {
         entry: &cuemesh_manifest::Entrypoint,
         launch: agent_env::Launch,
     ) -> Result<Arc<Vec<Model>>, ServerError> {
+        self.read_models(entry, launch, false).await
+    }
+
+    async fn read_models(
+        &self,
+        entry: &cuemesh_manifest::Entrypoint,
+        launch: agent_env::Launch,
+        refresh: bool,
+    ) -> Result<Arc<Vec<Model>>, ServerError> {
         // Each service process has one execution environment. A command or cwd
         // change creates a new scope; login status and session choices are stored separately.
         let key = CatalogKey {
@@ -3397,6 +3406,16 @@ impl Catalogs {
                 .map(str::to_owned),
         };
         let slot = self.0.lock().await.entry(key).or_default().clone();
+        if refresh {
+            let requested = Instant::now();
+            let _loading = slot.loading.lock().await;
+            if let Some((loaded, models)) = &slot.snapshot.read().await.models {
+                if *loaded >= requested {
+                    return Ok(models.clone());
+                }
+            }
+            return slot.refresh(entry, &launch).await;
+        }
         {
             let cached = slot.snapshot.read().await;
             if let Some((loaded, models)) = &cached.models {
@@ -3612,6 +3631,25 @@ pub(super) async fn selection(
     let (revision, stored) = state.store.settings(&format!("session:{id}:codex")).await?;
     let selection = serde_json::from_value(stored["selection"].clone())?;
     Ok((revision, selection))
+}
+
+pub(super) async fn preview_models(
+    state: &AppState,
+    entry: &cuemesh_manifest::Entrypoint,
+    refresh: bool,
+) -> Result<Value, ServerError> {
+    let models = state
+        .codex_catalogs
+        .read_models(entry, state.runtime_launch()?, refresh)
+        .await?;
+    let default = models
+        .iter()
+        .find(|row| row.is_default)
+        .map(|row| row.model.as_str());
+    Ok(
+        json!({"models":models.iter().map(|row|json!({"value":row.model,"label":row.display_name})).collect::<Vec<_>>(),
+        "current_model":default}),
+    )
 }
 
 pub(super) async fn session_options(

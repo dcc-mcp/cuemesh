@@ -73,6 +73,25 @@ applies a persistent policy amendment. Changes of command, directory, policy
 or native thread invalidate the grant. Network requests, additional
 permissions, retries, live calls and scheduled work are ineligible.
 
+Local `agy acp` and WorkBuddy Code advertise `permission_provider` on their
+command entrypoints. Keep the ACP transport and model controls separate from
+this field. The respective edit modes are `accept-edits` and `acceptEdits`.
+The `auto` mode belongs to that provider and does not attest a workspace
+sandbox. Managed clients change permissions through the revisioned policy
+route. CueMesh checks the live selector and the returned value before sending
+the prompt. A rejected change blocks dispatch. Antigravity full access is
+launch-only and never reported as a verified ACP mode. WorkBuddy HTTP,
+enterprise and cloud connections do not inherit a local CLI grant.
+
+Local owners can read `GET /api/v1/agents/{id}/model-catalog` for display.
+An optional `refresh=true` requests fresh discovery. This route never
+creates a CueMesh conversation. The session's own options and mutation
+receipt remain authoritative. An idle session can refresh its option list
+with `GET /api/v1/sessions/{id}/acp-options?refresh=true`. A preview must
+never be used to send a prompt or transfer permissions between conversations.
+Use `agent_id` on the agents and runtimes list routes to check just the
+selected registration. A filtered response does not replace the full roster.
+
 ## Endpoints and invariants
 
 All routes sit behind the existing authentication middleware and reuse

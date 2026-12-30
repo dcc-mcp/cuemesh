@@ -903,7 +903,13 @@ fn resolved_command(program: &str, executable: Option<PathBuf>) -> Command {
 #[cfg(windows)]
 fn npm_runtime_command(program: &str, shim: &Path) -> Option<Command> {
     let root = shim.parent()?;
-    let modules = root.join("node_modules");
+    // npm places local shims under node_modules/.bin, and global shims
+    // beside node_modules. Resolve only the layout that owns this shim.
+    let modules = if root.ends_with("node_modules/.bin") {
+        root.parent()?.to_path_buf()
+    } else {
+        root.join("node_modules")
+    };
     if program.eq_ignore_ascii_case("codex") {
         let (abi, platform) = match std::env::consts::ARCH {
             "x86_64" => ("x86_64-pc-windows-msvc", "x64"),
