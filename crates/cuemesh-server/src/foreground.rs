@@ -42,7 +42,7 @@ type Verify = dyn Fn(&DesktopPolicyScope, DesktopPolicyAction<'_>) -> bool + Sen
 pub(super) struct Guard {
     instance_id: String,
     agents: HashMap<String, (String, PolicyProvider)>,
-    programs: HashMap<String, String>,
+    programs: HashMap<String, Vec<String>>,
     // The pending POST owns the ticket. Recovery, a second process and a
     // dropped request cannot reconstruct it from the task or its source.
     pending: std::sync::Mutex<Weak<Ticket>>,
@@ -67,7 +67,7 @@ impl AppState {
         // Hosts compiled against the original contract opted in to Codex only.
         let entries = agent_ids
             .iter()
-            .map(|id| (*id, CODEX, None))
+            .map(|id| (*id, CODEX, None, None))
             .collect::<Vec<_>>();
         self.register_foreground(&entries)
     }
@@ -80,26 +80,49 @@ impl AppState {
     ) -> Result<(Self, DesktopForeground), ServerError> {
         let entries = entries
             .iter()
-            .map(|&(id, provider, program)| (id, provider, Some(program)))
+            .map(|&(id, provider, program)| (id, provider, Some(program), None))
+            .collect::<Vec<_>>();
+        self.register_foreground(&entries)
+    }
+
+    /// Register a host-verified native binary and, for WorkBuddy Code only,
+    /// its independently pinned CLI entry file. No caller arguments are accepted.
+    pub fn with_desktop_foreground_launchers(
+        self,
+        entries: &[(&str, &str, &std::path::Path, Option<&std::path::Path>)],
+    ) -> Result<(Self, DesktopForeground), ServerError> {
+        let entries = entries
+            .iter()
+            .map(|&(id, provider, program, script)| (id, provider, Some(program), script))
             .collect::<Vec<_>>();
         self.register_foreground(&entries)
     }
 
     fn register_foreground(
         mut self,
-        entries: &[(&str, &str, Option<&std::path::Path>)],
+        entries: &[(
+            &str,
+            &str,
+            Option<&std::path::Path>,
+            Option<&std::path::Path>,
+        )],
     ) -> Result<(Self, DesktopForeground), ServerError> {
         let mut guard = Guard {
             instance_id: self.instance_id.clone(),
             ..Guard::default()
         };
-        for &(id, protocol, program) in entries {
+        for &(id, protocol, program, script) in entries {
             let agent = self.directory.agent(id)?;
             let provider = PolicyProvider::for_agent(agent);
             if provider.as_str() != protocol || full_mode(provider).is_none() {
                 continue;
             }
-            if let Some(path) = program {
+            if script.is_some() && (provider != PolicyProvider::WorkbuddyCode || program.is_none())
+            {
+                return Err(denied());
+            }
+            let mut launch = Vec::new();
+            for path in program.into_iter().chain(script) {
                 if !path.is_absolute()
                     || !path.is_file()
                     || path
@@ -108,9 +131,10 @@ impl AppState {
                 {
                     return Err(denied());
                 }
-                guard
-                    .programs
-                    .insert(id.to_owned(), path.to_str().ok_or_else(denied)?.to_owned());
+                launch.push(path.to_str().ok_or_else(denied)?.to_owned());
+            }
+            if !launch.is_empty() {
+                guard.programs.insert(id.to_owned(), launch);
             }
             if guard
                 .agents
@@ -207,17 +231,31 @@ pub(super) fn bounded(policy: &NormalizedPolicy) -> bool {
         })
 }
 
+fn bounded_for(provider: PolicyProvider, policy: &NormalizedPolicy) -> bool {
+    if !provider.managed_acp() {
+        return bounded(policy);
+    }
+    policy.sandbox.is_none()
+        && policy.approval_policy.is_none()
+        && policy
+            .permission_mode
+            .as_deref()
+            .is_some_and(|value| provider.bounded_acp_mode(value))
+}
+
 pub(super) fn requires_confirmation(
+    provider: PolicyProvider,
     desired: &NormalizedPolicy,
     configured: &NormalizedPolicy,
 ) -> bool {
-    !bounded(desired) || !bounded(configured)
+    !bounded_for(provider, desired) || !bounded_for(provider, configured)
 }
 
 pub(super) fn full_mode(provider: PolicyProvider) -> Option<&'static str> {
     match provider {
         PolicyProvider::CodexAppServer => Some(FULL),
         PolicyProvider::ClaudeCli => Some(CLAUDE_FULL),
+        PolicyProvider::WorkbuddyCode | PolicyProvider::AntigravityAcp => Some("fullAccess"),
         _ => None,
     }
 }
@@ -275,7 +313,16 @@ fn bounded_entry(agent: &AgentManifest) -> bool {
             .get(key)
             .is_none_or(|v| v.as_str().is_some_and(valid))
     };
-    field("permission_mode", bounded_mode)
+    let provider = PolicyProvider::for_agent(agent);
+    let permitted = if provider.managed_acp() {
+        entry.extra.get("permission_mode").is_none_or(|v| {
+            v.as_str()
+                .is_some_and(|mode| provider.bounded_acp_mode(mode))
+        })
+    } else {
+        field("permission_mode", bounded_mode)
+    };
+    permitted
         && field("sandbox", |s| {
             matches!(
                 runtime_policy::validate_codex_sandbox(s),
@@ -314,6 +361,10 @@ fn check_override(
                 .as_deref()
                 .is_some_and(|base| runtime_policy::is_broader_claude_mode(actual, base))
         }
+        provider if provider.managed_acp() => !configured
+            .permission_mode
+            .as_deref()
+            .is_some_and(|base| provider.permits_acp_override(base, mode)),
         _ => true,
     };
     if broader {
@@ -354,6 +405,65 @@ fn adapt_configured(target: PolicyProvider, configured: &NormalizedPolicy) -> No
     }
 }
 
+fn bounded_record(saved: &SessionPolicyRecord) -> bool {
+    [saved.configured.as_ref(), saved.desired.as_ref()]
+        .into_iter()
+        .flatten()
+        .all(|value| bounded_for(saved.provider, value))
+        && saved.effective.as_ref().is_none_or(|value| {
+            bounded_for(saved.readback_provider().unwrap_or(saved.provider), value)
+        })
+}
+
+/// A sandbox, automatic approvals and editing modes are not portable
+/// capabilities. Only a bounded read-only plan is shared across dialects.
+pub(super) fn supports_fallback(
+    saved: &SessionPolicyRecord,
+    destination: PolicyProvider,
+    requested: Option<&str>,
+) -> bool {
+    if saved.foreground_agent_id.is_some()
+        || saved.revoked
+        || saved.sync_state == PolicySyncState::Revoked
+    {
+        return false;
+    }
+    if saved.provider == destination
+        || (!saved.provider.managed_acp() && !destination.managed_acp())
+    {
+        return true;
+    }
+    let Some(configured) = saved.configured.as_ref() else {
+        return false;
+    };
+    let known = |p: PolicyProvider| {
+        p.managed_acp()
+            || matches!(
+                p,
+                PolicyProvider::CodexAppServer | PolicyProvider::ClaudeCli
+            )
+    };
+    known(saved.provider)
+        && known(destination)
+        && requested.is_none_or(|value| matches!(value, "read-only" | "plan"))
+        && matches!(
+            configured
+                .permission_mode
+                .as_deref()
+                .or(configured.sandbox.as_deref()),
+            Some("read-only" | "plan")
+        )
+        && configured
+            .sandbox
+            .as_deref()
+            .is_none_or(|s| s == "read-only")
+        && configured
+            .approval_policy
+            .as_deref()
+            .is_none_or(|s| s == "on-request")
+        && bounded_record(saved)
+}
+
 /// Common admission and worker gate, including old tasks with no receipt.
 pub(super) async fn ordinary(
     state: &AppState,
@@ -376,17 +486,23 @@ pub(super) async fn ordinary(
         .map(serde_json::from_str::<run_options::RunOptions>)
         .transpose()?;
     let mode = options.as_ref().and_then(|o| o.permission_mode.as_deref());
-    if !mode.is_none_or(bounded_mode) || !bounded_entry(agent) {
+    let agent_provider = PolicyProvider::for_agent(agent);
+    if !mode.is_none_or(|value| {
+        if agent_provider.managed_acp() {
+            agent_provider.bounded_acp_mode(value)
+        } else {
+            bounded_mode(value)
+        }
+    }) || !bounded_entry(agent)
+    {
         return Err(denied());
     }
     if let Some(p) = saved {
-        let agent_provider = PolicyProvider::for_agent(agent);
         if p.session_id != id
             || p.account_id != state.account_id
-            || (!fallback && p.provider != agent_provider)
-            || !p.configured.as_ref().is_none_or(bounded)
-            || !p.desired.as_ref().is_none_or(bounded)
-            || !p.effective.as_ref().is_none_or(bounded)
+            || (p.provider != agent_provider
+                && (!fallback || !supports_fallback(&p, agent_provider, mode)))
+            || !bounded_record(&p)
         {
             return Err(denied());
         }
@@ -583,9 +699,7 @@ impl Proof {
                         | PolicySyncState::Configured
                         | PolicySyncState::Effective
                 ) || p.last_error.is_some()
-                    || ![&p.desired, &p.configured, &p.effective]
-                        .into_iter()
-                        .all(|v| v.as_ref().is_none_or(bounded)))
+                    || !bounded_record(p))
             {
                 return Err(denied());
             }
@@ -632,11 +746,21 @@ pub(super) fn launch_entry<'a>(
         };
     };
     let mut pinned = entry.clone();
-    pinned.command = Some(match provider {
-        PolicyProvider::CodexAppServer => vec![program.clone(), "app-server".into()],
-        PolicyProvider::ClaudeCli => vec![program.clone()],
+    let mut command = program.clone();
+    let args: &[&str] = match provider {
+        PolicyProvider::CodexAppServer => &["app-server"],
+        PolicyProvider::ClaudeCli => &[],
+        PolicyProvider::AntigravityAcp => &["acp", "--dangerously-skip-permissions"],
+        PolicyProvider::WorkbuddyCode => &[
+            "--acp",
+            "--no-session-persistence",
+            "--permission-mode",
+            "default",
+        ],
         _ => return Err(denied()),
-    });
+    };
+    command.extend(args.iter().map(|s| s.to_string()));
+    pinned.command = Some(command);
     Ok(Cow::Owned(pinned))
 }
 
@@ -836,12 +960,17 @@ pub(super) async fn claim(
 pub(super) async fn worker(state: &AppState, task: &TaskRecord) -> Result<(), ServerError> {
     if task.source != SOURCE {
         let directory = custom_agents::for_agent(state, &task.agent_id).await?;
-        let is_fallback = task
+        let is_fallback = if task
             .context
             .as_ref()
-            .and_then(|c| c.get("fallback_runtime"))
-            .and_then(Value::as_str)
-            == Some(task.agent_id.as_str());
+            .is_some_and(|ctx| ctx.get("fallback_runtime").is_some())
+        {
+            let session =
+                ensure_session(state, task.session_id.as_deref().ok_or_else(denied)?).await?;
+            runtime_fallback::dispatched(task, &session.agent_id)
+        } else {
+            false
+        };
         return ordinary(
             state,
             task.session_id.as_deref().ok_or_else(denied)?,
@@ -914,6 +1043,29 @@ pub(super) async fn claude_plan(
         explicit_approval_policy: false,
         explicit_claude_mode: true,
     })
+}
+
+pub(super) async fn acp(
+    state: &AppState,
+    task: &TaskRecord,
+    provider: PolicyProvider,
+    revision: u64,
+    dispatch: bool,
+) -> Result<(), ServerError> {
+    let ticket = pending(state, task)?;
+    if !provider.managed_acp()
+        || task.source != SOURCE
+        || ticket.scope.provider != provider.as_str()
+        || !ticket.claimed.load(Ordering::Acquire)
+        || ticket.scope.expected_revision != revision
+        || !state
+            .desktop_foreground
+            .as_ref()
+            .is_some_and(|guard| guard.programs.contains_key(&task.agent_id))
+    {
+        return Err(denied());
+    }
+    attest_dispatch(state, task, ticket, dispatch).await
 }
 
 async fn attest_dispatch(

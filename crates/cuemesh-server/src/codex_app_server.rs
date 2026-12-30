@@ -8,6 +8,7 @@ use tokio::time::Instant;
 #[cfg(test)]
 mod gateway_guard_tests;
 mod interrupt;
+mod replies;
 mod session_commands;
 mod steering;
 
@@ -793,18 +794,7 @@ pub(super) fn session_approvals(
     task: &TaskRecord,
     plan: &runtime_policy::EffectivePolicyPlan,
 ) -> bool {
-    task.source == "web"
-        && task.run_after == task.created_at
-        && task.session_id.as_deref().is_some_and(|s| !s.is_empty())
-        && task
-            .context
-            .as_ref()
-            .and_then(speech_modality_prompt_notice)
-            .is_none()
-        && task.options_json.as_deref().is_none_or(|raw| {
-            serde_json::from_str::<run_options::RunOptions>(raw)
-                .is_ok_and(|options| options.permission_mode.is_none())
-        })
+    run_approvals::interactive::interactive_chat(task)
         && !plan.is_resume
         && plan.revision.is_some()
         && plan.explicit_approval_policy
@@ -1501,6 +1491,7 @@ pub(super) async fn prompt<'a>(
         let active_commands = &mut active_commands;
         let turn_future = async {
             let mut output = String::new();
+            let mut replies = replies::Replies::default();
             let mut last_turn_error: Option<String> = None;
             let mut last_error_info: Value = Value::Null;
             let mut retry_error: Option<String> = None;
@@ -1751,6 +1742,10 @@ pub(super) async fn prompt<'a>(
                     }
                     Some("item/completed") if event["turnId"] == turn_id => {
                         let item = &event["item"];
+                        if let Some(text) = replies.complete(item) {
+                            output.push_str(text);
+                            emit_prompt_delta(Some(sink), text).await?;
+                        }
                         let item_type = item["type"].as_str().unwrap_or("");
                         if item_type == "contextCompaction" && !session_id_owned.is_empty() {
                             let ev = super::event(
@@ -1815,7 +1810,7 @@ pub(super) async fn prompt<'a>(
                         }
                     }
                     Some("item/agentMessage/delta") if event["turnId"] == turn_id => {
-                        if let Some(delta) = event["delta"].as_str() {
+                        if let Some(delta) = replies.delta(event) {
                             output.push_str(delta);
                             emit_prompt_delta(Some(sink), delta).await?;
                         }
@@ -1863,6 +1858,7 @@ pub(super) async fn prompt<'a>(
                                     retry_error = None;
                                     rejected = None;
                                     turn_id = next;
+                                    replies = replies::Replies::default();
                                     active_mcp_calls = ActiveMcpCalls::for_turn(
                                         &thread_id,
                                         &turn_id,
@@ -3386,6 +3382,15 @@ impl Catalogs {
         entry: &cuemesh_manifest::Entrypoint,
         launch: agent_env::Launch,
     ) -> Result<Arc<Vec<Model>>, ServerError> {
+        self.read_models(entry, launch, false).await
+    }
+
+    async fn read_models(
+        &self,
+        entry: &cuemesh_manifest::Entrypoint,
+        launch: agent_env::Launch,
+        refresh: bool,
+    ) -> Result<Arc<Vec<Model>>, ServerError> {
         // Each service process has one execution environment. A command or cwd
         // change creates a new scope; login status and session choices are stored separately.
         let key = CatalogKey {
@@ -3398,6 +3403,16 @@ impl Catalogs {
                 .map(str::to_owned),
         };
         let slot = self.0.lock().await.entry(key).or_default().clone();
+        if refresh {
+            let requested = Instant::now();
+            let _loading = slot.loading.lock().await;
+            if let Some((loaded, models)) = &slot.snapshot.read().await.models {
+                if *loaded >= requested {
+                    return Ok(models.clone());
+                }
+            }
+            return slot.refresh(entry, &launch).await;
+        }
         {
             let cached = slot.snapshot.read().await;
             if let Some((loaded, models)) = &cached.models {
@@ -3613,6 +3628,25 @@ pub(super) async fn selection(
     let (revision, stored) = state.store.settings(&format!("session:{id}:codex")).await?;
     let selection = serde_json::from_value(stored["selection"].clone())?;
     Ok((revision, selection))
+}
+
+pub(super) async fn preview_models(
+    state: &AppState,
+    entry: &cuemesh_manifest::Entrypoint,
+    refresh: bool,
+) -> Result<Value, ServerError> {
+    let models = state
+        .codex_catalogs
+        .read_models(entry, state.runtime_launch()?, refresh)
+        .await?;
+    let default = models
+        .iter()
+        .find(|row| row.is_default)
+        .map(|row| row.model.as_str());
+    Ok(
+        json!({"models":models.iter().map(|row|json!({"value":row.model,"label":row.display_name})).collect::<Vec<_>>(),
+        "current_model":default}),
+    )
 }
 
 pub(super) async fn session_options(

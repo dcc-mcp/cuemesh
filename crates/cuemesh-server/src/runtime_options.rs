@@ -3,6 +3,7 @@
 //! acknowledgement and persistence. This is not an external plugin ABI.
 use super::*;
 use futures_util::future::BoxFuture;
+pub(super) mod catalog;
 
 pub(super) struct Context<'a> {
     pub state: &'a AppState,

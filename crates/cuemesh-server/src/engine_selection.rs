@@ -101,7 +101,10 @@ fn native(agent: &AgentManifest) -> &'static str {
     match PolicyProvider::for_agent(agent) {
         PolicyProvider::ClaudeCli => "claude-code",
         PolicyProvider::CodexAppServer => "codex",
-        PolicyProvider::GenericAcp | PolicyProvider::ModelApi => "other",
+        PolicyProvider::GenericAcp
+        | PolicyProvider::ModelApi
+        | PolicyProvider::AntigravityAcp
+        | PolicyProvider::WorkbuddyCode => "other",
     }
 }
 

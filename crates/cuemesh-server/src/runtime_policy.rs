@@ -14,6 +14,7 @@
 
 use super::*;
 use axum::extract::{Path, Query};
+mod acp;
 mod native_defaults;
 
 pub(crate) fn local_policy_environment(state: &AppState) -> bool {
@@ -55,6 +56,8 @@ pub(crate) const CODEX_DEFAULT_APPROVAL_POLICY: &str = "on-request";
 pub(crate) enum PolicyProvider {
     ClaudeCli,
     CodexAppServer,
+    AntigravityAcp,
+    WorkbuddyCode,
     GenericAcp,
     ModelApi,
 }
@@ -64,6 +67,8 @@ impl PolicyProvider {
         match self {
             Self::ClaudeCli => "claude-cli",
             Self::CodexAppServer => "codex-app-server",
+            Self::AntigravityAcp => "antigravity-acp",
+            Self::WorkbuddyCode => "workbuddy-code",
             Self::GenericAcp => "generic-acp",
             Self::ModelApi => "model-api",
         }
@@ -75,7 +80,7 @@ impl PolicyProvider {
         } else if is_claude_cli(entry) {
             Self::ClaudeCli
         } else {
-            Self::GenericAcp
+            Self::local_acp(entry).unwrap_or(Self::GenericAcp)
         }
     }
 
@@ -98,7 +103,7 @@ impl PolicyProvider {
     }
 
     pub(crate) fn supports_native_readback(self) -> bool {
-        matches!(self, Self::CodexAppServer | Self::ClaudeCli)
+        matches!(self, Self::CodexAppServer | Self::ClaudeCli) || self.managed_acp()
     }
 
     pub(crate) fn supports_scoped_non_interactive(self) -> bool {
@@ -108,7 +113,7 @@ impl PolicyProvider {
     pub(crate) fn capabilities(self) -> Value {
         json!({
             "provider": self.as_str(),
-            "can_apply_permission_mode": matches!(self, Self::CodexAppServer | Self::ClaudeCli | Self::GenericAcp),
+            "can_apply_permission_mode": self != Self::ModelApi,
             "can_apply_sandbox": self.supports_sandbox(),
             "can_apply_approval_policy": self.supports_approval_policy(),
             "can_readback_native": self.supports_native_readback(),
@@ -121,11 +126,14 @@ impl PolicyProvider {
             "supported_permission_modes": match self {
                 Self::CodexAppServer => CODEX_SANDBOX_MODES,
                 Self::ClaudeCli => CLAUDE_PERMISSION_MODES,
+                Self::AntigravityAcp => acp::ANTIGRAVITY,
+                Self::WorkbuddyCode => acp::WORKBUDDY,
                 Self::GenericAcp => GENERIC_PERMISSION_MODES,
                 Self::ModelApi => &[][..],
             },
             "supported_permission_aliases": match self {
                 Self::CodexAppServer | Self::ClaudeCli | Self::GenericAcp => GENERIC_PERMISSION_MODES,
+                Self::AntigravityAcp | Self::WorkbuddyCode => &["approval","workspace-write","read-only","plan"][..],
                 Self::ModelApi => &[][..],
             },
             "supported_sandboxes": if self.supports_sandbox() {
@@ -253,6 +261,32 @@ pub(crate) struct SessionPolicyRecord {
     pub(crate) verified_at: Option<String>,
 }
 
+impl SessionPolicyRecord {
+    /// A retry keeps the original session provider. Only a matching native
+    /// receipt identifies the runtime that actually supplied the readback.
+    pub(crate) fn readback_provider(&self) -> Option<PolicyProvider> {
+        let receipt = self.last_receipt.as_ref()?;
+        if receipt.revision != self.revision
+            || receipt.sync_state != self.sync_state
+            || receipt.source != "native_readback"
+            || self.last_source.as_deref() != Some("native_readback")
+            || receipt.run_id.as_deref().is_none_or(str::is_empty)
+            || self.effective.is_none()
+            || receipt.effective != self.effective
+        {
+            return None;
+        }
+        [
+            PolicyProvider::CodexAppServer,
+            PolicyProvider::ClaudeCli,
+            PolicyProvider::AntigravityAcp,
+            PolicyProvider::WorkbuddyCode,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == receipt.provider)
+    }
+}
+
 /// Resolved policy contract applied to a single turn execution and checked
 /// against native runtime readback.
 #[derive(Debug, Clone, Default)]
@@ -376,6 +410,9 @@ pub(crate) fn validate_run_permission_mode(
             validate_claude_permission_mode(raw)?;
             Ok(())
         }
+        PolicyProvider::AntigravityAcp | PolicyProvider::WorkbuddyCode => {
+            provider.acp_mode(raw).map(|_| ())
+        }
         PolicyProvider::GenericAcp | PolicyProvider::ModelApi => {
             if GENERIC_PERMISSION_MODES.contains(&raw.trim()) {
                 Ok(())
@@ -475,6 +512,16 @@ pub(crate) fn classify_policy(provider: PolicyProvider, policy: &NormalizedPolic
             if matches!(
                 policy.permission_mode.as_deref().map(str::trim),
                 Some("bypassPermissions" | "auto" | "danger-full-access")
+            ) {
+                "elevated_bypass"
+            } else {
+                "interactive_bounded"
+            }
+        }
+        PolicyProvider::AntigravityAcp | PolicyProvider::WorkbuddyCode => {
+            if matches!(
+                policy.permission_mode.as_deref(),
+                Some("fullAccess" | "bypassPermissions")
             ) {
                 "elevated_bypass"
             } else {
@@ -586,6 +633,18 @@ pub(crate) fn normalize_requested_policy(
                 approval_policy: None,
                 model: model_clean,
                 effort: effort_clean,
+            }
+        }
+        PolicyProvider::AntigravityAcp | PolicyProvider::WorkbuddyCode => {
+            if sandbox_raw.is_some() || approval_raw.is_some() {
+                return Err(ServerError::InvalidRequest(
+                    "ACP requires a native permission mode".into(),
+                ));
+            }
+            let mode = provider.acp_mode(perm_raw.as_deref().unwrap_or(""))?;
+            NormalizedPolicy {
+                permission_mode: Some(mode.to_owned()),
+                ..Default::default()
             }
         }
         PolicyProvider::GenericAcp | PolicyProvider::ModelApi => {
@@ -1678,9 +1737,14 @@ pub(super) async fn get_policy_handler(
             let execution_class = record
                 .effective
                 .as_ref()
-                .or(record.configured.as_ref())
-                .or(record.desired.as_ref())
-                .map(|p| classify_policy(provider, p));
+                .map(|p| classify_policy(record.readback_provider().unwrap_or(provider), p))
+                .or_else(|| {
+                    record
+                        .configured
+                        .as_ref()
+                        .or(record.desired.as_ref())
+                        .map(|p| classify_policy(provider, p))
+                });
             Ok(Json(json!({
                 "session_id": session.id,
                 "account_id": target.scope.account_id,
@@ -1780,12 +1844,14 @@ pub(super) async fn update_policy_handler(
         )));
     }
     let mut capabilities = provider.capabilities();
-    let guarded = proof.is_some()
+    let guarded = provider.managed_acp()
+        || proof.is_some()
         || foreground::protected(&target)
         || existing
             .as_ref()
             .is_some_and(|p| p.foreground_agent_id.is_some());
-    let admission = if guarded && foreground::requires_confirmation(&desired, &configured) {
+    let admission = if guarded && foreground::requires_confirmation(provider, &desired, &configured)
+    {
         if foreground::full_mode(provider).is_none()
             || input.permission_mode.as_deref() != foreground::full_mode(provider)
             || input.sandbox.is_some()

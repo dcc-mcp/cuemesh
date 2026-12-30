@@ -102,6 +102,14 @@ fn codex(raw: &str) -> Preference {
 }
 
 fn claude(raw: &str) -> Preference {
+    cli_permissions(raw, PolicyProvider::ClaudeCli)
+}
+
+fn workbuddy(raw: &str) -> Preference {
+    cli_permissions(raw, PolicyProvider::WorkbuddyCode)
+}
+
+fn cli_permissions(raw: &str, provider: PolicyProvider) -> Preference {
     let Ok(config) = serde_json::from_str::<Claude>(raw) else {
         return Preference::Unavailable;
     };
@@ -111,8 +119,13 @@ fn claude(raw: &str) -> Preference {
     let Some(mode) = prefs.default_mode else {
         return Preference::Unset;
     };
-    if !super::CLAUDE_PERMISSION_MODES.contains(&mode.as_str())
-        || (mode == "bypassPermissions"
+    let supported = if provider == PolicyProvider::WorkbuddyCode {
+        super::acp::WORKBUDDY
+    } else {
+        super::CLAUDE_PERMISSION_MODES
+    };
+    if !supported.contains(&mode.as_str())
+        || (matches!(mode.as_str(), "bypassPermissions" | "fullAccess")
             && prefs.disable_bypass_permissions_mode.as_deref() == Some("disable"))
     {
         return Preference::Unsupported;
@@ -125,6 +138,39 @@ fn claude(raw: &str) -> Preference {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Antigravity {
+    agent_mode: Option<String>,
+    tool_permission: Option<String>,
+}
+
+fn antigravity(raw: &str) -> Preference {
+    let Ok(prefs) = serde_json::from_str::<Antigravity>(raw) else {
+        return Preference::Unavailable;
+    };
+    let mode = match (
+        prefs.agent_mode.as_deref(),
+        prefs.tool_permission.as_deref(),
+    ) {
+        (None, None) => return Preference::Unset,
+        (_, Some("always-proceed" | "always")) => return Preference::Unsupported,
+        (Some("plan"), _) => "plan",
+        (Some("auto"), _) => "auto",
+        (Some("accept-edits"), _) => "accept-edits",
+        (None | Some("" | "default"), None | Some("request-review" | "proceed-in-sandbox")) => {
+            "default"
+        }
+        _ => return Preference::Unsupported,
+    };
+    Preference::Configured {
+        values: NormalizedPolicy {
+            permission_mode: Some(mode.to_owned()),
+            ..Default::default()
+        },
+    }
+}
+
 fn read(provider: PolicyProvider, directory: Option<PathBuf>) -> Preference {
     let Some(dir) = directory.filter(|path| path.is_absolute()) else {
         return Preference::Unavailable;
@@ -132,6 +178,8 @@ fn read(provider: PolicyProvider, directory: Option<PathBuf>) -> Preference {
     let (name, parse): (&str, fn(&str) -> Preference) = match provider {
         PolicyProvider::CodexAppServer => ("config.toml", codex),
         PolicyProvider::ClaudeCli => ("settings.json", claude),
+        PolicyProvider::AntigravityAcp => ("settings.json", antigravity),
+        PolicyProvider::WorkbuddyCode => ("settings.json", workbuddy),
         _ => return Preference::Unsupported,
     };
     let file = dir.join(name);
@@ -174,6 +222,8 @@ pub(super) async fn inspect(
     let (variable, subdir) = match provider {
         PolicyProvider::CodexAppServer => ("CODEX_HOME", ".codex"),
         PolicyProvider::ClaudeCli => ("CLAUDE_CONFIG_DIR", ".claude"),
+        PolicyProvider::AntigravityAcp => ("GEMINI_CLI_HOME", ".gemini/antigravity-cli"),
+        PolicyProvider::WorkbuddyCode => ("CODEBUDDY_CONFIG_DIR", ".codebuddy"),
         _ => return None,
     };
     let entry = agent.entrypoints.get("acp")?;
@@ -188,11 +238,36 @@ pub(super) async fn inspect(
             .extra
             .get("env")
             .is_some_and(|env| overrides_home(env, variable))
+        || entry.command.as_ref().is_some_and(|args| {
+            args.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next(),
+                    Some(
+                        "--gemini-dir"
+                            | "--gemini_dir"
+                            | "--app-data-dir"
+                            | "--app_data_dir"
+                            | "--cli_dir_name"
+                            | "--settings"
+                            | "--setting-sources"
+                            | "--dangerously-skip-permissions"
+                            | "--profile"
+                            | "-p"
+                    )
+                )
+            })
+        })
     {
         return Some(Preference::Unsupported);
     }
     let directory = std::env::var_os(variable)
-        .map(PathBuf::from)
+        .map(|raw| {
+            if provider == PolicyProvider::AntigravityAcp {
+                PathBuf::from(raw).join(subdir)
+            } else {
+                PathBuf::from(raw)
+            }
+        })
         .or_else(|| std::env::home_dir().map(|home| home.join(subdir)));
     Some(
         tokio::task::spawn_blocking(move || read(provider, directory))
@@ -207,7 +282,12 @@ mod tests {
 
     #[test]
     fn a_manifest_cannot_redirect_the_native_permission_source() {
-        for variable in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        for variable in [
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEBUDDY_CONFIG_DIR",
+            "GEMINI_CLI_HOME",
+        ] {
             for key in [
                 format!(" {variable} "),
                 variable.to_lowercase(),
@@ -221,6 +301,30 @@ mod tests {
             }
             assert!(!overrides_home(&serde_json::json!({"LANG":"en"}), variable));
             assert!(overrides_home(&serde_json::json!([]), variable));
+        }
+    }
+
+    #[test]
+    fn native_acp_preferences_do_not_cross_provider_dialects() {
+        assert_eq!(antigravity("{}"), Preference::Unset);
+        assert_eq!(workbuddy("{}"), Preference::Unset);
+        assert_eq!(
+            antigravity(r#"{"agentMode":"acceptEdits"}"#),
+            Preference::Unsupported
+        );
+        assert_eq!(
+            workbuddy(r#"{"permissions":{"defaultMode":"accept-edits"}}"#),
+            Preference::Unsupported
+        );
+        for mode in ["default", "plan", "accept-edits", "auto"] {
+            let raw = serde_json::json!({"agentMode":mode,"ignored":"unused"});
+            let pref = serde_json::to_value(antigravity(&raw.to_string())).unwrap();
+            assert_eq!(pref["values"], serde_json::json!({"permission_mode":mode}));
+        }
+        for mode in super::super::acp::WORKBUDDY {
+            let raw = serde_json::json!({"permissions":{"defaultMode":mode}});
+            let pref = serde_json::to_value(workbuddy(&raw.to_string())).unwrap();
+            assert_eq!(pref["values"], serde_json::json!({"permission_mode":mode}));
         }
     }
 
