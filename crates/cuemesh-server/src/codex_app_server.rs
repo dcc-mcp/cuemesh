@@ -713,6 +713,41 @@ fn resume_cwd_override(entry: &cuemesh_manifest::Entrypoint, task: &TaskRecord) 
     Some(task_dir.to_owned())
 }
 
+fn build_thread_config(effective_effort: Option<&str>, strict_scoped: bool) -> Option<Value> {
+    let mut cfg = serde_json::Map::new();
+    if let Some(effort) = effective_effort {
+        cfg.insert("model_reasoning_effort".into(), json!(effort));
+    }
+    if strict_scoped {
+        cfg.insert(
+            "sandbox_workspace_write".into(),
+            json!({
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            }),
+        );
+    }
+    (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+fn scoped_sandbox_policy_value(sandbox_mode: &str) -> Option<Value> {
+    match sandbox_mode {
+        "read-only" => Some(json!({
+            "type": "readOnly",
+            "networkAccess": false,
+        })),
+        "workspace-write" => Some(json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true,
+        })),
+        _ => None,
+    }
+}
+
 fn build_thread_resume_params(
     resume_id: &str,
     explicit_cwd: Option<&str>,
@@ -721,6 +756,7 @@ fn build_thread_resume_params(
     instructions: Option<&str>,
     effective_model: Option<&str>,
     effective_effort: Option<&str>,
+    strict_scoped: bool,
 ) -> Value {
     let mut resume_params = json!({
         "threadId": resume_id,
@@ -743,8 +779,8 @@ fn build_thread_resume_params(
     if let Some(model) = effective_model {
         resume_params["model"] = json!(model);
     }
-    if let Some(effort) = effective_effort {
-        resume_params["config"] = json!({"model_reasoning_effort": effort});
+    if let Some(cfg) = build_thread_config(effective_effort, strict_scoped) {
+        resume_params["config"] = cfg;
     }
     resume_params
 }
@@ -888,6 +924,10 @@ pub(super) async fn prompt<'a>(
         .expected_approval_policy
         .as_deref()
         .unwrap_or(runtime_policy::CODEX_DEFAULT_APPROVAL_POLICY);
+    let strict_scoped = matches!(
+        policy_plan.expected_sandbox.as_deref(),
+        Some("read-only" | "workspace-write")
+    ) && policy_plan.expected_approval_policy.as_deref() == Some("never");
 
     let codex_home_fp = codex_home_config_fingerprint(&effective_entry);
     let contract_hash = launch.reuse_key(compute_contract_hash(
@@ -978,6 +1018,7 @@ pub(super) async fn prompt<'a>(
                 instructions,
                 effective_model,
                 effective_effort,
+                strict_scoped,
             );
             if let Some(connection) = &dcc {
                 connection.restrict_thread(&mut resume_params);
@@ -991,8 +1032,8 @@ pub(super) async fn prompt<'a>(
             if let Some(model) = effective_model {
                 thread_params["model"] = json!(model);
             }
-            if let Some(effort) = effective_effort {
-                thread_params["config"] = json!({"model_reasoning_effort": effort});
+            if let Some(cfg) = build_thread_config(effective_effort, strict_scoped) {
+                thread_params["config"] = cfg;
             }
             if let Some(connection) = &dcc {
                 connection.restrict_thread(&mut thread_params);
@@ -1097,21 +1138,52 @@ pub(super) async fn prompt<'a>(
 
     let verify_sandbox = !was_resumed || policy_plan.explicit_sandbox;
     let verify_approval = !was_resumed || policy_plan.explicit_approval_policy;
-    let expected_workspace = effective_cwd.as_deref().or_else(|| thread_cwd.as_str());
-    let verified_policy = match runtime_policy::verify_codex_readback_with_workspace(
-        &thread_sandbox,
-        &thread_approval,
-        &thread_model,
-        &thread_effort,
-        policy_plan.expected_sandbox.as_deref(),
-        verify_sandbox,
-        policy_plan.expected_approval_policy.as_deref(),
-        verify_approval,
-        expected_workspace,
+    let expected_workspace = if strict_scoped {
+        effective_cwd.as_deref()
+    } else {
+        effective_cwd.as_deref().or_else(|| thread_cwd.as_str())
+    };
+    let cwd_mismatch = if strict_scoped {
+        match (effective_cwd.as_deref(), thread_cwd.as_str()) {
+            (Some(expected), Some(actual)) if runtime_policy::same_scope_path(actual, expected) => {
+                None
+            }
+            _ => Some((
+                runtime_policy::PolicySyncState::Rejected,
+                "Codex thread cwd did not match the verified session workspace".to_owned(),
+            )),
+        }
+    } else {
+        None
+    };
+    let verified_policy = match cwd_mismatch.map_or_else(
+        || {
+            runtime_policy::verify_codex_readback_with_workspace(
+                &thread_sandbox,
+                &thread_approval,
+                &thread_model,
+                &thread_effort,
+                policy_plan.expected_sandbox.as_deref(),
+                verify_sandbox,
+                policy_plan.expected_approval_policy.as_deref(),
+                verify_approval,
+                expected_workspace,
+            )
+        },
+        Err,
     ) {
         Ok(policy) => policy,
         Err((sync_state, reason)) => {
             process.terminate().await;
+            let redacted_reason = crate::redact_secrets(&reason);
+            let sanitized_sandbox = runtime_policy::sanitize_sandbox_readback(&thread_sandbox);
+            let sanitized_approval = thread_approval
+                .as_str()
+                .map(|raw| {
+                    runtime_policy::validate_codex_approval_policy(raw).unwrap_or("unrecognized")
+                })
+                .map(|s| json!(s))
+                .unwrap_or(Value::Null);
             let _ = runtime_policy::record_policy_failure(
                 sink.store,
                 &session_id_owned,
@@ -1120,7 +1192,7 @@ pub(super) async fn prompt<'a>(
                 policy_plan.revision,
                 Some(&sink.task.id),
                 sync_state,
-                &reason,
+                &redacted_reason,
                 None,
             )
             .await;
@@ -1136,14 +1208,14 @@ pub(super) async fn prompt<'a>(
                         "policy_revision": policy_plan.revision,
                         "expected_sandbox": &policy_plan.expected_sandbox,
                         "expected_approval_policy": &policy_plan.expected_approval_policy,
-                        "actual_sandbox": &thread_sandbox,
-                        "actual_approval_policy": &thread_approval,
-                        "reason": &reason,
+                        "actual_sandbox": sanitized_sandbox,
+                        "actual_approval_policy": sanitized_approval,
+                        "reason": &redacted_reason,
                     }),
                 );
                 let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
             }
-            return Err(ServerError::InvalidRequest(reason));
+            return Err(ServerError::InvalidRequest(redacted_reason));
         }
     };
 
@@ -1191,6 +1263,12 @@ pub(super) async fn prompt<'a>(
             return Err(ServerError::AccessDenied(
                 "Codex did not confirm the isolated DCC tool connection".into(),
             ));
+        }
+    } else if strict_scoped {
+        if let Some(sandbox_policy) =
+            scoped_sandbox_policy_value(policy_plan.expected_sandbox.as_deref().unwrap_or_default())
+        {
+            turn_params["sandboxPolicy"] = sandbox_policy;
         }
     }
     let turn_options = turn_params.clone();
@@ -4121,7 +4199,8 @@ mod image_tests {
 
     #[test]
     fn thread_resume_params_preserve_defaults_and_reject_provider_mismatch() {
-        let minimal = build_thread_resume_params("thr-ext-42", None, None, None, None, None, None);
+        let minimal =
+            build_thread_resume_params("thr-ext-42", None, None, None, None, None, None, false);
         assert_eq!(minimal, json!({"threadId": "thr-ext-42"}));
         for omitted in [
             "cwd",
@@ -4145,6 +4224,7 @@ mod image_tests {
             Some("Use cuemesh_automation tools."),
             Some("gpt-5.4"),
             Some("high"),
+            false,
         );
         assert_eq!(params["threadId"], "thr-ext-42");
         assert_eq!(params["cwd"], "/repo");
@@ -4156,6 +4236,26 @@ mod image_tests {
         );
         assert_eq!(params["model"], "gpt-5.4");
         assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        assert!(params["config"].get("sandbox_workspace_write").is_none());
+
+        let scoped_params = build_thread_resume_params(
+            "thr-ext-42",
+            Some("/repo"),
+            Some("workspace-write"),
+            Some("never"),
+            None,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(
+            scoped_params["config"]["sandbox_workspace_write"],
+            json!({
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            })
+        );
 
         let mismatch = requested_codex_resume_id(Some(&json!({
             "external_resume": {

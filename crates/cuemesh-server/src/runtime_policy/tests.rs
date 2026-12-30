@@ -2212,12 +2212,36 @@ fn codex_readback_rejects_extra_writable_roots_and_allows_workspace_subpaths() {
     let sub_str = subpath.to_string_lossy().to_string();
     let outside_str = outside.to_string_lossy().to_string();
 
-    // Empty writableRoots and subpath within verified workspace pass.
+    // Full strict native object with empty writableRoots or subpath within verified workspace passes.
     for sandbox in [
-        json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false}),
-        json!({"type": "workspaceWrite", "writableRoots": [&ws_str], "networkAccess": false}),
-        json!({"type": "workspaceWrite", "writableRoots": [&sub_str], "networkAccess": false}),
-        json!({"type": "workspaceWrite", "writable_roots": [&sub_str], "networkAccess": false}),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [&ws_str],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [&sub_str],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writable_roots": [&sub_str],
+            "network_access": false,
+            "exclude_tmpdir_env_var": true,
+            "exclude_slash_tmp": true
+        }),
     ] {
         assert!(
             verify_codex_readback_with_workspace(
@@ -2235,6 +2259,153 @@ fn codex_readback_rejects_extra_writable_roots_and_allows_workspace_subpaths() {
             "expected valid workspace-scoped readback: {sandbox}"
         );
     }
+
+    // Scoped read-only with explicit networkAccess: false passes.
+    assert!(verify_codex_readback_with_workspace(
+        &json!({"type": "readOnly", "networkAccess": false}),
+        &json!("never"),
+        &json!("gpt-5.4"),
+        &Value::Null,
+        Some("read-only"),
+        true,
+        Some("never"),
+        true,
+        Some(&ws_str),
+    )
+    .is_ok());
+
+    // Scoped workspace-write rejects network access, temp dir opt-ins, missing fields, and bare strings.
+    for sandbox in [
+        json!("workspace-write"),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": true,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writable_roots": [],
+            "network_access": true,
+            "exclude_tmpdir_env_var": true,
+            "exclude_slash_tmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "network_access": true,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": true
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": false
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false
+        }),
+        json!({
+            "type": "workspaceWrite",
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": true,
+            "excludeSlashTmp": true
+        }),
+    ] {
+        let err = verify_codex_readback_with_workspace(
+            &sandbox,
+            &json!("never"),
+            &json!("gpt-5.4"),
+            &Value::Null,
+            Some("workspace-write"),
+            true,
+            Some("never"),
+            true,
+            Some(&ws_str),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.0,
+            PolicySyncState::Rejected,
+            "sandbox={sandbox} err={err:?}"
+        );
+    }
+
+    // Scoped read-only rejects bare strings and enabled/missing networkAccess.
+    for sandbox in [
+        json!("read-only"),
+        json!({"type": "readOnly"}),
+        json!({"type": "readOnly", "networkAccess": true}),
+    ] {
+        let err = verify_codex_readback_with_workspace(
+            &sandbox,
+            &json!("never"),
+            &json!("gpt-5.4"),
+            &Value::Null,
+            Some("read-only"),
+            true,
+            Some("never"),
+            true,
+            Some(&ws_str),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.0,
+            PolicySyncState::Rejected,
+            "sandbox={sandbox} err={err:?}"
+        );
+    }
+
+    // Ask mode (on-request) preserves existing string/partial-object semantics.
+    assert!(verify_codex_readback_with_workspace(
+        &json!("workspace-write"),
+        &json!("on-request"),
+        &json!("gpt-5.4"),
+        &Value::Null,
+        Some("workspace-write"),
+        true,
+        Some("on-request"),
+        true,
+        Some(&ws_str),
+    )
+    .is_ok());
+
+    // Redaction: sanitize_sandbox_readback strips unknown keys and raw paths.
+    let sanitized = sanitize_sandbox_readback(&json!({
+        "type": "workspaceWrite",
+        "writableRoots": [&outside_str],
+        "networkAccess": true,
+        "excludeTmpdirEnvVar": false,
+        "excludeSlashTmp": false,
+        "secret": "sk-should-never-leak"
+    }));
+    let sanitized_str = sanitized.to_string();
+    assert!(!sanitized_str.contains(&outside_str));
+    assert!(!sanitized_str.contains("sk-should-never-leak"));
+    assert_eq!(sanitized["type"], "workspace-write");
+    assert_eq!(sanitized["network_access"], true);
+    assert_eq!(sanitized["exclude_tmpdir_env_var"], false);
+    assert_eq!(sanitized["exclude_slash_tmp"], false);
+    assert_eq!(sanitized["writable_roots_count"], 1);
 
     // Extra writable root outside workspace (camelCase & snake_case) is rejected.
     for sandbox in [
@@ -2429,4 +2600,244 @@ rl.on('line', (line) => {
         !capture.exists(),
         "turn/start must never be sent when native sandbox broadens writableRoots"
     );
+    let events = store.list_events(&session.id, 0).await.unwrap();
+    let rejected = events
+        .iter()
+        .find(|e| e.event_type == "prompt.policy.rejected")
+        .expect("prompt.policy.rejected must be emitted");
+    let rejected_str = rejected.data.to_string();
+    assert!(
+        !rejected_str.contains(&outside.to_string_lossy().to_string()),
+        "rejection event must not leak raw outside path: {rejected_str}"
+    );
+}
+
+#[tokio::test]
+async fn codex_scoped_rejects_network_temp_cwd_and_sends_strict_thread_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let script = dir.path().join("mock_codex_scoped_strict.cjs");
+    std::fs::write(
+        &script,
+        r#"
+const fs = require('fs');
+const readline = require('readline');
+const mode = process.env.MOCK_MODE;
+const turnCapture = process.env.MOCK_TURN_CAPTURE;
+const threadCapture = process.env.MOCK_THREAD_CAPTURE;
+const otherDir = process.env.MOCK_OTHER_DIR;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { protocolVersion: '2025-11-25' } }) + '\n');
+  } else if (msg.method === 'thread/start') {
+    fs.writeFileSync(threadCapture, JSON.stringify(msg.params));
+    let sandbox = {
+      type: 'workspaceWrite',
+      writableRoots: [],
+      networkAccess: false,
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: true,
+    };
+    let cwd = msg.params.cwd;
+    if (mode === 'network') {
+      sandbox.networkAccess = true;
+      sandbox.secretToken = 'sk-never-leak';
+    } else if (mode === 'tmpdir') {
+      sandbox.excludeTmpdirEnvVar = false;
+      sandbox.excludeSlashTmp = false;
+    } else if (mode === 'string') {
+      sandbox = 'workspace-write';
+    } else if (mode === 'cwd') {
+      cwd = otherDir;
+    }
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        thread: { id: 'thr-' + mode },
+        model: 'gpt-5.4',
+        cwd,
+        sandbox,
+        approvalPolicy: 'never'
+      }
+    }) + '\n');
+  } else if (msg.method === 'turn/start') {
+    fs.writeFileSync(turnCapture, JSON.stringify(msg.params));
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-' + mode } } }) + '\n');
+    process.stdout.write(JSON.stringify({
+      method: 'item/agentMessage/delta',
+      params: { threadId: msg.params.threadId, turnId: 'turn-' + mode, delta: 'scoped ok' }
+    }) + '\n');
+    process.stdout.write(JSON.stringify({
+      method: 'turn/completed',
+      params: { threadId: msg.params.threadId, turn: { id: 'turn-' + mode, status: 'completed' } }
+    }) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    for (mode, should_succeed) in [
+        ("strict", true),
+        ("network", false),
+        ("tmpdir", false),
+        ("string", false),
+        ("cwd", false),
+    ] {
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let approvals = run_approvals::PendingRunApprovals::default();
+        let pool = codex_app_server::WarmSessions::default();
+        let session = new_session("codex-agent");
+        store.upsert_session(&session).await.unwrap();
+        let turn_capture = dir.path().join(format!("turn_{mode}.json"));
+        let thread_capture = dir.path().join(format!("thread_{mode}.json"));
+        let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": ["node", script.to_string_lossy()],
+            "protocol": "codex-app-server",
+            "cwd": workspace.to_string_lossy(),
+            "env": {
+                "MOCK_MODE": mode,
+                "MOCK_TURN_CAPTURE": turn_capture.to_string_lossy(),
+                "MOCK_THREAD_CAPTURE": thread_capture.to_string_lossy(),
+                "MOCK_OTHER_DIR": other_dir.to_string_lossy(),
+            }
+        }))
+        .unwrap();
+        save_record(
+            store.as_ref(),
+            &session.id,
+            0,
+            &SessionPolicyRecord {
+                revision: 1,
+                foreground_agent_id: None,
+                session_id: session.id.clone(),
+                account_id: accounts::DEFAULT_ACCOUNT_ID.into(),
+                provider: PolicyProvider::CodexAppServer,
+                sync_state: PolicySyncState::Configured,
+                desired: Some(NormalizedPolicy {
+                    sandbox: Some("workspace-write".into()),
+                    approval_policy: Some("never".into()),
+                    ..Default::default()
+                }),
+                configured: Some(NormalizedPolicy {
+                    permission_mode: Some("workspace-write".into()),
+                    sandbox: Some("workspace-write".into()),
+                    approval_policy: Some("never".into()),
+                    ..Default::default()
+                }),
+                effective: None,
+                proven_callable: false,
+                revoked: false,
+                last_actor: Some("owner".into()),
+                last_source: Some("http".into()),
+                last_receipt: None,
+                last_error: None,
+                updated_at: now(),
+                verified_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let at = now();
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id": format!("codex-scoped-{mode}"),
+            "agent_id": "codex-agent",
+            "session_id": session.id,
+            "source": "web",
+            "kind": "prompt",
+            "prompt": "inspect workspace",
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 1,
+            "run_after": at,
+            "created_at": at,
+            "updated_at": at,
+        }))
+        .unwrap();
+        store.enqueue_task(&task, None).await.unwrap();
+        task = store
+            .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .unwrap();
+        let user_msg = conversations::message_record(&session.id, "user", "inspect workspace");
+        assert!(store
+            .prepare_prompt_attempt(&task, &user_msg)
+            .await
+            .unwrap());
+
+        let res = codex_app_server::prompt(
+            &crate::agent_env::Launch::default(),
+            None,
+            None,
+            &entry,
+            None,
+            &[],
+            &json!([{"type": "text", "text": "inspect workspace"}]),
+            DeltaSink {
+                store: store.as_ref(),
+                task: &task,
+                approvals: &approvals,
+                media: None,
+                privacy: &crate::stream_privacy::Stream::default(),
+                receipts: None,
+            },
+            &user_msg,
+            Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+            None,
+            None,
+        )
+        .await;
+        pool.close_all().await;
+
+        let thread_params: Value =
+            serde_json::from_str(&std::fs::read_to_string(&thread_capture).unwrap()).unwrap();
+        assert_eq!(
+            thread_params["config"]["sandbox_workspace_write"],
+            json!({
+                "network_access": false,
+                "exclude_tmpdir_env_var": true,
+                "exclude_slash_tmp": true,
+            }),
+            "mode={mode}: thread/start must request strict per-thread sandbox_workspace_write config"
+        );
+
+        if should_succeed {
+            assert!(res.is_ok(), "strict scoped mode should succeed: {res:?}");
+            let turn_params: Value =
+                serde_json::from_str(&std::fs::read_to_string(&turn_capture).unwrap()).unwrap();
+            assert_eq!(
+                turn_params["sandboxPolicy"],
+                json!({
+                    "type": "workspaceWrite",
+                    "writableRoots": [],
+                    "networkAccess": false,
+                    "excludeTmpdirEnvVar": true,
+                    "excludeSlashTmp": true,
+                })
+            );
+        } else {
+            assert!(res.is_err(), "mode={mode} must be rejected");
+            assert!(
+                !turn_capture.exists(),
+                "mode={mode}: turn/start must not be sent"
+            );
+            let events = store.list_events(&session.id, 0).await.unwrap();
+            let rejected = events
+                .iter()
+                .find(|e| e.event_type == "prompt.policy.rejected")
+                .expect("prompt.policy.rejected must be emitted");
+            let payload_str = rejected.data.to_string();
+            assert!(!payload_str.contains("sk-never-leak"));
+            assert!(!payload_str.contains(&other_dir.to_string_lossy().to_string()));
+        }
+    }
 }
