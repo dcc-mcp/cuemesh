@@ -873,9 +873,58 @@ async fn worker_allows_cross_provider_fallback_only_when_marked() {
     task.context = Some(json!({"fallback_runtime": AGENT}));
     assert!(worker(&f.state, &task).await.is_err());
 
-    // Matching fallback_runtime marker allows bounded cross-provider worker execution.
+    // A marker alone cannot authorize switching a session's provider.
     task.context = Some(json!({"fallback_runtime": "other"}));
+    assert!(worker(&f.state, &task).await.is_err());
+    task.context = Some(
+        json!({"runtime_fallback":{"runtimes":["other"]}, "original_runtime": AGENT,
+        "fallback_runtime": "other","runtime_fallback_status":"fallback_dispatched",
+        "runtime_fallback_tried":[AGENT]}),
+    );
     assert!(worker(&f.state, &task).await.is_ok());
+    let mut record = runtime_policy::load_record(f.state.store.as_ref(), ID)
+        .await
+        .unwrap()
+        .1
+        .unwrap();
+    for target in [
+        PolicyProvider::WorkbuddyCode,
+        PolicyProvider::AntigravityAcp,
+    ] {
+        assert!(supports_fallback(&record, target, None));
+        assert!(supports_fallback(&record, target, Some("plan")));
+        assert!(!supports_fallback(&record, target, Some("auto")));
+        assert!(!supports_fallback(&record, target, Some("workspace-write")));
+    }
+    record.configured.as_mut().unwrap().sandbox = Some("workspace-write".into());
+    assert!(!supports_fallback(
+        &record,
+        PolicyProvider::WorkbuddyCode,
+        None
+    ));
+}
+
+#[test]
+fn managed_acp_checks_the_dialect_and_the_ceiling_on_every_turn() {
+    for (provider, edit, other) in [
+        (
+            PolicyProvider::AntigravityAcp,
+            "accept-edits",
+            "acceptEdits",
+        ),
+        (PolicyProvider::WorkbuddyCode, "acceptEdits", "accept-edits"),
+    ] {
+        let base = NormalizedPolicy {
+            permission_mode: Some(edit.into()),
+            ..Default::default()
+        };
+        for mode in [edit, "workspace-write", "read-only", "plan"] {
+            assert!(check_override(provider, &base, mode).is_ok());
+        }
+        for mode in [other, "default", "auto", "fullAccess", "bypassPermissions"] {
+            assert!(check_override(provider, &base, mode).is_err());
+        }
+    }
 }
 
 #[tokio::test]

@@ -3,6 +3,53 @@
 use super::*;
 use runtime_policy::{PolicyProvider, PolicySyncState};
 
+/// A native reply may arrive after a pause or a policy change. Match the
+/// committed readback for this exact run at the final write boundary.
+pub(crate) struct Binding {
+    account: String,
+    provider: PolicyProvider,
+    revision: u64,
+    mode: String,
+}
+
+impl Binding {
+    pub(crate) fn new(account: &str, provider: PolicyProvider, revision: u64, mode: &str) -> Self {
+        Self {
+            account: account.to_owned(),
+            provider,
+            revision,
+            mode: mode.to_owned(),
+        }
+    }
+
+    pub(crate) async fn current(&self, sink: DeltaSink<'_>) -> bool {
+        let Some(session) = sink.task.session_id.as_deref() else {
+            return false;
+        };
+        let Ok(Some(record)) =
+            runtime_policy::ensure_session_not_revoked(sink.store, session, &self.account).await
+        else {
+            return false;
+        };
+        record.revision == self.revision
+            && record.session_id == session
+            && record.account_id == self.account
+            && record.provider == self.provider
+            && record.sync_state == PolicySyncState::Effective
+            && record.foreground_agent_id.is_none()
+            && record
+                .effective
+                .as_ref()
+                .and_then(|p| p.permission_mode.as_deref())
+                == Some(self.mode.as_str())
+            && record.last_receipt.as_ref().is_some_and(|r| {
+                r.revision == self.revision
+                    && r.provider == self.provider.as_str()
+                    && r.run_id.as_ref() == Some(&sink.task.id)
+            })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Memory {
     grant: Option<(String, u64, std::time::Instant)>,
@@ -139,9 +186,27 @@ impl Turn {
         input: &Value,
         cmd: &str,
     ) -> Result<bool, ServerError> {
-        if self.revision.is_none() || self.seen.len() >= 1024 || !self.seen.insert(item.to_owned())
+        if self.revision.is_none()
+            || self.seen.len() >= 1024
+            || !self.seen.insert(item.to_owned())
+            || tool_output_preview::redact_value(input, sink.privacy) != *input
+            || sink.privacy.complete(&self.directory) != self.directory
         {
             return Ok(false);
+        }
+        let mut directory = self.directory.as_str();
+        for key in ["cwd", "working_directory"] {
+            if let Some(value) = input.get(key) {
+                let Some(path) = identifier(value) else {
+                    return Ok(false);
+                };
+                if !std::path::Path::new(path).is_absolute()
+                    || (directory != self.directory && directory != path)
+                {
+                    return Ok(false);
+                }
+                directory = path;
+            }
         }
         let eligible = input.as_object().is_some_and(|map| {
             map.keys().all(|k| {
@@ -187,7 +252,7 @@ impl Turn {
         options.push(json!({"optionId":"decline","name":"Decline","kind":"reject_once"}));
         let request = json!({"title":"Approve command execution","approval_kind":"command_execution",
             "command_execution":{"session_scope":eligible.then_some(SESSION_COMMAND_SCOPE),"identity_source":"request_params",
-            "kind":"command","thread_id":session,"turn_id":sink.task.id,"item_id":item,"cwd":self.directory,"command":cmd},
+            "kind":"command","thread_id":session,"turn_id":sink.task.id,"item_id":item,"cwd":directory,"command":cmd},
             "options":options});
         let result = request_permission(sink, &request, Some(activity), true).await?;
         let selected = result.as_ref().and_then(|v| v["optionId"].as_str());
@@ -243,20 +308,79 @@ impl Turn {
     }
 }
 
+/// Limit the native adapter to one-use decisions. A session choice can
+/// only be minted by the exact-command path above, never by a provider.
+pub(crate) fn one_time_request(
+    params: &Value,
+    privacy: &stream_privacy::Stream<'_>,
+) -> Option<Value> {
+    let options = params["options"].as_array()?;
+    let mut ids = std::collections::HashSet::new();
+    let mut safe = Vec::new();
+    for item in options {
+        let id = identifier(&item["optionId"])?;
+        if !ids.insert(id) || id == SESSION_COMMAND_OPTION || privacy.complete(id) != id {
+            return None;
+        }
+        let label = match item["kind"].as_str() {
+            Some("allow_once") => "Allow once",
+            Some("reject_once") => "Decline",
+            _ => continue,
+        };
+        safe.push(json!({"optionId":id,"kind":item["kind"],"name":label}));
+    }
+    let title = identifier(&params["toolCall"]["title"])?;
+    if safe.is_empty() || tool_output_preview::redact_value(&json!(title), privacy) != title {
+        return None;
+    }
+    Some(json!({"title":title,"options":safe}))
+}
+
+/// Do not write tool payloads, file contents, URLs or headers into approval
+/// history. Only a non-sensitive, bounded file target is useful to display.
+fn tool_review(name: &str, input: &Value, privacy: &stream_privacy::Stream<'_>) -> Value {
+    let clean = tool_output_preview::redact_value(input, privacy);
+    let target = match name {
+        "Bash" | "PowerShell" => command(&clean),
+        "Read" | "Write" | "Edit" | "MultiEdit" => identifier(&clean["file_path"]),
+        "Glob" | "Grep" | "LS" => identifier(&clean["path"]),
+        _ => None,
+    }
+    .filter(|path| {
+        !path.contains("://") && !path.contains("[REDACTED]") && !path.contains("[redacted]")
+    });
+    let title = if name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        format!("Review {}", privacy.complete(name))
+    } else {
+        "Review tool request".to_owned()
+    };
+    let mut options = vec![json!({"optionId":"decline","name":"Decline","kind":"reject_once"})];
+    if target.is_some() && clean == *input {
+        options.insert(
+            0,
+            json!({"optionId":"accept","name":"Allow once","kind":"allow_once"}),
+        );
+    }
+    json!({"title":title,"detail":target.unwrap_or("The action cannot be safely previewed."),"options":options})
+}
+
 pub(crate) async fn claude(
     process: &mut AcpProcess,
     response: &Value,
     sink: Option<DeltaSink<'_>>,
     activity: &turn_timeouts::TurnActivity,
     session: Option<&str>,
-    verified: bool,
+    binding: Option<&Binding>,
 ) -> Result<(), ServerError> {
     let id = identifier(&response["request_id"]).ok_or(ServerError::Forbidden)?;
     let request = &response["request"];
     let input = &request["input"];
     let tool = identifier(&request["tool_name"]);
     let item = identifier(&request["tool_use_id"]);
-    let valid = verified
+    let valid = binding.is_some()
         && request["subtype"] == "can_use_tool"
         && input.is_object()
         && request["agent_id"].is_null()
@@ -280,23 +404,17 @@ pub(crate) async fn claude(
                 )
                 .await?;
         } else {
-            let summary = redact_secrets(&input.to_string());
-            let mut options =
-                vec![json!({"optionId":"decline","name":"Decline","kind":"reject_once"})];
-            if summary.chars().count() <= 320
-                && summary == input.to_string()
-                && !matches!(name, "Bash" | "PowerShell")
-            {
-                options.insert(
-                    0,
-                    json!({"optionId":"accept","name":"Allow once","kind":"allow_once"}),
-                );
-            }
-            let question = json!({"title":format!("Review {}",redact_secrets(name)),"detail":summary.chars().take(320).collect::<String>(),"options":options});
+            let question = tool_review(name, input, sink.privacy);
             let result = request_permission(sink, &question, Some(activity), false).await?;
             allow = result.as_ref().is_some_and(|v| v["optionId"] == "accept");
         }
         run_control::wait_for_runtime(sink.store, sink.task).await?;
+        if allow {
+            allow = match binding {
+                Some(binding) => binding.current(sink).await,
+                None => false,
+            };
+        }
     }
     let decision = if allow {
         json!({"behavior":"allow","updatedInput":input})
@@ -316,4 +434,45 @@ pub(crate) async fn claude(
         .flush()
         .await
         .map_err(|_| ServerError::Unavailable("Approval transport closed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_options_never_offer_a_persistent_rule_or_duplicate_decision() {
+        let privacy = stream_privacy::Stream::default();
+        let mut params = json!({"toolCall":{"title":"Read project","rawInput":{"secret":"private"}},
+            "options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"forever","kind":"allow_always"},
+                {"optionId":"no","kind":"reject_once"}]});
+        let safe = one_time_request(&params, &privacy).unwrap();
+        assert_eq!(safe["options"].as_array().unwrap().len(), 2);
+        assert!(!safe.to_string().contains("forever"));
+        assert!(!safe.to_string().contains("private"));
+        params["options"][1]["optionId"] = json!("allow");
+        assert!(one_time_request(&params, &privacy).is_none());
+    }
+
+    #[test]
+    fn review_discloses_only_a_safe_file_target() {
+        let privacy = stream_privacy::Stream::default();
+        let question = tool_review(
+            "Write",
+            &json!({"file_path":"example.txt","content":"private draft"}),
+            &privacy,
+        );
+        assert_eq!(question["detail"], "example.txt");
+        assert!(!question.to_string().contains("private draft"));
+        assert_eq!(question["options"][0]["kind"], "allow_once");
+        for name in ["Read", "PowerShell", "Bash", "WebFetch"] {
+            let question = tool_review(
+                name,
+                &json!({"file_path":"example.txt","nested":[{"api_key":"private draft"}]}),
+                &privacy,
+            );
+            assert!(!question.to_string().contains("private draft"));
+            assert_eq!(question["options"].as_array().unwrap().len(), 1);
+            assert_eq!(question["options"][0]["kind"], "reject_once");
+        }
+    }
 }

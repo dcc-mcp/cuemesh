@@ -166,6 +166,25 @@ pub(crate) fn from_context(context: Option<&Value>) -> Option<FallbackPolicy> {
     serde_json::from_value(value.clone()).ok()
 }
 
+/// Admission strips these fields. A scheduler retry must name the actual
+/// owning runtime and a declared destination, with dispatch provenance.
+pub(crate) fn dispatched(task: &TaskRecord, owner: &str) -> bool {
+    let Some(context) = task.context.as_ref() else {
+        return false;
+    };
+    task.agent_id != owner
+        && context["original_runtime"] == owner
+        && context["fallback_runtime"] == task.agent_id
+        && context["runtime_fallback_status"] == "fallback_dispatched"
+        && context["runtime_fallback_tried"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|v| v == owner) && !items.iter().any(|v| v == &task.agent_id)
+            })
+        && from_context(Some(context))
+            .is_some_and(|policy| policy.runtimes.contains(&task.agent_id))
+}
+
 pub(crate) fn with_context(
     context: Option<Value>,
     policy: &FallbackPolicy,
@@ -583,6 +602,27 @@ mod tests {
 
     fn policy(runtimes: &[&str]) -> Value {
         json!({"runtime_fallback": {"runtimes": runtimes}})
+    }
+
+    #[test]
+    fn fallback_requires_a_declared_dispatched_destination() {
+        let mut task = fallback_task(json!({"runtime_fallback":{"runtimes":["backup"]},
+            "original_runtime":"primary", "fallback_runtime":"backup",
+            "runtime_fallback_status":"fallback_dispatched","runtime_fallback_tried":["primary"]}));
+        task.agent_id = "backup".into();
+        assert!(dispatched(&task, "primary"));
+        assert!(!dispatched(&task, "other"));
+        for key in [
+            "runtime_fallback",
+            "original_runtime",
+            "fallback_runtime",
+            "runtime_fallback_status",
+            "runtime_fallback_tried",
+        ] {
+            let mut invalid = task.clone();
+            invalid.context.as_mut().unwrap()[key] = Value::Null;
+            assert!(!dispatched(&invalid, "primary"));
+        }
     }
 
     #[test]

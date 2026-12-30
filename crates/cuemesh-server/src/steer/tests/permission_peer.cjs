@@ -26,12 +26,19 @@ createInterface({input:process.stdin}).on('line', line => {
   if (method==='session/set_config_option') {
     assert.equal(params.sessionId,sessionId)
     assert.equal(params.configId,'mode')
-    if (params.value!=='plan') mode=params.value
+    mode=params.value
     return send({id,result:{configOptions:options()}})
   }
   if (method==='session/prompt') {
     assert.equal(params.sessionId,sessionId)
     active=id
+    if (JSON.stringify(params.prompt.at(-1)).includes('completion-drift') && mode === 'plan') {
+      mode = 'default'
+      send({method:'session/update',params:{sessionId,update:{
+        sessionUpdate:'current_mode_update', currentModeId:mode
+      }}})
+      return finish('changed')
+    }
     if (mode!=='default') return finish(mode)
     send({id:'permission-'+(++turn),method:'session/request_permission',params:{
       sessionId,toolCall:{toolCallId:'item-'+turn,kind:'execute',title:'Run fixture',

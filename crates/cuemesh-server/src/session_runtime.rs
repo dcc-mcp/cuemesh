@@ -516,7 +516,12 @@ async fn apply_option(
         None,
     )
     .await?;
-    if used_legacy && response.get("error").is_none() && process.option_notification.is_none() {
+    let needs_mode_readback = process.managed_acp && option.config_id == "mode";
+    if used_legacy
+        && !needs_mode_readback
+        && response.get("error").is_none()
+        && process.option_notification.is_none()
+    {
         if let Some(target) = process
             .config_options
             .iter_mut()

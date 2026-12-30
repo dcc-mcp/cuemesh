@@ -237,12 +237,10 @@ fn bounded_for(provider: PolicyProvider, policy: &NormalizedPolicy) -> bool {
     }
     policy.sandbox.is_none()
         && policy.approval_policy.is_none()
-        && policy.permission_mode.as_deref().is_some_and(|value| {
-            matches!(
-                provider.acp_mode(value),
-                Ok("default" | "acceptEdits" | "accept-edits" | "plan" | "dontAsk" | "auto")
-            )
-        })
+        && policy
+            .permission_mode
+            .as_deref()
+            .is_some_and(|value| provider.bounded_acp_mode(value))
 }
 
 pub(super) fn requires_confirmation(
@@ -315,7 +313,16 @@ fn bounded_entry(agent: &AgentManifest) -> bool {
             .get(key)
             .is_none_or(|v| v.as_str().is_some_and(valid))
     };
-    field("permission_mode", bounded_mode)
+    let provider = PolicyProvider::for_agent(agent);
+    let permitted = if provider.managed_acp() {
+        entry.extra.get("permission_mode").is_none_or(|v| {
+            v.as_str()
+                .is_some_and(|mode| provider.bounded_acp_mode(mode))
+        })
+    } else {
+        field("permission_mode", bounded_mode)
+    };
+    permitted
         && field("sandbox", |s| {
             matches!(
                 runtime_policy::validate_codex_sandbox(s),
@@ -354,6 +361,10 @@ fn check_override(
                 .as_deref()
                 .is_some_and(|base| runtime_policy::is_broader_claude_mode(actual, base))
         }
+        provider if provider.managed_acp() => !configured
+            .permission_mode
+            .as_deref()
+            .is_some_and(|base| provider.permits_acp_override(base, mode)),
         _ => true,
     };
     if broader {
@@ -394,6 +405,62 @@ fn adapt_configured(target: PolicyProvider, configured: &NormalizedPolicy) -> No
     }
 }
 
+/// A sandbox, automatic approvals and editing modes are not portable
+/// capabilities. Only a bounded read-only plan is shared across dialects.
+pub(super) fn supports_fallback(
+    saved: &SessionPolicyRecord,
+    destination: PolicyProvider,
+    requested: Option<&str>,
+) -> bool {
+    if saved.foreground_agent_id.is_some()
+        || saved.revoked
+        || saved.sync_state == PolicySyncState::Revoked
+    {
+        return false;
+    }
+    if saved.provider == destination
+        || (!saved.provider.managed_acp() && !destination.managed_acp())
+    {
+        return true;
+    }
+    let Some(configured) = saved.configured.as_ref() else {
+        return false;
+    };
+    let known = |p: PolicyProvider| {
+        p.managed_acp()
+            || matches!(
+                p,
+                PolicyProvider::CodexAppServer | PolicyProvider::ClaudeCli
+            )
+    };
+    known(saved.provider)
+        && known(destination)
+        && requested.is_none_or(|value| matches!(value, "read-only" | "plan"))
+        && matches!(
+            configured
+                .permission_mode
+                .as_deref()
+                .or(configured.sandbox.as_deref()),
+            Some("read-only" | "plan")
+        )
+        && configured
+            .sandbox
+            .as_deref()
+            .is_none_or(|s| s == "read-only")
+        && configured
+            .approval_policy
+            .as_deref()
+            .is_none_or(|s| s == "on-request")
+        && [
+            saved.configured.as_ref(),
+            saved.desired.as_ref(),
+            saved.effective.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| bounded_for(saved.provider, value))
+}
+
 /// Common admission and worker gate, including old tasks with no receipt.
 pub(super) async fn ordinary(
     state: &AppState,
@@ -416,14 +483,22 @@ pub(super) async fn ordinary(
         .map(serde_json::from_str::<run_options::RunOptions>)
         .transpose()?;
     let mode = options.as_ref().and_then(|o| o.permission_mode.as_deref());
-    if !mode.is_none_or(bounded_mode) || !bounded_entry(agent) {
+    let agent_provider = PolicyProvider::for_agent(agent);
+    if !mode.is_none_or(|value| {
+        if agent_provider.managed_acp() {
+            agent_provider.bounded_acp_mode(value)
+        } else {
+            bounded_mode(value)
+        }
+    }) || !bounded_entry(agent)
+    {
         return Err(denied());
     }
     if let Some(p) = saved {
-        let agent_provider = PolicyProvider::for_agent(agent);
         if p.session_id != id
             || p.account_id != state.account_id
-            || (!fallback && p.provider != agent_provider)
+            || (p.provider != agent_provider
+                && (!fallback || !supports_fallback(&p, agent_provider, mode)))
             || !p
                 .configured
                 .as_ref()
@@ -895,12 +970,17 @@ pub(super) async fn claim(
 pub(super) async fn worker(state: &AppState, task: &TaskRecord) -> Result<(), ServerError> {
     if task.source != SOURCE {
         let directory = custom_agents::for_agent(state, &task.agent_id).await?;
-        let is_fallback = task
+        let is_fallback = if task
             .context
             .as_ref()
-            .and_then(|c| c.get("fallback_runtime"))
-            .and_then(Value::as_str)
-            == Some(task.agent_id.as_str());
+            .is_some_and(|ctx| ctx.get("fallback_runtime").is_some())
+        {
+            let session =
+                ensure_session(state, task.session_id.as_deref().ok_or_else(denied)?).await?;
+            runtime_fallback::dispatched(task, &session.agent_id)
+        } else {
+            false
+        };
         return ordinary(
             state,
             task.session_id.as_deref().ok_or_else(denied)?,

@@ -23,7 +23,7 @@ fn native_mode<'a>(options: &'a [Value], requested: &str) -> Result<&'a str, Ser
     let row = rows.next().ok_or_else(mismatch)?;
     if rows.next().is_some()
         || row["id"] != "mode"
-        || row["category"] != "mode"
+        || (!row["category"].is_null() && row["category"] != "mode")
         || row["type"] != "select"
     {
         return Err(mismatch());
@@ -49,6 +49,22 @@ fn native_mode<'a>(options: &'a [Value], requested: &str) -> Result<&'a str, Ser
 }
 
 impl Verified {
+    async fn reject(&self, state: &AppState, task: &TaskRecord) -> ServerError {
+        let _ = runtime_policy::record_policy_failure(
+            state.store.as_ref(),
+            &self.session,
+            &state.account_id,
+            self.provider,
+            self.revision,
+            Some(&task.id),
+            PolicySyncState::Rejected,
+            "ACP did not confirm the requested permission mode",
+            None,
+        )
+        .await;
+        mismatch()
+    }
+
     fn launch_only(&self) -> bool {
         self.direct && self.provider == PolicyProvider::AntigravityAcp
     }
@@ -119,8 +135,10 @@ impl Verified {
         task: &TaskRecord,
         process: &AcpProcess,
     ) -> Result<(), ServerError> {
-        if !self.launch_only() && native_mode(&process.config_options, &self.mode)? != self.mode {
-            return Err(mismatch());
+        if !self.launch_only()
+            && native_mode(&process.config_options, &self.mode).ok() != Some(self.mode.as_str())
+        {
+            return Err(self.reject(state, task).await);
         }
         self.record(state, task, true).await?;
         if let (Some(memory), Some(revision)) = (&process.permissions, self.revision) {
@@ -139,6 +157,7 @@ pub(crate) async fn prepare(
 ) -> Result<Option<Verified>, ServerError> {
     let provider = PolicyProvider::for_agent(agent);
     process.permissions = None;
+    process.approval_binding = None;
     if !provider.managed_acp() {
         return Ok(None);
     }
@@ -151,7 +170,7 @@ pub(crate) async fn prepare(
     .await?;
     if saved
         .as_ref()
-        .is_some_and(|record| record.provider != provider || record.session_id != session)
+        .is_some_and(|record| record.session_id != session)
     {
         return Err(mismatch());
     }
@@ -166,6 +185,20 @@ pub(crate) async fn prepare(
         .map(serde_json::from_str::<run_options::RunOptions>)
         .transpose()?;
     let one = raw.as_ref().and_then(|o| o.permission_mode.as_deref());
+    if let Some(record) = saved.as_ref().filter(|p| p.provider != provider) {
+        let owner = ensure_session(state, &session).await?.agent_id;
+        if task.agent_id != agent.id
+            || !runtime_fallback::dispatched(task, &owner)
+            || !foreground::supports_fallback(record, provider, one)
+            || PolicyProvider::for_agent(
+                custom_agents::for_agent(state, &owner)
+                    .await?
+                    .agent(&owner)?,
+            ) != record.provider
+        {
+            return Err(mismatch());
+        }
+    }
     let direct = task.source == foreground::SOURCE;
     if direct {
         if one.is_some()
@@ -186,8 +219,9 @@ pub(crate) async fn prepare(
         return Ok(None);
     }
     let mode = provider.acp_mode(one.or(configured).unwrap_or("default"))?;
-    if (!direct && matches!(mode, "bypassPermissions" | "fullAccess"))
-        || (one.is_some() && configured.is_some_and(|old| old != mode) && mode != "plan")
+    if (!direct && !provider.bounded_acp_mode(mode))
+        || (one.is_some()
+            && configured.is_some_and(|old| !provider.permits_acp_override(old, mode)))
     {
         return Err(ServerError::Forbidden);
     }
@@ -219,22 +253,16 @@ pub(crate) async fn prepare(
     }
     .await;
     if verify.is_err() {
-        let _ = runtime_policy::record_policy_failure(
-            state.store.as_ref(),
-            &check.session,
-            &state.account_id,
-            provider,
-            revision,
-            Some(&task.id),
-            PolicySyncState::Rejected,
-            "ACP did not confirm the requested permission mode",
-            None,
-        )
-        .await;
-        return Err(mismatch());
+        return Err(check.reject(state, task).await);
     }
     if !direct {
         check.record(state, task, false).await?;
+        process.approval_binding = Some(run_approvals::interactive::Binding::new(
+            &state.account_id,
+            provider,
+            check.revision.ok_or_else(mismatch)?,
+            mode,
+        ));
         if mode == "default" && one.is_none() && configured == Some("default") {
             let entry = &agent.entrypoints["acp"];
             let cwd = task.execution_dir.clone().or_else(|| entrypoint_cwd(entry));

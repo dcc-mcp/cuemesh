@@ -1628,6 +1628,13 @@ pub(super) async fn fallback_decision(
         provider_error_info.as_deref(),
     );
     let directory = custom_agents::directory(state).await?;
+    let (_, policy) = runtime_policy::load_record(state.store.as_ref(), session_id).await?;
+    let options = task
+        .options_json
+        .as_deref()
+        .map(serde_json::from_str::<run_options::RunOptions>)
+        .transpose()?;
+    let mode = options.as_ref().and_then(|o| o.permission_mode.as_deref());
     Ok(Some(runtime_fallback::decide(
         task,
         reason,
@@ -1635,6 +1642,13 @@ pub(super) async fn fallback_decision(
         |candidate| {
             let promptable = directory.agent(candidate).is_ok_and(|agent| {
                 agent.enabled != Some(false)
+                    && policy.as_ref().is_none_or(|p| {
+                        foreground::supports_fallback(
+                            p,
+                            runtime_policy::PolicyProvider::for_agent(agent),
+                            mode,
+                        )
+                    })
                     && (agent.agent_type == AgentType::ModelApi
                         || agent.entrypoints.contains_key("acp"))
             });

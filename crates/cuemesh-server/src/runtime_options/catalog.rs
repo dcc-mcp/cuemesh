@@ -56,7 +56,10 @@ fn project(agent: &str, provider: &str, data: Value) -> Result<Value, ServerErro
 fn acp_models(config: &[Value]) -> Result<Value, ServerError> {
     let candidates = config
         .iter()
-        .filter(|option| option["category"] == "model")
+        .filter(|option| {
+            option["category"] == "model"
+                || (option["category"].is_null() && option["id"] == "model")
+        })
         .collect::<Vec<_>>();
     let [model] = candidates.as_slice() else {
         return Err(unavailable());
@@ -126,14 +129,17 @@ async fn probe(
         serde_json::from_value(json!({"command":cmd,"cwd":cwd}))?;
     let mut process =
         spawn_agent_process(&launch, &entry, None, None, None, None, Some(cwd)).await?;
+    process.allow_implicit_permission = false;
     let limits = turn_timeouts::TurnLimits::fixed(Duration::from_secs(12));
     let result=async {
         let hello=acp_send_request(&mut process,json!({"jsonrpc":"2.0","id":"catalog-init","method":"initialize",
             "params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"cuemesh","version":env!("CARGO_PKG_VERSION")}}}),limits,None,None).await?;
+        let login = || ServerError::Unavailable(format!("{} requires sign-in to list models",provider.as_str()));
+        if runtime_discovery::is_acp_auth_error(&hello){return Err(login());}
         if hello["result"]["protocolVersion"]!=1 {return Err(unavailable());}
         let response=acp_send_request(&mut process,json!({"jsonrpc":"2.0","id":"catalog-models","method":"session/new",
             "params":{"cwd":cwd,"mcpServers":[]}}),limits,None,None).await?;
-        if runtime_discovery::is_acp_auth_error(&response){return Err(ServerError::Unauthorized);}
+        if runtime_discovery::is_acp_auth_error(&response){return Err(login());}
         if response.get("error").is_some(){return Err(unavailable());}
         let choices=acp_models(&process.config_options);
         if hello.pointer("/result/agentCapabilities/sessionCapabilities/close").is_some_and(|v|v.is_object())
@@ -216,5 +222,11 @@ mod tests {
         assert!(!view.to_string().contains("unrelated"));
         assert!(project("agent", "other", json!({"models":["a","a"]})).is_err());
         assert!(acp_models(&[]).is_err());
+        let model = json!({"id":"model","type":"select","currentValue":"first","options":[{"value":"first","name":"First"}]});
+        assert_eq!(
+            acp_models(std::slice::from_ref(&model)).unwrap()["current_model"],
+            "first"
+        );
+        assert!(acp_models(&[model.clone(), model]).is_err());
     }
 }

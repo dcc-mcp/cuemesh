@@ -62,19 +62,24 @@ async fn local_acp_modes_and_command_memory_follow_the_owning_native_session() {
         assert_eq!(status, StatusCode::OK, "{settings}");
         assert_eq!(settings["configured"]["permission_mode"], edit);
         let path = format!("sessions/{id}");
-        for i in 0..5 {
+        for i in 0..7 {
             if i == 1 || i == 3 {
                 assert_eq!(set_mode(&f, id, "approval").await.0, StatusCode::OK);
             }
-            if i == 4 {
+            // A completion-time change correctly parks the dispatched run
+            // for reconciliation. It must be the final turn in this session.
+            if i == 6 {
                 assert_eq!(set_mode(&f, id, "plan").await.0, StatusCode::OK);
             }
-            let queued = f
-                .api(
-                    &format!("{path}/runs"),
-                    json!({"content":"Check local command"}),
-                )
-                .await;
+            if i == 4 {
+                assert_eq!(set_mode(&f, id, "workspace-write").await.0, StatusCode::OK);
+            }
+            let body = match i {
+                6 => json!({"content":"completion-drift"}),
+                4 => json!({"content":"One turn only", "options":{"permission_mode":"plan"}}),
+                _ => json!({"content":"Check local command"}),
+            };
+            let queued = f.api(&format!("{path}/runs"), body).await;
             let task = f.claim().await;
             assert_eq!(task.id, queued["id"]);
             let run = task.clone();
@@ -108,17 +113,42 @@ async fn local_acp_modes_and_command_memory_follow_the_owning_native_session() {
                 .unwrap();
             let view = f.api(&format!("{path}/policy"), Value::Null).await;
             let result = f.state.store.get_task(&task.id).await.unwrap().unwrap();
-            if i == 4 {
+            if i == 6 {
                 assert_ne!(result.status, "completed");
                 assert_eq!(view["sync_state"], "rejected");
                 assert_eq!(view["proven_callable"], false);
             } else {
                 assert_eq!(result.status, "completed", "{:?}", result.last_error);
+                assert_eq!(
+                    run_output(&f.state, &task).await.unwrap().as_deref(),
+                    Some(match i {
+                        0 | 5 => edit,
+                        4 => "plan",
+                        3 => "deny",
+                        _ => "once",
+                    })
+                );
                 assert_eq!(view["provider"], provider);
                 assert_eq!(
                     view["effective"]["permission_mode"],
-                    if i == 0 { edit } else { "default" }
+                    match i {
+                        0 | 5 => edit,
+                        4 => "plan",
+                        _ => "default",
+                    }
                 );
+                if i == 4 {
+                    assert_eq!(view["configured"]["permission_mode"], edit);
+                    assert!(f
+                        .state
+                        .runtime_sessions
+                        .get(id)
+                        .await
+                        .session
+                        .lock()
+                        .await
+                        .first_prompt());
+                }
                 assert_eq!(view["proven_callable"], true);
                 let events = f.state.store.list_events(id, -1).await.unwrap();
                 assert_eq!(

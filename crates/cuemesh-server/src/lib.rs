@@ -257,6 +257,8 @@ fn wecom_connection_key(account_id: &str, channel_id: &str) -> String {
 
 struct AcpProcess {
     permissions: Option<run_approvals::interactive::Turn>,
+    managed_acp: bool,
+    approval_binding: Option<run_approvals::interactive::Binding>,
     foreground_run: Option<String>,
     mcp_lease: Option<runtime_mcp::Lease>,
     child: cuemesh_lifecycle::ContainedChild,
@@ -3425,8 +3427,16 @@ async fn prompt_acp_session(
     let runtime = state.runtime_sessions.get(&runtime_key).await;
     let mut runtime = runtime.session.lock().await;
     let native_codex = codex_app_server::matches(entrypoint);
-    let direct_acp = task.source == foreground::SOURCE
-        && runtime_policy::PolicyProvider::for_agent(agent).managed_acp();
+    let managed_acp = runtime_policy::PolicyProvider::for_agent(agent).managed_acp();
+    let direct_acp = task.source == foreground::SOURCE && managed_acp;
+    let transient_acp = direct_acp
+        || (managed_acp
+            && task
+                .options_json
+                .as_deref()
+                .map(serde_json::from_str::<run_options::RunOptions>)
+                .transpose()?
+                .is_some_and(|options| options.permission_mode.is_some()));
     if direct_acp && resolved_external_resume.is_some() {
         return Err(ServerError::Forbidden);
     }
@@ -3721,7 +3731,7 @@ async fn prompt_acp_session(
         Some((resolved_external_resume, resolved_binding_gen)),
     )
     .await;
-    if direct_acp {
+    if transient_acp {
         runtime.disconnect(state, agent_id, &runtime_key).await;
     }
     let response = response?;
@@ -3737,7 +3747,9 @@ async fn prompt_acp_session(
             .unwrap_or("ACP runtime rejected the prompt");
         return Err(sink.provider_failure("acp", message).await);
     }
-    runtime.prompt_succeeded();
+    if !transient_acp {
+        runtime.prompt_succeeded();
+    }
     let output = response
         .get("cuemeshText")
         .and_then(Value::as_str)
@@ -4504,6 +4516,7 @@ async fn acp_request_inner(
         .map(|task| task.id.clone());
     if runtime_policy::PolicyProvider::for_agent(agent).managed_acp() {
         process.allow_implicit_permission = false;
+        process.managed_acp = true;
     }
     let process = Arc::new(Mutex::new(process));
     let mut process_guard = process.lock().await;
@@ -5133,6 +5146,8 @@ async fn spawn_agent_process_with_resume(
         ServerError::InvalidRequest("ACP command stdout is unavailable".to_string())
     })?);
     Ok(AcpProcess {
+        managed_acp: false,
+        approval_binding: None,
         permissions: None,
         foreground_run: None,
         mcp_lease: None,
@@ -5833,13 +5848,26 @@ async fn claude_cli_send_prompt(
                 activity.notify();
 
                 if response["type"] == "control_request" {
+                    let binding = verified_claude_policy
+                        .as_ref()
+                        .and_then(|policy| policy.permission_mode.as_deref())
+                        .zip(effective_policy_revision)
+                        .filter(|_| policy_readback_committed)
+                        .map(|(mode, revision)| {
+                            run_approvals::interactive::Binding::new(
+                                account_id,
+                                runtime_policy::PolicyProvider::ClaudeCli,
+                                revision,
+                                mode,
+                            )
+                        });
                     run_approvals::interactive::claude(
                         process,
                         &response,
                         delta_sink,
                         activity,
                         native_session_id.as_deref(),
-                        verified_claude_policy.is_some() && policy_readback_committed,
+                        binding.as_ref(),
                     )
                     .await?;
                     continue;
@@ -6792,6 +6820,13 @@ fn merge_legacy_session_options(process: &mut AcpProcess, result: &Value) {
         },
     ) {
         process.legacy_mode_option = true;
+        if process.managed_acp {
+            // A synthetic first choice is useful for display only. Managed
+            // permission decisions require an actual native mode readback.
+            if let Some(row) = process.config_options.last_mut() {
+                row["currentValue"] = result["modes"]["currentModeId"].clone();
+            }
+        }
     }
 }
 
@@ -6864,7 +6899,10 @@ async fn acp_send_request(
                         if update["sessionUpdate"] == "config_option_update" {
                             if let Some(options) = update["configOptions"].as_array() {
                                 process.config_options.clone_from(options);
-                                if request["method"] == "session/set_config_option" {
+                                if matches!(
+                                    request["method"].as_str(),
+                                    Some("session/set_config_option" | "session/set_mode")
+                                ) {
                                     process.option_notification = Some(options.clone());
                                 }
                             }
@@ -7299,6 +7337,15 @@ async fn acp_reply_to_agent(
                 };
                 if choice.is_some() {
                     choice
+                } else if process.managed_acp {
+                    if let Some(params) = run_approvals::interactive::one_time_request(
+                        &request["params"],
+                        sink.privacy,
+                    ) {
+                        run_approvals::request_acp_permission(sink, &params, Some(activity)).await?
+                    } else {
+                        None
+                    }
                 } else {
                     run_approvals::request_acp_permission(sink, &request["params"], Some(activity))
                         .await?
@@ -7309,7 +7356,7 @@ async fn acp_reply_to_agent(
         } else {
             None
         };
-        let outcome = if let Some(explicit) = explicit {
+        let mut outcome = if let Some(explicit) = explicit {
             explicit
         } else if matching_prompt && process.allow_implicit_permission {
             let option_id = acp_permission_option_id(&request["params"]);
@@ -7321,6 +7368,15 @@ async fn acp_reply_to_agent(
             if let Some(sink) = delta_sink {
                 let _wait = activity.begin_waiting();
                 run_control::wait_for_runtime(sink.store, sink.task).await?;
+                if process.managed_acp {
+                    let current = match &process.approval_binding {
+                        Some(binding) => binding.current(sink).await,
+                        None => false,
+                    };
+                    if !current {
+                        outcome = json!({"outcome":"cancelled"});
+                    }
+                }
             }
         }
         json!({
@@ -10367,6 +10423,8 @@ agents:
         let stdin = child.take_stdin().unwrap();
         let stdout = BufReader::new(child.take_stdout().unwrap());
         let mut process = AcpProcess {
+            managed_acp: false,
+            approval_binding: None,
             permissions: None,
             foreground_run: None,
             mcp_lease: None,
@@ -10410,6 +10468,13 @@ agents:
             process.config_options[1]["options"][0]["description"],
             "Edit code"
         );
+        process.managed_acp = true;
+        process.config_options.clear();
+        merge_legacy_session_options(
+            &mut process,
+            &json!({"modes":{"availableModes":[{"id":"default"}]}}),
+        );
+        assert!(process.config_options[0]["currentValue"].is_null());
         process.terminate().await;
     }
 }

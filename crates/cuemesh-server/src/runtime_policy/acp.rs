@@ -19,6 +19,22 @@ impl PolicyProvider {
         matches!(self, Self::AntigravityAcp | Self::WorkbuddyCode)
     }
 
+    pub(crate) fn bounded_acp_mode(self, value: &str) -> bool {
+        matches!(
+            self.acp_mode(value),
+            Ok("default" | "acceptEdits" | "accept-edits" | "plan" | "dontAsk" | "auto")
+        )
+    }
+
+    /// Native modes are not a total order. Only an equivalent choice or
+    /// a read-only plan can override a saved, bounded selection for one turn.
+    pub(crate) fn permits_acp_override(self, base: &str, requested: &str) -> bool {
+        self.bounded_acp_mode(base)
+            && self.bounded_acp_mode(requested)
+            && (self.acp_mode(requested).ok() == Some("plan")
+                || self.acp_mode(base).ok() == self.acp_mode(requested).ok())
+    }
+
     pub(super) fn local_acp(entry: &Entrypoint) -> Option<Self> {
         if entry.endpoint.is_some() {
             return None;
