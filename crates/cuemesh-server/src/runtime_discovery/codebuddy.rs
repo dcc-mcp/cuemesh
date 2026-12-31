@@ -125,7 +125,14 @@ fn replacement(home: &Path, link: &Path, path: &std::ffi::OsStr) -> Option<PathB
         {
             return None;
         }
-        return Some(real.join("codebuddy.cmd"));
+        // Node consumes a normal drive path. Only return it if the exact
+        // launcher still resolves to the candidate that passed validation.
+        let plain = Path::new(real.to_str()?.strip_prefix(r"\\?\")?);
+        let launcher = plain.join("codebuddy.cmd");
+        if !local_dir(plain) || launcher.canonicalize().ok()? != real.join("codebuddy.cmd") {
+            return None;
+        }
+        return Some(launcher);
     }
     None
 }
@@ -165,9 +172,11 @@ mod tests {
         }
         let select =
             |roots: &[&PathBuf]| replacement(home, &first, &env::join_paths(roots).unwrap());
+        let selected = select(&[&first, &second]).unwrap();
+        assert!(local_dir(&selected));
         assert_eq!(
-            select(&[&first, &second]),
-            Some(second.canonicalize().unwrap().join("codebuddy.cmd"))
+            selected.canonicalize().unwrap(),
+            second.canonicalize().unwrap().join("codebuddy.cmd")
         );
         assert!(select(&[&first]).is_none());
         assert!(select(&[&second, &first]).is_none());
@@ -188,22 +197,53 @@ mod tests {
         fs::create_dir_all(second.join(PACKAGE).join("bin")).unwrap();
         fs::write(first.join("codebuddy.cmd"), script).unwrap();
         fs::write(second.join("node.exe"), "metadata only").unwrap();
-        fs::write(second.join("codebuddy.cmd"), "custom").unwrap();
-        assert!(replacement(home, &first, &path).is_none());
-        fs::write(second.join("codebuddy.cmd"), script).unwrap();
-        assert!(replacement(home, &first, &path).is_none());
-        fs::write(second.join(PACKAGE).join(ENTRY), "metadata only").unwrap();
+        let launcher = second.join("codebuddy.cmd");
+        let entry = second.join(PACKAGE).join(ENTRY);
         let meta = second.join(PACKAGE).join("package.json");
+        let valid = r#"{"name":"@tencent-ai/codebuddy-code","bin":{"codebuddy":"bin/codebuddy"}}"#;
+        fs::write(&launcher, script).unwrap();
+        fs::write(&entry, "metadata only").unwrap();
+        fs::write(&meta, valid).unwrap();
+        let select = || replacement(home, &first, &path);
+        let check_valid = || {
+            let chosen = select().expect("the known good installation must resolve");
+            assert!(local_dir(&chosen));
+            assert_eq!(
+                chosen.canonicalize().unwrap(),
+                launcher.canonicalize().unwrap()
+            );
+        };
+        check_valid();
+
+        fs::write(&launcher, format!("{script}\r\nrem changed")).unwrap();
+        assert!(select().is_none());
+        fs::write(&launcher, script).unwrap();
+        check_valid();
+
+        fs::remove_file(&entry).unwrap();
+        assert!(select().is_none());
+        fs::write(&entry, "metadata only").unwrap();
+        check_valid();
+
+        fs::remove_file(&meta).unwrap();
+        assert!(select().is_none());
+        fs::write(&meta, valid).unwrap();
+        check_valid();
         for invalid in [
             "{",
             r#"{"name":"other","bin":{"codebuddy":"bin/codebuddy"}}"#,
             r#"{"name":"@tencent-ai/codebuddy-code","bin":{"codebuddy":"bin/other"}}"#,
         ] {
             fs::write(&meta, invalid).unwrap();
-            assert!(replacement(home, &first, &path).is_none());
+            assert!(select().is_none());
+            fs::write(&meta, valid).unwrap();
+            check_valid();
         }
-        fs::write(first.join("codebuddy.exe"), "metadata only").unwrap();
-        assert!(replacement(home, &first, &path).is_none());
+        let native = first.join("codebuddy.exe");
+        fs::write(&native, "metadata only").unwrap();
+        assert!(select().is_none());
+        fs::remove_file(native).unwrap();
+        check_valid();
         assert!(replacement(Path::new("."), &first, &path).is_none());
     }
 }
