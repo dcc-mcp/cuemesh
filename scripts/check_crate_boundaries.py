@@ -32,6 +32,15 @@ ALLOWED_DEPENDENCIES: dict[str, frozenset[str]] = {
             "cuemesh-persist",
         }
     ),
+    "cuemesh-sdk": frozenset(
+        {
+            "cuemesh-core",
+            "cuemesh-lifecycle",
+            "cuemesh-manifest",
+            "cuemesh-persist",
+            "cuemesh-server",
+        }
+    ),
     # Executable composition root: it may select any library crate.
     "cuemesh-cli": None,
 }
