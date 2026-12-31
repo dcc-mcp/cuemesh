@@ -321,6 +321,14 @@ mod tests {
         );
         // Audited local categories stay idempotent across repeated projections.
         for canonical in [
+            "goal_limit:deadline",
+            "goal_limit:max_runs",
+            "goal_limit:max_total_tokens",
+            "goal_limit",
+            "Session policy revision changed before dispatch; retry with updated policy",
+            "Session policy revision is stale; reload before retrying",
+            "Stale policy revision; reload before retrying",
+            "Coding runtime or originating policy changed before dispatch",
             "Provider did not confirm the requested model",
             "upstream redirect rejected by SSRF policy",
             "Resource not found",
@@ -366,6 +374,16 @@ mod tests {
         }
         let upstream = r"Codex turn/start failed: HTTP 400 invalid_request_error: C:\Users\demo\notes.txt pwsh.exe";
         assert_eq!(sanitize_error_diagnostic(upstream), "invalid_request_error");
+        assert_eq!(
+            sanitize_error_diagnostic("goal_limit:secret-tail.ps1"),
+            "goal_limit"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic(
+                "Session policy revision changed before dispatch (expected Some(1), current Some(2)); retry with updated policy"
+            ),
+            "Session policy revision changed before dispatch; retry with updated policy"
+        );
         assert_eq!(
             sanitize_error_diagnostic(&sanitize_error_diagnostic(upstream)),
             "invalid_request_error"
