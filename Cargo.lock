@@ -588,6 +588,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuemesh-sdk"
+version = "0.19.0" # x-release-please-version
+dependencies = [
+ "cuemesh-core",
+ "cuemesh-lifecycle",
+ "cuemesh-manifest",
+ "cuemesh-persist",
+ "cuemesh-server",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cuemesh-server"
 version = "0.19.0" # x-release-please-version
 dependencies = [

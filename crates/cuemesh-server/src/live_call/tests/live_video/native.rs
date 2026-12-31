@@ -145,7 +145,7 @@ impl Listener {
     }
 
     async fn state(&self) -> AppState {
-        test_state(Arc::new(DefaultLiveCallBackend))
+        test_state(Arc::new(DefaultLiveCallBackend::default()))
             .await
             .with_verified_local_webrtc(self.address, "controlled-v1", limits())
             .unwrap()
@@ -408,7 +408,7 @@ async fn the_share_deadline_also_bounds_inflight_signaling() {
 
 #[tokio::test]
 async fn no_untrusted_endpoint_or_implicit_provider_selection() {
-    let state = test_state(Arc::new(DefaultLiveCallBackend)).await;
+    let state = test_state(Arc::new(DefaultLiveCallBackend::default())).await;
     assert!(state
         .with_verified_local_webrtc("192.0.2.1:1".parse().unwrap(), "local", limits())
         .is_err());

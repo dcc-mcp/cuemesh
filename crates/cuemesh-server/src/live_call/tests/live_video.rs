@@ -234,7 +234,7 @@ async fn start_dcc_registry(state: &mut AppState) -> tokio::task::JoinHandle<()>
 
 #[tokio::test]
 async fn live_config_exposes_honest_unverified_capabilities_and_blocks_patch_spoofing() {
-    let state = test_state(Arc::new(DefaultLiveCallBackend)).await;
+    let state = test_state(Arc::new(DefaultLiveCallBackend::default())).await;
     let app = router(state);
 
     let (status, body, _) = send_json(&app, "GET", "/api/v1/live/config", None).await;

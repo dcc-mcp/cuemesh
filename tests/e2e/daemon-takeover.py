@@ -36,8 +36,9 @@ def builds(work):
     # Cargo.lock repeats the workspace package versions with the same release
     # marker; rewrite those entries so --locked accepts the prerelease manifest.
     lockfile = (ROOT / "Cargo.lock").read_text()
+    members = tomllib.loads(manifest)["workspace"]["members"]
     lock_marker = f'version = "{version}" # x-release-please-version'
-    assert lockfile.count(lock_marker) == 8
+    assert lockfile.count(lock_marker) == len(members)
     (old / "Cargo.lock").write_text(
         lockfile.replace(lock_marker, lock_marker.replace(version, prerelease)))
     target = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")).resolve()

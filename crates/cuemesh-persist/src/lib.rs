@@ -42,6 +42,7 @@ mod reconciliation;
 mod resume;
 pub mod run_control;
 mod sqlite_migration;
+pub use sqlite_migration::set_embedded_normal_synchronous;
 mod steer;
 pub use steer::{SteerInput, SteerStore};
 pub mod task_checkpoints;
