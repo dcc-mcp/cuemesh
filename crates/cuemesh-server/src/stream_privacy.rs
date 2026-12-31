@@ -319,6 +319,43 @@ mod tests {
             failure::diagnostic("upstream", Some("internalServerError")),
             "HTTP 500"
         );
+        // Audited local categories stay idempotent across repeated projections.
+        for canonical in [
+            "Provider did not confirm the requested model",
+            "upstream redirect rejected by SSRF policy",
+            "Resource not found",
+            "Session not found",
+            "deployment contract",
+            "deployment contract: runtime is disabled",
+            "deployment contract: project location or repository changed after admission",
+            "deployment contract: missing admission for this attempt",
+            "checkpoint runtime changed",
+            "selected project is unavailable",
+            "must be an existing directory inside the account workspace, without '..'",
+            "needs_token",
+            "429 user model-api",
+            "target binding changed",
+            "access revoked",
+            "runtime is disabled",
+            "Provider rate limit exceeded",
+            "Provider authentication failed",
+            "Provider request timed out",
+            "Provider permission denied",
+            "Provider turn failed",
+            "HTTP 400",
+            "HTTP 500",
+            "HTTP 502",
+            "HTTP 503",
+            "HTTP 504",
+            "invalid_request_error",
+            "model_not_found",
+        ] {
+            assert_eq!(
+                sanitize_error_diagnostic(canonical),
+                canonical,
+                "canonical diagnostic not idempotent: {canonical}"
+            );
+        }
         // Unknown legacy records, UNC paths, and standalone filenames fail closed.
         for unknown in [
             r"\\fileserver\share\project\scene.ma",

@@ -134,6 +134,14 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
 /// cmdlet pipelines, bearer tokens, and unknown legacy payloads cannot leak.
 pub(crate) fn project_readback(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
+    // Exact local categories whose canonical strings begin with "Provider " / "upstream "
+    // must match before the generic upstream short-circuit so repeated projection is idempotent.
+    if lower.contains("did not confirm") {
+        return "Provider did not confirm the requested model";
+    }
+    if lower.contains("rejected by ssrf policy") {
+        return "upstream redirect rejected by SSRF policy";
+    }
     // Explicit upstream / validation / resource-missing markers take precedence.
     if lower.starts_with("codex ")
         || lower.starts_with("provider ")

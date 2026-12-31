@@ -3185,23 +3185,36 @@ async fn create_task(
     Ok((StatusCode::ACCEPTED, Json(task)))
 }
 
+fn sanitize_task_receipt(mut task: TaskRecord) -> TaskRecord {
+    if let Some(error) = task.last_error.as_deref() {
+        task.last_error = Some(stream_privacy::sanitize_error_diagnostic(error));
+    }
+    task
+}
+
 async fn list_tasks(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(json!({ "tasks": state.store.list_tasks().await? })))
+    let tasks: Vec<TaskRecord> = state
+        .store
+        .list_tasks()
+        .await?
+        .into_iter()
+        .map(sanitize_task_receipt)
+        .collect();
+    Ok(Json(json!({ "tasks": tasks })))
 }
 
 async fn get_task(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, ServerError> {
-    Ok(Json(
-        state
-            .store
-            .get_task(&id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(id))?,
-    ))
+    let task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id))?;
+    Ok(Json(sanitize_task_receipt(task)))
 }
 
 async fn cancel_task(
@@ -7587,8 +7600,9 @@ async fn a2a_task(state: &AppState, task: &TaskRecord) -> Value {
         status["message"] = json!({ "role": "agent", "parts": [{ "kind": "text",
             "text": cuemesh_core::RECONCILIATION_REQUIRED_ERROR }] });
     } else if let Some(error) = &task.last_error {
+        let clean = stream_privacy::sanitize_error_diagnostic(error);
         status["message"] =
-            json!({ "role": "agent", "parts": [{ "kind": "text", "text": error }] });
+            json!({ "role": "agent", "parts": [{ "kind": "text", "text": clean }] });
     }
     let mut receipt = json!({
         "id": task.id, "contextId": task.session_id, "kind": "task", "status": status,
