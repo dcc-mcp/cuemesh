@@ -648,25 +648,9 @@ async fn scoped_launch_replaces_ambient_servers_for_codex_and_claude_only_on_thi
     assert_eq!(params["config"]["features"]["shell_tool"], false);
     assert_eq!(params["config"]["model_reasoning_effort"], "medium");
     assert_eq!(params["sandbox"], "read-only");
-    let url = params["config"]["mcp_servers"]["dcc"]["url"]
-        .as_str()
-        .unwrap();
     let status = json!({"data":[{"name":"dcc","tools":{"inspect_instance":{},"call":{}}}]});
     assert!(!connection.confirms_codex(&status));
-    let listed: Value = reqwest::Client::new()
-        .post(url)
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tool| tool["name"] == "call"));
+    connection.probe_tools().await.unwrap();
     assert!(connection.confirms_codex(&status));
     let mut extra = status.clone();
     extra["data"]
