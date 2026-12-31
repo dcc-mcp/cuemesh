@@ -52,6 +52,8 @@ pub struct EmbeddedConfig {
     pub bind: Option<String>,
     /// Optional owner PID metadata.
     pub owner_pid: Option<u32>,
+    /// Optional loopback HTTP request timeout in seconds for the C ABI client (default `300`).
+    pub http_timeout_secs: Option<u64>,
 }
 
 /// Active connection metadata returned by `CuemeshEmbedded`.
@@ -141,7 +143,7 @@ impl CuemeshEmbedded {
             let _ = tx.send(());
         }
         if let Some(task) = self.server_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(4), task).await;
+            let _ = task.await;
         }
     }
 }
@@ -150,9 +152,6 @@ impl Drop for CuemeshEmbedded {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
-        }
-        if let Some(task) = self.server_task.take() {
-            task.abort();
         }
     }
 }
@@ -252,6 +251,17 @@ async fn start_embedded_in_process(
     let directory = load_manifest_set(&manifests_dir, allow_empty)?;
     let automatic = directory.files.is_empty();
 
+    let lock_path = home.join("run").join("cuemesh.service.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create run dir: {e}"))?;
+    }
+    let service_lock = cuemesh_lifecycle::InstanceLock::acquire(&lock_path).map_err(|err| {
+        format!(
+            "cannot acquire service lock {}: {err} (another CueMesh service may already own this home; supply attach_token to attach or use a separate home)",
+            lock_path.display()
+        )
+    })?;
+
     let db_path = home.join("data").join("cuemesh.db");
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
@@ -291,6 +301,9 @@ async fn start_embedded_in_process(
     .with_accounts_directory(home.join("accounts"))
     .with_runtimes_directory(home.join("runtimes"))
     .with_owner_pid(config.owner_pid.or_else(|| Some(std::process::id())));
+    if std::env::var_os("CUEMESH_ARTIFACTS_DIR").is_none_or(|v| v.is_empty()) {
+        state = state.with_artifact_directory(home.join("artifacts"));
+    }
 
     if let Ok(canon) = std::fs::canonicalize(&manifests_dir) {
         state = state.with_manifest_directory(canon);
@@ -305,6 +318,7 @@ async fn start_embedded_in_process(
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(SocketAddr, String), String>>();
 
     let task = tokio::spawn(async move {
+        let _service_lock = service_lock;
         let mut ready_slot = Some(ready_tx);
         let res = serve_until_ready(
             async move { TcpListener::bind(bind_addr).await },
@@ -375,5 +389,41 @@ mod tests {
         assert!(resp.status().is_success());
 
         embedded.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_server_rejects_second_instance_on_same_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = CuemeshEmbedded::attach_or_start(EmbeddedConfig {
+            home: Some(tmp.path().to_path_buf()),
+            prefer_warm_daemon: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("first embedded cuemesh");
+
+        let err = CuemeshEmbedded::attach_or_start(EmbeddedConfig {
+            home: Some(tmp.path().to_path_buf()),
+            prefer_warm_daemon: Some(false),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .expect("second instance on same home must fail");
+        assert!(
+            err.contains("service lock"),
+            "expected service lock contention error, got: {err}"
+        );
+
+        first.shutdown().await;
+
+        let after_stop = CuemeshEmbedded::attach_or_start(EmbeddedConfig {
+            home: Some(tmp.path().to_path_buf()),
+            prefer_warm_daemon: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("restarting after clean shutdown should release lock");
+        after_stop.shutdown().await;
     }
 }

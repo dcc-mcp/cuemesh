@@ -121,10 +121,11 @@ pub unsafe extern "C" fn cuemesh_start_or_attach_v1(
             .enable_all()
             .build()
             .map_err(|e| format!("create tokio runtime: {e}"))?;
+        let timeout_secs = cfg.http_timeout_secs.unwrap_or(300).max(1);
         let embedded = rt.block_on(CuemeshEmbedded::attach_or_start(cfg))?;
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(timeout_secs))
             .build()
             .map_err(|e| format!("create loopback http client: {e}"))?;
         Ok(CuemeshHandle {

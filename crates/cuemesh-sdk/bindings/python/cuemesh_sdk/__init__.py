@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
@@ -86,6 +87,9 @@ class CuemeshClient:
         ep_raw = _take_c_str(self._lib, ep_ptr)
         if not self._handle:
             raise RuntimeError(err or "failed to start embedded cuemesh")
+        self._lock = threading.Condition()
+        self._closing = False
+        self._active_requests = 0
         self.endpoint: dict[str, Any] = json.loads(ep_raw) if ep_raw else {}
 
     def abi_version(self) -> Tuple[int, int, int]:
@@ -97,27 +101,44 @@ class CuemeshClient:
     def request(
         self, method: str, path: str, body: Optional[dict[str, Any]] = None
     ) -> Tuple[int, str]:
-        body_bytes = json.dumps(body).encode("utf-8") if body is not None else None
-        resp_ptr = ctypes.c_void_p()
-        err_ptr = ctypes.c_void_p()
-        status = self._lib.cuemesh_http_request_v1(
-            self._handle,
-            method.encode("utf-8"),
-            path.encode("utf-8"),
-            body_bytes,
-            ctypes.byref(resp_ptr),
-            ctypes.byref(err_ptr),
-        )
-        err = _take_c_str(self._lib, err_ptr)
-        resp = _take_c_str(self._lib, resp_ptr)
-        if status < 0:
-            raise RuntimeError(err or f"cuemesh request failed (rc={status})")
-        return status, resp
+        with self._lock:
+            if self._closing or not self._handle:
+                raise RuntimeError("cuemesh client is closed")
+            handle = self._handle
+            self._active_requests += 1
+        try:
+            body_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+            resp_ptr = ctypes.c_void_p()
+            err_ptr = ctypes.c_void_p()
+            status = self._lib.cuemesh_http_request_v1(
+                handle,
+                method.encode("utf-8"),
+                path.encode("utf-8"),
+                body_bytes,
+                ctypes.byref(resp_ptr),
+                ctypes.byref(err_ptr),
+            )
+            err = _take_c_str(self._lib, err_ptr)
+            resp = _take_c_str(self._lib, resp_ptr)
+            if status < 0:
+                raise RuntimeError(err or f"cuemesh request failed (rc={status})")
+            return status, resp
+        finally:
+            with self._lock:
+                self._active_requests -= 1
+                if self._active_requests == 0:
+                    self._lock.notify_all()
 
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self._lib.cuemesh_stop_v1(self._handle)
+        with self._lock:
+            if getattr(self, "_closing", False) or not getattr(self, "_handle", None):
+                return
+            self._closing = True
+            while self._active_requests > 0:
+                self._lock.wait()
+            handle = self._handle
             self._handle = None
+        self._lib.cuemesh_stop_v1(handle)
 
     def __enter__(self) -> "CuemeshClient":
         return self

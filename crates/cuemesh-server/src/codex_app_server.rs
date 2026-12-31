@@ -343,7 +343,36 @@ fn visual_thread_max_turns() -> u32 {
         .unwrap_or(DEFAULT_VISUAL_THREAD_MAX_TURNS)
 }
 
-fn append_codex_lean_planner_overrides(command: &mut Vec<String>) {
+fn configured_codex_mcp_server_names(codex_home: Option<&std::path::Path>) -> Vec<String> {
+    let home = codex_home.map(std::path::PathBuf::from).or_else(|| {
+        std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(|p| std::path::PathBuf::from(p).join(".codex"))
+            })
+    });
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
+        return Vec::new();
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return Vec::new();
+    };
+    doc.get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .map(|tbl| tbl.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn append_codex_lean_planner_overrides_for_home(
+    command: &mut Vec<String>,
+    codex_home: Option<&std::path::Path>,
+) {
     if !is_codex_app_server_command(command) {
         return;
     }
@@ -361,6 +390,29 @@ fn append_codex_lean_planner_overrides(command: &mut Vec<String>) {
             command.push(kv.into());
         }
     }
+    for name in configured_codex_mcp_server_names(codex_home) {
+        let key_segment = if name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            name
+        } else {
+            serde_json::to_string(&name).unwrap_or_else(|_| format!("\"{name}\""))
+        };
+        let prefix = format!("mcp_servers.{key_segment}.enabled=");
+        let already_set = command
+            .windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1].starts_with(&prefix));
+        if !already_set {
+            command.push("-c".into());
+            command.push(format!("{prefix}false"));
+        }
+    }
+}
+
+#[cfg(test)]
+fn append_codex_lean_planner_overrides(command: &mut Vec<String>) {
+    append_codex_lean_planner_overrides_for_home(command, None);
 }
 
 fn append_codex_cli_model_overrides(
@@ -925,7 +977,22 @@ pub(super) async fn prompt<'a>(
             command.extend(mcp_config_args.iter().cloned());
         }
         if lean_planner {
-            append_codex_lean_planner_overrides(command);
+            let codex_home = effective_entry
+                .extra
+                .get("codex_home")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    effective_entry
+                        .extra
+                        .get("env")
+                        .and_then(Value::as_object)
+                        .and_then(|env| env.get("CODEX_HOME"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::Path::new);
+            append_codex_lean_planner_overrides_for_home(command, codex_home);
         }
         append_codex_cli_model_overrides(command, effective_model, effective_effort);
     }
@@ -1062,27 +1129,25 @@ pub(super) async fn prompt<'a>(
         None => None,
     };
     if let Some(mut entry_warm) = warm_candidate.take() {
-        let recently_used_alive = lean_planner
-            && entry_warm.last_used.elapsed() < Duration::from_secs(20)
-            && entry_warm
-                .process
-                .child
-                .id()
-                .is_some_and(cuemesh_lifecycle::is_alive);
-        let alive = if recently_used_alive {
-            true
-        } else {
-            let ping_id = entry_warm.next_rpc_id;
-            entry_warm.next_rpc_id = entry_warm.next_rpc_id.wrapping_add(1).max(4);
+        let ping_id = entry_warm.next_rpc_id;
+        entry_warm.next_rpc_id = entry_warm.next_rpc_id.wrapping_add(1).max(4);
+        let probe_timeout =
+            if lean_planner && entry_warm.last_used.elapsed() < Duration::from_secs(20) {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(10)
+            };
+        let alive = tokio::time::timeout(
+            probe_timeout,
             exchange(
                 &mut entry_warm.process,
                 ping_id,
                 "config/read",
                 json!({ "cwd": effective_cwd, "includeLayers": false }),
-            )
-            .await
-            .is_ok()
-        };
+            ),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok());
         if alive {
             warm_candidate = Some(entry_warm);
         } else {
@@ -1122,23 +1187,31 @@ pub(super) async fn prompt<'a>(
                 "sandbox": sandbox_mode,
                 "approvalPolicy": approval_policy,
                 "developerInstructions": instructions,
-                "baseInstructions": LEAN_PLANNER_BASE_INSTRUCTIONS,
             });
+            if let Some(specs) = specs {
+                thread_params["dynamicTools"] = json!(specs);
+            }
+            if lean_planner {
+                thread_params["baseInstructions"] = json!(LEAN_PLANNER_BASE_INSTRUCTIONS);
+            }
             if let Some(model) = effective_model {
                 thread_params["model"] = json!(model);
             }
-            if let Some(effort) = effective_effort {
-                thread_params["config"] = json!({"model_reasoning_effort": effort});
+            if let Some(cfg) = build_thread_config(effective_effort, strict_scoped) {
+                thread_params["config"] = cfg;
             }
-            match exchange(
-                &mut reused.process,
-                rotate_rpc_id,
-                "thread/start",
-                thread_params,
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                exchange(
+                    &mut reused.process,
+                    rotate_rpc_id,
+                    "thread/start",
+                    thread_params,
+                ),
             )
             .await
             {
-                Ok(thread) => {
+                Ok(Ok(thread)) => {
                     if let Some(tid) = thread["thread"]["id"].as_str() {
                         reused.thread_id = tid.to_owned();
                         if !thread["model"].is_null() {
@@ -1150,8 +1223,8 @@ pub(super) async fn prompt<'a>(
                         reused.turns_on_thread = 0;
                     }
                 }
-                Err(_) => {
-                    // Fall through with existing thread if rotation was rejected.
+                Ok(Err(_)) | Err(_) => {
+                    // Fall through with existing thread if rotation was rejected or timed out.
                 }
             }
         }
@@ -5498,5 +5571,27 @@ for raw in sys.stdin:
         let mut non_codex = vec!["claude".to_owned(), "acp".to_owned()];
         append_codex_lean_planner_overrides(&mut non_codex);
         assert_eq!(non_codex.len(), 2);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[mcp_servers.dcc]\ncommand = \"dccmcp\"\n[mcp_servers.\"my.server\"]\ncommand = \"s\"\n",
+        )
+        .expect("write config.toml");
+        let mut with_cfg = vec!["codex".to_owned(), "app-server".to_owned()];
+        append_codex_lean_planner_overrides_for_home(&mut with_cfg, Some(dir.path()));
+        assert!(with_cfg
+            .windows(2)
+            .any(|p| p == ["-c", "mcp_servers.dcc.enabled=false"]));
+        assert!(with_cfg
+            .windows(2)
+            .any(|p| p == ["-c", "mcp_servers.\"my.server\".enabled=false"]));
+        let len_once = with_cfg.len();
+        append_codex_lean_planner_overrides_for_home(&mut with_cfg, Some(dir.path()));
+        assert_eq!(
+            with_cfg.len(),
+            len_once,
+            "per-server disables must be idempotent"
+        );
     }
 }
