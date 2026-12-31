@@ -40,6 +40,7 @@ struct PendingApprovalEntry {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApprovalInspect {
+    pub(crate) registration: Uuid,
     pub(crate) bound_call: Option<String>,
     pub(crate) run_id: String,
     pub(crate) approval_id: String,
@@ -196,15 +197,37 @@ fn classify_entry_option(
 fn task_bound_call(task: &TaskRecord) -> Option<String> {
     task.context
         .as_ref()
-        .filter(|ctx| ctx["kind"] == "dcc" && task.source == "live")
+        .filter(|_| task.source == "live")
         .and_then(|ctx| ctx["attrs"]["call_id"].as_str())
+        .filter(|id| !id.trim().is_empty())
         .map(str::to_owned)
+}
+
+// A one-turn spoken answer must never be widened to an "always" or session option.
+fn one_time_voice_option(option: &ApprovalOptionView) -> bool {
+    ![
+        option.kind.as_deref().unwrap_or_default(),
+        &option.id,
+        &option.label,
+    ]
+    .iter()
+    .any(|raw| {
+        let key: String = raw
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        key.contains("always")
+            || key.contains("forsession")
+            || key.contains("forthissession")
+            || key.contains("permanent")
+    })
 }
 
 pub(super) fn has_allow_option(request: &Value) -> bool {
     parse_permission_options(request)
         .iter()
-        .any(is_one_time_allow_option)
+        .any(|opt| is_one_time_allow_option(opt) && one_time_voice_option(opt))
 }
 
 fn verified_read_only_scope(params: &Value) -> bool {
@@ -262,6 +285,7 @@ fn sanitize_command_execution(params: &Value) -> Option<Value> {
 
 /// A checked selection; commit still fences expiry, call closure and run cancellation.
 pub(crate) struct PreparedApproval {
+    require_unique_voice: bool,
     slot: Arc<ApprovalSlot>,
     task: TaskRecord,
     chosen: Option<String>,
@@ -271,6 +295,23 @@ pub(crate) struct PreparedApproval {
     decided_by: String,
     approval_kind: Option<String>,
     command_execution: Option<Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VoiceChoiceError {
+    Foreign,
+    Ambiguous,
+}
+
+impl PreparedApproval {
+    pub(crate) fn matches_registration(&self, pending: &PendingApprovalInspect) -> bool {
+        self.slot.resolution_id == pending.registration
+    }
+
+    pub(crate) fn spoken(mut self) -> Self {
+        self.require_unique_voice = true;
+        self
+    }
 }
 
 impl PendingRunApprovals {
@@ -299,51 +340,72 @@ impl PendingRunApprovals {
         });
     }
 
+    #[cfg(test)]
     pub(crate) async fn peek_for_call(
         &self,
         session_id: &str,
         bound_call: Option<&str>,
     ) -> Option<PendingApprovalInspect> {
-        let now_unix = Utc::now().timestamp();
+        self.voice_candidate(session_id, bound_call, None)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// An unqualified spoken answer addresses exactly one active registration.
+    /// An explicit card selection must match both IDs within this call.
+    pub(crate) async fn voice_candidate(
+        &self,
+        session_id: &str,
+        bound_call: Option<&str>,
+        explicit: Option<(&str, &str)>,
+    ) -> Result<Option<PendingApprovalInspect>, VoiceChoiceError> {
+        let now = Utc::now().timestamp();
         let guard = self.0.lock().await;
-        guard
-            .iter()
-            .filter(|(_, entry)| entry.session_id == session_id && entry.expires_at_unix > now_unix)
-            // A different call's card can only be used to reject a misdirected
-            // voice decision. It must never hide this call's own pending card.
-            .min_by_key(|(_, entry)| {
-                (
-                    entry.bound_call.as_deref() != bound_call,
-                    entry.expires_at_unix,
-                )
-            })
-            .map(|((run_id, approval_id), entry)| {
-                let allow_option_id = entry
-                    .options
-                    .iter()
-                    .find(|o| {
-                        classify_entry_option(entry, o) == Some("allow")
-                            && is_one_time_allow_option(o)
-                    })
-                    .map(|o| o.id.clone());
-                let deny_option_id = entry
-                    .options
-                    .iter()
-                    .find(|o| classify_entry_option(entry, o) == Some("deny"))
-                    .map(|o| o.id.clone());
-                PendingApprovalInspect {
-                    bound_call: entry.bound_call.clone(),
-                    run_id: run_id.clone(),
-                    approval_id: approval_id.clone(),
-                    title: entry.title.clone(),
-                    detail: entry.detail.clone(),
-                    verified_read_only: entry.verified_read_only,
-                    approval_kind: entry.approval_kind.clone(),
-                    command_execution: entry.command_execution.clone(),
-                    allow_option_id,
-                    deny_option_id,
-                }
-            })
+        let mut foreign = false;
+        let mut selected = None;
+        for ((run_id, approval_id), entry) in guard.iter() {
+            if entry.session_id != session_id
+                || entry.expires_at_unix <= now
+                || entry.sender.is_closed()
+                || explicit.is_some_and(|(run, id)| run != run_id || id != approval_id)
+            {
+                continue;
+            }
+            if entry.bound_call.as_deref() != bound_call {
+                foreign = true;
+                continue;
+            }
+            if selected.is_some() {
+                return Err(VoiceChoiceError::Ambiguous);
+            }
+            let choice = |decision| {
+                let mut matches = entry.options.iter().filter(|o| {
+                    one_time_voice_option(o)
+                        && classify_entry_option(entry, o) == Some(decision)
+                        && (decision != "allow" || is_one_time_allow_option(o))
+                });
+                let option = matches.next()?;
+                matches.next().is_none().then(|| option.id.clone())
+            };
+            selected = Some(PendingApprovalInspect {
+                registration: entry.slot.resolution_id,
+                approval_kind: entry.approval_kind.clone(),
+                command_execution: entry.command_execution.clone(),
+                bound_call: entry.bound_call.clone(),
+                run_id: run_id.clone(),
+                approval_id: approval_id.clone(),
+                title: entry.title.clone(),
+                detail: entry.detail.clone(),
+                verified_read_only: entry.verified_read_only,
+                allow_option_id: choice("allow"),
+                deny_option_id: choice("deny"),
+            });
+        }
+        if selected.is_none() && foreign {
+            return Err(VoiceChoiceError::Foreign);
+        }
+        Ok(selected)
     }
 
     /// Resolve a pending ACP run approval while enforcing agreement with an
@@ -549,6 +611,7 @@ impl PendingRunApprovals {
             dcc_context::verify_run_host(state, &task).await?;
         }
         Ok(Some(PreparedApproval {
+            require_unique_voice: false,
             slot,
             task,
             chosen: Some(chosen),
@@ -574,7 +637,8 @@ impl PendingRunApprovals {
         let (slot, attempt, expires_at_unix, approval_kind, command_execution) = {
             let map = self.0.lock().await;
             let entry = map.get(&key).ok_or_else(missing)?;
-            if entry.bound_call != pending.bound_call
+            if entry.slot.resolution_id != pending.registration
+                || entry.bound_call != pending.bound_call
                 || entry
                     .options
                     .iter()
@@ -599,6 +663,7 @@ impl PendingRunApprovals {
         self.commit_decision(
             state,
             PreparedApproval {
+                require_unique_voice: true,
                 slot,
                 task,
                 expires_at_unix,
@@ -710,6 +775,21 @@ impl PendingRunApprovals {
                 .current(&pending)
                 .filter(|e| active(e))
                 .ok_or_else(missing)?;
+            // A second card can arrive while the native host is being verified.
+            // Never change which request a spoken decision would address.
+            if prepared.require_unique_voice
+                && pending.values().any(|other| {
+                    !Arc::ptr_eq(&other.slot, slot)
+                        && other.session_id == entry.session_id
+                        && other.bound_call == entry.bound_call
+                        && other.expires_at_unix > Utc::now().timestamp()
+                        && !other.sender.is_closed()
+                })
+            {
+                return Err(ServerError::InvalidRequest(
+                    "Choose one pending approval card".into(),
+                ));
+            }
             entry.expires_at_unix
         };
 

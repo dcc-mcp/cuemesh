@@ -47,16 +47,15 @@ pub(crate) async fn post_control(
         ));
     }
     if let Signal::ApprovalDecision(decision) = &signal {
-        let scope = call.dcc_target.as_ref().map(|_| call_id.as_str());
         let pending = state
             .pending_run_approvals
-            .peek_for_call(&call.session_id, scope)
+            .voice_candidate(
+                &call.session_id,
+                Some(&call_id),
+                Some((&run, &decision.approval_id)),
+            )
             .await
-            .filter(|card| {
-                card.run_id == run
-                    && card.approval_id == decision.approval_id
-                    && card.bound_call.as_deref() == scope
-            })
+            .map_err(|_| missing())?
             .ok_or_else(missing)?;
         let choice = decision.decision.as_deref().ok_or_else(|| {
             ServerError::InvalidRequest("explicit voice decision required".into())
@@ -104,6 +103,7 @@ pub(crate) async fn post_control(
                 &meta.actor,
             )
             .await?
+            .filter(|prepared| prepared.matches_registration(&pending))
             .ok_or_else(missing)?;
         // Preserve the spoken decision path's lock order: slow host verification
         // happens before the interrupt and admission locks.

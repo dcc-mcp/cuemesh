@@ -46,6 +46,12 @@ pub(super) fn read(db: &Connection, event: &ControlEvent) -> Result<Option<Value
     let mut result = receipt.ok_or(PersistError::Conflict(
         "control already received; check its outcome before continuing",
     ))?;
+    if result["control"] == "approval" && result["approvalResolved"].is_boolean() {
+        // Rebuild ownership from the receipt row. A later call may read this
+        // receipt, but it must never impersonate the call that made it.
+        result["sessionId"] = json!(event.session_id);
+        result["callId"] = json!(origin);
+    }
     if origin != event.call_id {
         result["replayed"] = json!(true);
         result["sourceCallId"] = json!(origin);
@@ -88,6 +94,21 @@ pub(super) fn apply(
             // Whitelist scalar control fields. Exclude transcripts, prompt
             // context, snapshots, tool arguments and voice/video bindings.
             let mut ack = json!({});
+            if receipt["control"] == "approval"
+                && receipt["approvalId"].is_string()
+                && receipt["sessionId"].as_str() == Some(event.session_id.as_str())
+                && receipt["callId"].as_str() == Some(event.call_id.as_str())
+            {
+                if let Some(run) = receipt["runId"].as_str().filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 256
+                        && value.bytes().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':')
+                        })
+                }) {
+                    ack["runId"] = json!(run);
+                }
+            }
             for name in [
                 "control",
                 "accepted",
