@@ -1,6 +1,6 @@
 use super::*;
 use crate::personal::autonomy_api::{put_proactive_config, save_autonomy_task};
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::Json;
 use chrono::{Duration, TimeZone};
 use cuemesh_core::Directory;
@@ -107,7 +107,7 @@ fn enable(state: &AppState) -> std::path::PathBuf {
 
 async fn configure(state: &AppState, fields: Value) {
     let _ = put_proactive_config(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         Path("lead".into()),
         Json(serde_json::from_value(fields).unwrap()),
     )
@@ -134,9 +134,13 @@ async fn wait_for_blender(state: &AppState) {
         "trigger_kind":"dcc_online", "target_dcc":" Blender ", "due_at":"2099-01-01T00:00:00Z"
     }))
     .unwrap();
-    let _ = save_autonomy_task(State(state.clone()), Path("lead".into()), Json(request))
-        .await
-        .unwrap();
+    let _ = save_autonomy_task(
+        crate::accounts::ScopedState(state.clone()),
+        Path("lead".into()),
+        Json(request),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

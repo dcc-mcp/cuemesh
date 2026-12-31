@@ -196,7 +196,7 @@ fn cron_matches_in_the_schedules_explicit_timezone() {
 #[tokio::test]
 async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
     use super::autonomy_api::save_personal_schedule;
-    use axum::extract::{Path, State};
+    use axum::extract::Path;
     use axum::Json;
 
     let (_tmp, state) = pairing_test_state().await;
@@ -209,7 +209,7 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
     };
 
     let bad = save_personal_schedule(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         path(),
         req(json!({
             "name": "tz", "schedule_expr": "0 9 * * *", "prompt": "check",
@@ -224,7 +224,7 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
     );
 
     let created = save_personal_schedule(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         path(),
         req(json!({
             "name": "tz", "schedule_expr": "0 9 * * *", "prompt": "check",
@@ -238,7 +238,7 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
 
     // Omitting timezone on an update preserves the existing explicit timezone.
     let preserved = save_personal_schedule(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         path(),
         req(json!({
             "id": id, "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check"
@@ -251,7 +251,7 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
 
     // Explicit "" also clears the timezone back to host-local time.
     let cleared_blank = save_personal_schedule(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         path(),
         req(json!({
             "id": id, "name": "tz", "schedule_expr": "0 11 * * *", "prompt": "check",
@@ -264,7 +264,7 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
 
     // Restore, then clear with explicit null.
     let restored = save_personal_schedule(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         path(),
         req(json!({
             "id": id, "name": "tz", "schedule_expr": "0 12 * * *", "prompt": "check",
@@ -276,7 +276,7 @@ async fn http_schedule_api_validates_and_persists_an_explicit_timezone() {
     assert_eq!(restored.0["schedules"][0]["timezone"], "Europe/Paris");
 
     let cleared = save_personal_schedule(
-        State(state.clone()),
+        crate::accounts::ScopedState(state.clone()),
         path(),
         req(json!({
             "id": id, "name": "tz", "schedule_expr": "0 10 * * *", "prompt": "check",
@@ -726,7 +726,12 @@ async fn schedule_revision_guards_stale_writes_and_run_now() {
     let (_tmp, state) = pairing_test_state().await;
     let root = super::workspace::workspace_root(&state, "lead");
     super::workspace::ensure_workspace_dirs(&root).unwrap();
-    let app = super::routes(&state).with_state(state.clone());
+    let app = super::routes(&state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::authenticate,
+        ))
+        .with_state(state.clone());
 
     let post_json = |uri: String, payload: Option<serde_json::Value>| {
         let app = app.clone();

@@ -55,9 +55,24 @@ owner/account store. Request bodies never select a target account.
 
 ### 1. Explicit Identity, Client Binding & Revocation
 
-- Owner-scoped personal routes are protected by `require_personal_owner`.
+- Account-local personal routes (`timeline`, `runs`, `lanes`, `steer`,
+  `schedules`, `autonomy/tasks`, `proactive`, `memory`, `identity`, `compact`,
+  `episodes`, and `traces`) are protected by `require_personal_account` and
+  extract `ScopedState` so every read, write, and background tick stays bound
+  to the verified principal's `AccountScope` (ADR 0008).
+  - Instance owner tokens (`roles` containing `"owner"`) continue to access
+    the default local scope via `require_instance_owner`.
+  - Isolated account bearer tokens (`cm_acct_<id>_<secret>`) are authorized
+    for their own account only when `subject_id` and `tenant_id` match the
+    resolved `AccountScope` and `scopes` include `account:read` (for `GET` /
+    `HEAD`) or `account:write` (for mutations). Request bodies and path agent
+    IDs never select a target account.
+- Host-level personal routes (`projects`, `watchers`, `wecom`, `wechat`,
+  `github`, `ecosystem`) and `/api/v1/accounts` administration endpoints remain
+  strictly owner-only (`require_personal_owner` / `require_owner`).
 - Missing, malformed, or revoked credentials are rejected with `401 Unauthorized`
-  before mutating runs, schedules, or memory.
+  before mutating runs, schedules, or memory. Insufficient scope returns
+  `403 Forbidden`.
 - Thin clients authenticate independently and never share local vault secrets
   or bypass owner authorization.
 

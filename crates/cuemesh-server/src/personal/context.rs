@@ -2,7 +2,7 @@ use super::lanes::ensure_personal_session;
 use super::types::*;
 use super::workspace::*;
 use crate::{now, redact_secrets, AppState, MessageRecord, ServerError, TaskRecord};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
@@ -777,7 +777,7 @@ pub(crate) async fn recall_endpoint(
 }
 
 pub(crate) async fn compact_now(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let session = ensure_personal_session(&state, &agent_id).await?;
@@ -823,7 +823,7 @@ pub(crate) async fn compact_now(
 }
 
 pub(crate) async fn delete_episode(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((agent_id, ep_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);

@@ -69,9 +69,8 @@ class MemoryContracts(unittest.TestCase):
         source = self.save(alice)
         self.assertEqual(record(alice, **SAVE)["source"], source)
         self.denied(409, record, alice, **dict(SAVE, text="changed"))
-        for method, route in (("GET", "memory"), ("GET", "memory/file"), ("PUT", "identity"),
-                              ("POST", "memory/query"), ("POST", "memory/update"),
-                              ("GET", "timeline"), ("GET", "wecom/installations")):
+        for method, route in (("POST", "memory/query"), ("GET", "wecom/installations"),
+                              ("GET", "watchers"), ("GET", "projects")):
             self.denied(401, alice.request, method, "/api/v1/personal/maya/" + route)
         self.denied(401, record, client(owner, None), **SEARCH)
         self.denied(422, record, bob, **SEARCH, scope="alice")

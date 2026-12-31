@@ -4,7 +4,7 @@ use crate::{
     conversations, custom_agents, now, run_control, run_options, steer, AppState, MessageRecord,
     ServerError, SessionRecord, TurnRequest,
 };
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
@@ -45,7 +45,7 @@ pub(crate) struct TimelineQuery {
 }
 
 pub(crate) async fn get_timeline(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<Json<Value>, ServerError> {
@@ -497,7 +497,7 @@ pub(crate) async fn start_personal_run(
 }
 
 pub(crate) async fn list_personal_lanes(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let session = ensure_personal_session(&state, &agent_id).await?;
@@ -574,7 +574,7 @@ pub(crate) struct SteerPersonalRunRequest {
 }
 
 pub(crate) async fn steer_personal_run(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     axum::Extension(principal): axum::Extension<cuemesh_core::platform::Principal>,
     Path((agent_id, run_id)): Path<(String, String)>,
     Json(req): Json<SteerPersonalRunRequest>,
