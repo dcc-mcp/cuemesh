@@ -1888,6 +1888,18 @@ pub(super) async fn prompt<'a>(
                                     _ => reusable = false,
                                 }
                             }
+                            // A turn can finish after emitting `item/started` without a
+                            // matching `item/completed`. Settle any still-open commands
+                            // as `unknown` (`transport_disconnect`) with no exit code so
+                            // `/runs/{id}/commands` and event replay never report them
+                            // as permanently `running`, and avoid reusing that warm
+                            // process.
+                            if !active_commands.is_empty() {
+                                reusable = false;
+                                active_commands
+                                    .flush_disconnected(Some(sink), "codex-app-server")
+                                    .await;
+                            }
                             return Ok(output);
                         }
                         let turn_err = event["turn"]["error"]["message"]
@@ -5152,5 +5164,199 @@ for raw in sys.stdin:
         let opts = human["options"].as_array().unwrap();
         assert_eq!(opts.len(), 2);
         assert!(opts.iter().all(|o| o["optionId"] != "acceptForSession"));
+    }
+
+    #[tokio::test]
+    async fn codex_turn_completed_settles_open_commands_as_unknown_without_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_codex_cmd.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+emit_complete = os.environ.get("MOCK_EMIT_COMPLETE", "0") == "1"
+cmd_id = os.environ.get("MOCK_CMD_ID", "cmd-open-1")
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "mock-codex"}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({
+            "id": rid,
+            "result": {
+                "thread": {"id": "thr-cmd-1"},
+                "model": "gpt-5.4",
+                "reasoningEffort": "medium",
+                "cwd": "/native/repo",
+                "sandbox": {"type": "readOnly"},
+                "approvalPolicy": "on-request"
+            }
+        }), flush=True)
+    elif method == "turn/start":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        print(json.dumps({
+            "method": "item/started",
+            "params": {
+                "threadId": tid,
+                "turnId": "turn-1",
+                "item": {
+                    "id": cmd_id,
+                    "type": "commandExecution",
+                    "command": "Write-Output probe",
+                    "status": "inProgress"
+                }
+            }
+        }), flush=True)
+        if emit_complete:
+            print(json.dumps({
+                "method": "item/completed",
+                "params": {
+                    "threadId": tid,
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": cmd_id,
+                        "type": "commandExecution",
+                        "command": "Write-Output probe",
+                        "status": "completed",
+                        "exitCode": 0,
+                        "aggregatedOutput": "probe\n"
+                    }
+                }
+            }), flush=True)
+        print(json.dumps({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": tid, "turnId": "turn-1", "delta": "done"}
+        }), flush=True)
+        print(json.dumps({
+            "method": "turn/completed",
+            "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}
+        }), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+
+        let python = crate::agent_env::fixture_python();
+        for (task_id, cmd_id, emit_complete) in [
+            ("codex-open-cmd", "cmd-open-1", false),
+            ("codex-closed-cmd", "cmd-done-1", true),
+        ] {
+            let store = cuemesh_persist::SqliteStore::open_memory().unwrap();
+            store.migrate().await.unwrap();
+            let approvals = run_approvals::PendingRunApprovals::default();
+            let pool = WarmSessions::default();
+            let session = new_session("codex-agent");
+            store.upsert_session(&session).await.unwrap();
+            let at = now();
+            let mut task: TaskRecord = serde_json::from_value(json!({
+                "id": task_id,
+                "agent_id": "codex-agent",
+                "session_id": session.id,
+                "source": "web",
+                "kind": "prompt",
+                "prompt": "run probe",
+                "execution_dir": dir.path(),
+                "status": "queued",
+                "attempts": 0,
+                "max_attempts": 1,
+                "run_after": at,
+                "created_at": at,
+                "updated_at": at
+            }))
+            .unwrap();
+            store.enqueue_task(&task, None).await.unwrap();
+            task = store
+                .claim_next_task(&at, &timestamp_after_seconds(120), "worker")
+                .await
+                .unwrap()
+                .unwrap();
+            let user = conversations::message_record(&session.id, "user", "run probe");
+            assert!(store.prepare_prompt_attempt(&task, &user).await.unwrap());
+            let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+                "command": [python, script],
+                "cwd": dir.path(),
+                "env": {
+                    "MOCK_CMD_ID": cmd_id,
+                    "MOCK_EMIT_COMPLETE": if emit_complete { "1" } else { "0" }
+                }
+            }))
+            .unwrap();
+            let privacy = crate::stream_privacy::Stream::default();
+            let sink = DeltaSink {
+                store: &store,
+                task: &task,
+                approvals: &approvals,
+                media: None,
+                privacy: &privacy,
+                receipts: None,
+            };
+            let output = prompt(
+                &agent_env::Launch::default(),
+                None,
+                None,
+                &entry,
+                None,
+                &[],
+                &json!([{"type": "text", "text": "run probe"}]),
+                sink,
+                &user,
+                Some((&pool, accounts::DEFAULT_ACCOUNT_ID)),
+                None,
+                None,
+            )
+            .await
+            .expect("codex prompt should finish");
+            assert_eq!(output, "done");
+
+            let events = store
+                .event_page(&session.id, Some(&task.id), -1)
+                .await
+                .unwrap();
+            let folded = command_receipts::fold_receipts(&events, None, Some(task.attempts));
+            assert_eq!(folded.len(), 1, "case={task_id}");
+            assert_eq!(folded[0].command_id, cmd_id, "case={task_id}");
+            assert_eq!(folded[0].run_id, task.id, "case={task_id}");
+            assert_eq!(folded[0].attempt, task.attempts, "case={task_id}");
+            assert_eq!(folded[0].runtime, "codex-app-server", "case={task_id}");
+            if emit_complete {
+                assert_eq!(folded[0].state, command_receipts::CommandState::Exited);
+                assert_eq!(folded[0].exit_code, Some(0));
+                assert_eq!(
+                    folded[0].termination_reason,
+                    Some(command_receipts::TerminationReason::Exit)
+                );
+            } else {
+                assert_eq!(folded[0].state, command_receipts::CommandState::Unknown);
+                assert_eq!(folded[0].event_status(), "unknown");
+                assert_eq!(folded[0].exit_code, None);
+                assert_eq!(
+                    folded[0].termination_reason,
+                    Some(command_receipts::TerminationReason::TransportDisconnect)
+                );
+                assert!(
+                    events.iter().any(|ev| {
+                        ev.event_type == "prompt.tool.completed"
+                            && ev.data["tool_id"] == cmd_id
+                            && ev.data["status"] == "unknown"
+                            && ev.data["command_receipt"]["state"] == "unknown"
+                            && ev.data["command_receipt"]["termination_reason"]
+                                == "transport_disconnect"
+                            && ev.data["command_receipt"].get("exit_code").is_none()
+                    }),
+                    "expected prompt.tool.completed unknown receipt event"
+                );
+            }
+            assert_eq!(
+                pool.0.lock().await.is_empty(),
+                !emit_complete,
+                "unconfirmed command must not leave warm session reusable (case={task_id})"
+            );
+            pool.close_all().await;
+        }
     }
 }
