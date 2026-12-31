@@ -10,7 +10,7 @@ use chrono::Utc;
 use http::{request::Builder, Request, StatusCode};
 use p256::{
     ecdsa::{signature::Signer, Signature, SigningKey},
-    elliptic_curve::rand_core::OsRng,
+    elliptic_curve::Generate,
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -36,12 +36,12 @@ impl Key {
     fn new(kid: &'static str) -> Self {
         Self {
             kid,
-            signing: SigningKey::random(&mut OsRng),
+            signing: SigningKey::generate(),
         }
     }
 
     fn jwk(&self) -> Value {
-        let point = self.signing.verifying_key().to_encoded_point(false);
+        let point = self.signing.verifying_key().to_sec1_point(false);
         json!({
             "kty":"EC", "crv":"P-256", "kid":self.kid, "alg":"ES256",
             "use":"sig", "key_ops":["verify"],
