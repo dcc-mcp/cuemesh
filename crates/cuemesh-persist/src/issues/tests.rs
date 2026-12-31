@@ -370,21 +370,20 @@ fn retention_preserves_newest_ids_for_tied_timestamps() {
     );
 }
 
+fn record_trace(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(_, sql) = event {
+        STATEMENTS.with(|v| v.borrow_mut().push(sql.to_owned()));
+    }
+}
+
 fn traced<T>(db: &mut Connection, operation: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
     STATEMENTS.with(|v| v.borrow_mut().clear());
-    if let Some(sqlite) = db.sqlite() {
-        sqlite.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let TraceEvent::Stmt(_, sql) = event {
-                    STATEMENTS.with(|v| v.borrow_mut().push(sql.to_owned()));
-                }
-            }),
-        );
+    if let Some(sqlite) = db.sqlite_mut() {
+        let _ = sqlite.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_trace));
     }
     let value = operation(db);
-    if let Some(sqlite) = db.sqlite() {
-        sqlite.trace_v2(TraceEventCodes::empty(), None);
+    if let Some(sqlite) = db.sqlite_mut() {
+        let _ = sqlite.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>);
     }
     let statements = STATEMENTS.with(|v| std::mem::take(&mut *v.borrow_mut()));
     (value, statements)

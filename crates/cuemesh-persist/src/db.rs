@@ -258,6 +258,14 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn sqlite_mut(&mut self) -> Option<&mut rusqlite::Connection> {
+        match &mut self.inner {
+            Backend::Sqlite(connection) => Some(connection),
+            Backend::Postgres(_) => None,
+        }
+    }
+
     pub(super) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
         let values = params.values()?;
         match &self.inner {
