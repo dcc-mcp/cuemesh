@@ -347,6 +347,7 @@ pub(crate) async fn cancel(
         .store
         .get_task(run)
         .await?
+        .map(sanitize_task_receipt)
         .ok_or_else(|| ServerError::NotFound(run.into()))
 }
 

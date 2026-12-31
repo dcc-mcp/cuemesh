@@ -122,6 +122,24 @@ text prompt. Reading historical image metadata does not transfer image bytes.
 - `POST /api/v1/external-sessions/{source}/{external_id}/continue` — auto-routed
   bidirectional `resume` or one-way `fork`.
 
+### Delivery Assessment & Unsupported IDE/App Boundary
+
+Cross-client delivery distinguishes four explicit states (`delivery_assessment.status`
+and CLI transport errors) while retaining exact `provider`, `origin`, `transport`,
+`native_thread_id`, and `account_scope`:
+
+| Status | Meaning |
+| --- | --- |
+| `management_service_unavailable` | Configured CueMesh management service cannot be reached (connection refused or timeout). Check `cuemesh daemon status` or pass `--url`. |
+| `session_not_visible` | Exact native thread ID is not visible in the registered provider roots for the current account scope. Title-based fallback is disabled. |
+| `native_read_only_unsupported` | Upstream does not expose a safe native writeback transport for this `(provider, origin, transport)` pair (for example, Antigravity App/IDE conversations return `-32002`). Blocks native writeback and internal storage mutation only; it does not block a fork. A continue request without `mode`, or with `mode: "fork"`, still creates a digest-backed CueMesh fork. Send `mode: "resume"` to reject the request instead. With `mode` omitted, a `transport` that differs from the session transport is rejected before any fork. |
+| `authorized_native_write` | Supported native transport matches this exact provider, origin, and thread ID. `same_thread_verified` remains `false` until the target native thread actually receives and acknowledges the turn. |
+
+**Antigravity App/IDE limitation**: App/IDE-origin conversations are read-only
+transcript snapshots (`discover_read: snapshot_only`, `native_send_resume: blocked`,
+`error_code: -32002`). CLI/ACP session paths cannot stand in for App/IDE-origin threads.
+Do not advertise completion until the same native thread confirms receipt.
+
 ### Built-In Turn MCP Tools (`cuemesh_automation`)
 
 - `list_external_providers`

@@ -1368,20 +1368,9 @@ pub(super) async fn prompt<'a>(
         Err(err) => {
             process.terminate().await;
             if let ServerError::ProviderTurnFailed(ref detail) = err {
-                if !session_id_owned.is_empty() {
-                    let ev = super::event(
-                        &session_id_owned,
-                        "prompt.provider_failed",
-                        json!({
-                            "run_id": sink.task.id,
-                            "attempt": sink.task.attempts,
-                            "provider": "codex-app-server",
-                            "status": "rejected",
-                            "error": detail,
-                        }),
-                    );
-                    let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
-                }
+                return Err(sink
+                    .record_provider_failure("codex-app-server", "rejected", detail, None)
+                    .await);
             }
             return Err(err);
         }
@@ -1502,7 +1491,7 @@ pub(super) async fn prompt<'a>(
             let mut output = String::new();
             let mut replies = replies::Replies::default();
             let mut last_turn_error: Option<String> = None;
-            let mut last_error_info: Value = Value::Null;
+            let mut last_error_info = None;
             let mut retry_error: Option<String> = None;
             let mut inbox = steer::Inbox::new(account_id);
             let mut pending: Option<(u32, String)> = None;
@@ -1572,10 +1561,14 @@ pub(super) async fn prompt<'a>(
                 )
                 .await?;
                 awaiting_approval = None;
-                // Form defaults and examples can contain credentials. Only the
-                // projected question belongs in the durable event ledger.
+                // Neither private form defaults nor failed responses belong in wire diagnostics.
                 if !session_id_owned.is_empty()
                     && value["method"] != "mcpServer/elicitation/request"
+                    && value["method"] != "error"
+                    && value.get("error").is_none()
+                    && !(value["method"] == "turn/completed"
+                        && (value["params"]["turn"]["status"] != "completed"
+                            || !value["params"]["turn"]["error"].is_null()))
                 {
                     if let Ok(raw) = serde_json::to_string(&value) {
                         context_budget::append_wire_frame(&session_id_owned, "rx", &raw);
@@ -1609,9 +1602,8 @@ pub(super) async fn prompt<'a>(
                                 retry_error = Some(msg.to_owned());
                             } else {
                                 last_turn_error = Some(msg.to_owned());
-                                if let Some(info) = err_obj.get("codexErrorInfo") {
-                                    last_error_info = info.clone();
-                                }
+                                last_error_info =
+                                    stream_privacy::failure::codex_info(&err_obj["codexErrorInfo"]);
                             }
                         }
                     }
@@ -1862,7 +1854,7 @@ pub(super) async fn prompt<'a>(
                                     emit_reply_promote_to_thought(Some(sink), &output).await?;
                                     output.clear();
                                     last_turn_error = None;
-                                    last_error_info = Value::Null;
+                                    last_error_info = None;
                                     retry_error = None;
                                     rejected = None;
                                     turn_id = next;
@@ -1907,26 +1899,14 @@ pub(super) async fn prompt<'a>(
                             .or(last_turn_error.take())
                             .or(retry_error.take())
                             .unwrap_or_else(|| format!("Codex turn ended with status '{status}'"));
-                        let clean_detail = redact_secrets(&detail);
-                        // Provider explicitly confirmed terminal failure: record `prompt.provider_failed`
-                        // so `turns::finish` preserves the real cause instead of masking it as an
-                        // unconfirmed crash (`needs_reconciliation`) and fencing the entire session.
-                        if !session_id_owned.is_empty() {
-                            let ev = super::event(
-                                &session_id_owned,
-                                "prompt.provider_failed",
-                                json!({
-                                    "run_id": sink.task.id,
-                                    "attempt": sink.task.attempts,
-                                    "provider": "codex-app-server",
-                                    "status": status,
-                                    "error": clean_detail,
-                                    "codex_error_info": last_error_info,
-                                }),
-                            );
-                            let _ = sink.store.append_prompt_delta(sink.task, &ev).await;
-                        }
-                        return Err(ServerError::ProviderTurnFailed(clean_detail));
+                        let info = stream_privacy::failure::codex_info(
+                            &event["turn"]["error"]["codexErrorInfo"],
+                        )
+                        .or(last_error_info);
+                        // Keep the definitive failure receipt so this attempt is never replayed.
+                        return Err(sink
+                            .record_provider_failure("codex-app-server", "failed", &detail, info)
+                            .await);
                     }
                     _ => {}
                 }
@@ -2068,7 +2048,7 @@ async fn exchange(
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(redact_secrets);
+                        .map(|message| stream_privacy::failure::diagnostic(message, None));
                     if let Some(msg) = rpc_msg {
                         return ServerError::ProviderTurnFailed(format!(
                             "Codex {method} failed: {msg}"

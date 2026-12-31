@@ -3665,7 +3665,8 @@ async fn finalize_live_run_failure(
     } else {
         msg
     };
-    let short_err: String = redact_secrets(msg).chars().take(240).collect();
+    let clean_msg = crate::stream_privacy::sanitize_error_diagnostic(msg);
+    let short_err: String = clean_msg.chars().take(240).collect();
     let should_announce = {
         let mut active = call.active_run.lock().await;
         if active.as_ref().is_some_and(|r| r.run_id == run_id) {
@@ -3679,7 +3680,7 @@ async fn finalize_live_run_failure(
                 json!({
                     "role": "assistant",
                     "runId": run_id,
-                    "text": msg,
+                    "text": clean_msg,
                     "failed": true,
                     "notificationSuppressed": !notify,
                 }),
