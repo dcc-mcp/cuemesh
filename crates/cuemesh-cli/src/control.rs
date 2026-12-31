@@ -203,7 +203,10 @@ pub enum Runtimes {
         id: String,
         #[arg(long)]
         format: Option<String>,
-        #[arg(long, help = "MCP surface mode: 'super-agent' (/mcp/super-agent) or 'legacy' (/mcp)")]
+        #[arg(
+            long,
+            help = "MCP surface mode: 'super-agent' (/mcp/super-agent) or 'legacy' (/mcp)"
+        )]
         mode: Option<String>,
         #[arg(long)]
         apply: bool,
@@ -558,10 +561,7 @@ impl Service {
         if let Some(body) = operation.body {
             request = request.json(&body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(format_transport_error)?;
+        let response = request.send().await.map_err(format_transport_error)?;
         let status = response.status();
         let bytes = read_body(response).await?;
         if !status.is_success() {
@@ -708,6 +708,9 @@ mod tests {
         let msg = format_transport_error(err).to_string();
         assert!(msg.contains("management_service_unavailable"), "{msg}");
         assert!(msg.contains("daemon status"), "{msg}");
-        assert!(!msg.contains(&port.to_string()), "must not leak URL/port: {msg}");
+        assert!(
+            !msg.contains(&port.to_string()),
+            "must not leak URL/port: {msg}"
+        );
     }
 }

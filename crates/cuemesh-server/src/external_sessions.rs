@@ -5719,10 +5719,7 @@ mod tests {
         let reg = ExternalProviderRegistry::default_registry();
 
         // 1. Authorized native write (Codex CLI/ACP and Claude Code CLI/ACP).
-        for (source, transport) in [
-            ("codex", "codex-app-server"),
-            ("claude-code", "claude-cli"),
-        ] {
+        for (source, transport) in [("codex", "codex-app-server"), ("claude-code", "claude-cli")] {
             let mut cli = sample_summary(source, source, true);
             cli.origin = Some(SessionOrigin::CliAcp);
             cli.transport = Some(transport.into());
