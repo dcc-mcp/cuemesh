@@ -84,6 +84,8 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
     } else if info == Some("badRequest")
         || lower.contains("http 400")
         || lower.contains("status 400")
+        || lower.contains("request_validation_error")
+        || lower.contains("bad_request")
     {
         "HTTP 400"
     } else if lower.contains("no conversation found")
@@ -125,57 +127,67 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
     }
 }
 
-/// Returns true when a persisted error string looks like untrusted upstream
-/// provider output or carries local path/shell markers that must be collapsed
-/// to a fixed diagnostic category on readback. Trusted local structured errors
-/// (e.g. deployment, workspace, integration, quota, or approval checks) return
-/// false so their recoverable category survives readback.
-pub(crate) fn is_upstream_or_sensitive(message: &str) -> bool {
+/// Default-closed allowlist of CueMesh's own structured local error messages.
+/// Any unknown or legacy record whose origin cannot be proven local returns
+/// `false` so readback collapses it to a fixed safe diagnostic category rather
+/// than leaking arbitrary relative filenames, UNC paths, cmdlet pipelines, or
+/// echoed upstream prompts.
+pub(crate) fn is_trusted_local_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     if lower.starts_with("codex ")
         || lower.starts_with("provider ")
         || lower.starts_with("upstream ")
         || lower.contains("invalid_request_error")
+        || lower.contains("request_validation_error")
+        || lower.contains("bad_request")
         || lower.contains("http 400")
         || lower.contains("status 400")
-        || lower.contains("http 500")
-        || lower.contains("http 502")
-        || lower.contains("http 503")
-        || lower.contains("http 504")
-        || lower.contains("returned 503")
-        || lower.contains("returned 502")
-        || lower.contains("returned 504")
-        || lower.contains("returned 500")
-        || lower.contains("bad gateway")
-        || lower.contains("service unavailable")
-        || lower.contains("no conversation found")
-        || lower.contains("model_not_found")
-        || lower.contains("oauth session expired")
-        || lower.contains("not logged in")
-        || lower.contains("login required")
-        || lower.contains("usage limit")
-        || lower.contains("insufficient_quota")
-        || lower.contains("pwsh")
-        || lower.contains("powershell")
-        || lower.contains("cmd.exe")
-        || lower.contains("get-content")
-        || lower.contains("c:\\")
-        || lower.contains("c:/")
-        || lower.contains("d:\\")
-        || lower.contains("d:/")
+        || lower.contains("\\\\")
+        || lower.contains('|')
         || lower.contains("/users/")
         || lower.contains("/home/")
         || lower.contains("/tmp/")
     {
-        return true;
+        return false;
     }
     let bytes = message.as_bytes();
     for win in bytes.windows(3) {
         if win[0].is_ascii_alphabetic() && win[1] == b':' && (win[2] == b'\\' || win[2] == b'/') {
-            return true;
+            return false;
         }
     }
-    false
+    lower.contains("deployment contract")
+        || lower.contains("changed after admission")
+        || lower.contains("checkpoint runtime")
+        || lower.contains("selected project")
+        || lower.contains("resource not found:")
+        || lower.contains("needs_token")
+        || lower.contains("did not confirm")
+        || lower.contains("rejected by ssrf policy")
+        || (lower.contains("429 ") && lower.contains(" model-api"))
+        || lower.contains("runtime is disabled")
+        || lower.contains("runtime disabled")
+        || lower.contains("disabled for this")
+        || lower.contains("workspace root")
+        || lower.contains("workspace path")
+        || lower.contains("inside the account workspace")
+        || lower.contains("workspace is missing")
+        || lower.contains("workspace does not exist")
+        || lower.contains("workspace unavailable")
+        || lower.contains("workspace outside")
+        || lower.contains("outside the workspace")
+        || lower.contains("workspace mismatch")
+        || lower.contains("workspace directory")
+        || lower.contains("workspace changed")
+        || lower.contains("target binding")
+        || lower.contains("target changed")
+        || lower.contains("access revoked")
+        || lower.contains("grant revoked")
+        || lower.contains("grant was revoked")
+        || lower.contains("policy revoked")
+        || lower.contains("has been revoked")
+        || lower.contains("was revoked")
+        || lower.contains("is disabled")
 }
 
 #[cfg(test)]

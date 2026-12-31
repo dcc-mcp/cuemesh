@@ -175,17 +175,17 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Collapse untrusted upstream or path/command-bearing failure strings to a
-/// fixed allowlisted category while preserving trusted local structured errors
-/// (after secret masking) and the `needs_reconciliation` sentinel.
+/// Default-closed readback sanitizer: preserve `needs_reconciliation` and
+/// CueMesh's known local structured error categories (after secret masking),
+/// and collapse any unknown or legacy record to a fixed allowlisted diagnostic.
 pub(super) fn sanitize_error_diagnostic(text: &str) -> String {
     if text == cuemesh_core::RECONCILIATION_REQUIRED_ERROR {
         return text.to_owned();
     }
-    if failure::is_upstream_or_sensitive(text) {
-        failure::diagnostic(text, None).to_owned()
-    } else {
+    if failure::is_trusted_local_error(text) {
         crate::redact_secrets(text)
+    } else {
+        failure::diagnostic(text, None).to_owned()
     }
 }
 
@@ -269,6 +269,40 @@ mod tests {
         assert_eq!(
             sanitize_error_diagnostic(cuemesh_core::RECONCILIATION_REQUIRED_ERROR),
             cuemesh_core::RECONCILIATION_REQUIRED_ERROR
+        );
+        // Real legacy-style relative filename + PowerShell pipeline + validation error
+        let legacy_pipeline = "request_validation_error bad_request: relative-notes.txt via Get-ChildItem | Where-Object | Select-Object --marker=syn-42";
+        let sanitized_legacy = sanitize_error_diagnostic(legacy_pipeline);
+        assert_eq!(sanitized_legacy, "HTTP 400");
+        assert_eq!(
+            sanitize_error_diagnostic(&sanitized_legacy),
+            sanitized_legacy
+        );
+        for leaked in [
+            "relative-notes.txt",
+            "Get-ChildItem",
+            "Where-Object",
+            "Select-Object",
+            "syn-42",
+        ] {
+            assert!(!sanitized_legacy.contains(leaked));
+        }
+        // Unknown legacy records, UNC paths, and standalone filenames fail closed.
+        for unknown in [
+            r"\\fileserver\share\project\scene.ma",
+            "standalone-secret.txt",
+            "unexpected upstream echo token-less-note",
+        ] {
+            assert_eq!(sanitize_error_diagnostic(unknown), "Provider turn failed");
+        }
+        // Spoofed local keyword combined with UNC path or pipe still fails closed.
+        assert_eq!(
+            sanitize_error_diagnostic(r"deployment contract \\fileserver\share\a.txt"),
+            "Provider turn failed"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic("deployment contract Get-ChildItem | Select-Object"),
+            "Provider turn failed"
         );
         let upstream = r"Codex turn/start failed: HTTP 400 invalid_request_error: C:\Users\demo\notes.txt pwsh.exe";
         assert_eq!(sanitize_error_diagnostic(upstream), "invalid_request_error");
