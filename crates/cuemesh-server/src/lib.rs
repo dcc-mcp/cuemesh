@@ -1159,6 +1159,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/live/config",
             get(live_call::get_config).patch(live_call::patch_config),
         )
+        .route("/api/v1/live/prewarm", post(live_call::prewarm))
         .route(
             "/api/v1/live/sessions",
             get(live_call::list_sessions).post(live_call::create_session),

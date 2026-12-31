@@ -3468,7 +3468,7 @@ impl Catalogs {
                 if loaded.elapsed() < Duration::from_secs(60) {
                     return Ok(models.clone());
                 }
-                if loaded.elapsed() < Duration::from_secs(300) {
+                if loaded.elapsed() < Duration::from_secs(1800) {
                     if cached.retry_at.is_none_or(|retry| retry <= Instant::now()) {
                         if let Ok(loading) = slot.loading.clone().try_lock_owned() {
                             let slot = slot.clone();

@@ -724,6 +724,12 @@ pub trait LiveUpstreamHandle: Send + Sync {
     fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
+/// Prewarm request handed to an upstream voice provider backend.
+#[derive(Clone)]
+pub struct PrewarmRequest {
+    pub(crate) launch: crate::agent_env::Launch,
+}
+
 /// Factory that runs preflight + provider negotiation for a new live call.
 pub trait LiveCallBackend: Send + Sync {
     /// Optional `liveVideoV1` capability matrix. Returning `None` omits
@@ -731,6 +737,18 @@ pub trait LiveCallBackend: Send + Sync {
     /// advertised by this server/backend.
     fn live_video_capabilities(&self) -> Option<video::LiveVideoConfigV1> {
         None
+    }
+    /// Best-effort prewarm for an upstream voice runtime (e.g. spawning and
+    /// preflight-checking a standby `codex app-server` before the user dials).
+    fn prewarm<'a>(
+        &'a self,
+        _req: PrewarmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, LiveCallError>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+    /// Terminate any idle prewarmed upstream processes on server shutdown.
+    fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
     }
     fn negotiate<'a>(
         &'a self,
@@ -816,28 +834,65 @@ fn codex_rpc_error(method: &str, message: &str) -> LiveCallError {
     LiveCallError::Upstream(format!("{method}: {message}"))
 }
 
+const STANDBY_CODEX_TTL: Duration = Duration::from_secs(600);
+
+/// Voice-only `codex app-server` flags: live voice threads disable all tools
+/// via `LIVE_THREAD_FEATURES`, so skip loading user MCP servers, plugins, and
+/// project docs to cut process startup latency by several seconds.
+const LIVE_CODEX_APP_SERVER_ARGS: &[&str] = &[
+    "app-server",
+    "-c",
+    "notify=[]",
+    "-c",
+    "mcp_servers={}",
+    "-c",
+    "plugins={}",
+    "-c",
+    "project_doc_max_bytes=0",
+];
+
+struct StandbyCodexLive {
+    home: Option<std::path::PathBuf>,
+    protected_tokens: Vec<String>,
+    spawned_at: std::time::Instant,
+    proc: CodexLiveRpc,
+}
+
+impl StandbyCodexLive {
+    fn matches_launch(&self, launch: &agent_env::Launch) -> bool {
+        let launch_home = launch.home.as_ref().map(|h| h.home.clone());
+        self.home == launch_home && self.protected_tokens == launch.protected_tokens
+    }
+
+    async fn kill(mut self) {
+        drop(self.proc.stdin);
+        let _ = self.proc.child.kill().await;
+    }
+}
+
 /// Default production backend: prefers Codex subscription WebRTC, then falls
 /// back to user-supplied Gemini / OpenAI keys when `provider == "auto"`.
 #[derive(Default)]
-pub struct DefaultLiveCallBackend;
+pub struct DefaultLiveCallBackend {
+    standby: Arc<Mutex<Option<StandbyCodexLive>>>,
+    prewarming: Arc<Mutex<()>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl DefaultLiveCallBackend {
-    async fn negotiate_codex(
-        &self,
-        req: &NegotiateRequest,
-    ) -> Result<NegotiatedUpstream, LiveCallError> {
+    async fn spawn_codex_rpc(launch: &agent_env::Launch) -> Result<CodexLiveRpc, LiveCallError> {
         let program = runtime_discovery::find_command("codex").ok_or_else(|| {
             LiveCallError::AuthRequired(
                 "Codex CLI is not installed or not on PATH; cannot start Codex live voice.".into(),
             )
         })?;
         let mut cmd = runtime_discovery::runtime_command(&program.to_string_lossy());
-        req.launch.configure_base(&mut cmd)?;
+        launch.configure_base(&mut cmd)?;
         // Strip API-key overrides so Codex uses the ChatGPT subscription.
         cmd.env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
             .env_remove("CODEX_CHATGPT_TOKEN");
-        cmd.args(["app-server"])
+        cmd.args(LIVE_CODEX_APP_SERVER_ARGS)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -910,7 +965,83 @@ impl DefaultLiveCallBackend {
             .call("config/read", json!({ "includeLayers": false }))
             .await?;
         evaluate_codex_preflight(&account, &config)?;
+        Ok(proc)
+    }
 
+    async fn prewarm_codex_slot(
+        standby: Arc<Mutex<Option<StandbyCodexLive>>>,
+        prewarming: Arc<Mutex<()>>,
+        shutting_down: Arc<std::sync::atomic::AtomicBool>,
+        launch: agent_env::Launch,
+    ) -> Result<bool, LiveCallError> {
+        if shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let Ok(_guard) = prewarming.try_lock() else {
+            return Ok(false);
+        };
+        {
+            let guard = standby.lock().await;
+            if let Some(existing) = guard.as_ref() {
+                if existing.matches_launch(&launch)
+                    && existing.spawned_at.elapsed() < STANDBY_CODEX_TTL / 2
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        let proc = Self::spawn_codex_rpc(&launch).await?;
+        let candidate = StandbyCodexLive {
+            home: launch.home.as_ref().map(|h| h.home.clone()),
+            protected_tokens: launch.protected_tokens.clone(),
+            spawned_at: std::time::Instant::now(),
+            proc,
+        };
+        if shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            candidate.kill().await;
+            return Ok(false);
+        }
+        let old = {
+            let mut guard = standby.lock().await;
+            if shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(guard);
+                candidate.kill().await;
+                return Ok(false);
+            }
+            guard.replace(candidate)
+        };
+        if let Some(stale) = old {
+            stale.kill().await;
+        }
+        Ok(true)
+    }
+
+    async fn take_standby(&self, launch: &agent_env::Launch) -> Option<CodexLiveRpc> {
+        let taken = self.standby.lock().await.take()?;
+        if taken.matches_launch(launch) && taken.spawned_at.elapsed() < STANDBY_CODEX_TTL {
+            Some(taken.proc)
+        } else {
+            taken.kill().await;
+            None
+        }
+    }
+
+    fn refill_standby_in_background(&self, launch: agent_env::Launch) {
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let standby = self.standby.clone();
+        let prewarming = self.prewarming.clone();
+        let shutting_down = self.shutting_down.clone();
+        tokio::spawn(async move {
+            let _ = Self::prewarm_codex_slot(standby, prewarming, shutting_down, launch).await;
+        });
+    }
+
+    async fn start_codex_realtime_on(
+        mut proc: CodexLiveRpc,
+        req: &NegotiateRequest,
+    ) -> Result<NegotiatedUpstream, LiveCallError> {
         let mut features = serde_json::Map::new();
         for (name, enabled) in LIVE_THREAD_FEATURES {
             features.insert((*name).to_owned(), json!(enabled));
@@ -984,6 +1115,29 @@ impl DefaultLiveCallBackend {
             live_video: None,
             server_video_events: None,
         })
+    }
+
+    async fn negotiate_codex(
+        &self,
+        req: &NegotiateRequest,
+    ) -> Result<NegotiatedUpstream, LiveCallError> {
+        if let Some(standby_proc) = self.take_standby(&req.launch).await {
+            match Self::start_codex_realtime_on(standby_proc, req).await {
+                Ok(negotiated) => {
+                    self.refill_standby_in_background(req.launch.clone());
+                    return Ok(negotiated);
+                }
+                Err(LiveCallError::Upstream(_)) => {
+                    // Standby process closed or broke before completing negotiation;
+                    // transparently fall back to a fresh cold process.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let proc = Self::spawn_codex_rpc(&req.launch).await?;
+        let negotiated = Self::start_codex_realtime_on(proc, req).await?;
+        self.refill_standby_in_background(req.launch.clone());
+        Ok(negotiated)
     }
 
     // Closure must not wait behind a pending transcript or depend on a WebRTC callback.
@@ -1147,6 +1301,35 @@ impl LiveCallBackend for DefaultLiveCallBackend {
             return backend.live_video_capabilities();
         }
         Some(video::default_live_video_config())
+    }
+
+    fn prewarm<'a>(
+        &'a self,
+        req: PrewarmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, LiveCallError>> + Send + 'a>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Some(backend) = crate::accounts::test_live_call_backend() {
+                return backend.prewarm(req).await;
+            }
+            Self::prewarm_codex_slot(
+                self.standby.clone(),
+                self.prewarming.clone(),
+                self.shutting_down.clone(),
+                req.launch,
+            )
+            .await
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.shutting_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(standby) = self.standby.lock().await.take() {
+                standby.kill().await;
+            }
+        })
     }
 
     fn negotiate<'a>(
@@ -1569,7 +1752,7 @@ pub struct LiveCallRegistry {
 
 impl Default for LiveCallRegistry {
     fn default() -> Self {
-        Self::with_backend(Arc::new(DefaultLiveCallBackend))
+        Self::with_backend(Arc::new(DefaultLiveCallBackend::default()))
     }
 }
 
@@ -1631,6 +1814,7 @@ impl LiveCallRegistry {
             call.retire().await;
             call.upstream.stop().await;
         }
+        self.backend.shutdown().await;
     }
 }
 
@@ -2390,6 +2574,81 @@ pub(super) async fn create_session(
         response_payload["liveVideo"] = json!(accepted);
     }
     Ok(Json(active.receipt(response_payload)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PrewarmLiveRequest {
+    pub agent_id: Option<String>,
+    pub provider: Option<String>,
+}
+
+/// Pre-warm the Codex model catalog cache and standby live voice process so
+/// `POST /api/v1/live/sessions` avoids cold process startup latency on dial.
+pub(super) async fn prewarm(
+    accounts::ScopedState(state): accounts::ScopedState,
+    body: Option<Json<PrewarmLiveRequest>>,
+) -> Result<Json<Value>, LiveCallError> {
+    if state.live_calls.is_shutting_down() {
+        return Err(LiveCallError::ServiceUnavailable(
+            "CueMesh server is shutting down".into(),
+        ));
+    }
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let provider = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("codex")
+        .to_ascii_lowercase();
+    let agent_id = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("codex")
+        .to_owned();
+
+    let policy = state.policy()?;
+    policy.node("local").require(crate::Operation::Change)?;
+    policy
+        .runtime(&provider)
+        .require(crate::Operation::Change)?;
+    if provider == "auto" {
+        policy.runtime("codex").require(crate::Operation::Change)?;
+    }
+
+    let launch = state.runtime_launch()?;
+    let started = std::time::Instant::now();
+
+    let catalog_future = execution::Execution::prewarm_catalog(&state, &agent_id, &launch);
+
+    let standby_future = async {
+        if matches!(provider.as_str(), "codex" | "auto") {
+            state
+                .live_calls
+                .backend
+                .prewarm(PrewarmRequest {
+                    launch: launch.clone(),
+                })
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    };
+
+    let (catalog_warmed, voice_standby_warmed) = tokio::join!(catalog_future, standby_future);
+
+    Ok(Json(json!({
+        "ok": true,
+        "provider": provider,
+        "agentId": agent_id,
+        "catalogWarmed": catalog_warmed,
+        "voiceStandbyWarmed": voice_standby_warmed,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+    })))
 }
 
 pub(super) async fn list_sessions(
@@ -5622,5 +5881,87 @@ agents:
             .unwrap();
         assert_eq!(late_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(state.live_calls.active_session_ids().await.is_empty());
+    }
+
+    struct PrewarmSpyBackend {
+        prewarmed: Arc<std::sync::atomic::AtomicUsize>,
+        shutdown_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LiveCallBackend for PrewarmSpyBackend {
+        fn prewarm<'a>(
+            &'a self,
+            _req: PrewarmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, LiveCallError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.prewarmed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            })
+        }
+
+        fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                self.shutdown_called
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+
+        fn negotiate<'a>(
+            &'a self,
+            _req: NegotiateRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<NegotiatedUpstream, LiveCallError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(LiveCallError::Upstream("unused in prewarm test".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_prewarm_warms_standby_and_stop_all_shuts_it_down() {
+        let prewarmed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Arc::new(PrewarmSpyBackend {
+            prewarmed: prewarmed.clone(),
+            shutdown_called: shutdown_called.clone(),
+        });
+        let state = test_state(backend).await;
+
+        let resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/prewarm")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"agentId": "codex", "provider": "codex"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["voiceStandbyWarmed"], json!(true));
+        assert_eq!(prewarmed.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        state.live_calls.stop_all().await;
+        assert!(shutdown_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        let late_resp = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/live/prewarm")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(late_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

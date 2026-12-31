@@ -54,6 +54,39 @@ enum ModelSource {
 }
 
 impl Execution {
+    /// Pre-warm the Codex model catalog cache for `agent_id` so the next
+    /// `Execution::initial` validates the requested model in `< 1 ms`.
+    pub(super) async fn prewarm_catalog(
+        state: &AppState,
+        agent_id: &str,
+        launch: &agent_env::Launch,
+    ) -> bool {
+        let Ok(directory) = custom_agents::for_agent(state, agent_id).await else {
+            return false;
+        };
+        let Ok(agent) = directory.agent(agent_id) else {
+            return false;
+        };
+        if state
+            .require_runtime(agent, crate::Operation::Change)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(codex) = agent
+            .entrypoints
+            .get("acp")
+            .filter(|e| codex_app_server::matches(e) && !e.extra.contains_key("models"))
+        else {
+            return false;
+        };
+        state
+            .codex_catalogs
+            .models(codex, launch.clone())
+            .await
+            .is_ok()
+    }
+
     pub async fn initial(
         state: &AppState,
         session: &SessionRecord,
