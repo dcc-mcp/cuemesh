@@ -799,7 +799,9 @@ fn reconciled_worker_state_waits_for_matching_supervisor_worker_pid() {
     // Transition window: endpoint published before supervisor persists new worker_pid.
     assert!(reconciled_worker_state(
         Some(restarted.clone()),
-        Some(json!({ "restarts": 1, "worker_pid": null, "last_exit": { "restart_delay_ms": 100 } })),
+        Some(
+            json!({ "restarts": 1, "worker_pid": null, "last_exit": { "restart_delay_ms": 100 } })
+        ),
         &supervisor_pid,
         &first_pid,
     )
