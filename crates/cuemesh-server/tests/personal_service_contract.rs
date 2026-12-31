@@ -533,3 +533,462 @@ async fn two_client_personal_service_contract_fixture() {
 
     let _ = stop.send(());
 }
+
+async fn provision_account(client: &reqwest::Client, base: &str, id: &str, label: &str) -> String {
+    let (status, body) = send(
+        client,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/accounts"),
+        Some(OWNER_TOKEN),
+        Some(json!({ "id": id, "label": label })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "provision {id}: {body}");
+    body["token"]
+        .as_str()
+        .expect("account bearer token")
+        .to_string()
+}
+
+async fn wait_for_run_as(client: &reqwest::Client, base: &str, token: &str, run_id: &str) -> Value {
+    for _ in 0..200 {
+        let (status, run) = send(
+            client,
+            reqwest::Method::GET,
+            &format!("{base}/api/v1/runs/{run_id}"),
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "read run {run_id}: {run}");
+        if matches!(
+            run["status"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        ) {
+            assert_eq!(run["status"], "completed", "run failed: {run}");
+            return run;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("run {run_id} did not finish");
+}
+
+#[tokio::test]
+async fn multi_account_personal_service_isolation_matrix() {
+    let (_state, _dir, stop, base) = start_fixture().await;
+    let owner_client = reqwest::Client::new();
+
+    // Provision two independent disposable accounts (no admin role granted).
+    let alice_token = provision_account(&owner_client, &base, "acct-alice", "Alice").await;
+    let bob_token = provision_account(&owner_client, &base, "acct-bob", "Bob").await;
+
+    let alice_a = reqwest::Client::new();
+    let alice_b = reqwest::Client::new();
+    let bob_client = reqwest::Client::new();
+
+    // Both accounts resolve their own principal via /accounts/me.
+    for (client, tok, expected_id) in [
+        (&alice_a, alice_token.as_str(), "acct-alice"),
+        (&bob_client, bob_token.as_str(), "acct-bob"),
+    ] {
+        let (status, me) = send(
+            client,
+            reqwest::Method::GET,
+            &format!("{base}/api/v1/accounts/me"),
+            Some(tok),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "me {expected_id}: {me}");
+        assert_eq!(me["account_id"], expected_id);
+        assert_eq!(me["subject_id"], format!("account:{expected_id}"));
+        assert_eq!(me["roles"], json!(["account-user"]));
+        assert_eq!(me["scopes"], json!(["account:read", "account:write"]));
+    }
+
+    // ---------------------------------------------------------------------
+    // 1. Account administration & owner-only personal surfaces stay denied
+    // ---------------------------------------------------------------------
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/api/v1/accounts", None),
+        (
+            reqwest::Method::POST,
+            "/api/v1/accounts",
+            Some(json!({ "id": "acct-eve" })),
+        ),
+        (reqwest::Method::DELETE, "/api/v1/accounts/acct-bob", None),
+    ] {
+        let (status, resp) = send(
+            &alice_a,
+            method,
+            &format!("{base}{path}"),
+            Some(&alice_token),
+            body,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} must be 403: {resp}");
+    }
+
+    for path in [
+        format!("/api/v1/personal/{AGENT_ID}/watchers"),
+        format!("/api/v1/personal/{AGENT_ID}/github/status"),
+        format!("/api/v1/personal/{AGENT_ID}/wechat/installations"),
+        format!("/api/v1/personal/{AGENT_ID}/wecom/installations"),
+        format!("/api/v1/personal/{AGENT_ID}/projects"),
+    ] {
+        let (status, resp) = send(
+            &alice_a,
+            reqwest::Method::GET,
+            &format!("{base}{path}"),
+            Some(&alice_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "owner-only {path} must reject account token: {resp}"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Per-account schedules: revision guards across two clients in A
+    // ---------------------------------------------------------------------
+    let (status, saved_a1) = send(
+        &alice_a,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules"),
+        Some(&alice_token),
+        Some(json!({
+            "id": "sched-alice-1",
+            "expected_revision": 0,
+            "name": "Alice daily digest",
+            "schedule_expr": "0 9 * * *",
+            "prompt": "alice digest v1",
+            "enabled": true
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice create sched: {saved_a1}");
+    assert_eq!(saved_a1["schedules"][0]["revision"], 1);
+
+    // Client B in Alice's account updates rev 1 -> 2.
+    let (status, saved_a2) = send(
+        &alice_b,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules"),
+        Some(&alice_token),
+        Some(json!({
+            "id": "sched-alice-1",
+            "expected_revision": 1,
+            "name": "Alice daily digest",
+            "schedule_expr": "0 10 * * *",
+            "prompt": "alice digest v2",
+            "enabled": false
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice update sched: {saved_a2}");
+    assert_eq!(saved_a2["schedules"][0]["revision"], 2);
+    assert_eq!(saved_a2["schedules"][0]["enabled"], false);
+
+    // Client A holding stale revision 1 is rejected with 409 Conflict.
+    let (status, stale_update) = send(
+        &alice_a,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules"),
+        Some(&alice_token),
+        Some(json!({
+            "id": "sched-alice-1",
+            "expected_revision": 1,
+            "name": "Alice stale overwrite",
+            "schedule_expr": "0 11 * * *",
+            "prompt": "stale",
+            "enabled": true
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "stale update: {stale_update}");
+    assert_eq!(stale_update["revision"], 2);
+
+    let (status, stale_run) = send(
+        &alice_a,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules/sched-alice-1/run"),
+        Some(&alice_token),
+        Some(json!({ "expected_revision": 1 })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "stale run: {stale_run}");
+    assert_eq!(stale_run["revision"], 2);
+
+    // Bob creates a distinct schedule; neither account sees the other's.
+    let (status, saved_b1) = send(
+        &bob_client,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules"),
+        Some(&bob_token),
+        Some(json!({
+            "id": "sched-bob-1",
+            "expected_revision": 0,
+            "name": "Bob private check",
+            "schedule_expr": "30 8 * * *",
+            "prompt": "bob private",
+            "enabled": true
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bob create sched: {saved_b1}");
+
+    let (status, bob_list) = send(
+        &bob_client,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules"),
+        Some(&bob_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bob_sched_ids: Vec<&str> = bob_list["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(bob_sched_ids, vec!["sched-bob-1"]);
+
+    // Cross-account manual trigger fails with 404 in both directions.
+    let (status, cross_run_ba) = send(
+        &bob_client,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules/sched-alice-1/run"),
+        Some(&bob_token),
+        Some(json!({ "expected_revision": 2 })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "bob must not run alice's schedule: {cross_run_ba}"
+    );
+    let (status, cross_run_ab) = send(
+        &alice_a,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules/sched-bob-1/run"),
+        Some(&alice_token),
+        Some(json!({ "expected_revision": 1 })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "alice must not run bob's schedule: {cross_run_ab}"
+    );
+
+    // ---------------------------------------------------------------------
+    // 3. Goals (autonomy tasks) & proactive notification isolation
+    // ---------------------------------------------------------------------
+    let (status, goal_a) = send(
+        &alice_a,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/autonomy/tasks"),
+        Some(&alice_token),
+        Some(json!({
+            "id": "goal-alice-1",
+            "title": "Alice secret goal",
+            "goal": "Prepare Alice notes"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice goal: {goal_a}");
+
+    let (status, goals_b) = send(
+        &bob_client,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/autonomy/tasks"),
+        Some(&bob_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        goals_b["tasks"].as_array().unwrap().is_empty(),
+        "bob must not see alice's autonomy tasks: {goals_b}"
+    );
+
+    let (status, proactive_a) = send(
+        &alice_a,
+        reqwest::Method::PUT,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/proactive"),
+        Some(&alice_token),
+        Some(json!({ "enabled": true, "quiet_start_hour": 22, "quiet_end_hour": 7 })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice proactive: {proactive_a}");
+
+    let (status, proactive_b) = send(
+        &bob_client,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/proactive"),
+        Some(&bob_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(
+        proactive_b["proactive"]["quiet_start_hour"],
+        json!(22),
+        "bob must not inherit alice's proactive quiet hours: {proactive_b}"
+    );
+
+    // ---------------------------------------------------------------------
+    // 4. Personal runs, idempotency, receipts & quiet notifications
+    // ---------------------------------------------------------------------
+    let (status, alice_run) = send(
+        &alice_a,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/runs"),
+        Some(&alice_token),
+        Some(json!({
+            "content": "silent check for alice",
+            "notification": "silent",
+            "source": "desktop",
+            "user_task": {
+                "intent": "new",
+                "alias": "ALICE-1",
+                "summary": "Alice private run"
+            }
+        })),
+        Some("alice-idem-1"),
+    )
+    .await;
+    assert!(
+        status == StatusCode::ACCEPTED || status == StatusCode::OK,
+        "alice run submit {status}: {alice_run}"
+    );
+    let alice_run_id = alice_run["id"]
+        .as_str()
+        .or_else(|| alice_run["run_id"].as_str())
+        .expect("alice run id")
+        .to_string();
+    let alice_task_id = alice_run["user_task_id"]
+        .as_str()
+        .expect("alice user_task_id")
+        .to_string();
+
+    // Idempotency replay from second client in Alice's account collapses to one run.
+    let (status, alice_replay) = send(
+        &alice_b,
+        reqwest::Method::POST,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/runs"),
+        Some(&alice_token),
+        Some(json!({
+            "content": "silent check for alice",
+            "notification": "silent",
+            "source": "desktop",
+            "user_task": {
+                "intent": "new",
+                "alias": "ALICE-1",
+                "summary": "Alice private run"
+            }
+        })),
+        Some("alice-idem-1"),
+    )
+    .await;
+    assert!(
+        status == StatusCode::ACCEPTED || status == StatusCode::OK,
+        "alice replay {status}: {alice_replay}"
+    );
+    let replay_run_id = alice_replay["id"]
+        .as_str()
+        .or_else(|| alice_replay["run_id"].as_str())
+        .expect("replayed run id");
+    assert_eq!(replay_run_id, alice_run_id);
+
+    let done_a = wait_for_run_as(&alice_b, &base, &alice_token, &alice_run_id).await;
+    assert_eq!(done_a["status"], "completed");
+
+    // Silent notification does not add an inbox item for Alice.
+    let (status, alice_inbox) = send(
+        &alice_b,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/inbox"),
+        Some(&alice_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        alice_inbox["items"].as_array().map_or(0, Vec::len),
+        0,
+        "silent run must keep alice inbox empty: {alice_inbox}"
+    );
+
+    // Bob cannot read Alice's historical run receipt or user_task_id.
+    let (status, _) = send(
+        &bob_client,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/runs/{alice_run_id}"),
+        Some(&bob_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = send(
+        &bob_client,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/user-tasks/{alice_task_id}"),
+        Some(&bob_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // ---------------------------------------------------------------------
+    // 5. Revoked credential is rejected with 401
+    // ---------------------------------------------------------------------
+    let (status, _) = send(
+        &owner_client,
+        reqwest::Method::DELETE,
+        &format!("{base}/api/v1/accounts/acct-bob"),
+        Some(OWNER_TOKEN),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send(
+        &bob_client,
+        reqwest::Method::GET,
+        &format!("{base}/api/v1/personal/{AGENT_ID}/schedules"),
+        Some(&bob_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let _ = stop.send(());
+}

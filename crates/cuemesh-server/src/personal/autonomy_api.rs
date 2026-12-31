@@ -3,9 +3,9 @@ use super::scheduler::{dispatch_autonomy_task_inner, dispatch_proactive_pulse_in
 use super::types::*;
 use super::workspace::*;
 use crate::{
-    custom_agents, enqueue_turn, now, runtime_fallback, AppState, ServerError, TurnRequest,
+    custom_agents, enqueue_turn, now, runtime_fallback, ServerError, TurnRequest,
 };
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,7 +16,7 @@ use std::fs;
 use uuid::Uuid;
 
 pub(crate) async fn list_personal_schedules(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
@@ -90,7 +90,7 @@ where
 }
 
 pub(crate) async fn save_personal_schedule(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<SavePersonalScheduleRequest>,
 ) -> Result<Json<Value>, ScheduleApiError> {
@@ -249,7 +249,7 @@ pub(crate) struct RunPersonalScheduleRequest {
 }
 
 pub(crate) async fn run_personal_schedule_now(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((agent_id, sched_id)): Path<(String, String)>,
     body: Option<Json<RunPersonalScheduleRequest>>,
 ) -> Result<Json<Value>, ScheduleApiError> {
@@ -334,7 +334,7 @@ pub(crate) async fn run_personal_schedule_now(
 }
 
 pub(crate) async fn delete_personal_schedule(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((agent_id, sched_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
@@ -346,7 +346,7 @@ pub(crate) async fn delete_personal_schedule(
 }
 
 pub(crate) async fn list_autonomy_tasks(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
@@ -387,7 +387,7 @@ fn normalize_dcc(value: &str) -> Result<String, ServerError> {
 }
 
 pub(crate) async fn save_autonomy_task(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<SaveAutonomyTaskRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -479,7 +479,7 @@ pub(crate) async fn save_autonomy_task(
 }
 
 pub(crate) async fn run_autonomy_task_now(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((agent_id, task_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let run_task = dispatch_autonomy_task_inner(&state, &agent_id, &task_id).await?;
@@ -493,7 +493,7 @@ pub(crate) async fn run_autonomy_task_now(
 }
 
 pub(crate) async fn delete_autonomy_task(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path((agent_id, task_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
@@ -504,7 +504,7 @@ pub(crate) async fn delete_autonomy_task(
 }
 
 pub(crate) async fn get_proactive_config(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let root = workspace_root(&state, &agent_id);
@@ -530,7 +530,7 @@ pub(crate) struct PutProactiveRequest {
 }
 
 pub(crate) async fn put_proactive_config(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     Json(req): Json<PutProactiveRequest>,
 ) -> Result<Json<Value>, ServerError> {
@@ -594,7 +594,7 @@ pub(crate) struct PulseRequest {
 }
 
 pub(crate) async fn trigger_proactive_pulse(
-    State(state): State<AppState>,
+    crate::accounts::ScopedState(state): crate::accounts::ScopedState,
     Path(agent_id): Path<String>,
     body: Option<Json<PulseRequest>>,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {

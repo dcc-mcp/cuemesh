@@ -51,7 +51,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Method, Request};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
@@ -71,6 +71,57 @@ pub(crate) fn is_manifest_handoff_path(path: &str) -> bool {
         return false;
     }
     tail == "launch" || tail == "callback"
+}
+
+/// Authorize account-local personal-agent routes (runs, lanes, timeline,
+/// schedules, autonomy tasks, proactive notifications, and account-scoped
+/// memory/identity). Host-level integrations, vault secrets, script watchers,
+/// and projects stay behind [`require_personal_owner`].
+async fn require_personal_account(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    use cuemesh_core::platform::{AuthMethod, Principal};
+
+    if crate::identity::mapped_memory_request(&request) {
+        return next.run(request).await;
+    }
+    let extensions = request.extensions();
+    let (Some(principal), Some(scoped)) = (
+        extensions.get::<Principal>(),
+        extensions.get::<crate::accounts::ScopedAppState>(),
+    ) else {
+        return crate::ServerError::Unauthorized.into_response();
+    };
+    let is_owner = principal.roles.iter().any(|r| r == "owner")
+        && matches!(
+            principal.auth_method,
+            AuthMethod::StaticToken | AuthMethod::Loopback
+        );
+    if is_owner {
+        return crate::collaboration::require_instance_owner(State(state), request, next).await;
+    }
+    let expected_subject = format!("account:{}", scoped.0.account_id);
+    if principal.auth_method != AuthMethod::StaticToken
+        || principal.subject_id != expected_subject
+        || principal.tenant_id != scoped.0.account_id
+    {
+        return crate::ServerError::Unauthorized.into_response();
+    }
+    let required_scope = if matches!(*request.method(), Method::GET | Method::HEAD) {
+        "account:read"
+    } else {
+        "account:write"
+    };
+    if !principal
+        .scopes
+        .iter()
+        .any(|s| s == "*" || s == required_scope)
+    {
+        return crate::ServerError::Forbidden.into_response();
+    }
+    next.run(request).await
 }
 
 /// The vault, connectors, credential caches and installations are owner-only.
@@ -153,13 +204,11 @@ fn history_routes(state: &AppState) -> Router<AppState> {
 }
 
 fn personal_routes(state: &AppState) -> Router<AppState> {
+    personal_account_routes(state).merge(personal_owner_routes(state))
+}
+
+fn personal_account_routes(state: &AppState) -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/v1/personal/{id}/projects",
-            get(management::projects::list)
-                .post(management::projects::create)
-                .layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
         // Timeline & Multi-Lane Execution
         .route("/api/v1/personal/{id}/timeline", get(lanes::get_timeline))
         .route(
@@ -239,6 +288,20 @@ fn personal_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/api/v1/personal/{id}/proactive/pulse",
             post(autonomy_api::trigger_proactive_pulse),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_personal_account,
+        ))
+}
+
+fn personal_owner_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/personal/{id}/projects",
+            get(management::projects::list)
+                .post(management::projects::create)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         // Zero-token script watchers
         .route(
