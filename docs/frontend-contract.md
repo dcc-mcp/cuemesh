@@ -285,6 +285,10 @@ call's start and completion, so while a command, MCP, file or web-search call is
 open the silence limit is 15 minutes (`CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS`,
 never below the idle limit and never above the absolute limit).
 
+While Codex waits for an approval or form response, the request's own expiry
+applies. Execution and idle timers pause. Resolving the request renews the idle
+window while retaining the active time spent before the decision.
+
 Managed stdio ACP and Claude CLI turns use the same activity-aware model:
 120 s idle, 30 minutes absolute, and 15 minutes silence while a tool call is
 open. Every runtime event for the session resets the idle limit, and both

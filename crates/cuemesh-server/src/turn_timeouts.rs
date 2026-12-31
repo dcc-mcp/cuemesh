@@ -1,4 +1,4 @@
-//! Activity-aware timeout policy shared by ACP and Claude CLI turns.
+//! Activity-aware timeout policy shared by ACP, Claude CLI and Codex turns.
 //!
 //! A turn is bounded by silence rather than a single wall clock: a runtime that
 //! keeps reporting progress stays alive up to an absolute limit, while a silent
@@ -8,6 +8,8 @@
 
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use tokio::time::Instant;
 
 pub(super) const DEFAULT_IDLE_LIMIT_MS: u64 = 120_000;
 pub(super) const DEFAULT_TURN_LIMIT_MS: u64 = 1_800_000;
@@ -57,12 +59,30 @@ impl TurnTimeout {
     }
 }
 
+/// Measure transitions where they happen. Notify may coalesce a pause and
+/// its resolution before the watchdog gets polled again.
+struct ActiveTime {
+    accumulated: Duration,
+    since: Instant,
+    waiters: usize,
+}
+
+impl ActiveTime {
+    fn elapsed(&self) -> Duration {
+        if self.waiters == 0 {
+            self.accumulated + self.since.elapsed()
+        } else {
+            self.accumulated
+        }
+    }
+}
+
 /// Shared activity signal for a single turn and its timeout watchdog.
 #[derive(Clone)]
 pub(super) struct TurnActivity {
     progress: Arc<Notify>,
     open_tools: Arc<AtomicUsize>,
-    waiting: Arc<std::sync::atomic::AtomicBool>,
+    clock: Arc<Mutex<ActiveTime>>,
 }
 
 impl Default for TurnActivity {
@@ -70,7 +90,11 @@ impl Default for TurnActivity {
         Self {
             progress: Arc::new(Notify::new()),
             open_tools: Arc::new(AtomicUsize::new(0)),
-            waiting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            clock: Arc::new(Mutex::new(ActiveTime {
+                accumulated: Duration::ZERO,
+                since: Instant::now(),
+                waiters: 0,
+            })),
         }
     }
 }
@@ -101,20 +125,28 @@ impl TurnActivity {
         self.open_tools.load(Ordering::SeqCst)
     }
 
-    /// Set while a human approval or steered input is blocking the turn.
-    pub(super) fn set_waiting(&self, waiting: bool) {
-        self.waiting.store(waiting, Ordering::SeqCst);
-        self.progress.notify_one();
+    pub(super) fn set_open_tools(&self, count: usize) {
+        self.open_tools.store(count, Ordering::SeqCst);
+        self.notify();
+    }
+
+    fn clock(&self) -> MutexGuard<'_, ActiveTime> {
+        self.clock.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     /// Pause timeout accounting until the returned guard is dropped.
     pub(super) fn begin_waiting(&self) -> WaitingGuard<'_> {
-        self.set_waiting(true);
+        {
+            let mut clock = self.clock();
+            clock.accumulated = clock.elapsed();
+            clock.waiters += 1;
+        }
+        self.notify();
         WaitingGuard(self)
     }
 
     pub(super) fn is_waiting(&self) -> bool {
-        self.waiting.load(Ordering::SeqCst)
+        self.clock().waiters != 0
     }
 }
 
@@ -122,7 +154,14 @@ pub(super) struct WaitingGuard<'a>(&'a TurnActivity);
 
 impl Drop for WaitingGuard<'_> {
     fn drop(&mut self) {
-        self.0.set_waiting(false);
+        {
+            let mut clock = self.0.clock();
+            clock.waiters -= 1;
+            if clock.waiters == 0 {
+                clock.since = Instant::now();
+            }
+        }
+        self.0.notify();
     }
 }
 
@@ -247,18 +286,24 @@ pub(super) fn tool_silence_limit(
 
 /// Outer absolute limit + inner silence watchdog. Both pause while waiting.
 pub(super) async fn turn_watchdog(activity: TurnActivity, limits: TurnLimits) -> TurnTimeout {
-    let mut active = Duration::ZERO;
+    let start = activity.clock().elapsed();
     loop {
         let notified = activity.progress.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        if activity.is_waiting() {
+        let (elapsed, waiting) = {
+            let clock = activity.clock();
+            (clock.elapsed(), clock.waiters != 0)
+        };
+        if waiting {
             notified.await;
             continue;
         }
 
-        let remaining = limits.absolute.saturating_sub(active);
+        let remaining = limits
+            .absolute
+            .saturating_sub(elapsed.saturating_sub(start));
         if remaining.is_zero() {
             return TurnTimeout {
                 reason: TimeoutReason::Absolute,
@@ -269,22 +314,10 @@ pub(super) async fn turn_watchdog(activity: TurnActivity, limits: TurnLimits) ->
 
         let open_tools = activity.open_tools();
         let silence_limit = limits.silence(open_tools);
-        let started = tokio::time::Instant::now();
-
         tokio::select! {
             biased;
-            _ = &mut notified => {
-                active += started.elapsed();
-                if !activity.is_waiting() && active >= limits.absolute {
-                    return TurnTimeout {
-                        reason: TimeoutReason::Absolute,
-                        limit: limits.absolute,
-                        open_tools: activity.open_tools(),
-                    };
-                }
-            }
+            _ = &mut notified => continue,
             _ = tokio::time::sleep(silence_limit) => {
-                active += started.elapsed();
                 if activity.is_waiting() {
                     continue;
                 }
@@ -294,17 +327,8 @@ pub(super) async fn turn_watchdog(activity: TurnActivity, limits: TurnLimits) ->
                     open_tools,
                 };
             }
-            _ = tokio::time::sleep(remaining) => {
-                active += started.elapsed();
-                if activity.is_waiting() {
-                    continue;
-                }
-                return TurnTimeout {
-                    reason: TimeoutReason::Absolute,
-                    limit: limits.absolute,
-                    open_tools: activity.open_tools(),
-                };
-            }
+            // Recheck the active clock in case a wait raced this timer.
+            _ = tokio::time::sleep(remaining) => continue,
         }
     }
 }

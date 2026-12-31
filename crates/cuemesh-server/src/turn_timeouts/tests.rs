@@ -134,7 +134,7 @@ async fn approval_wait_pauses_both_limits_and_resumes_after_resolution() {
         !watchdog.is_finished(),
         "watchdog fired before the approval"
     );
-    activity.set_waiting(true);
+    let approval = activity.begin_waiting();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !watchdog.is_finished(),
@@ -142,12 +142,59 @@ async fn approval_wait_pauses_both_limits_and_resumes_after_resolution() {
     );
 
     // Resolve the approval; the turn gets a full fresh idle slice, then fails idle.
-    activity.set_waiting(false);
+    drop(approval);
     let fired = tokio::time::timeout(Duration::from_millis(200), watchdog)
         .await
         .expect("idle limit must fire after resume")
         .unwrap();
     assert_eq!(fired.reason, TimeoutReason::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resolved_approval_does_not_spend_active_time_between_watchdog_polls() {
+    let activity = TurnActivity::new();
+    let watchdog = turn_watchdog(activity.clone(), limits(1_000, 1_500, 1_000));
+    tokio::pin!(watchdog);
+    assert!(futures_util::poll!(&mut watchdog).is_pending());
+    tokio::time::advance(Duration::from_millis(600)).await;
+
+    // Both edges of a wait can be delivered as one notification.
+    let approval = activity.begin_waiting();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(approval);
+    assert!(
+        futures_util::poll!(&mut watchdog).is_pending(),
+        "time spent on the approval must not expire the turn"
+    );
+
+    // The pre-approval work still counts toward the absolute limit.
+    tokio::time::advance(Duration::from_millis(899)).await;
+    assert!(futures_util::poll!(&mut watchdog).is_pending());
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let std::task::Poll::Ready(fired) = futures_util::poll!(&mut watchdog) else {
+        panic!("the original active time budget must be enforced");
+    };
+    assert_eq!(fired.reason, TimeoutReason::Absolute);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_waits_resume_only_after_the_last_decision() {
+    let activity = TurnActivity::new();
+    let watchdog = turn_watchdog(activity.clone(), limits(100, 500, 200));
+    tokio::pin!(watchdog);
+    assert!(futures_util::poll!(&mut watchdog).is_pending());
+    let first = activity.begin_waiting();
+    let second = activity.begin_waiting();
+    drop(first);
+    assert!(activity.is_waiting());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(futures_util::poll!(&mut watchdog).is_pending());
+    drop(second);
+    assert!(!activity.is_waiting());
+    assert!(futures_util::poll!(&mut watchdog).is_pending());
+    let timeout = watchdog.await;
+    assert_eq!(timeout.reason, TimeoutReason::Idle);
+    assert_eq!(timeout.limit, Duration::from_millis(100));
 }
 
 #[tokio::test]

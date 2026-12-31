@@ -1,6 +1,10 @@
 use super::*;
 
 use super::session_runtime::SetAcpOption;
+use super::turn_timeouts::{
+    duration_from, turn_watchdog, TurnActivity, TurnLimits, DEFAULT_IDLE_LIMIT_MS,
+    DEFAULT_TURN_LIMIT_MS,
+};
 use sha2::Digest;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
@@ -1461,9 +1465,12 @@ pub(super) async fn prompt<'a>(
     }
     let (idle, absolute) = turn_timeouts();
     let tool_idle = tool_silence_limit(idle, absolute, |name| std::env::var(name).ok());
-    let progress = Arc::new(tokio::sync::Notify::new());
-    // A tool call is silent while it runs; an open one earns the longer limit.
-    let open_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let activity = TurnActivity::new();
+    let limits = TurnLimits {
+        idle,
+        absolute,
+        tool_idle,
+    };
     let mut active_commands = command_receipts::CommandTracker::default();
     let agent_id_owned = sink.task.agent_id.clone();
     let mut reusable = !direct;
@@ -1511,7 +1518,7 @@ pub(super) async fn prompt<'a>(
                 let ready = !direct
                     && pending.is_none()
                     && rejected.is_none()
-                    && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0;
+                    && activity.open_tools() == 0;
                 let value = match inbox.read(&mut process, Some(sink), ready).await? {
                     steer::Frame::Input(input) => {
                         let rpc = next_rpc_id;
@@ -1535,7 +1542,7 @@ pub(super) async fn prompt<'a>(
                             rejected = Some(id.clone());
                         }
                         pending = None;
-                        progress.notify_one();
+                        activity.notify();
                         continue;
                     }
                 }
@@ -1543,7 +1550,7 @@ pub(super) async fn prompt<'a>(
                     if let Some(tools) = native.as_mut() {
                         let result = tools.reply(&value["params"], &thread_id, &turn_id).await;
                         send(&mut process, json!({"id":value["id"],"result":result})).await?;
-                        progress.notify_one();
+                        activity.notify();
                         continue;
                     }
                 }
@@ -1559,8 +1566,7 @@ pub(super) async fn prompt<'a>(
                     &mut process,
                     &value,
                     (request_matches && !direct).then_some(sink),
-                    Some(&open_tools),
-                    Some(&progress),
+                    Some(&activity),
                     request_matches.then_some(&mut active_mcp_calls),
                     request_matches.then_some(&mut active_command_calls),
                 )
@@ -1576,7 +1582,7 @@ pub(super) async fn prompt<'a>(
                     }
                 }
                 // Any frame, including one for another thread, proves the runtime is alive.
-                progress.notify_one();
+                activity.notify();
                 let event = &value["params"];
                 if value["method"].as_str() == Some("account/rateLimits/updated") {
                     let limits = context_budget::parse_codex_rate_limits(event);
@@ -1624,7 +1630,7 @@ pub(super) async fn prompt<'a>(
                     let count = tool_calls.observe(&event["item"], started);
                     active_mcp_calls.observe(&event["item"], started);
                     active_command_calls.observe(&event["item"], started);
-                    open_tools.store(count, std::sync::atomic::Ordering::SeqCst);
+                    activity.set_open_tools(count);
                 }
                 match value["method"].as_str() {
                     Some("thread/tokenUsage/updated") => {
@@ -1841,7 +1847,7 @@ pub(super) async fn prompt<'a>(
                             // thread. Stable contracts use the normal scheduler.
                             if reusable
                                 && automation_mcp::enabled(entry)
-                                && open_tools.load(std::sync::atomic::Ordering::SeqCst) == 0
+                                && activity.open_tools() == 0
                             {
                                 if let Some(next) = continuation
                                     .start(
@@ -1868,7 +1874,7 @@ pub(super) async fn prompt<'a>(
                                     );
                                     active_command_calls.turn = turn_id.clone();
                                     active_command_calls.calls.clear();
-                                    progress.notify_one();
+                                    activity.notify();
                                     continue;
                                 }
                             }
@@ -1926,22 +1932,11 @@ pub(super) async fn prompt<'a>(
                 }
             }
         };
-        let quiet = silence_watch(progress.clone(), open_tools.clone(), idle, tool_idle);
-        let watchdog = async move {
-            tokio::time::timeout(absolute, quiet)
-                .await
-                .unwrap_or_else(|_| {
-                    ServerError::Timeout(format!(
-                        "Codex turn exceeded its {}s limit",
-                        absolute.as_secs()
-                    ))
-                })
-        };
         tokio::select! {
             biased;
             _ = interrupt::requested(&mut stop) => Err(ServerError::InvalidRequest("run stopped".into())),
             result = turn_future => result,
-            error = watchdog => Err(error),
+            timeout = turn_watchdog(activity.clone(), limits) => Err(timeout.error("Codex")),
         }
     };
 
@@ -2002,10 +1997,6 @@ pub(super) async fn prompt<'a>(
     }
 }
 
-const DEFAULT_IDLE_LIMIT_MS: u64 = 120_000;
-const DEFAULT_TURN_LIMIT_MS: u64 = 1_800_000;
-const DEFAULT_TOOL_IDLE_LIMIT_MS: u64 = 900_000;
-
 /// Codex reports a tool call only when it starts and when it completes, so a
 /// long DCC, browser, or search call is silent in between. Silence while a
 /// call is open is expected; the absolute limit still bounds the turn.
@@ -2014,53 +2005,12 @@ fn tool_silence_limit(
     absolute: Duration,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Duration {
-    duration_from(
+    super::turn_timeouts::tool_silence_limit(
+        idle,
+        absolute,
         "CUEMESH_CODEX_TOOL_IDLE_TIMEOUT_MS",
-        DEFAULT_TOOL_IDLE_LIMIT_MS,
         lookup,
     )
-    .max(idle)
-    .min(absolute)
-}
-
-/// Resolves when the runtime has been silent past the limit that applies now.
-/// The limit is re-read after every frame, so a call that opens or closes
-/// switches it immediately.
-async fn silence_watch(
-    progress: Arc<tokio::sync::Notify>,
-    open_tools: Arc<std::sync::atomic::AtomicUsize>,
-    idle: Duration,
-    tool_idle: Duration,
-) -> ServerError {
-    loop {
-        let tools = open_tools.load(std::sync::atomic::Ordering::SeqCst);
-        let limit = silence_limit(tools, idle, tool_idle);
-        if tokio::time::timeout(limit, progress.notified())
-            .await
-            .is_err()
-        {
-            let what = if tools > 0 { "tool call" } else { "turn" };
-            return ServerError::Timeout(format!(
-                "Codex {what} produced no output for {}s",
-                limit.as_secs()
-            ));
-        }
-    }
-}
-
-fn silence_limit(open_tools: usize, idle: Duration, tool_idle: Duration) -> Duration {
-    if open_tools > 0 {
-        tool_idle
-    } else {
-        idle
-    }
-}
-
-fn duration_from(name: &str, default_ms: u64, lookup: impl Fn(&str) -> Option<String>) -> Duration {
-    lookup(name)
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|millis| *millis > 0)
-        .map_or(Duration::from_millis(default_ms), Duration::from_millis)
 }
 
 /// A turn is limited by silence, not by wall clock: long tool work stays alive as
@@ -3239,7 +3189,7 @@ async fn receive(process: &mut AcpProcess) -> Result<Value, ServerError> {
         return Err(invalid_response());
     }
     let value: Value = serde_json::from_str(&line)?;
-    handle_approval(process, &value, None, None, None, None, None).await?;
+    handle_approval(process, &value, None, None, None, None).await?;
     Ok(value)
 }
 
@@ -3247,8 +3197,7 @@ async fn handle_approval(
     process: &mut AcpProcess,
     value: &Value,
     sink: Option<DeltaSink<'_>>,
-    open_tools: Option<&Arc<std::sync::atomic::AtomicUsize>>,
-    progress: Option<&Arc<tokio::sync::Notify>>,
+    activity: Option<&TurnActivity>,
     active_calls: Option<&mut ActiveMcpCalls>,
     mut active_commands: Option<&mut ActiveCommandCalls>,
 ) -> Result<(), ServerError> {
@@ -3262,12 +3211,8 @@ async fn handle_approval(
             active_commands.as_deref(),
         );
         let reply = if let Some(delta_sink) = sink.filter(|_| form || approval.is_some()) {
-            if let Some(open) = open_tools {
-                open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            if let Some(p) = progress {
-                p.notify_one();
-            }
+            // The approval or form owns its expiry while the user decides.
+            let _wait = activity.map(TurnActivity::begin_waiting);
             let reply = if let Some(request) = approval {
                 let selected = match active_commands.as_deref_mut() {
                     Some(tracker) if method == "item/commandExecution/requestApproval" => {
@@ -3289,16 +3234,6 @@ async fn handle_approval(
                 if let Some(tracker) = active_commands {
                     tracker.consent.check_before_send(delta_sink).await?;
                 }
-            }
-            if let Some(open) = open_tools {
-                let _ = open.fetch_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |n| n.checked_sub(1),
-                );
-            }
-            if let Some(p) = progress {
-                p.notify_one();
             }
             reply
         } else {
@@ -3801,8 +3736,13 @@ mod turn_tests {
         let tool_idle = tool_silence_limit(idle, absolute, |_| None);
         // The calls that failed in the field ran 169.7s and 185.5s without a frame.
         assert!(tool_idle > Duration::from_secs(186));
-        assert_eq!(silence_limit(1, idle, tool_idle), tool_idle);
-        assert_eq!(silence_limit(0, idle, tool_idle), idle);
+        let limits = TurnLimits {
+            idle,
+            absolute,
+            tool_idle,
+        };
+        assert_eq!(limits.silence(1), tool_idle);
+        assert_eq!(limits.silence(0), idle);
 
         // The tool limit never drops below the turn's own silence limit and never
         // outlives the absolute limit.
@@ -3817,31 +3757,45 @@ mod turn_tests {
 
     #[tokio::test]
     async fn the_watchdog_waits_out_an_open_call_and_still_catches_a_silent_turn() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let idle = Duration::from_millis(60);
         let tool_idle = Duration::from_millis(600);
-        let progress = Arc::new(tokio::sync::Notify::new());
-        let open = Arc::new(AtomicUsize::new(1));
+        let activity = TurnActivity::new();
+        activity.set_open_tools(1);
+        let limits = TurnLimits {
+            idle,
+            absolute: Duration::from_secs(2),
+            tool_idle,
+        };
 
         // An open call silent for 4x the turn limit is not a timeout.
-        let watch = silence_watch(progress.clone(), open.clone(), idle, tool_idle);
+        let watch = turn_watchdog(activity.clone(), limits);
         tokio::pin!(watch);
         assert!(tokio::time::timeout(idle * 4, &mut watch).await.is_err());
 
         // When it completes the frame wakes the watchdog and the short limit returns.
-        open.store(0, Ordering::SeqCst);
-        progress.notify_one();
+        activity.set_open_tools(0);
         let started = std::time::Instant::now();
         let error = tokio::time::timeout(tool_idle, &mut watch)
             .await
             .expect("a silent turn must still time out");
         assert!(started.elapsed() < tool_idle);
-        assert!(error.to_string().contains("Codex turn produced no output"));
+        assert!(error
+            .error("Codex")
+            .to_string()
+            .contains("Codex turn produced no output"));
 
         // An open call that stays silent past its own limit still fails, and says so.
-        open.store(1, Ordering::SeqCst);
-        let error = silence_watch(progress, open, idle, Duration::from_millis(150)).await;
+        activity.set_open_tools(1);
+        let error = turn_watchdog(
+            activity,
+            TurnLimits {
+                tool_idle: Duration::from_millis(150),
+                ..limits
+            },
+        )
+        .await;
         assert!(error
+            .error("Codex")
             .to_string()
             .contains("Codex tool call produced no output"));
     }
