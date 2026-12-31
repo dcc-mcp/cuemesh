@@ -12,6 +12,9 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{timeout, Duration, Instant};
 
+#[cfg(windows)]
+mod codebuddy;
+
 const PROBE_TTL: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_PROBES: usize = 4;
 
@@ -688,6 +691,13 @@ fn installation(definition: RuntimeDefinition) -> bool {
     resolve_command(definition.program).is_some()
 }
 
+/// The exact local launcher selected by the service. The desktop must
+/// independently verify its location, publisher and package before review.
+#[cfg(windows)]
+pub fn desktop_codebuddy_launcher() -> Option<PathBuf> {
+    resolve_command("codebuddy")
+}
+
 pub(super) fn resolve_command(program: &str) -> Option<PathBuf> {
     if program.eq_ignore_ascii_case("claude") {
         return find_claude_command(program);
@@ -701,6 +711,10 @@ pub(super) fn resolve_command(program: &str) -> Option<PathBuf> {
             .filter(|s| !s.trim().is_empty())
         {
             return find_command(explicit.trim());
+        }
+        #[cfg(windows)]
+        if let Some(launcher) = codebuddy::installed_replacement() {
+            return Some(launcher);
         }
     }
     if let Some(found) = find_command(program) {

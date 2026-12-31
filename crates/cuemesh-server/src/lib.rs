@@ -71,6 +71,8 @@ mod run_approvals;
 mod run_control;
 mod run_options;
 mod runtime_discovery;
+#[cfg(windows)]
+pub use runtime_discovery::desktop_codebuddy_launcher;
 mod runtime_fallback;
 #[cfg(test)]
 mod runtime_fallback_tests;
