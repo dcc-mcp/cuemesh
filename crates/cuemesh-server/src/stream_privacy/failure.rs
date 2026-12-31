@@ -124,8 +124,24 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
         "Provider request timed out"
     } else if lower.contains("permission denied") {
         "Provider permission denied"
+    } else if info.is_none() {
+        policy_conflict(&lower).unwrap_or("Provider turn failed")
     } else {
         "Provider turn failed"
+    }
+}
+
+fn policy_conflict(lower: &str) -> Option<&'static str> {
+    if lower.contains("session policy revision changed before dispatch") {
+        Some("Session policy revision changed before dispatch; retry with updated policy")
+    } else if lower.contains("session policy revision is stale") {
+        Some("Session policy revision is stale; reload before retrying")
+    } else if lower.contains("stale policy revision") {
+        Some("Stale policy revision; reload before retrying")
+    } else if lower.contains("coding runtime or originating policy changed before dispatch") {
+        Some("Coding runtime or originating policy changed before dispatch")
+    } else {
+        None
     }
 }
 
@@ -137,6 +153,7 @@ pub(crate) fn project_readback(message: &str) -> &'static str {
         "goal_limit:deadline" => return "goal_limit:deadline",
         "goal_limit:max_runs" => return "goal_limit:max_runs",
         "goal_limit:max_total_tokens" => return "goal_limit:max_total_tokens",
+        "goal_limit:max_cost_micros" => return "goal_limit:max_cost_micros",
         _ => {}
     }
     let lower = message.to_ascii_lowercase();
@@ -151,17 +168,8 @@ pub(crate) fn project_readback(message: &str) -> &'static str {
     if lower.contains("rejected by ssrf policy") {
         return "upstream redirect rejected by SSRF policy";
     }
-    if lower.contains("session policy revision changed before dispatch") {
-        return "Session policy revision changed before dispatch; retry with updated policy";
-    }
-    if lower.contains("session policy revision is stale") {
-        return "Session policy revision is stale; reload before retrying";
-    }
-    if lower.contains("stale policy revision") {
-        return "Stale policy revision; reload before retrying";
-    }
-    if lower.contains("coding runtime or originating policy changed before dispatch") {
-        return "Coding runtime or originating policy changed before dispatch";
+    if let Some(conflict) = policy_conflict(&lower) {
+        return conflict;
     }
     // Explicit upstream / validation / resource-missing markers take precedence.
     if lower.starts_with("codex ")

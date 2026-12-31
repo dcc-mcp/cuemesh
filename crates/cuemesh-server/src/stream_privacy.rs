@@ -324,6 +324,7 @@ mod tests {
             "goal_limit:deadline",
             "goal_limit:max_runs",
             "goal_limit:max_total_tokens",
+            "goal_limit:max_cost_micros",
             "goal_limit",
             "Session policy revision changed before dispatch; retry with updated policy",
             "Session policy revision is stale; reload before retrying",
@@ -378,11 +379,41 @@ mod tests {
             sanitize_error_diagnostic("goal_limit:secret-tail.ps1"),
             "goal_limit"
         );
-        assert_eq!(
-            sanitize_error_diagnostic(
-                "Session policy revision changed before dispatch (expected Some(1), current Some(2)); retry with updated policy"
+        // Full production-to-readback order:
+        // record_provider_failure -> failure::diagnostic -> Stream::complete_error -> sanitize_error_diagnostic
+        let stream = Stream::default();
+        for (raw, expected) in [
+            (
+                "conflict: Session policy revision changed before dispatch (expected Some(1), current Some(2)); retry with updated policy",
+                "Session policy revision changed before dispatch; retry with updated policy",
             ),
-            "Session policy revision changed before dispatch; retry with updated policy"
+            (
+                "conflict: Session policy revision is stale; reload before retrying",
+                "Session policy revision is stale; reload before retrying",
+            ),
+            (
+                "conflict: Stale policy revision: expected 3, current 4",
+                "Stale policy revision; reload before retrying",
+            ),
+            (
+                "conflict: Coding runtime or originating policy changed before dispatch",
+                "Coding runtime or originating policy changed before dispatch",
+            ),
+        ] {
+            let produced = failure::diagnostic(raw, None);
+            assert_eq!(produced, expected, "producer diagnostic for {raw}");
+            let event_error = stream.complete_error(produced);
+            assert_eq!(event_error, expected, "event complete_error for {raw}");
+            let readback = sanitize_error_diagnostic(&event_error);
+            assert_eq!(readback, expected, "readback for {raw}");
+        }
+        // Structured upstream error info tags still take precedence over policy text.
+        assert_eq!(
+            failure::diagnostic(
+                "Session policy revision changed before dispatch (expected Some(1), current Some(2))",
+                Some("badRequest")
+            ),
+            "HTTP 400"
         );
         assert_eq!(
             sanitize_error_diagnostic(&sanitize_error_diagnostic(upstream)),
