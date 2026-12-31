@@ -175,18 +175,14 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Default-closed readback sanitizer: preserve `needs_reconciliation` and
-/// CueMesh's known local structured error categories (after secret masking),
-/// and collapse any unknown or legacy record to a fixed allowlisted diagnostic.
+/// Fixed-string readback sanitizer: preserves only the `needs_reconciliation`
+/// sentinel and audited static diagnostic literals. Never echoes arbitrary
+/// input text from legacy rows, even when a local keyword appears as a substring.
 pub(super) fn sanitize_error_diagnostic(text: &str) -> String {
     if text == cuemesh_core::RECONCILIATION_REQUIRED_ERROR {
         return text.to_owned();
     }
-    if failure::is_trusted_local_error(text) {
-        crate::redact_secrets(text)
-    } else {
-        failure::diagnostic(text, None).to_owned()
-    }
+    failure::project_readback(text).to_owned()
 }
 
 #[cfg(test)]
@@ -264,13 +260,49 @@ mod tests {
     // inside the marker and the key name, for both reply and thought streams.
     #[test]
     fn sanitize_error_diagnostic_preserves_local_errors_and_redacts_upstream_text() {
-        let local = "deployment contract changed after admission for selected project";
-        assert_eq!(sanitize_error_diagnostic(local), local);
+        assert_eq!(
+            sanitize_error_diagnostic("deployment contract: runtime is disabled"),
+            "deployment contract: runtime is disabled"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic(
+                "deployment contract: project location or repository changed after admission"
+            ),
+            "deployment contract: project location or repository changed after admission"
+        );
         assert_eq!(
             sanitize_error_diagnostic(cuemesh_core::RECONCILIATION_REQUIRED_ERROR),
             cuemesh_core::RECONCILIATION_REQUIRED_ERROR
         );
-        // Real legacy-style relative filename + PowerShell pipeline + validation error
+        // Real legacy-style not_found_error / resource_missing with synthetic filename
+        // must never echo the filename.
+        let missing = "Resource not found: synthetic-missing-asset.ps1";
+        let sanitized_missing = sanitize_error_diagnostic(missing);
+        assert_eq!(sanitized_missing, "Resource not found");
+        assert!(!sanitized_missing.contains("synthetic-missing-asset.ps1"));
+        assert_eq!(
+            sanitize_error_diagnostic(&sanitized_missing),
+            sanitized_missing
+        );
+        // Bearer-token failures never echo credentials.
+        let bearer = "Synthetic failure: Bearer sample-account-token";
+        let sanitized_bearer = sanitize_error_diagnostic(bearer);
+        assert_eq!(sanitized_bearer, "Provider turn failed");
+        assert!(!sanitized_bearer.contains("sample-account-token"));
+        // Dynamic suffixes on local category keywords are never echoed.
+        assert_eq!(
+            sanitize_error_diagnostic("deployment contract: leaked-file.ps1"),
+            "deployment contract"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic("runtime is disabled for secret-host.txt"),
+            "runtime is disabled"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic("selected project leaked-project-name"),
+            "selected project is unavailable"
+        );
+        // Real legacy-style relative filename + PowerShell pipeline + validation error.
         let legacy_pipeline = "request_validation_error bad_request: relative-notes.txt via Get-ChildItem | Where-Object | Select-Object --marker=syn-42";
         let sanitized_legacy = sanitize_error_diagnostic(legacy_pipeline);
         assert_eq!(sanitized_legacy, "HTTP 400");
@@ -278,15 +310,15 @@ mod tests {
             sanitize_error_diagnostic(&sanitized_legacy),
             sanitized_legacy
         );
-        for leaked in [
-            "relative-notes.txt",
-            "Get-ChildItem",
-            "Where-Object",
-            "Select-Object",
-            "syn-42",
-        ] {
-            assert!(!sanitized_legacy.contains(leaked));
-        }
+        // Server error tags map to fixed HTTP categories.
+        assert_eq!(
+            failure::diagnostic("upstream", Some("serverOverloaded")),
+            "HTTP 503"
+        );
+        assert_eq!(
+            failure::diagnostic("upstream", Some("internalServerError")),
+            "HTTP 500"
+        );
         // Unknown legacy records, UNC paths, and standalone filenames fail closed.
         for unknown in [
             r"\\fileserver\share\project\scene.ma",
@@ -295,15 +327,6 @@ mod tests {
         ] {
             assert_eq!(sanitize_error_diagnostic(unknown), "Provider turn failed");
         }
-        // Spoofed local keyword combined with UNC path or pipe still fails closed.
-        assert_eq!(
-            sanitize_error_diagnostic(r"deployment contract \\fileserver\share\a.txt"),
-            "Provider turn failed"
-        );
-        assert_eq!(
-            sanitize_error_diagnostic("deployment contract Get-ChildItem | Select-Object"),
-            "Provider turn failed"
-        );
         let upstream = r"Codex turn/start failed: HTTP 400 invalid_request_error: C:\Users\demo\notes.txt pwsh.exe";
         assert_eq!(sanitize_error_diagnostic(upstream), "invalid_request_error");
         assert_eq!(

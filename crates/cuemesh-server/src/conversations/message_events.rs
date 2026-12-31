@@ -17,6 +17,10 @@ pub(super) fn filter_metadata(state: &AppState, event: &mut EventRecord) {
         if let Some(Value::String(text)) = event.data.get_mut("error") {
             *text = stream_privacy::Stream::new(state).complete_error(text);
         }
+        if let Some(info) = event.data.get_mut("codex_error_info") {
+            *info = stream_privacy::failure::codex_info(info)
+                .map_or(Value::Null, |tag| Value::String(tag.to_owned()));
+        }
     } else if event.event_type == "prompt.failed" {
         if let Some(Value::String(text)) = event.data.get_mut("error") {
             let masked = stream_privacy::Stream::new(state).complete(text);

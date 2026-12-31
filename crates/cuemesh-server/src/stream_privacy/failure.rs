@@ -94,7 +94,8 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
         || lower.contains("resume_target_not_found")
     {
         "Session not found"
-    } else if lower.contains("http 503")
+    } else if info == Some("serverOverloaded")
+        || lower.contains("http 503")
         || lower.contains("returned 503")
         || lower.contains("status 503")
         || lower.contains("service unavailable")
@@ -112,7 +113,8 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
         || lower.contains("gateway timeout")
     {
         "HTTP 504"
-    } else if lower.contains("http 500")
+    } else if info == Some("internalServerError")
+        || lower.contains("http 500")
         || lower.contains("returned 500")
         || lower.contains("status 500")
         || lower.contains("internal server error")
@@ -127,13 +129,12 @@ pub(crate) fn diagnostic(message: &str, info: Option<&str>) -> &'static str {
     }
 }
 
-/// Default-closed allowlist of CueMesh's own structured local error messages.
-/// Any unknown or legacy record whose origin cannot be proven local returns
-/// `false` so readback collapses it to a fixed safe diagnostic category rather
-/// than leaking arbitrary relative filenames, UNC paths, cmdlet pipelines, or
-/// echoed upstream prompts.
-pub(crate) fn is_trusted_local_error(message: &str) -> bool {
+/// Fixed-string readback projection. Never echoes arbitrary input text—even
+/// when a message contains a local category keyword—so filenames, paths,
+/// cmdlet pipelines, bearer tokens, and unknown legacy payloads cannot leak.
+pub(crate) fn project_readback(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
+    // Explicit upstream / validation / resource-missing markers take precedence.
     if lower.starts_with("codex ")
         || lower.starts_with("provider ")
         || lower.starts_with("upstream ")
@@ -142,52 +143,116 @@ pub(crate) fn is_trusted_local_error(message: &str) -> bool {
         || lower.contains("bad_request")
         || lower.contains("http 400")
         || lower.contains("status 400")
-        || lower.contains("\\\\")
-        || lower.contains('|')
-        || lower.contains("/users/")
-        || lower.contains("/home/")
-        || lower.contains("/tmp/")
     {
-        return false;
+        return diagnostic(message, None);
     }
-    let bytes = message.as_bytes();
-    for win in bytes.windows(3) {
-        if win[0].is_ascii_alphabetic() && win[1] == b':' && (win[2] == b'\\' || win[2] == b'/') {
-            return false;
+    if lower.contains("not_found_error")
+        || lower.contains("resource_missing")
+        || lower.contains("resource not found")
+    {
+        return "Resource not found";
+    }
+    // Audited local structured categories (fixed strings only, never echo tail).
+    if lower.contains("changed after admission") {
+        return "deployment contract: project location or repository changed after admission";
+    }
+    if lower.contains("deployment contract") {
+        if lower.contains("runtime is disabled") {
+            return "deployment contract: runtime is disabled";
         }
+        if lower.contains("project directory was redirected") {
+            return "deployment contract: project directory was redirected";
+        }
+        if lower.contains("missing bound directory") {
+            return "deployment contract: missing bound directory";
+        }
+        if lower.contains("missing admission for this attempt") {
+            return "deployment contract: missing admission for this attempt";
+        }
+        if lower.contains("missing runtime admission") {
+            return "deployment contract: missing runtime admission";
+        }
+        if lower.contains("missing runtime task binding") {
+            return "deployment contract: missing runtime task binding";
+        }
+        if lower.contains("missing or invalid startup mode or owner") {
+            return "deployment contract: missing or invalid startup mode or owner";
+        }
+        if lower.contains("missing runtime entrypoint") {
+            return "deployment contract: missing runtime entrypoint";
+        }
+        if lower.contains("missing mcp catalog entry") {
+            return "deployment contract: missing MCP catalog entry";
+        }
+        if lower.contains("missing dcc admission") {
+            return "deployment contract: missing DCC admission";
+        }
+        if lower.contains("missing workflow target") {
+            return "deployment contract: missing workflow target";
+        }
+        if lower.contains("missing workflow") {
+            return "deployment contract: missing workflow";
+        }
+        if lower.contains("invalid attempt data") {
+            return "deployment contract: invalid attempt data";
+        }
+        return "deployment contract";
     }
-    lower.contains("deployment contract")
-        || lower.contains("changed after admission")
-        || lower.contains("checkpoint runtime")
-        || lower.contains("selected project")
-        || lower.contains("resource not found:")
-        || lower.contains("needs_token")
-        || lower.contains("did not confirm")
-        || lower.contains("rejected by ssrf policy")
-        || (lower.contains("429 ") && lower.contains(" model-api"))
-        || lower.contains("runtime is disabled")
-        || lower.contains("runtime disabled")
-        || lower.contains("disabled for this")
-        || lower.contains("workspace root")
-        || lower.contains("workspace path")
-        || lower.contains("inside the account workspace")
-        || lower.contains("workspace is missing")
-        || lower.contains("workspace does not exist")
-        || lower.contains("workspace unavailable")
-        || lower.contains("workspace outside")
-        || lower.contains("outside the workspace")
-        || lower.contains("workspace mismatch")
-        || lower.contains("workspace directory")
-        || lower.contains("workspace changed")
-        || lower.contains("target binding")
-        || lower.contains("target changed")
-        || lower.contains("access revoked")
+    if lower.contains("checkpoint runtime") {
+        return "checkpoint runtime changed";
+    }
+    if lower.contains("selected project") {
+        return "selected project is unavailable";
+    }
+    if lower.contains("inside the account workspace") {
+        return "must be an existing directory inside the account workspace, without '..'";
+    }
+    if lower.contains("needs_token") {
+        return "needs_token";
+    }
+    if lower.contains("did not confirm") {
+        return "Provider did not confirm the requested model";
+    }
+    if lower.contains("rejected by ssrf policy") {
+        return "upstream redirect rejected by SSRF policy";
+    }
+    if lower.contains("429 ") && lower.contains(" model-api") {
+        if lower.contains("429 user model-api") {
+            return "429 user model-api";
+        }
+        if lower.contains("429 account model-api") {
+            return "429 account model-api";
+        }
+        if lower.contains("429 workspace model-api") {
+            return "429 workspace model-api";
+        }
+        if lower.contains("429 agent model-api") {
+            return "429 agent model-api";
+        }
+        if lower.contains("429 global model-api") {
+            return "429 global model-api";
+        }
+        return "Provider rate limit exceeded";
+    }
+    if lower.contains("target binding") || lower.contains("target changed") {
+        return "target binding changed";
+    }
+    if lower.contains("access revoked")
         || lower.contains("grant revoked")
         || lower.contains("grant was revoked")
         || lower.contains("policy revoked")
         || lower.contains("has been revoked")
         || lower.contains("was revoked")
+    {
+        return "access revoked";
+    }
+    if lower.contains("runtime is disabled")
+        || lower.contains("runtime disabled")
         || lower.contains("is disabled")
+    {
+        return "runtime is disabled";
+    }
+    diagnostic(message, None)
 }
 
 #[cfg(test)]
