@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.19.0](https://github.com/dcc-mcp/cuemesh/compare/v0.18.0...v0.19.0) (2026-12-31)
+
+
+### Features
+
+* **personal:** add conditional schedule revision and stale-write guard ([508c324](https://github.com/dcc-mcp/cuemesh/commit/508c32428e6e5b890c8a1fa747ffaca0c6836056))
+* **personal:** add conditional schedule revision and stale-write guard ([57804c3](https://github.com/dcc-mcp/cuemesh/commit/57804c37b18f3cd01652b42a7759cbdda480e34c))
+* verify local session permissions and preview engine models ([#331](https://github.com/dcc-mcp/cuemesh/issues/331)) ([f29431d](https://github.com/dcc-mcp/cuemesh/commit/f29431dead473af0156352248b231c5570aea394))
+
+
+### Bug Fixes
+
+* bind native permissions and approvals to the active session ([7085257](https://github.com/dcc-mcp/cuemesh/commit/70852577903dd84b2d042ae5170403b99124f831))
+* bind native permissions and approvals to the active session ([7eef7c7](https://github.com/dcc-mcp/cuemesh/commit/7eef7c70ed6848379899ef8878185d739aa73190))
+* bind spoken decisions to the active approval registration ([#347](https://github.com/dcc-mcp/cuemesh/issues/347)) ([d080d95](https://github.com/dcc-mcp/cuemesh/commit/d080d9513f53a6b7cc91ddedd3711c560d5a928e))
+* **ci:** use PowerShell path lookup and align conformance test names ([6d3c852](https://github.com/dcc-mcp/cuemesh/commit/6d3c852680060d0b7223315dcbad67b8026b0a74))
+* **codex:** settle open commands as unknown on turn completion ([beadf70](https://github.com/dcc-mcp/cuemesh/commit/beadf701b31a4f74378d8eed850d83fc6cebd0aa))
+* **codex:** settle open commands as unknown on turn completion ([aa7a5d2](https://github.com/dcc-mcp/cuemesh/commit/aa7a5d2285e8394051e82d1375c99ac5ab31355f))
+* **codex:** settle open commands as unknown on turn completion ([#355](https://github.com/dcc-mcp/cuemesh/issues/355)) ([beadf70](https://github.com/dcc-mcp/cuemesh/commit/beadf701b31a4f74378d8eed850d83fc6cebd0aa))
+* confirm scoped DCC endpoint from inbound Codex MCP requests ([e65ebe6](https://github.com/dcc-mcp/cuemesh/commit/e65ebe6399935437828cccabf247f89400080252))
+* **deps:** upgrade jsonwebtoken, p256, and rsa to resolve RUSTSEC-2026-0387 ([#356](https://github.com/dcc-mcp/cuemesh/issues/356)) ([54a6489](https://github.com/dcc-mcp/cuemesh/commit/54a64895da38c4d5cc183e02d4b29f45927b26a2))
+* **deps:** upgrade rusqlite and serde_json to resolve cargo audit CVEs ([a249f89](https://github.com/dcc-mcp/cuemesh/commit/a249f895e1dd38ef2f0ad3e08713d35ad0001e47))
+* **deps:** upgrade rusqlite and serde_json to resolve cargo audit CVEs ([ce95238](https://github.com/dcc-mcp/cuemesh/commit/ce9523867cfe292322d05aab488b5ab829fcaa65))
+* enforce session consent across decision routes and provider homes ([572be76](https://github.com/dcc-mcp/cuemesh/commit/572be76d3f0b546a86f7ab7ec4b712dee54f2d4d))
+* **federation:** address review findings on timeouts, error payloads, and docs ([b339859](https://github.com/dcc-mcp/cuemesh/commit/b339859b90fab8eebd63aef976fbe97d9e3ea64d))
+* **federation:** classify external delivery status and CLI reachability ([9ab44bd](https://github.com/dcc-mcp/cuemesh/commit/9ab44bd6cff686815a05e1039e400211c6f969eb))
+* **federation:** classify external delivery status and CLI reachability ([d0f9055](https://github.com/dcc-mcp/cuemesh/commit/d0f905539423999c253f659b5920eaac4edf296a))
+* keep provider diagnostics out of failed turn receipts ([8b03a6d](https://github.com/dcc-mcp/cuemesh/commit/8b03a6d38d882e0f1c27e3de494d9b7eab984af2))
+* keep scoped session approval behavior on live voice turns ([3b3e50b](https://github.com/dcc-mcp/cuemesh/commit/3b3e50b9dd8e2e2c2cc2bb41ffb356e986961fb8))
+* pause execution deadlines while waiting for approval ([4fe0568](https://github.com/dcc-mcp/cuemesh/commit/4fe0568a5462811586c11428347c526763046fbf))
+* pause turn deadlines while waiting for approval ([9f94c1c](https://github.com/dcc-mcp/cuemesh/commit/9f94c1c84079f22d1689bd6802433e467c246d1b))
+* preserve resume failure reasons without session identifiers ([6b1f807](https://github.com/dcc-mcp/cuemesh/commit/6b1f8075a27871b923c39674be9506f61fc4f5aa))
+* preserve verified session approval rules for matching live voice turns ([1d99bc6](https://github.com/dcc-mcp/cuemesh/commit/1d99bc6c8d91711c944080a71d03ec521b192d35))
+* probe scoped DCC tools before Codex dispatch ([93cd272](https://github.com/dcc-mcp/cuemesh/commit/93cd272e554e660617b7b8870696b89a20fcef2d))
+* recognize confirmed stops during native Codex approvals ([4b8faa8](https://github.com/dcc-mcp/cuemesh/commit/4b8faa8e7456abbefa7e35acb1730a388e4482bd))
+* recover confirmed Codex stops and scoped desktop interruptions ([4689144](https://github.com/dcc-mcp/cuemesh/commit/468914439b43f93c9472713859bd055eb5ee3f71))
+* remember an explicit command only in its verified session ([6b3f1d9](https://github.com/dcc-mcp/cuemesh/commit/6b3f1d98089a34dfb6e213b6d3b2e1132bc6ad99))
+* require inbound Codex MCP request before confirming scoped endpoint ([37f3d4d](https://github.com/dcc-mcp/cuemesh/commit/37f3d4da4901c4b728f380b4314181fe6b7966f8))
+* **runtime-policy:** distinguish scoped non-interactive execution from elevated approval bypass ([#326](https://github.com/dcc-mcp/cuemesh/issues/326)) ([3c95c06](https://github.com/dcc-mcp/cuemesh/commit/3c95c068a526a5b6863dcd1c3fca426928e219c2))
+* scope private desktop recovery to the reviewed run ([07ceea5](https://github.com/dcc-mcp/cuemesh/commit/07ceea57be7bab1d8e0d1b73c47c336675fdbe60))
+* **server:** default-close legacy error readback to fixed diagnostics ([e11d344](https://github.com/dcc-mcp/cuemesh/commit/e11d344582bf8c2bd93ac46a50013ac2bc02381a))
+* **server:** preserve fixed goal_limit and policy conflict diagnostics ([f213e8a](https://github.com/dcc-mcp/cuemesh/commit/f213e8a1bc701ef7c775fe39b2ffbe4e8db6561b))
+* **server:** preserve goal_limit:goal_closed in readback projection ([446f5f0](https://github.com/dcc-mcp/cuemesh/commit/446f5f0fedb3d36fab93911df330862fa1f007d0))
+* **server:** preserve policy conflict reasons and goal_limit:max_cost_micros ([6972c94](https://github.com/dcc-mcp/cuemesh/commit/6972c94031b5eae65097848dc094af080900d759))
+* **server:** preserve trusted local errors and format failure diagnostics ([ef2b338](https://github.com/dcc-mcp/cuemesh/commit/ef2b338ea621a295678a95bfa0d7a8bdb80e03c2))
+* **server:** project readback errors to static strings and normalize legacy codex_error_info ([331014c](https://github.com/dcc-mcp/cuemesh/commit/331014cdb3ccbbd97b4686ee7206678ec3895852))
+* **server:** project task receipt errors and keep local categories idempotent ([5dde64e](https://github.com/dcc-mcp/cuemesh/commit/5dde64eb8a16186dc28a89e57ae263ba10644122))
+* **server:** redact failure previews across inbox readbacks ([b97022c](https://github.com/dcc-mcp/cuemesh/commit/b97022c6221118f9d2e6cfc7ff1613c6da9d5173))
+* **server:** redact local paths and command details from failure diagnostics ([3f72eaa](https://github.com/dcc-mcp/cuemesh/commit/3f72eaa9b68a10cbb9b79c4079ec18c11be97c05))
+* **server:** redact local paths and command details from failure diagnostics ([0b7bb8c](https://github.com/dcc-mcp/cuemesh/commit/0b7bb8cfb0830a0be04e87a15238f8a531fea8c9))
+* **server:** sanitize cancel, workflow, and agui error readbacks ([29fe2d4](https://github.com/dcc-mcp/cuemesh/commit/29fe2d481754b3adc92ff4ad81ed5ed32e1bc12f))
+* **server:** sanitize workflow step result errors on readback ([832e14a](https://github.com/dcc-mcp/cuemesh/commit/832e14ac80e7d28f95846daa0a95e84d6f38cc07))
+* **server:** unify failure diagnostics on fixed allowlist ([2d33219](https://github.com/dcc-mcp/cuemesh/commit/2d33219d9f8fec73fc25d709eebf6104f9a0f7ac))
+* **test:** wait for matching supervisor worker_pid after restart ([3734cf6](https://github.com/dcc-mcp/cuemesh/commit/3734cf6d598a23ef83a67ffa84a71f40d05788dc))
+* **test:** wait for matching supervisor worker_pid after restart ([0859d7c](https://github.com/dcc-mcp/cuemesh/commit/0859d7c5b59331975f73088816292980f575b63d))
+
 ## [0.18.0](https://github.com/dcc-mcp/cuemesh/compare/v0.17.0...v0.18.0) (2026-12-30)
 
 
