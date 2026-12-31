@@ -401,7 +401,10 @@ async fn two_client_personal_service_contract_fixture() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "inbox before: {inbox_before}");
-    let before_count = inbox_before["items"].as_array().map_or(0, Vec::len);
+    let before_count = inbox_before["items"]
+        .as_array()
+        .expect("inbox before items array")
+        .len();
 
     let (status, silent_receipt) = send(
         &client_b,
@@ -438,7 +441,10 @@ async fn two_client_personal_service_contract_fixture() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "inbox after: {inbox_after}");
-    let after_count = inbox_after["items"].as_array().map_or(0, Vec::len);
+    let after_count = inbox_after["items"]
+        .as_array()
+        .expect("inbox after items array")
+        .len();
     assert_eq!(
         after_count, before_count,
         "silent successful run must not add inbox items"
@@ -937,7 +943,10 @@ async fn multi_account_personal_service_isolation_matrix() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        alice_inbox["items"].as_array().map_or(0, Vec::len),
+        alice_inbox["items"]
+            .as_array()
+            .expect("alice inbox items array")
+            .len(),
         0,
         "silent run must keep alice inbox empty: {alice_inbox}"
     );
