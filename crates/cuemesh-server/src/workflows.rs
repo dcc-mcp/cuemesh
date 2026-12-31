@@ -176,13 +176,27 @@ fn submission(task: &TaskRecord) -> Result<Submission, ServerError> {
     )?)
 }
 
+fn project_step_result(result: &StepResult) -> StepResult {
+    StepResult {
+        id: result.id.clone(),
+        agent_id: result.agent_id.clone(),
+        output: result.output.clone(),
+        request_id: result.request_id.clone(),
+        run_id: result.run_id.clone(),
+        error: result
+            .error
+            .as_deref()
+            .map(stream_privacy::sanitize_error_diagnostic),
+    }
+}
+
 pub(super) async fn view(state: &AppState, task: &TaskRecord) -> Result<Value, ServerError> {
     let submission = submission(task)?;
     let (_, checkpoint) = checkpoint(state, &task.id).await?;
     let steps = submission.workflow.steps.iter().enumerate().map(|(index, step)| {
-        let result = checkpoint.results.get(index);
+        let result = checkpoint.results.get(index).map(project_step_result);
         let active = checkpoint.active && index == checkpoint.results.len();
-        let status = match result {
+        let status = match result.as_ref() {
             Some(result) if result.error.is_some() => "failed",
             Some(_) => "completed",
             None if active && terminal(&task.status) => "interrupted",
@@ -661,5 +675,51 @@ pub(super) async fn execute(state: &AppState, mut task: TaskRecord) {
     task.last_error = result.err().map(|error| redact_secrets(&error.to_string()));
     if let Err(error) = state.store.finish_claimed_task(&task, None, None).await {
         eprintln!("CueMesh could not persist team run completion: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_step_result_sanitizes_legacy_error_and_preserves_step_fields() {
+        let failed = StepResult {
+            id: "step_fail".into(),
+            agent_id: "agent_a".into(),
+            output: json!({"text": "partial output"}),
+            request_id: Some("req_1".into()),
+            run_id: Some("run_child_1".into()),
+            error: Some(
+                r"Codex turn/start failed: HTTP 400 invalid_request_error: C:\Users\demo\notes.txt pwsh.exe"
+                    .into(),
+            ),
+        };
+        let projected_fail = project_step_result(&failed);
+        assert_eq!(projected_fail.id, "step_fail");
+        assert_eq!(projected_fail.agent_id, "agent_a");
+        assert_eq!(projected_fail.output, json!({"text": "partial output"}));
+        assert_eq!(projected_fail.request_id.as_deref(), Some("req_1"));
+        assert_eq!(projected_fail.run_id.as_deref(), Some("run_child_1"));
+        assert_eq!(
+            projected_fail.error.as_deref(),
+            Some("invalid_request_error")
+        );
+
+        let ok = StepResult {
+            id: "step_ok".into(),
+            agent_id: "agent_b".into(),
+            output: json!({"text": "done"}),
+            request_id: Some("req_2".into()),
+            run_id: Some("run_child_2".into()),
+            error: None,
+        };
+        let projected_ok = project_step_result(&ok);
+        assert_eq!(projected_ok.id, "step_ok");
+        assert_eq!(projected_ok.agent_id, "agent_b");
+        assert_eq!(projected_ok.output, json!({"text": "done"}));
+        assert_eq!(projected_ok.request_id.as_deref(), Some("req_2"));
+        assert_eq!(projected_ok.run_id.as_deref(), Some("run_child_2"));
+        assert_eq!(projected_ok.error, None);
     }
 }
