@@ -62,8 +62,10 @@ contract version is rejected immediately with no legacy fallback.
   dedupe window (e.g. Feishu's 3600-second `uuid` window,
   `FEISHU_SEND_DEDUPE_WINDOW_SECS`) returns the original receipt with
   `"replayed": true`; replaying outside the window returns
-  `ReplayDecision::UncertainWindowExpired`. Reusing the same key with a
-  different `payloadFingerprint` fails with `idempotency_conflict`.
+  `ReplayDecision::UncertainWindowExpired` unless the receipt is already
+  confirmed as `delivered` or `read` (which still return `ReplayDecision::Replay`).
+  Reusing the same key with a different `payloadFingerprint` fails with
+  `idempotency_conflict`.
 - **Single-conversation authorization**: `AuthorizedConversationGrant` binds
   outbound sending strictly to immutable `account_id` and `conversation_id`
   values (separate from display names) for explicitly authorized official app

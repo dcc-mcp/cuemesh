@@ -8646,16 +8646,20 @@ async fn process_http_channel_message(
     if let Some(policy) = run.notification().filter(|p| p.filters_outcomes()) {
         let channel = &channel;
         let payload = &payload;
-        let result = notification::deliver_filtered(
+        let run_id = &run.id;
+        let result = notification::deliver_filtered_with_event_id(
             &state,
             &run,
             &policy,
             &channel.id,
-            |message| async move {
-                matches!(
-                    send_feishu_reply(channel, payload, &message).await,
-                    Ok(true)
-                )
+            |event_id, message| {
+                let idempotency_key = format!("feishu_notify:{}:{run_id}:{event_id}", channel.id);
+                async move {
+                    matches!(
+                        send_feishu_reply(channel, payload, &message, Some(&idempotency_key)).await,
+                        Ok(true)
+                    )
+                }
             },
         )
         .await;
@@ -8667,8 +8671,9 @@ async fn process_http_channel_message(
     let Ok(Some(output)) = await_output(&state, &run).await else {
         return;
     };
+    let idempotency_key = format!("feishu_reply:{}:{}", channel.id, run.id);
     if !matches!(
-        send_feishu_reply(&channel, &payload, &output).await,
+        send_feishu_reply(&channel, &payload, &output, Some(&idempotency_key)).await,
         Ok(true)
     ) {
         let mut failed = event(
@@ -8748,6 +8753,7 @@ async fn send_feishu_reply(
     channel: &cuemesh_manifest::Channel,
     payload: &Value,
     text: &str,
+    idempotency_key: Option<&str>,
 ) -> Result<bool, ServerError> {
     let route = &channel.route;
     let base_url = route
@@ -8826,7 +8832,6 @@ async fn send_feishu_reply(
             ))
             .json(&json!({ "msg_type": "text", "content": content }))
     } else if let Some((receive_id_type, receive_id)) = feishu_receive_target(payload) {
-        let idempotency_uuid = payload.pointer("/header/event_id").and_then(Value::as_str);
         client
             .post(format!(
                 "{base_url}/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
@@ -8834,7 +8839,7 @@ async fn send_feishu_reply(
             .json(&feishu::build_send_message_body(
                 receive_id,
                 &content,
-                idempotency_uuid,
+                idempotency_key,
             ))
     } else {
         return Ok(false);

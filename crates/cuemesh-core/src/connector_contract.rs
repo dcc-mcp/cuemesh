@@ -1102,6 +1102,14 @@ impl ReceiptLedger {
         existing.status = next_status;
         if let Some(err) = error {
             existing.error = Some(err);
+        } else if matches!(
+            next_status,
+            ReceiptStatus::Accepted
+                | ReceiptStatus::Delivered
+                | ReceiptStatus::Read
+                | ReceiptStatus::Succeeded
+        ) {
+            existing.error = None;
         }
         Ok(existing.clone())
     }
@@ -1865,6 +1873,51 @@ mod tests {
             }
             other => panic!("expected UncertainWindowExpired at boundary, got {other:?}"),
         }
+
+        // Monotonic transition from Uncertain (with error) to Accepted clears stale error
+        let uncertain_req = InvocationRequest::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "feishu",
+            "capability": "feishu/send_message",
+            "catalogRevision": 1,
+            "connectionId": "conn-feishu",
+            "idempotencyKey": "uuid-msg-002",
+            "input": {"conversationId": "oc_test_1", "text": "retry check"}
+        }))
+        .unwrap();
+        let uncertain_receipt = InvocationReceipt::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "feishu",
+            "capability": "feishu/send_message",
+            "catalogRevision": 1,
+            "connectionId": "conn-feishu",
+            "idempotencyKey": "uuid-msg-002",
+            "receiptId": "rcpt-feishu-002",
+            "bindingRevision": 1,
+            "status": "uncertain",
+            "payloadFingerprint": uncertain_req.payload_fingerprint(),
+            "replayed": false,
+            "error": {
+                "code": "upstream_failed",
+                "message": "timeout after send",
+                "retryable": false
+            }
+        }))
+        .unwrap();
+        ledger
+            .record_at(
+                &scope,
+                &uncertain_req,
+                uncertain_receipt,
+                1_000,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap();
+        let resolved = ledger
+            .transition_status(&scope, &uncertain_req, ReceiptStatus::Accepted, None)
+            .unwrap();
+        assert_eq!(resolved.status, ReceiptStatus::Accepted);
+        assert!(resolved.error.is_none());
 
         // Monotonic transition to Delivered -> now replay returns Delivered even after window
         ledger

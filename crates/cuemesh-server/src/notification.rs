@@ -60,6 +60,18 @@ pub(super) async fn deliver_filtered<F: Future<Output = bool>>(
     channel_id: &str,
     mut send: impl FnMut(String) -> F,
 ) -> Result<(), ServerError> {
+    deliver_filtered_with_event_id(state, run, policy, channel_id, |_, message| send(message)).await
+}
+
+/// Like [`deliver_filtered`], but also supplies the stable per-notification event ID
+/// so outbound transports can derive independent idempotency keys per message.
+pub(super) async fn deliver_filtered_with_event_id<F: Future<Output = bool>>(
+    state: &AppState,
+    run: &TaskRecord,
+    policy: &NotificationPolicy,
+    channel_id: &str,
+    mut send: impl FnMut(&str, String) -> F,
+) -> Result<(), ServerError> {
     let Some(session) = &run.session_id else {
         return Ok(());
     };
@@ -91,7 +103,7 @@ pub(super) async fn deliver_filtered<F: Future<Output = bool>>(
             }
             _ => continue,
         };
-        if !send(message).await {
+        if !send(&item.id, message).await {
             let failed = event(
                 session,
                 "channel.reply.failed",

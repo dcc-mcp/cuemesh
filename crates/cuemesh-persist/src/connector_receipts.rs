@@ -49,6 +49,13 @@ fn validate_receipt_alignment(
     Ok(())
 }
 
+fn encode_validated_receipt(receipt: &InvocationReceipt) -> Result<String, PersistError> {
+    let value = serde_json::to_value(receipt)?;
+    let validated = InvocationReceipt::parse(value)
+        .map_err(|_| PersistError::InvalidInput("invalid connector receipt"))?;
+    Ok(serde_json::to_string(&validated)?)
+}
+
 fn parse_stored_receipt(receipt_json: &str) -> Result<InvocationReceipt, PersistError> {
     let value = serde_json::from_str(receipt_json)?;
     InvocationReceipt::parse(value)
@@ -117,6 +124,7 @@ pub(super) fn record(
 ) -> Result<InvocationReceipt, PersistError> {
     check_account(scope)?;
     validate_receipt_alignment(scope, req, receipt)?;
+    let receipt_json = encode_validated_receipt(receipt)?;
     let tx = db.begin(true)?;
     let existing: Option<(String, String)> = tx
         .query_row(
@@ -150,7 +158,6 @@ pub(super) fn record(
         .map_err(|_| PersistError::InvalidInput("catalog revision out of range"))?;
     let binding_rev = i64::try_from(receipt.binding_revision)
         .map_err(|_| PersistError::InvalidInput("binding revision out of range"))?;
-    let receipt_json = serde_json::to_string(receipt)?;
 
     tx.execute(
         "INSERT INTO connector_receipts (
@@ -225,8 +232,16 @@ pub(super) fn transition_status(
     receipt.status = next_status;
     if let Some(err) = error {
         receipt.error = Some(err);
+    } else if matches!(
+        next_status,
+        ReceiptStatus::Accepted
+            | ReceiptStatus::Delivered
+            | ReceiptStatus::Read
+            | ReceiptStatus::Succeeded
+    ) {
+        receipt.error = None;
     }
-    let updated_json = serde_json::to_string(&receipt)?;
+    let updated_json = encode_validated_receipt(&receipt)?;
     tx.execute(
         "UPDATE connector_receipts
          SET status=?6, updated_at=?7, receipt_json=?8

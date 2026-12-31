@@ -210,6 +210,55 @@ async fn lost_response_persists_uncertain_and_forbids_auto_resend() {
         other => panic!("expected Uncertain replay, got {other:?}"),
     }
 
+    // Reject invalid receipt (>256-byte error.message) on INSERT so the 5-tuple cannot be poisoned.
+    let bad_req = feishu_send_req("uuid-invalid-rcpt", "bad error test");
+    let mut bad_rcpt = feishu_receipt(&bad_req, "rcpt-bad-001", "uncertain");
+    bad_rcpt.error = Some(SanitizedError {
+        code: ConnectorErrorCode::UpstreamFailed,
+        message: "x".repeat(300),
+        retryable: false,
+    });
+    assert!(matches!(
+        store
+            .record_connector_receipt(&scope, &bad_req, &bad_rcpt, t0 + 70, None)
+            .await,
+        Err(PersistError::InvalidInput(_))
+    ));
+    assert_eq!(
+        store
+            .lookup_connector_receipt(&scope, &bad_req, t0 + 70, None)
+            .await
+            .unwrap(),
+        ReplayDecision::NotSeen
+    );
+
+    // Reject invalid error (>256-byte message) on UPDATE without corrupting the stored receipt.
+    let oversized_err = SanitizedError {
+        code: ConnectorErrorCode::UpstreamFailed,
+        message: "y".repeat(300),
+        retryable: false,
+    };
+    assert!(matches!(
+        store
+            .transition_connector_receipt(
+                &scope,
+                &req,
+                ReceiptStatus::Failed,
+                Some(oversized_err),
+                t0 + 75
+            )
+            .await,
+        Err(PersistError::InvalidInput(_))
+    ));
+
+    // Advancing Uncertain (with old error) -> Accepted clears stale error.
+    let accepted = store
+        .transition_connector_receipt(&scope, &req, ReceiptStatus::Accepted, None, t0 + 80)
+        .await
+        .unwrap();
+    assert_eq!(accepted.status, ReceiptStatus::Accepted);
+    assert!(accepted.error.is_none());
+
     // Missing receipt returns NotSeen / transition returns NotFound.
     let missing = feishu_send_req("uuid-missing", "never sent");
     assert_eq!(

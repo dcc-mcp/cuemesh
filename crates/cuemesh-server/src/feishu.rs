@@ -41,9 +41,10 @@ pub(super) fn build_send_message_body(
 }
 
 /// Classify a Feishu send HTTP result into `ReceiptStatus`.
-/// - Transport error or malformed response after dispatch -> `Uncertain` (no auto-resend).
+/// - Transport error, 5xx, or HTTP 2xx with malformed JSON or missing/non-integer `code`
+///   -> `Uncertain` (no auto-resend).
 /// - HTTP 2xx with `code == 0` -> `Accepted` (NOT `Delivered` or `Read`).
-/// - Explicit HTTP 4xx or non-zero `code` -> `Failed`.
+/// - Explicit HTTP 4xx or non-zero integer `code` -> `Failed`.
 pub(super) fn classify_send_response(
     result: Result<(reqwest::StatusCode, Result<Value, String>), String>,
 ) -> ReceiptStatus {
@@ -57,8 +58,12 @@ pub(super) fn classify_send_response(
             }
         }
         Ok((status, Ok(payload))) => {
-            if status.is_success() && payload.get("code").and_then(Value::as_i64) == Some(0) {
-                ReceiptStatus::Accepted
+            if status.is_success() {
+                match payload.get("code").and_then(Value::as_i64) {
+                    Some(0) => ReceiptStatus::Accepted,
+                    Some(_) => ReceiptStatus::Failed,
+                    None => ReceiptStatus::Uncertain,
+                }
             } else if status.is_server_error() {
                 ReceiptStatus::Uncertain
             } else {
@@ -255,6 +260,19 @@ mod tests {
             classify_send_response(Ok((reqwest::StatusCode::OK, Err("eof".into())))),
             ReceiptStatus::Uncertain
         );
+        // HTTP 200 with missing or non-integer `code` cannot prove rejection => Uncertain
+        for payload in [json!({}), json!(null), json!({"code": "0"})] {
+            assert_eq!(
+                classify_send_response(Ok((reqwest::StatusCode::OK, Ok(payload)))),
+                ReceiptStatus::Uncertain
+            );
+        }
+        // Distinct outbound notification IDs produce distinct bounded Feishu UUIDs
+        let approval_uuid = feishu_idempotency_uuid("feishu_notify:ch-1:run-1:evt-approval");
+        let done_uuid = feishu_idempotency_uuid("feishu_notify:ch-1:run-1:evt-completed");
+        assert_ne!(approval_uuid, done_uuid);
+        assert!(approval_uuid.len() <= FEISHU_MAX_UUID_LEN);
+        assert!(done_uuid.len() <= FEISHU_MAX_UUID_LEN);
         // Explicit 4xx / non-zero code => Failed
         assert_eq!(
             classify_send_response(Ok((
