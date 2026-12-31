@@ -80,7 +80,7 @@ else:
         send({"type": "system", "subtype": "hook_started"})
     if scenario == "provider_error":
         send({"type": "result", "session_id": "native-chat", "subtype": "error_during_execution",
-              "model": "alpha", "is_error": True, "result": "Synthetic failure: sample.scene --private-input"})
+              "model": "alpha", "is_error": True, "result": "Synthetic Claude error"})
     else:
         send({"type": "result", "session_id": "native-chat", "subtype": "success",
               "model": "changed" if scenario == "late" else "alpha",

@@ -3237,35 +3237,24 @@ struct DeltaSink<'a> {
 
 impl DeltaSink<'_> {
     /// Only a definitive provider result can clear dispatch uncertainty.
-    async fn provider_failure(&self, provider: &'static str, message: &str) -> ServerError {
-        self.record_provider_failure(provider, "failed", message, None)
-            .await
-    }
-
-    async fn record_provider_failure(
-        &self,
-        provider: &'static str,
-        status: &'static str,
-        message: &str,
-        codex_error_info: Option<&'static str>,
-    ) -> ServerError {
-        let message = stream_privacy::failure::diagnostic(message, codex_error_info);
+    async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
+        let message = self.privacy.complete(message);
         if let Some(session) = self.task.session_id.as_deref() {
-            let mut data = json!({
-                "run_id": self.task.id,
-                "attempt": self.task.attempts,
-                "provider": provider,
-                "status": status,
-                "error": message,
-            });
-            if let Some(info) = codex_error_info {
-                data["codex_error_info"] = json!(info);
-            }
-            let ev = event(session, "prompt.provider_failed", data);
+            let ev = event(
+                session,
+                "prompt.provider_failed",
+                json!({
+                    "run_id": self.task.id,
+                    "attempt": self.task.attempts,
+                    "provider": provider,
+                    "status": "failed",
+                    "error": message,
+                }),
+            );
             // A rejected write leaves the store's reconciliation fence intact.
             let _ = self.store.append_prompt_delta(self.task, &ev).await;
         }
-        ServerError::ProviderTurnFailed(message.to_owned())
+        ServerError::ProviderTurnFailed(message)
     }
 
     /// Stage the user message and its `prompt.started` marker as the last durable
@@ -5579,7 +5568,10 @@ elif mode == "error_list":
         for (mode, expected_substr) in [
             ("mismatch_init", "unexpected session_id"),
             ("mismatch_result", "unexpected session_id"),
-            ("error_list", "No conversation found"),
+            (
+                "error_list",
+                "No conversation found with session ID: claude-missing",
+            ),
         ] {
             let (state, store) = build_state_with_agents(
                 dir.path(),
@@ -5628,9 +5620,6 @@ elif mode == "error_list":
                 err.to_string().contains(expected_substr),
                 "mode={mode}: expected '{expected_substr}' in '{err}'"
             );
-            for identifier in ["claude-missing", "claude-other-99", "claude-native-42"] {
-                assert!(!err.to_string().contains(identifier));
-            }
         }
     }
 
@@ -6159,9 +6148,9 @@ async fn claude_cli_send_prompt(
                         {
                             if let Some(expected_sid) = resume_session_id {
                                 if sid != expected_sid {
-                                    return Err(ServerError::InvalidRequest(
-                                        "Claude CLI resumed unexpected session_id".into(),
-                                    ));
+                                    return Err(ServerError::InvalidRequest(format!(
+                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
+                                    )));
                                 }
                             }
                             native_session_id = Some(sid.to_owned());
@@ -6361,9 +6350,7 @@ async fn claude_cli_send_prompt(
                     if let Some(sink) = delta_sink {
                         return Err(sink.provider_failure("claude-cli", message).await);
                     }
-                    return Err(ServerError::InvalidRequest(
-                        stream_privacy::failure::diagnostic(message, None).into(),
-                    ));
+                    return Err(ServerError::InvalidRequest(message.to_string()));
                 }
                 let text = response
                     .get("result")
@@ -6406,9 +6393,9 @@ async fn claude_cli_send_prompt(
                 {
                     if let Some(expected_sid) = resume_session_id {
                         if result_sid != expected_sid {
-                            return Err(ServerError::InvalidRequest(
-                                "Claude CLI returned unexpected session_id".into(),
-                            ));
+                            return Err(ServerError::InvalidRequest(format!(
+                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
+                            )));
                         }
                     }
                     native_session_id = Some(result_sid.to_owned());

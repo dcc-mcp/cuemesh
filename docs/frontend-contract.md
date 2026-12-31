@@ -274,7 +274,7 @@ receive a status that matches the outcome, so a client never has to parse text:
 | Status | Meaning | What a client should do |
 | --- | --- | --- |
 | 409 + `needs_reconciliation: true` and `run_id` | The runtime was dispatched and its outcome is unconfirmed | Inspect that run and acknowledge it; a retry is not a fix |
-| 502 | The runtime reported a failure | Show a recognized diagnostic and offer a manual retry when safe |
+| 502 | The runtime ran and reported a failure | Retry the request, or show the runtime's error |
 | 504 | The runtime did not finish: no output within the idle limit, or past the absolute limit | Retry; long tool work is not killed while it keeps reporting progress |
 | 400 | The request itself is invalid | Fix the request |
 

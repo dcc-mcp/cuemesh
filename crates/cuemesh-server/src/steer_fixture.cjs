@@ -71,14 +71,6 @@ createInterface({input:process.stdin}).on('line', line => {
   }
   if (method === 'turn/start') {
     const prompt = JSON.stringify(msg.params.input.at(-1))
-    if (prompt.includes('terminal-rejection') || prompt.includes('initial-rejection')) {
-      const error = {message:'invalid_request_error sample.scene --private-input',
-        codexErrorInfo:{badRequest:{detail:'untrusted-detail'}}}
-      if (prompt.includes('initial-rejection')) return send({id,error})
-      send({id,result:{turn:{id:'turn'}}})
-      send({method:'error',params:{...params,error}})
-      return send({method:'turn/completed',params:{...params,turn:{id:'turn',status:'failed',error}}})
-    }
     if (prompt.includes('command-memory-probe')) {
       assert.equal(registered, true)
       send({id,result:{turn:{id:'turn'}}})

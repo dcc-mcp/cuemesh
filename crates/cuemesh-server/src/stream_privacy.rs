@@ -3,8 +3,6 @@
 use crate::AppState;
 use std::sync::Mutex;
 
-pub(super) mod failure;
-
 pub(super) const KEYS: [&str; 5] = ["token", "password", "secret", "api_key", "authorization"];
 
 /// Longest suffix of `input` that is a strict prefix of a marker. Held back so
