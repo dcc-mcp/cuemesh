@@ -269,7 +269,7 @@ pub(super) fn prompt_run(task: &TaskRecord) -> Value {
         "attempts": task.attempts, "max_attempts": task.max_attempts,
         "run_after": task.run_after, "waiting_reason": task.waiting_reason,
         "created_at": task.created_at, "updated_at": task.updated_at,
-        "completed_at": task.completed_at, "error": task.last_error,
+        "completed_at": task.completed_at, "error": task.last_error.as_deref().map(stream_privacy::sanitize_error_diagnostic),
         // This run's original outcome is immutable. GET session /resume reports
         // whether an unacknowledged outcome still fences further work now.
         "original_outcome_unconfirmed": task.needs_reconciliation(),
@@ -1431,7 +1431,12 @@ pub(super) async fn execute_task(state: &AppState, mut task: TaskRecord) {
                 let key = session_runtime::key(session_id, &task);
                 discard_upstream(state, &task.agent_id, session_id, Some(&key)).await;
             }
-            let error_text = stream_privacy::Stream::new(state).complete(&error.to_string());
+            let error_text = match &error {
+                ServerError::ProviderTurnFailed(detail) => {
+                    stream_privacy::Stream::new(state).complete_error(detail)
+                }
+                _ => stream_privacy::Stream::new(state).complete(&error.to_string()),
+            };
             // Retry policy branches on the structured error, never on message text.
             match &error {
                 ServerError::ReconciliationRequired(_) => {

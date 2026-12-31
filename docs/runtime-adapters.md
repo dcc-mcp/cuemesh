@@ -35,6 +35,8 @@ own deadlines and do not start a session or a Live Call.
 
 ## Current contract
 
+When a provider confirms a failed turn, record its session, run, attempt and a fixed diagnostic through the shared failure handler. Provider error text and nested payloads can contain private user input. Keep them out of durable events and run results. A transport failure alone does not establish a definitive rejection. The existing reconciliation rules still apply.
+
 `GET/PUT /api/v1/sessions/{id}/acp-options` keeps the same wire format.
 The shared route checks session identity and status, locks that session,
 rejects updates during a running turn, and caches only a successful response.

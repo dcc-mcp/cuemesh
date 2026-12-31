@@ -3185,23 +3185,36 @@ async fn create_task(
     Ok((StatusCode::ACCEPTED, Json(task)))
 }
 
+fn sanitize_task_receipt(mut task: TaskRecord) -> TaskRecord {
+    if let Some(error) = task.last_error.as_deref() {
+        task.last_error = Some(stream_privacy::sanitize_error_diagnostic(error));
+    }
+    task
+}
+
 async fn list_tasks(
     accounts::ScopedState(state): accounts::ScopedState,
 ) -> Result<Json<Value>, ServerError> {
-    Ok(Json(json!({ "tasks": state.store.list_tasks().await? })))
+    let tasks: Vec<TaskRecord> = state
+        .store
+        .list_tasks()
+        .await?
+        .into_iter()
+        .map(sanitize_task_receipt)
+        .collect();
+    Ok(Json(json!({ "tasks": tasks })))
 }
 
 async fn get_task(
     accounts::ScopedState(state): accounts::ScopedState,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, ServerError> {
-    Ok(Json(
-        state
-            .store
-            .get_task(&id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(id))?,
-    ))
+    let task = state
+        .store
+        .get_task(&id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(id))?;
+    Ok(Json(sanitize_task_receipt(task)))
 }
 
 async fn cancel_task(
@@ -3237,24 +3250,35 @@ struct DeltaSink<'a> {
 
 impl DeltaSink<'_> {
     /// Only a definitive provider result can clear dispatch uncertainty.
-    async fn provider_failure(&self, provider: &str, message: &str) -> ServerError {
-        let message = self.privacy.complete(message);
+    async fn provider_failure(&self, provider: &'static str, message: &str) -> ServerError {
+        self.record_provider_failure(provider, "failed", message, None)
+            .await
+    }
+
+    async fn record_provider_failure(
+        &self,
+        provider: &'static str,
+        status: &'static str,
+        message: &str,
+        codex_error_info: Option<&'static str>,
+    ) -> ServerError {
+        let message = stream_privacy::failure::diagnostic(message, codex_error_info);
         if let Some(session) = self.task.session_id.as_deref() {
-            let ev = event(
-                session,
-                "prompt.provider_failed",
-                json!({
-                    "run_id": self.task.id,
-                    "attempt": self.task.attempts,
-                    "provider": provider,
-                    "status": "failed",
-                    "error": message,
-                }),
-            );
+            let mut data = json!({
+                "run_id": self.task.id,
+                "attempt": self.task.attempts,
+                "provider": provider,
+                "status": status,
+                "error": message,
+            });
+            if let Some(info) = codex_error_info {
+                data["codex_error_info"] = json!(info);
+            }
+            let ev = event(session, "prompt.provider_failed", data);
             // A rejected write leaves the store's reconciliation fence intact.
             let _ = self.store.append_prompt_delta(self.task, &ev).await;
         }
-        ServerError::ProviderTurnFailed(message)
+        ServerError::ProviderTurnFailed(message.to_owned())
     }
 
     /// Stage the user message and its `prompt.started` marker as the last durable
@@ -5568,10 +5592,7 @@ elif mode == "error_list":
         for (mode, expected_substr) in [
             ("mismatch_init", "unexpected session_id"),
             ("mismatch_result", "unexpected session_id"),
-            (
-                "error_list",
-                "No conversation found with session ID: claude-missing",
-            ),
+            ("error_list", "Session not found"),
         ] {
             let (state, store) = build_state_with_agents(
                 dir.path(),
@@ -5620,6 +5641,12 @@ elif mode == "error_list":
                 err.to_string().contains(expected_substr),
                 "mode={mode}: expected '{expected_substr}' in '{err}'"
             );
+            if mode == "error_list" {
+                assert!(
+                    !err.to_string().contains("claude-missing"),
+                    "mode={mode}: session identity leaked in '{err}'"
+                );
+            }
         }
     }
 
@@ -6148,9 +6175,9 @@ async fn claude_cli_send_prompt(
                         {
                             if let Some(expected_sid) = resume_session_id {
                                 if sid != expected_sid {
-                                    return Err(ServerError::InvalidRequest(format!(
-                                        "Claude CLI resumed unexpected session_id '{sid}' (expected '{expected_sid}')"
-                                    )));
+                                    return Err(ServerError::InvalidRequest(
+                                        "Claude CLI resumed unexpected session_id".into(),
+                                    ));
                                 }
                             }
                             native_session_id = Some(sid.to_owned());
@@ -6393,9 +6420,9 @@ async fn claude_cli_send_prompt(
                 {
                     if let Some(expected_sid) = resume_session_id {
                         if result_sid != expected_sid {
-                            return Err(ServerError::InvalidRequest(format!(
-                                "Claude CLI returned unexpected session_id '{result_sid}' (expected '{expected_sid}')"
-                            )));
+                            return Err(ServerError::InvalidRequest(
+                                "Claude CLI returned unexpected session_id".into(),
+                            ));
                         }
                     }
                     native_session_id = Some(result_sid.to_owned());
@@ -7573,8 +7600,9 @@ async fn a2a_task(state: &AppState, task: &TaskRecord) -> Value {
         status["message"] = json!({ "role": "agent", "parts": [{ "kind": "text",
             "text": cuemesh_core::RECONCILIATION_REQUIRED_ERROR }] });
     } else if let Some(error) = &task.last_error {
+        let clean = stream_privacy::sanitize_error_diagnostic(error);
         status["message"] =
-            json!({ "role": "agent", "parts": [{ "kind": "text", "text": error }] });
+            json!({ "role": "agent", "parts": [{ "kind": "text", "text": clean }] });
     }
     let mut receipt = json!({
         "id": task.id, "contextId": task.session_id, "kind": "task", "status": status,
@@ -7865,7 +7893,8 @@ async fn agui_run(
                         .data
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("run cancelled");
+                        .map(stream_privacy::sanitize_error_diagnostic)
+                        .unwrap_or_else(|| "run cancelled".to_owned());
                     let _ = emit(&send, "RUN_ERROR", json!({ "message": message })).await;
                     return;
                 }

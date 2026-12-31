@@ -335,43 +335,6 @@ fn is_acp_startup_failure(msg: &str) -> bool {
         || msg == "Invalid Codex app-server response"
 }
 
-fn provider_detail_looks_like_login_required(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("not logged in")
-        || lower.contains("login required")
-        || lower.contains("please run /login")
-        || lower.contains("invalid api key")
-        || lower.contains("refused the bot api key")
-        || lower.contains("authentication failed")
-        || lower.contains("unauthorized")
-        || lower.contains("http 401")
-        || lower.contains("http 403")
-}
-
-fn provider_detail_looks_like_quota_exhausted(
-    detail: &str,
-    codex_error_info: Option<&str>,
-) -> bool {
-    if let Some(info) = codex_error_info {
-        let info_lower = info.to_ascii_lowercase();
-        if info_lower.contains("usagelimit")
-            || info_lower.contains("ratelimit")
-            || info_lower.contains("quota")
-        {
-            return true;
-        }
-    }
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("quota exceeded")
-        || lower.contains("quota exhausted")
-        || lower.contains("usage limit")
-        || lower.contains("out of quota")
-        || lower.contains("insufficient_quota")
-        || lower.contains("http 429")
-}
-
 fn classify_http_acp_error(
     msg: &str,
     discovery_hint: Option<UnavailabilityReason>,
@@ -462,11 +425,11 @@ pub(crate) fn classify_failure(
         ),
         ServerError::ProviderTurnFailed(detail) => {
             if quota_exhausted
-                || provider_detail_looks_like_quota_exhausted(detail, provider_error_info)
+                || crate::stream_privacy::failure::quota_exhausted(detail, provider_error_info)
             {
                 Some(UnavailabilityReason::QuotaExhausted)
             } else if discovery_hint == Some(UnavailabilityReason::LoginRequired)
-                || provider_detail_looks_like_login_required(detail)
+                || crate::stream_privacy::failure::login_required(detail)
             {
                 Some(UnavailabilityReason::LoginRequired)
             } else {

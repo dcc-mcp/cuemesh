@@ -3,6 +3,8 @@
 use crate::AppState;
 use std::sync::Mutex;
 
+pub(super) mod failure;
+
 pub(super) const KEYS: [&str; 5] = ["token", "password", "secret", "api_key", "authorization"];
 
 /// Longest suffix of `input` that is a strict prefix of a marker. Held back so
@@ -164,6 +166,23 @@ impl<'a> Stream<'a> {
         }
         result
     }
+
+    pub(super) fn complete_error(&self, text: &str) -> String {
+        if text == cuemesh_core::RECONCILIATION_REQUIRED_ERROR {
+            return text.to_owned();
+        }
+        failure::diagnostic(text, None).to_owned()
+    }
+}
+
+/// Fixed-string readback sanitizer: preserves only the `needs_reconciliation`
+/// sentinel and audited static diagnostic literals. Never echoes arbitrary
+/// input text from legacy rows, even when a local keyword appears as a substring.
+pub(super) fn sanitize_error_diagnostic(text: &str) -> String {
+    if text == cuemesh_core::RECONCILIATION_REQUIRED_ERROR {
+        return text.to_owned();
+    }
+    failure::project_readback(text).to_owned()
 }
 
 #[cfg(test)]
@@ -239,6 +258,172 @@ mod tests {
     // `[redacted]` into key detection (which sets `other` and hides `=`).
     // Covers a whole delta and every cross-delta split, including splits
     // inside the marker and the key name, for both reply and thought streams.
+    #[test]
+    fn sanitize_error_diagnostic_preserves_local_errors_and_redacts_upstream_text() {
+        assert_eq!(
+            sanitize_error_diagnostic("deployment contract: runtime is disabled"),
+            "deployment contract: runtime is disabled"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic(
+                "deployment contract: project location or repository changed after admission"
+            ),
+            "deployment contract: project location or repository changed after admission"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic(cuemesh_core::RECONCILIATION_REQUIRED_ERROR),
+            cuemesh_core::RECONCILIATION_REQUIRED_ERROR
+        );
+        // Real legacy-style not_found_error / resource_missing with synthetic filename
+        // must never echo the filename.
+        let missing = "Resource not found: synthetic-missing-asset.ps1";
+        let sanitized_missing = sanitize_error_diagnostic(missing);
+        assert_eq!(sanitized_missing, "Resource not found");
+        assert!(!sanitized_missing.contains("synthetic-missing-asset.ps1"));
+        assert_eq!(
+            sanitize_error_diagnostic(&sanitized_missing),
+            sanitized_missing
+        );
+        // Bearer-token failures never echo credentials.
+        let bearer = "Synthetic failure: Bearer sample-account-token";
+        let sanitized_bearer = sanitize_error_diagnostic(bearer);
+        assert_eq!(sanitized_bearer, "Provider turn failed");
+        assert!(!sanitized_bearer.contains("sample-account-token"));
+        // Dynamic suffixes on local category keywords are never echoed.
+        assert_eq!(
+            sanitize_error_diagnostic("deployment contract: leaked-file.ps1"),
+            "deployment contract"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic("runtime is disabled for secret-host.txt"),
+            "runtime is disabled"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic("selected project leaked-project-name"),
+            "selected project is unavailable"
+        );
+        // Real legacy-style relative filename + PowerShell pipeline + validation error.
+        let legacy_pipeline = "request_validation_error bad_request: relative-notes.txt via Get-ChildItem | Where-Object | Select-Object --marker=syn-42";
+        let sanitized_legacy = sanitize_error_diagnostic(legacy_pipeline);
+        assert_eq!(sanitized_legacy, "HTTP 400");
+        assert_eq!(
+            sanitize_error_diagnostic(&sanitized_legacy),
+            sanitized_legacy
+        );
+        // Server error tags map to fixed HTTP categories.
+        assert_eq!(
+            failure::diagnostic("upstream", Some("serverOverloaded")),
+            "HTTP 503"
+        );
+        assert_eq!(
+            failure::diagnostic("upstream", Some("internalServerError")),
+            "HTTP 500"
+        );
+        // Audited local categories stay idempotent across repeated projections.
+        for canonical in [
+            "goal_limit:deadline",
+            "goal_limit:max_runs",
+            "goal_limit:max_total_tokens",
+            "goal_limit:max_cost_micros",
+            "goal_limit:goal_closed",
+            "goal_limit",
+            "The selected DCC process changed. Please choose it again.",
+            "Session policy revision changed before dispatch; retry with updated policy",
+            "Session policy revision is stale; reload before retrying",
+            "Stale policy revision; reload before retrying",
+            "Coding runtime or originating policy changed before dispatch",
+            "Provider did not confirm the requested model",
+            "upstream redirect rejected by SSRF policy",
+            "Resource not found",
+            "Session not found",
+            "deployment contract",
+            "deployment contract: runtime is disabled",
+            "deployment contract: project location or repository changed after admission",
+            "deployment contract: missing admission for this attempt",
+            "checkpoint runtime changed",
+            "selected project is unavailable",
+            "must be an existing directory inside the account workspace, without '..'",
+            "needs_token",
+            "429 user model-api",
+            "target binding changed",
+            "access revoked",
+            "runtime is disabled",
+            "Provider rate limit exceeded",
+            "Provider authentication failed",
+            "Provider request timed out",
+            "Provider permission denied",
+            "Provider turn failed",
+            "HTTP 400",
+            "HTTP 500",
+            "HTTP 502",
+            "HTTP 503",
+            "HTTP 504",
+            "invalid_request_error",
+            "model_not_found",
+        ] {
+            assert_eq!(
+                sanitize_error_diagnostic(canonical),
+                canonical,
+                "canonical diagnostic not idempotent: {canonical}"
+            );
+        }
+        // Unknown legacy records, UNC paths, and standalone filenames fail closed.
+        for unknown in [
+            r"\\fileserver\share\project\scene.ma",
+            "standalone-secret.txt",
+            "unexpected upstream echo token-less-note",
+            "The selected DCC process changed. Please choose it again. extra-secret.txt",
+        ] {
+            assert_eq!(sanitize_error_diagnostic(unknown), "Provider turn failed");
+        }
+        let upstream = r"Codex turn/start failed: HTTP 400 invalid_request_error: C:\Users\demo\notes.txt pwsh.exe";
+        assert_eq!(sanitize_error_diagnostic(upstream), "invalid_request_error");
+        assert_eq!(
+            sanitize_error_diagnostic("goal_limit:secret-tail.ps1"),
+            "goal_limit"
+        );
+        // Full production-to-readback order:
+        // record_provider_failure -> failure::diagnostic -> Stream::complete_error -> sanitize_error_diagnostic
+        let stream = Stream::default();
+        for (raw, expected) in [
+            (
+                "conflict: Session policy revision changed before dispatch (expected Some(1), current Some(2)); retry with updated policy",
+                "Session policy revision changed before dispatch; retry with updated policy",
+            ),
+            (
+                "conflict: Session policy revision is stale; reload before retrying",
+                "Session policy revision is stale; reload before retrying",
+            ),
+            (
+                "conflict: Stale policy revision: expected 3, current 4",
+                "Stale policy revision; reload before retrying",
+            ),
+            (
+                "conflict: Coding runtime or originating policy changed before dispatch",
+                "Coding runtime or originating policy changed before dispatch",
+            ),
+        ] {
+            let produced = failure::diagnostic(raw, None);
+            assert_eq!(produced, expected, "producer diagnostic for {raw}");
+            let event_error = stream.complete_error(produced);
+            assert_eq!(event_error, expected, "event complete_error for {raw}");
+            let readback = sanitize_error_diagnostic(&event_error);
+            assert_eq!(readback, expected, "readback for {raw}");
+        }
+        // Structured upstream error info tags still take precedence over policy text.
+        assert_eq!(
+            failure::diagnostic(
+                "Session policy revision changed before dispatch (expected Some(1), current Some(2))",
+                Some("badRequest")
+            ),
+            "HTTP 400"
+        );
+        assert_eq!(
+            sanitize_error_diagnostic(&sanitize_error_diagnostic(upstream)),
+            "invalid_request_error"
+        );
+    }
+
     #[test]
     fn marker_matching_a_credential_key_never_leaks_the_value() {
         let text = "before token=do_not_show after!";
