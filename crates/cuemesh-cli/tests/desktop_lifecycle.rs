@@ -773,6 +773,81 @@ fn invalid_staged_executable_falls_back_at_spawn() {
     assert!(supervisor.0.try_wait().unwrap().is_none());
 }
 
+fn reconciled_worker_state(
+    endpoint: Option<serde_json::Value>,
+    state: Option<serde_json::Value>,
+    supervisor_pid: &serde_json::Value,
+    previous_pid: &serde_json::Value,
+) -> Option<(serde_json::Value, serde_json::Value)> {
+    let endpoint = endpoint.filter(|entry| {
+        &entry["supervisor_pid"] == supervisor_pid && &entry["pid"] != previous_pid
+    })?;
+    let state = state.filter(|recorded| recorded["worker_pid"] == endpoint["pid"])?;
+    Some((endpoint, state))
+}
+
+#[test]
+fn reconciled_worker_state_waits_for_matching_supervisor_worker_pid() {
+    use serde_json::json;
+
+    let supervisor_pid = json!(42);
+    let first_pid = json!(100);
+    let restarted = json!({ "supervisor_pid": 42, "pid": 200 });
+    let stale_endpoint = json!({ "supervisor_pid": 42, "pid": 100 });
+    let other_supervisor = json!({ "supervisor_pid": 99, "pid": 200 });
+
+    // Transition window: endpoint published before supervisor persists new worker_pid.
+    assert!(reconciled_worker_state(
+        Some(restarted.clone()),
+        Some(
+            json!({ "restarts": 1, "worker_pid": null, "last_exit": { "restart_delay_ms": 100 } })
+        ),
+        &supervisor_pid,
+        &first_pid,
+    )
+    .is_none());
+    // Stale worker_pid from before restart must not satisfy the wait.
+    assert!(reconciled_worker_state(
+        Some(restarted.clone()),
+        Some(json!({ "restarts": 0, "worker_pid": 100 })),
+        &supervisor_pid,
+        &first_pid,
+    )
+    .is_none());
+    // Missing state, old endpoint, or wrong supervisor must not satisfy the wait.
+    assert!(
+        reconciled_worker_state(Some(restarted.clone()), None, &supervisor_pid, &first_pid)
+            .is_none()
+    );
+    assert!(reconciled_worker_state(
+        Some(stale_endpoint),
+        Some(json!({ "worker_pid": 100 })),
+        &supervisor_pid,
+        &first_pid,
+    )
+    .is_none());
+    assert!(reconciled_worker_state(
+        Some(other_supervisor),
+        Some(json!({ "worker_pid": 200 })),
+        &supervisor_pid,
+        &first_pid,
+    )
+    .is_none());
+
+    // Coherent state: endpoint and supervisor state agree on the restarted worker.
+    let coherent_state =
+        json!({ "restarts": 1, "worker_pid": 200, "last_exit": { "restart_delay_ms": 100 } });
+    let (second, recorded) = reconciled_worker_state(
+        Some(restarted.clone()),
+        Some(coherent_state.clone()),
+        &supervisor_pid,
+        &first_pid,
+    )
+    .expect("matching endpoint and supervisor state should reconcile");
+    assert_eq!(second, restarted);
+    assert_eq!(recorded, coherent_state);
+}
+
 #[test]
 fn the_supervisor_restarts_a_crashed_worker_with_backoff() {
     let home = Home::new();
@@ -798,13 +873,15 @@ fn the_supervisor_restarts_a_crashed_worker_with_backoff() {
             .filter(|entry| entry["supervisor_pid"].as_u64() == Some(u64::from(supervisor.0.id())))
     });
     kill(first["pid"].as_u64().unwrap() as u32);
-    let second = wait_for("a restarted worker", || {
-        home.endpoint().filter(|entry| {
-            entry["supervisor_pid"] == first["supervisor_pid"] && entry["pid"] != first["pid"]
-        })
+    // The spawned worker can publish its endpoint before the supervisor persists
+    // the new worker_pid (process_start_time + private state write).
+    let (second, recorded) = wait_for("a restarted worker and matching supervisor state", || {
+        let endpoint = home.endpoint();
+        let recorded = std::fs::read(&state)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        reconciled_worker_state(endpoint, recorded, &first["supervisor_pid"], &first["pid"])
     });
-    let recorded: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
     assert_eq!(recorded["restarts"], 1);
     assert_eq!(recorded["worker_pid"], second["pid"]);
     assert_eq!(recorded["last_exit"]["restart_delay_ms"], 100);
