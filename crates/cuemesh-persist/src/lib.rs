@@ -1,9 +1,9 @@
 pub mod app_registry;
-pub mod connector_receipts;
 pub mod artifact_catalog;
 pub mod backup;
 mod bots;
 pub mod coding_thread;
+pub mod connector_receipts;
 pub mod context_index;
 pub mod history_embeddings;
 pub mod live;
