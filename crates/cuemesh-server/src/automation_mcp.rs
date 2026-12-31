@@ -1605,6 +1605,153 @@ fn tools(access: ToolAccess) -> Value {
     catalog
 }
 
+fn tools_with_bots(access: ToolAccess) -> Value {
+    let mut catalog = tools(access);
+    if let Some(items) = catalog["tools"].as_array_mut() {
+        items.push(management::bots::list_tool());
+        items.push(management::bots::create_tool());
+    }
+    catalog
+}
+
+fn tool_metadata(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "create_schedule" | "list_schedules" | "delete_schedule" => ("schedules", "agent_turn"),
+        "search_conversations" | "read_conversation" | "create_thread" => {
+            ("conversations", "agent_turn")
+        }
+        "get_workspace_environment" => ("workspace", "agent_turn"),
+        "control_desktop_ui" | "surface_actions" => ("workspace", "desktop_session"),
+        "list_plugins" => ("plugins", "agent_turn"),
+        "list_hotspots" => ("hotspots", "agent_turn"),
+        "list_external_providers" | "list_external_sessions" | "read_external_session" => {
+            ("external_sessions", "owner_only")
+        }
+        "suggest_skill" | "search_contexts" | "read_context_record" => {
+            ("context_recall", "personal_turn")
+        }
+        "list_command_receipts" | "read_command_output" => ("command_receipts", "agent_turn"),
+        "get_effective_capabilities" => ("capabilities", "agent_turn"),
+        "list_projects" | "create_project" | "select_project" => ("projects", "agent_turn"),
+        "start_coding_thread" | "get_coding_run" | "cancel_coding_run" => {
+            ("coding_threads", "origin_session")
+        }
+        "bind_external_task" | "list_external_bindings" | "unbind_external_task" => {
+            ("external_tasks", "owner_turn")
+        }
+        "list_bot_runtimes" | "create_bot" => ("bots", "personal_lead"),
+        "install_skill" | "inspect_application" | "control_application" => {
+            ("user_tasks", "desktop_session")
+        }
+        n if user_tasks::automation::NAMES.contains(&n) => ("user_tasks", "request_turn"),
+        n if tracker_connections::handles(n) => ("collaboration", "agent_turn"),
+        _ => ("general", "agent_turn"),
+    }
+}
+
+/// Generate the machine-readable public capability inventory directly from the
+/// registered `cuemesh_automation` tool catalog and the caller's live scope.
+pub(crate) fn public_inventory(state: &AppState) -> Value {
+    let raw = tools_with_bots(ToolAccess {
+        can_recall: true,
+        can_read_external_sessions: true,
+        can_connect: true,
+        can_bind_external: true,
+        can_tasks: true,
+    });
+    let owner_external = allows_external_sessions(state);
+    let owner_account = state.account_id == accounts::DEFAULT_ACCOUNT_ID;
+    let account_scoped = state.isolation.is_some() || !owner_account;
+    let policy = state.policy().ok();
+    let mut entries = Vec::new();
+    if let Some(items) = raw["tools"].as_array() {
+        for tool in items {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let (domain, required_scope) = tool_metadata(name);
+            let mut availability = "available";
+            let mut availability_reason: Option<String> = None;
+
+            if domain == "external_sessions" && !owner_external {
+                availability = "restricted";
+                availability_reason = Some("restricted to owner account scope".to_string());
+            } else if domain == "external_tasks" && !owner_account {
+                availability = "restricted";
+                availability_reason =
+                    Some("requires owner account scope for external task bindings".to_string());
+            } else if matches!(
+                name,
+                "control_desktop_ui"
+                    | "surface_actions"
+                    | "inspect_application"
+                    | "control_application"
+                    | "install_skill"
+            ) && account_scoped
+            {
+                availability = "restricted";
+                availability_reason =
+                    Some("no desktop is bound to the isolated account workspace".to_string());
+            } else if let Some(ref p) = policy {
+                let op = p.operation(SERVER_KEY, name);
+                if let Err(err) = p.mcp(SERVER_KEY).require(op) {
+                    availability = "restricted";
+                    availability_reason = Some(err.to_string());
+                }
+            }
+
+            let annotations = tool.get("annotations");
+            let read_only = annotations
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let destructive = annotations
+                .and_then(|a| a.get("destructiveHint"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let idempotent = annotations
+                .and_then(|a| a.get("idempotentHint"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            entries.push(json!({
+                "name": name,
+                "description": tool.get("description").and_then(Value::as_str).unwrap_or(""),
+                "domain": domain,
+                "transport": "mcp",
+                "required_scope": required_scope,
+                "read_only": read_only,
+                "destructive": destructive,
+                "idempotent": idempotent,
+                "input_schema": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({})),
+                "availability": availability,
+                "availability_reason": availability_reason,
+            }));
+        }
+    }
+
+    json!({
+        "product": "CueMesh",
+        "version": env!("CARGO_PKG_VERSION"),
+        "api_version": "v1",
+        "tool_contract_version": TOOL_CONTRACT_VERSION,
+        "transports": ["http", "mcp", "sdk", "cli"],
+        "account_scoped": account_scoped,
+        "surfaces": {
+            "http_api": {
+                "version": "v1",
+                "base_path": "/api/v1"
+            },
+            "automation_mcp": {
+                "server_key": SERVER_KEY,
+                "tool_contract_version": TOOL_CONTRACT_VERSION,
+                "transport": "streamable-http",
+                "tools": entries
+            }
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct RegisteredProject {
     id: String,
@@ -4498,5 +4645,88 @@ mod tests {
         )
         .await;
         assert_eq!(archived["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn public_inventory_reflects_registered_tools_and_scope_restrictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(
+            manifests.join("cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: { name: inventory-test }
+agents:
+  - id: lead
+    type: generic
+    entrypoints:
+      acp: { command: ["noop"] }
+"#,
+        )
+        .unwrap();
+        let directory =
+            cuemesh_core::Directory::new(cuemesh_manifest::ManifestSet::load(&manifests).unwrap());
+        let store =
+            Arc::new(cuemesh_persist::SqliteStore::open(&dir.path().join("cuemesh.db")).unwrap());
+        store.migrate().await.unwrap();
+        let mut base_state = AppState::new(directory, store, "local", "127.0.0.1:0", None).unwrap();
+        base_state.accounts = Arc::new(accounts::AccountRegistry::new(
+            Some(dir.path().to_owned()),
+            Uuid::new_v4(),
+        ));
+        base_state
+            .accounts
+            .create_account("alice", None, Default::default(), false)
+            .unwrap();
+        let owner_inv = public_inventory(&base_state);
+        assert_eq!(owner_inv["tool_contract_version"], TOOL_CONTRACT_VERSION);
+        let tools = owner_inv["surfaces"]["automation_mcp"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(!tools.is_empty());
+        let mut names = std::collections::BTreeSet::new();
+        for entry in tools {
+            let name = entry["name"].as_str().expect("tool name");
+            assert!(names.insert(name.to_string()), "duplicate tool {name}");
+            assert!(!entry["description"].as_str().unwrap_or("").is_empty());
+            assert!(entry["input_schema"].is_object());
+            assert_eq!(
+                entry["availability"], "available",
+                "owner should have {name}"
+            );
+        }
+        assert!(names.contains("create_schedule"));
+        assert!(names.contains("get_effective_capabilities"));
+        assert!(names.contains("list_external_providers"));
+        assert!(names.contains("list_bot_runtimes"));
+
+        // Isolated account sees external_sessions, external_tasks, and desktop actions restricted.
+        let isolated_state = base_state.for_account_id("alice").await.unwrap();
+        let iso_inv = public_inventory(&isolated_state);
+        assert_eq!(iso_inv["account_scoped"], true);
+        let iso_tools = iso_inv["surfaces"]["automation_mcp"]["tools"]
+            .as_array()
+            .expect("iso tools array");
+        for restricted in [
+            "list_external_providers",
+            "bind_external_task",
+            "control_desktop_ui",
+            "surface_actions",
+            "install_skill",
+        ] {
+            let entry = iso_tools
+                .iter()
+                .find(|t| t["name"] == restricted)
+                .unwrap_or_else(|| panic!("missing {restricted}"));
+            assert_eq!(entry["availability"], "restricted", "{restricted}");
+            assert!(
+                entry["availability_reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "{restricted} must include reason"
+            );
+        }
     }
 }

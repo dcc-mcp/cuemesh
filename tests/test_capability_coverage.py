@@ -1,0 +1,134 @@
+import importlib.util
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "check_capability_coverage", ROOT / "scripts" / "check_capability_coverage.py"
+)
+coverage = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(coverage)
+
+
+def sample_inventory(tools):
+    return {
+        "tool_contract_version": "cuemesh-automation/v1",
+        "surfaces": {"automation_mcp": {"tools": tools}},
+    }
+
+
+def sample_manifest():
+    return {
+        "contract_version": "cuemesh-automation/v1",
+        "domains": {
+            "schedules": {
+                "evidence_tier": "e2e_dual_client",
+                "positive_test": "test_pos",
+                "negative_test": "test_neg",
+            }
+        },
+        "tools": {},
+        "restricted": {
+            "create_schedule": {
+                "when": "isolated_account",
+                "reason": "restricted in fixture",
+            }
+        },
+    }
+
+
+class CapabilityCoverageTests(unittest.TestCase):
+    def test_valid_inventory_and_restricted_check_pass(self):
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+            "availability": "available",
+        }
+        iso_tool = dict(
+            tool,
+            availability="restricted",
+            availability_reason="restricted in fixture",
+        )
+        report = coverage.evaluate_coverage(
+            sample_inventory([tool]),
+            sample_manifest(),
+            isolated_inventory=sample_inventory([iso_tool]),
+        )
+        self.assertTrue(report["ok"], report["violations"])
+        self.assertEqual(report["discovered_tools"], 1)
+        self.assertEqual(report["covered_tools"], 1)
+        self.assertEqual(report["restricted_checked"], 1)
+
+    def test_unmapped_tool_fails_closed(self):
+        tool = {
+            "name": "new_undocumented_tool",
+            "description": "New tool",
+            "domain": "new_domain",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        manifest = sample_manifest()
+        manifest["restricted"] = {}
+        report = coverage.evaluate_coverage(sample_inventory([tool]), manifest)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("unmapped public capability" in v for v in report["violations"]))
+
+    def test_missing_negative_test_fails(self):
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        manifest = sample_manifest()
+        del manifest["domains"]["schedules"]["negative_test"]
+        report = coverage.evaluate_coverage(sample_inventory([tool]), manifest)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("negative_test" in v for v in report["violations"]))
+
+    def test_stale_manifest_entries_fail(self):
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        manifest = sample_manifest()
+        manifest["tools"]["ghost_tool"] = {
+            "evidence_tier": "unit",
+            "positive_test": "a",
+            "negative_test": "b",
+        }
+        report = coverage.evaluate_coverage(sample_inventory([tool]), manifest)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("stale tool override" in v for v in report["violations"]))
+
+    def test_changed_restriction_reason_fails(self):
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        iso_tool = dict(
+            tool,
+            availability="restricted",
+            availability_reason="different reason",
+        )
+        report = coverage.evaluate_coverage(
+            sample_inventory([tool]),
+            sample_manifest(),
+            isolated_inventory=sample_inventory([iso_tool]),
+        )
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("changed reason" in v for v in report["violations"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

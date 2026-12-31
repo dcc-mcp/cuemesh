@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "contract_version": "cuemesh-automation/v1",
+  "note": "Maps live discovered cuemesh_automation capabilities to executable positive and negative/denial tests. Counts are computed dynamically from the live inventory.",
+  "domains": {
+    "schedules": {
+      "evidence_tier": "e2e_dual_client",
+      "transports": ["mcp", "http", "sdk"],
+      "positive_test": "tests/e2e/capability-conformance.py::test_schedule_roundtrip_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_schedule_denials_and_invalid_input"
+    },
+    "conversations": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp.rs::tests",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::tests"
+    },
+    "workspace": {
+      "evidence_tier": "unit",
+      "transports": ["mcp"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp/desktop_actions/tests.rs",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::public_inventory_reflects_registered_tools_and_scope_restrictions"
+    },
+    "plugins": {
+      "evidence_tier": "e2e_fixture",
+      "transports": ["mcp", "http"],
+      "positive_test": "tests/e2e/plugin-capability.py::test_session_grants",
+      "negative_test": "tests/e2e/plugin-capability.py::test_policy_applies_to_fresh_calls_handles_and_native_projection"
+    },
+    "hotspots": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp.rs::tests",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::tests"
+    },
+    "external_sessions": {
+      "evidence_tier": "e2e_fixture",
+      "transports": ["mcp", "http"],
+      "positive_test": "tests/e2e/external-session-qualification.py",
+      "negative_test": "tests/e2e/capability-conformance.py::test_isolated_account_capability_restrictions"
+    },
+    "context_recall": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp.rs::context_recall_tools_require_a_live_personal_turn_and_a_verified_reference",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::context_recall_tools_require_a_live_personal_turn_and_a_verified_reference"
+    },
+    "command_receipts": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp.rs::tests",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::tests"
+    },
+    "capabilities": {
+      "evidence_tier": "e2e_dual_client",
+      "transports": ["mcp", "http", "sdk"],
+      "positive_test": "tests/e2e/capability-conformance.py::test_capabilities_discovery_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_unauthenticated_requests_rejected"
+    },
+    "projects": {
+      "evidence_tier": "e2e_fixture",
+      "transports": ["mcp", "http"],
+      "positive_test": "tests/e2e/project-context.py",
+      "negative_test": "tests/e2e/project-context.py"
+    },
+    "coding_threads": {
+      "evidence_tier": "unit",
+      "transports": ["mcp"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp/coding_thread/tests.rs",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp/coding_thread/tests/project_contract.rs"
+    },
+    "external_tasks": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/external_wakes_mcp.rs",
+      "negative_test": "tests/e2e/capability-conformance.py::test_isolated_account_capability_restrictions"
+    },
+    "bots": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp/management/tests/bot_profiles.rs",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp/management/tests/bot_profiles.rs"
+    },
+    "user_tasks": {
+      "evidence_tier": "unit",
+      "transports": ["mcp", "http"],
+      "positive_test": "crates/cuemesh-server/src/user_tasks/automation.rs",
+      "negative_test": "tests/e2e/capability-conformance.py::test_isolated_account_capability_restrictions"
+    },
+    "collaboration": {
+      "evidence_tier": "unit",
+      "transports": ["mcp"],
+      "positive_test": "crates/cuemesh-server/src/automation_mcp/tracker_connections/tests/mod.rs",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp/tracker_connections/tests/grants.rs"
+    }
+  },
+  "tools": {},
+  "restricted": {
+    "list_external_providers": {
+      "when": "isolated_account",
+      "reason": "restricted to owner account scope"
+    },
+    "list_external_sessions": {
+      "when": "isolated_account",
+      "reason": "restricted to owner account scope"
+    },
+    "read_external_session": {
+      "when": "isolated_account",
+      "reason": "restricted to owner account scope"
+    },
+    "bind_external_task": {
+      "when": "isolated_account",
+      "reason": "requires owner account scope for external task bindings"
+    },
+    "list_external_bindings": {
+      "when": "isolated_account",
+      "reason": "requires owner account scope for external task bindings"
+    },
+    "unbind_external_task": {
+      "when": "isolated_account",
+      "reason": "requires owner account scope for external task bindings"
+    },
+    "control_desktop_ui": {
+      "when": "isolated_account",
+      "reason": "no desktop is bound to the isolated account workspace"
+    },
+    "surface_actions": {
+      "when": "isolated_account",
+      "reason": "no desktop is bound to the isolated account workspace"
+    },
+    "install_skill": {
+      "when": "isolated_account",
+      "reason": "no desktop is bound to the isolated account workspace"
+    },
+    "inspect_application": {
+      "when": "isolated_account",
+      "reason": "no desktop is bound to the isolated account workspace"
+    },
+    "control_application": {
+      "when": "isolated_account",
+      "reason": "no desktop is bound to the isolated account workspace"
+    }
+  }
+}

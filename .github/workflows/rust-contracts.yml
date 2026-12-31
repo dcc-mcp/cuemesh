@@ -25,6 +25,10 @@ on:
       - 'tests/e2e/project-context.py'
       - 'tests/e2e/node-deployment.py'
       - 'tests/e2e/plugin-capability.py'
+      - 'tests/e2e/capability-conformance.py'
+      - 'tests/e2e/capability-conformance-manifest.json'
+      - 'scripts/check_capability_coverage.py'
+      - 'tests/test_capability_coverage.py'
       - 'tests/e2e/memory-providers.py'
       - 'tests/e2e/fixtures/plugin_runtime.py'
       - 'tests/e2e/fixtures/provider_service.py'
@@ -58,6 +62,10 @@ on:
       - 'tests/e2e/project-context.py'
       - 'tests/e2e/node-deployment.py'
       - 'tests/e2e/plugin-capability.py'
+      - 'tests/e2e/capability-conformance.py'
+      - 'tests/e2e/capability-conformance-manifest.json'
+      - 'scripts/check_capability_coverage.py'
+      - 'tests/test_capability_coverage.py'
       - 'tests/e2e/memory-providers.py'
       - 'tests/e2e/fixtures/plugin_runtime.py'
       - 'tests/e2e/fixtures/provider_service.py'
@@ -99,6 +107,10 @@ jobs:
           vx cargo test --locked -p cuemesh-core surface_contract::
           vx cargo test --locked -p cuemesh-server --lib surface_bridge:: -- --test-threads=2
           vx cargo test --locked -p cuemesh-server --lib automation_mcp::desktop_actions:: -- --test-threads=2
+          vx python -m unittest tests.test_capability_coverage -v
+          vx cargo build --locked --bin cuemesh
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+          vx python -I -B tests/e2e/capability-conformance.py --binary "$targetDir/debug/cuemesh.exe"
 
   rust-contracts:
     runs-on: ubuntu-24.04
@@ -123,6 +135,8 @@ jobs:
           vx python -I -B tests/e2e/project-context.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/node-deployment.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/plugin-capability.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
+          vx python -m unittest tests.test_capability_coverage -v
+          vx python -I -B tests/e2e/capability-conformance.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python -I -B tests/e2e/memory-providers.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh" MemoryContracts.test_sqlite_local MemoryContracts.test_sqlite_remote
           vx python tests/e2e/a2a.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"
           vx python tests/e2e/fanout-lineage.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh"

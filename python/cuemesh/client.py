@@ -254,6 +254,10 @@ class CueMeshClient:
     def runtime(self) -> Any:
         return self.request("GET", "/api/v1/runtime")
 
+    def capabilities(self) -> Any:
+        """Read the live machine-readable public capability inventory."""
+        return self.request("GET", "/api/v1/capabilities")
+
     def mesh_nodes(self) -> Any:
         """List the local service and peers visible to this account."""
         return self.request("GET", "/api/v1/mesh/nodes")
@@ -958,6 +962,9 @@ class AsyncCueMeshClient:
 
     async def runtime(self) -> Any:
         return await asyncio.to_thread(self._sync.runtime)
+
+    async def capabilities(self) -> Any:
+        return await asyncio.to_thread(self._sync.capabilities)
 
     async def mesh_nodes(self) -> Any:
         return await asyncio.to_thread(self._sync.mesh_nodes)
