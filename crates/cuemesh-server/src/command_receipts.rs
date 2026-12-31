@@ -904,6 +904,10 @@ impl CommandTracker {
         self.open.contains_key(command_id)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
     pub(crate) async fn flush_disconnected(&mut self, sink: Option<DeltaSink<'_>>, runtime: &str) {
         self.flush_with(
             sink,
