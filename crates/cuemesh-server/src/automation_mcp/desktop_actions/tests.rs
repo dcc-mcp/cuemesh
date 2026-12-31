@@ -118,6 +118,11 @@ fn desktop_filters_are_closed_bounded_and_preserved() {
             json!({"id":"output","target":"origin"}),
         ),
         ("inspect_diagram", json!({"surface":"chat"})),
+        ("inspect_conversation", json!({})),
+        (
+            "set_conversation_display",
+            json!({"display":"steps_only","expected_display":"hidden"}),
+        ),
     ] {
         let mut input = fields.clone();
         input["action"] = json!(action);
@@ -165,6 +170,11 @@ fn desktop_filters_are_closed_bounded_and_preserved() {
         json!({"action":"query_library","from":"2026-10-01T10:22:00"}),
         json!({"action":"query_library","from":"2026-10-01","to":"2026-10-01T08:00+08:00"}),
         json!({"action":"inspect_diagram"}),
+        json!({"action":"inspect_conversation","session_id":"other"}),
+        json!({"action":"set_conversation_display","display":"expanded"}),
+        json!({"action":"set_conversation_display","display":"other","expected_display":"hidden"}),
+        json!({"action":"set_conversation_display","display":"hidden","expected_display":null}),
+        json!({"action":"set_conversation_display","display":"minimal","expected_display":"expanded","grant":true}),
         json!({"action":"inspect_diagram","surface":"file"}),
         json!({"action":"inspect_diagram","surface":"report","markdown":"extra"}),
     ] {

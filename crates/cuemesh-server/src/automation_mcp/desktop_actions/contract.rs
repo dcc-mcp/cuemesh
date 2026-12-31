@@ -1,6 +1,6 @@
 //! The flat MCP arguments have one discriminator. Use the same field lists for
 //! the advertised schema and for dispatch, including clients that skip schemas.
-use super::{home_art, invalid, json, sidebar, surface_bridge, ServerError, Value};
+use super::{conversation, home_art, invalid, json, sidebar, surface_bridge, ServerError, Value};
 
 pub(super) const SCOPED: &[&str] = &[
     "get_collaboration_state",
@@ -10,6 +10,8 @@ pub(super) const SCOPED: &[&str] = &[
     "open_library_item",
     "manage_sidebar",
     "inspect_diagram",
+    conversation::INSPECT,
+    conversation::SET,
     home_art::ACTION,
 ];
 
@@ -110,6 +112,8 @@ pub(super) const ACTIONS: &[Fields] = &[
         &["scope", "manifest", "id", "order"],
     ),
     Fields::new("inspect_diagram", &["surface"], &[]),
+    Fields::new(conversation::INSPECT, &[], &[]),
+    Fields::new(conversation::SET, &["display", "expected_display"], &[]),
     Fields::new(home_art::ACTION, &["operation"], home_art::DESIGN),
 ];
 
@@ -215,6 +219,7 @@ fn valid_filters(action: &str, params: &Value) -> bool {
             "kind" => COLLABORATION_KINDS,
             "target" => TARGETS,
             "surface" => SURFACES,
+            "display" | "expected_display" => conversation::DISPLAYS,
             "from" | "to" => {
                 let Some(time) = timestamp(text) else {
                     return false;

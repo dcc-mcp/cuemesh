@@ -352,7 +352,7 @@ impl SurfaceBridgeRegistry {
             }
         }
         incoming.subscriptions = clean_subs;
-        incoming.supported_actions.truncate(24);
+        incoming.supported_actions.truncate(MAX_ACTION_CATALOG);
         for act in &mut incoming.supported_actions {
             *act = clamp_text(act, 48);
         }

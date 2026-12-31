@@ -16,6 +16,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tower::ServiceExt;
 
+mod conversation_contract;
+
 const HEADER: &str = "x-cuemesh-surface";
 const ENVIRONMENT: &str = "get_workspace_environment";
 
@@ -238,6 +240,88 @@ async fn scoped_and_core_actions_wait_for_private_verified_results() {
         .await
         .is_empty());
     assert!(!workspace_root(&scope.state, &scope.agent).exists());
+}
+
+#[tokio::test]
+async fn conversation_display_checks_rendering_and_never_echoes_unexpected_fields() {
+    let (_root, scope) = fixture().await;
+    let actions = contract::ACTIONS.iter().map(|v| v.id).collect::<Vec<_>>();
+    assert!(actions.len() > 24);
+    let mut window = Window::open(&scope, "current", "session", &actions).await;
+    assert_eq!(Desktop::current(&scope, true).await.actions(), actions);
+    let mut receipt = json!({
+        "display":"hidden","explicit":true,"persisted":true,
+        "render":{"state":"applied","turns":2,"traces":0,"groups":0,"expanded":0,"summaries":0},
+        "fullAccess":{"state":"unavailable","reason":"background","agentCanGrant":false}
+    });
+    let (_, read) = window
+        .exchange(
+            &scope,
+            CONTROL,
+            json!({"action":conversation::INSPECT}),
+            receipt.clone(),
+            None,
+        )
+        .await;
+    assert_eq!(payload(&read)["result"], receipt);
+    let update =
+        json!({"action":conversation::SET, "display":"hidden","expected_display":"expanded"});
+    for path in [
+        "/display",
+        "/persisted",
+        "/fullAccess/agentCanGrant",
+        "/render/state",
+        "/render/traces",
+        "/fullAccess/reason",
+        "extra",
+    ] {
+        let mut invalid = receipt.clone();
+        if path == "extra" {
+            invalid["body"] = json!("must-not-appear");
+        } else {
+            *invalid.pointer_mut(path).unwrap() = match path {
+                "/display" => json!("minimal"),
+                "/persisted" => json!(false),
+                "/fullAccess/agentCanGrant" => json!(true),
+                "/render/state" => json!("not_mounted"),
+                "/render/traces" => json!(1),
+                _ => json!("must-not-appear"),
+            };
+        }
+        let (_, rejected) = window
+            .exchange(&scope, CONTROL, update.clone(), invalid, None)
+            .await;
+        assert_eq!(rejected["isError"], true, "{path}");
+        assert!(!rejected.to_string().contains("must-not-appear"));
+    }
+    for display in conversation::DISPLAYS {
+        receipt["display"] = json!(display);
+        let (event, reply) = window.exchange(&scope, CONTROL,
+            json!({"action":conversation::SET, "display":display, "expected_display":"minimal"}),
+            receipt.clone(), None).await;
+        assert_eq!(
+            event["params"],
+            json!({"display":display,"expected_display":"minimal"})
+        );
+        assert_eq!(payload(&reply)["verified"], true);
+    }
+    let (_, conflict) = window
+        .exchange(
+            &scope,
+            CONTROL,
+            update,
+            json!({"message":"do-not-echo"}),
+            Some("display_conflict"),
+        )
+        .await;
+    assert_eq!(payload(&conflict)["error"], "display_conflict");
+    assert!(!conflict.to_string().contains("do-not-echo"));
+    assert!(scope
+        .state
+        .surface_bridge
+        .history_snapshot()
+        .await
+        .is_empty());
 }
 
 #[tokio::test]

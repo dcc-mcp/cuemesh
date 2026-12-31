@@ -36,6 +36,8 @@ The following names are **action values**. The independent provider tool named
 | `open_library_item` | Current result `id` and optional `target` (preview or origin). |
 | `manage_sidebar` | `operation` and the fields specified below. |
 | `inspect_diagram` | `surface` (chat or report). |
+| `inspect_conversation` | No parameters. Returns a display preference, mounted counts and local review status. |
+| `set_conversation_display` | `display` and the previously observed `expected_display`. |
 | `compose_home_art` | Use `operation` as described below to inspect or compose today's decorative New Chat illustration. |
 
 For `compose_home_art`, first send `{"action":"compose_home_art","operation":"inspect"}`.
@@ -66,6 +68,30 @@ A targeted response reports the correlated Desktop result. On
 `tabsPreserved` and `liveCallPreserved`. Opening a report confirms only the open
 action. Check `inspect_diagram` for the actual rendering status. A timeout leaves
 the outcome unknown. Legacy core dispatches return `verified: false`.
+
+## Conversation display
+
+Use an active scoped desktop connection. Read the current state with
+`{"action":"inspect_conversation"}`. To change the profile preference on
+request, pass the value returned in `display` as the expectation. For example,
+`{"action":"set_conversation_display","display":"expanded","expected_display":"minimal"}`
+requires the current display to be `minimal`. Both fields accept `hidden`,
+`minimal`, `steps_only` and `expanded`. A conflict requires a fresh inspection.
+
+The client counts the mounted transcript only, excluding settings examples.
+A write requires a confirmed preference in storage and an applied render.
+An inspection can also report `pending`, `unavailable`, `not_mounted` or
+`mismatch`. Inspect after a missing receipt. Do not infer that a failed
+operation left the preference unchanged.
+
+The receipt includes only aggregate counters and closed status codes. It
+never includes conversation content, command lines or provider reasoning.
+`fullAccess.agentCanGrant` must be false. A local review state confers no
+authority to configure, approve or submit a request.
+
+With matching desktop sources, run `vx just test-agent-conversation-live ../cuemesh`
+from the desktop checkout. This verifies the production dispatch path against
+temporary SQLite history and a mounted conversation without a model request.
 
 ## Window registration and delivery
 

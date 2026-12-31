@@ -8,6 +8,7 @@ use contract::{Request, SCOPED};
 use surface_bridge::{SurfaceActionResult, SurfaceSnapshot};
 
 mod contract;
+mod conversation;
 mod home_art;
 mod schema;
 mod sidebar;
@@ -26,6 +27,9 @@ pub(super) const GUIDANCE: &str = "\
     Supply action and its fields together, e.g. {\"action\":\"query_library\",\"threadId\":\"…\"}. \
     get_collaboration_state, list_collaboration_items, open_collaboration_item, query_library, \
     open_library_item, manage_sidebar, inspect_diagram and compose_home_art are control_desktop_ui action values. \
+    Use inspect_conversation for display, rendered counts and local permission blockers. \
+    Only when requested, use set_conversation_display with display and the last observed expected_display. \
+    Neither action grants access or returns message text. \
     Only when asked to customize today's decorative New Chat illustration, use compose_home_art \
     with operation \"inspect\" first. For \"compose\", reuse the returned date and scene exactly, \
     then choose palette, layout and ordered accents. This never changes facts or starts a provider. \
@@ -230,6 +234,10 @@ async fn dispatch_targeted(
         .map_err(crate::map_harness_error)?;
     let client = target(scope, action)?;
     let art_request = (action == home_art::ACTION).then(|| params.clone());
+    let display = params
+        .get("display")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let receipt = scope
         .state
         .surface_bridge
@@ -259,6 +267,14 @@ async fn dispatch_targeted(
         {
             return Err(ServerError::Unavailable(
                 "Desktop did not confirm the New Chat illustration".into(),
+            ));
+        }
+        if matches!(action, conversation::INSPECT | conversation::SET)
+            && (receipt.error.is_some()
+                || !conversation::confirms(action, display.as_deref(), &result))
+        {
+            return Err(ServerError::Unavailable(
+                "Desktop did not verify the conversation state".into(),
             ));
         }
         let privacy = crate::stream_privacy::Stream::new(&scope.state);
@@ -429,6 +445,9 @@ fn failure_result(receipt: &SurfaceActionResult) -> Value {
         "appearance_not_applied",
         "invalid_theme_preference",
         "panel_verification_failed",
+        "display_conflict",
+        "display_persistence_failed",
+        "display_not_applied",
     ];
     let result = receipt.result.as_ref().unwrap_or(&Value::Null);
     let code = [

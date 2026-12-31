@@ -1,4 +1,4 @@
-use super::{contract::*, home_art, json, sidebar, Value};
+use super::{contract::*, conversation, home_art, json, sidebar, Value};
 
 pub(in crate::automation_mcp) fn tool() -> Value {
     let mut views = vec![
@@ -71,6 +71,8 @@ pub(in crate::automation_mcp) fn tool() -> Value {
         "offset":{"type":"integer","minimum":0,"maximum":MAX_OFFSET,"description":"Page offset, default 0."},
         "target":{"type":"string","enum":TARGETS,"description":"Preview the output or open its origin conversation."},
         "surface":{"type":"string","enum":SURFACES,"description":"Inspect the latest chat turn or current report."},
+        "display":{"type":"string","enum":conversation::DISPLAYS,"description":"Public execution activity only. Never changes permissions."},
+        "expected_display":{"type":"string","enum":conversation::DISPLAYS,"description":"The display returned by inspect_conversation."},
         "operation":{"type":"string","enum":operations,"description":"Sidebar changes require local review. For compose_home_art use inspect alone, then compose with all five design fields."},
         "scope":{"type":"string","enum":sidebar::SCOPES,"description":"Defaults to profile. Omit for list."},
         "manifest":sidebar::manifest_schema(),
@@ -92,7 +94,7 @@ pub(in crate::automation_mcp) fn tool() -> Value {
     });
     json!({
         "name":"control_desktop_ui",
-        "description":"Call one DCC Buddy action using flat arguments. Check get_workspace_environment for availableUiActions. List or open current Collaboration and Library items, request a personal sidebar change for local approval, inspect a diagram, navigate, open tabs, adjust appearance and panels, or control the feed. When requested, use compose_home_art to inspect then compose today's decorative New Chat illustration without changing facts. The Desktop list_collaboration_items action is independent of the provider tool. A legacy dispatch is unverified.",
+        "description":"Call one DCC Buddy action using flat arguments. Check get_workspace_environment for availableUiActions. List or open current Collaboration and Library items, request a personal sidebar change for local approval, inspect a diagram, inspect_conversation or set_conversation_display on request, navigate, open tabs, adjust appearance and panels, or control the feed. When requested, use compose_home_art to inspect then compose today's decorative New Chat illustration without changing facts. The Desktop list_collaboration_items action is independent of the provider tool. A legacy dispatch is unverified.",
         "inputSchema":{
             "type":"object", "properties":properties, "required":["action"],
             "additionalProperties":false, "dependentSchemas":{"action":{"oneOf":branches}}
