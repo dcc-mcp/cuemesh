@@ -651,9 +651,14 @@ async fn scoped_launch_replaces_ambient_servers_for_codex_and_claude_only_on_thi
     let url = params["config"]["mcp_servers"]["dcc"]["url"]
         .as_str()
         .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
     let status = json!({"data":[{"name":"dcc","tools":{"inspect_instance":{},"call":{}}}]});
     assert!(!connection.confirms_codex(&status));
-    let listed: Value = reqwest::Client::new()
+    let listed: Value = client
         .post(url)
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
         .send()
@@ -668,6 +673,8 @@ async fn scoped_launch_replaces_ambient_servers_for_codex_and_claude_only_on_thi
         .iter()
         .any(|tool| tool["name"] == "call"));
     assert!(connection.confirms_codex(&status));
+    let empty_tools = json!({"data":[{"name":"dcc","tools":{}}]});
+    assert!(!connection.confirms_codex(&empty_tools));
     let mut extra = status.clone();
     extra["data"]
         .as_array_mut()
@@ -677,9 +684,40 @@ async fn scoped_launch_replaces_ambient_servers_for_codex_and_claude_only_on_thi
     let mut paged = status.clone();
     paged["nextCursor"] = json!("extra");
     assert!(!connection.confirms_codex(&paged));
-    let mut unknown = status;
+    let mut unknown = status.clone();
     unknown["data"][0]["tools"]["execute_script"] = json!({});
     assert!(!connection.confirms_codex(&unknown));
+    // A provider that only sends `initialize` to the private endpoint before
+    // answering `mcpServerStatus/list` is also confirmed, while an unconnected
+    // endpoint stays rejected.
+    let init_connection = studio_mcp::Connection::open(&state, Some(&task))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut init_params = json!({"config":{}});
+    init_connection.restrict_thread(&mut init_params);
+    let init_url = init_params["config"]["mcp_servers"]["dcc"]["url"]
+        .as_str()
+        .unwrap();
+    assert!(!init_connection.confirms_codex(&status));
+    let initialized: Value = client
+        .post(init_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "cuemesh-dcc");
+    assert!(init_connection.confirms_codex(&status));
+    assert!(!init_connection.confirms_codex(&empty_tools));
+    assert!(!init_connection.confirms_codex(&unknown));
     let mut claude = state.directory.agent("worker").unwrap().entrypoints["acp"].clone();
     claude.extra.insert("tools".into(), json!("Bash,Write"));
     let restricted = super::claude_entry(&state, &claude);
@@ -923,4 +961,143 @@ async fn runtime_preflight_rejects_unavailable_local_runtime() {
         );
         assert!(f.registry.lock().unwrap().calls.is_empty());
     }
+}
+
+#[tokio::test]
+async fn codex_unconnected_dcc_endpoint_is_rejected_and_process_is_terminated() {
+    let f = Fixture::new("codex-app-server").await;
+    let task = f.claim(false).await;
+    let state = deployment::for_attempt(&f.state, &task).await.unwrap();
+    let script = f._root.path().join("mock_codex_unconnected.py");
+    let pid_file = f._root.path().join("mock_codex.pid");
+    let marker = f._root.path().join("turn_started");
+    std::fs::write(
+        &script,
+        r#"import json, os, sys
+with open(os.environ["MOCK_PID_FILE"], "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()))
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "mock-codex"}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({
+            "id": rid,
+            "result": {
+                "thread": {"id": "thr-unconnected"},
+                "model": "gpt-5.4",
+                "reasoningEffort": "medium",
+                "sandbox": {"type": "readOnly", "networkAccess": False},
+                "approvalPolicy": "on-request"
+            }
+        }), flush=True)
+    elif method == "mcpServerStatus/list":
+        # Claim the scoped server is present without ever connecting to its URL.
+        print(json.dumps({
+            "id": rid,
+            "result": {
+                "data": [{"name": "dcc", "tools": {"inspect_instance": {}, "call": {}}}],
+                "nextCursor": None
+            }
+        }), flush=True)
+    elif method == "turn/start":
+        with open(os.environ["MOCK_TURN_MARKER"], "w", encoding="utf-8") as fh:
+            fh.write("started")
+        break
+"#,
+    )
+    .unwrap();
+    let python = crate::agent_env::fixture_python();
+    let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+        "command": [python, script],
+        "cwd": f._root.path(),
+        "local_runtime_default": true,
+        "env": {
+            "MOCK_PID_FILE": pid_file,
+            "MOCK_TURN_MARKER": marker
+        }
+    }))
+    .unwrap();
+    let user =
+        crate::conversations::message_record(task.session_id.as_deref().unwrap(), "user", "hi");
+    let approvals = crate::run_approvals::PendingRunApprovals::default();
+    let err = crate::codex_app_server::prompt(
+        &crate::agent_env::Launch::default(),
+        None,
+        None,
+        &entry,
+        None,
+        &[],
+        &json!([{"type": "text", "text": "hi"}]),
+        crate::DeltaSink {
+            store: state.store.as_ref(),
+            task: &task,
+            approvals: &approvals,
+            media: None,
+            privacy: &crate::stream_privacy::Stream::default(),
+            receipts: None,
+        },
+        &user,
+        None,
+        None,
+        Some((&state, None)),
+    )
+    .await
+    .unwrap_err();
+    match err {
+        crate::ServerError::AccessDenied(message) => {
+            assert!(
+                message.contains("isolated DCC tool connection"),
+                "unexpected access denied message: {message}"
+            );
+        }
+        other => panic!("expected AccessDenied, got {other:?}"),
+    }
+    assert!(
+        !marker.exists(),
+        "turn/start must not be sent when Codex never connected to the scoped endpoint"
+    );
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let is_alive = |pid: u32| -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains(&format!("\"{pid}\""))
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    let mut terminated = false;
+    for _ in 0..20 {
+        if !is_alive(pid) {
+            terminated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        terminated,
+        "mock Codex process {pid} must be terminated after confirmation failure"
+    );
+    assert!(f.registry.lock().unwrap().calls.is_empty());
 }
