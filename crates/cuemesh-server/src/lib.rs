@@ -3512,9 +3512,9 @@ async fn prompt_acp_session(
     };
 
     let lean_planner = codex_app_server::is_lean_planner_task(task);
-    let mut prompt =
-        if task.source == cuemesh_persist::coding_thread::SOURCE || (lean_planner && !include_history)
-        {
+    let mut prompt = if task.source == cuemesh_persist::coding_thread::SOURCE
+        || (lean_planner && !include_history)
+    {
         // A separate coding run or low-latency visual planner carries its own
         // bounded context. Never inject personal memory, FTS recall, or
         // duplicated SQLite history tail onto an already-stateful warm thread.

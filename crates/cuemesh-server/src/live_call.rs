@@ -864,7 +864,10 @@ fn codex_auth_mtime(home: Option<&std::path::Path>) -> Option<std::time::SystemT
                 .or_else(|| std::env::var_os("HOME"))
                 .map(|p| std::path::PathBuf::from(p).join(".codex"))
         })?;
-    std::fs::metadata(dir.join("auth.json")).ok()?.modified().ok()
+    std::fs::metadata(dir.join("auth.json"))
+        .ok()?
+        .modified()
+        .ok()
 }
 
 struct StandbyCodexLive {
