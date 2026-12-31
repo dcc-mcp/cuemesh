@@ -350,7 +350,7 @@ impl LiveConfig {
             let trimmed = effort.trim();
             if !trimmed.is_empty() && normalize_optional_effort(Some(trimmed)).is_none() {
                 return Err(LiveCallError::InvalidRequest(
-                    "execution_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                    "execution_effort must be one of: none, minimal, low, medium, high, xhigh, max, ultra, persistent"
                         .into(),
                 ));
             }
@@ -1975,9 +1975,50 @@ fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
 fn normalize_optional_effort(raw: Option<&str>) -> Option<String> {
     let low = raw?.trim().to_lowercase();
     match low.as_str() {
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some(low),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        | "persistent" => Some(low),
         _ => None,
     }
+}
+
+/// Drop unambiguous silence/acoustic noise artifacts (empty strings, isolated
+/// breath fillers, bracketed audio annotations like `[BLANK_AUDIO]`/`(silence)`,
+/// and stock Whisper silence hallucinations) before dispatching a live voice
+/// utterance to the backend agent. Never rejects valid speech solely by writing
+/// system so all user languages continue to work.
+fn is_ignorable_asr_noise(text: &str) -> Option<&'static str> {
+    let raw = text.trim();
+    if raw.is_empty() {
+        return Some("empty");
+    }
+    if (raw.starts_with('[') && raw.ends_with(']')) || (raw.starts_with('(') && raw.ends_with(')'))
+    {
+        return Some("audio_annotation");
+    }
+    let trimmed = raw.trim_matches(['。', '，', ',', '.', '！', '!', '？', '?', '…', ' ']);
+    if trimmed.is_empty() {
+        return Some("empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "呃" | "嗯" | "啊" | "哦" | "额" | "唔" | "uh" | "um" | "hmm" | "hm"
+    ) {
+        return Some("breath_filler");
+    }
+    if matches!(
+        lower.as_str(),
+        "thank you for watching"
+            | "thanks for watching"
+            | "subtitles by the amara.org community"
+            | "谢谢观看"
+            | "感谢观看"
+            | "感谢收看"
+            | "ご視聴ありがとうございました"
+    ) {
+        return Some("silence_hallucination");
+    }
+    None
 }
 
 fn normalize_optional_permission_mode(raw: Option<&str>) -> Option<String> {
@@ -2544,10 +2585,22 @@ pub(super) async fn create_session(
                     active.yield_to_user().await;
                     continue;
                 }
+                // Consume the matching queued transcript ID for every nonempty
+                // server transcript BEFORE filtering noise so later transcripts
+                // never inherit an earlier ignored transcript's ID.
                 let utt_id = active
                     .upstream
                     .take_transcript_id()
                     .unwrap_or_else(|| format!("srv_{}", Uuid::new_v4().simple()));
+                if let Some(reason) = is_ignorable_asr_noise(&text) {
+                    active
+                        .emit(
+                            "live.transcript.ignored",
+                            json!({"source": "server", "reason": reason, "utteranceId": utt_id}),
+                        )
+                        .await;
+                    continue;
+                }
                 drop(active);
                 let result = post_utterance(
                     accounts::ScopedState(pump_state.clone()),
@@ -2569,7 +2622,12 @@ pub(super) async fn create_session(
                     if let Some(call) = source.upgrade() {
                         call.emit(
                             "live.transcript.rejected",
-                            json!({"source":"server", "code":error.code(), "utteranceId":utt_id}),
+                            json!({
+                                "source": "server",
+                                "code": error.code(),
+                                "message": error.message(),
+                                "utteranceId": utt_id,
+                            }),
                         )
                         .await;
                     }

@@ -248,7 +248,7 @@ agents:
         let (status, patch) = request(&state, "PATCH", &path, json!({"model":model})).await;
         assert_eq!(status, StatusCode::OK, "{patch}");
         if model == "beta" {
-            assert_eq!(patch["effort"], "medium");
+            assert_eq!(patch["effort"], "low");
         } else {
             assert!(patch["effort"].is_null());
         }
@@ -314,7 +314,7 @@ agents:
         .filter(|m| m["method"] == "thread/start")
         .collect::<Vec<_>>();
     assert_eq!(starts.len(), 2);
-    assert_eq!(starts[0]["effort"], "medium");
+    assert_eq!(starts[0]["effort"], "low");
     assert!(
         starts[1].get("effort").is_none(),
         "stale session effort leaked into the turn"
@@ -324,7 +324,7 @@ agents:
             .iter()
             .filter(|m| m["method"] == "turn/start")
             .collect::<Vec<_>>(),
-        vec![&json!({"method":"turn/start", "model":"beta", "effort":"medium"})]
+        vec![&json!({"method":"turn/start", "model":"beta", "effort":"low"})]
     );
     assert_eq!(state.store.settings(&saved_key).await.unwrap().1, saved);
 }
@@ -1094,7 +1094,145 @@ fn voice_commands_do_not_match_negation_or_ordinary_scene_tasks() {
         "不要切换模型到 beta",
         "解释一下切换模型到 beta 的意思",
         "把模型移动到原点",
+        "切换到 Blender",
+        "切到相机",
+        "切到下一个模型",
+        "切到线框模型",
     ] {
         assert_eq!(execution::voice_model(text), None, "{text}");
     }
+    assert_eq!(
+        execution::voice_model("把模型切换到星云 4 Flash"),
+        Some("星云 4 Flash")
+    );
+    assert_eq!(
+        execution::voice_model("把模型切到 Alpha 4 Flash"),
+        Some("Alpha 4 Flash")
+    );
+}
+
+#[test]
+fn custom_codex_catalog_matching_and_live_effort_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex_dir = dir.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    // TOML unicode escape + unrelated [profiles.other] table must be parsed accurately.
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "model_catalog_json = \"custom\\u002Dmodels.json\"\n\n[profiles.other]\nmodel_catalog_json = \"wrong.json\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        codex_dir.join("custom-models.json"),
+        serde_json::to_string(&json!({
+            "models": [
+                {
+                    "slug": "hidden-first",
+                    "display_name": "Hidden",
+                    "visibility": "hide"
+                },
+                {
+                    "slug": "gpt-5",
+                    "display_name": "GPT-5",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}],
+                    "visibility": "list"
+                },
+                {
+                    "slug": "acme/alpha-4-flash",
+                    "display_name": "Alpha 4 Flash · Custom",
+                    "default_reasoning_level": "ultra",
+                    "supported_reasoning_levels": [{"effort": "none"}, {"effort": "high"}, {"effort": "ultra"}, {"effort": "persistent"}],
+                    "visibility": "list"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let path = codex_app_server::configured_codex_model_catalog_path(&codex_dir).unwrap();
+    assert_eq!(path, codex_dir.join("custom-models.json"));
+    let models = codex_app_server::parse_codex_models_file(&path);
+    assert_eq!(models.len(), 2);
+    // First retained visible model is marked default even when a hidden model precedes it.
+    assert!(models[0].is_default);
+    assert!(!models[1].is_default);
+    // Exact slug, exact display name, spoken mixed-script suffix, and post-slash slug all resolve cleanly.
+    assert_eq!(
+        execution::match_codex_model("acme/alpha-4-flash", false, &models).as_deref(),
+        Some("acme/alpha-4-flash")
+    );
+    assert_eq!(
+        execution::match_codex_model("Alpha 4 Flash · Custom", false, &models).as_deref(),
+        Some("acme/alpha-4-flash")
+    );
+    assert_eq!(
+        execution::match_codex_model("星云 4 Flash", true, &models).as_deref(),
+        Some("acme/alpha-4-flash")
+    );
+    assert_eq!(
+        execution::match_codex_model("Alpha 4 Flash", true, &models).as_deref(),
+        Some("acme/alpha-4-flash")
+    );
+    // Numeric token boundary: "4 Flash" must never match "alpha-14-flash".
+    let version14_path = codex_dir.join("v14-models.json");
+    std::fs::write(
+        &version14_path,
+        serde_json::to_string(&json!({
+            "models": [
+                {"slug": "acme/alpha-14-flash", "display_name": "Alpha 14 Flash · Custom", "visibility": "list"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let v14_models = codex_app_server::parse_codex_models_file(&version14_path);
+    assert_eq!(
+        execution::match_codex_model("星云 4 Flash", true, &v14_models),
+        None
+    );
+    // Ambiguous suffix across multiple models must never guess.
+    let ambiguous_path = codex_dir.join("ambiguous-models.json");
+    std::fs::write(
+        &ambiguous_path,
+        serde_json::to_string(&json!({
+            "models": [
+                {"slug": "acme/alpha-4-flash", "display_name": "Alpha 4 Flash · Custom", "visibility": "list"},
+                {"slug": "acme/beta-4-flash", "display_name": "Beta 4 Flash · Custom", "visibility": "list"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ambiguous_models = codex_app_server::parse_codex_models_file(&ambiguous_path);
+    assert_eq!(
+        execution::match_codex_model("星云 4 Flash", true, &ambiguous_models),
+        None
+    );
+    // Model advertising none/high/ultra/persistent selects fast `none` for live calls instead of `ultra`.
+    let flash = models
+        .iter()
+        .find(|m| m.model == "acme/alpha-4-flash")
+        .unwrap();
+    assert_eq!(flash.preferred_live_effort().as_deref(), Some("none"));
+    assert!(flash.supports("persistent"));
+    assert_eq!(
+        super::normalize_optional_effort(Some("persistent")).as_deref(),
+        Some("persistent")
+    );
+    // Language-agnostic server ASR noise filter drops breath fillers, annotations,
+    // and stock hallucinations while preserving valid speech in ANY writing system.
+    assert_eq!(
+        super::is_ignorable_asr_noise("[BLANK_AUDIO]"),
+        Some("audio_annotation")
+    );
+    assert_eq!(
+        super::is_ignorable_asr_noise("Thank you for watching."),
+        Some("silence_hallucination")
+    );
+    assert_eq!(super::is_ignorable_asr_noise("嗯"), Some("breath_filler"));
+    assert_eq!(super::is_ignorable_asr_noise("查一下深圳天气"), None);
+    assert_eq!(super::is_ignorable_asr_noise("Покажи сцену"), None);
+    assert_eq!(super::is_ignorable_asr_noise("اعرض المشهد"), None);
+    assert_eq!(super::is_ignorable_asr_noise("แสดงฉาก"), None);
 }

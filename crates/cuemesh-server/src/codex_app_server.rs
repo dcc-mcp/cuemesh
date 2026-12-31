@@ -3463,8 +3463,8 @@ pub(super) struct Selection {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Model {
     pub(super) model: String,
-    display_name: String,
-    is_default: bool,
+    pub(super) display_name: String,
+    pub(super) is_default: bool,
     hidden: bool,
     default_reasoning_effort: String,
     supported_reasoning_efforts: Vec<Effort>,
@@ -3601,17 +3601,46 @@ impl CatalogSlot {
     }
 }
 
-fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
-    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let Some(path) = launch
-        .home
-        .as_ref()
-        .map(|h| h.home.clone())
-        .or_else(|| std::env::var_os(home).map(std::path::PathBuf::from))
-        .map(|p| p.join(".codex").join("models_cache.json"))
-    else {
-        return Vec::new();
-    };
+/// Extract an optional `model_catalog_json` path from `.codex/config.toml` using
+/// the TOML parser (respecting active `profile` scope and string escapes) and
+/// resolve relative paths under `codex_dir`.
+pub(super) fn configured_codex_model_catalog_path(
+    codex_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let config_raw = std::fs::read_to_string(codex_dir.join("config.toml")).ok()?;
+    let parsed: toml::Value = toml::from_str(&config_raw).ok()?;
+    let table = parsed.as_table()?;
+    let profile_catalog = table
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .and_then(|profile_name| {
+            table
+                .get("profiles")
+                .and_then(toml::Value::as_table)
+                .and_then(|profiles| profiles.get(profile_name))
+                .and_then(toml::Value::as_table)
+                .and_then(|prof| prof.get("model_catalog_json"))
+                .and_then(toml::Value::as_str)
+        });
+    let raw = profile_catalog
+        .or_else(|| {
+            table
+                .get("model_catalog_json")
+                .and_then(toml::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let candidate = std::path::PathBuf::from(raw);
+    Some(if candidate.is_absolute() {
+        candidate
+    } else {
+        codex_dir.join(candidate)
+    })
+}
+
+pub(super) fn parse_codex_models_file(path: &std::path::Path) -> Vec<Model> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -3622,7 +3651,7 @@ fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (idx, item) in arr.iter().enumerate() {
+    for item in arr {
         let vis = item
             .get("visibility")
             .and_then(Value::as_str)
@@ -3675,13 +3704,33 @@ fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
         out.push(Model {
             model: slug.to_string(),
             display_name: display,
-            is_default: idx == 0,
+            is_default: out.is_empty(),
             hidden: false,
             default_reasoning_effort: default_effort,
             supported_reasoning_efforts: efforts,
         });
     }
     out
+}
+
+fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let Some(codex_dir) = launch
+        .home
+        .as_ref()
+        .map(|h| h.home.clone())
+        .or_else(|| std::env::var_os(home).map(std::path::PathBuf::from))
+        .map(|p| p.join(".codex"))
+    else {
+        return Vec::new();
+    };
+    if let Some(custom_catalog) = configured_codex_model_catalog_path(&codex_dir) {
+        let models = parse_codex_models_file(&custom_catalog);
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    parse_codex_models_file(&codex_dir.join("models_cache.json"))
 }
 
 async fn catalog(
@@ -3740,6 +3789,19 @@ impl Model {
     pub(super) fn default_effort(&self) -> Option<String> {
         self.supports(&self.default_reasoning_effort)
             .then(|| self.default_reasoning_effort.clone())
+    }
+
+    /// Fastest supported reasoning effort for real-time voice turns: prefers
+    /// `low` -> `minimal` -> `none`, falling back to `default_effort()` when
+    /// none of the low-latency levels are advertised (e.g. a model advertising
+    /// `["none", "high", "ultra"]` with default `"ultra"` selects `"none"`).
+    pub(super) fn preferred_live_effort(&self) -> Option<String> {
+        for fast in ["low", "minimal", "none"] {
+            if self.supports(fast) {
+                return Some(fast.to_owned());
+            }
+        }
+        self.default_effort()
     }
 }
 

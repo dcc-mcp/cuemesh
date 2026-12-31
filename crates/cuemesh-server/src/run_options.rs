@@ -26,7 +26,15 @@ pub(super) struct RunOptions {
 
 const MODELS: &[&str] = &["sonnet", "haiku", "opus"];
 const EFFORT: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 fn allowed_models(
