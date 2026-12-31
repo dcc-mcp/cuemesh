@@ -1164,7 +1164,9 @@ impl LiveCallBackend for DefaultLiveCallBackend {
                         .into(),
                 ));
             }
-            if req.live_video.is_some() {
+            if req.live_video.as_ref().is_some_and(|v| {
+                !(req.provider == "codex" && v.mode == video::LiveVideoMode::WebrtcVideo)
+            }) {
                 return Err(LiveCallError::LiveVideoUnsupported(
                     "stock live providers have no verified video transport".into(),
                 ));

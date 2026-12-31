@@ -47,6 +47,7 @@ struct WarmCodexEntry {
     thread_approval: Value,
     contract_hash: String,
     next_rpc_id: u32,
+    turns_on_thread: u32,
     last_used: Instant,
 }
 
@@ -315,6 +316,51 @@ fn is_codex_app_server_command(command: &[String]) -> bool {
         .unwrap_or("")
         .to_lowercase();
     stem.contains("codex") || command.iter().any(|arg| arg == "app-server")
+}
+
+const DEFAULT_VISUAL_THREAD_MAX_TURNS: u32 = 18;
+const LEAN_PLANNER_BASE_INSTRUCTIONS: &str = "You are a low-latency desktop planner. Never invoke shell, files, code, or external tools. Follow the user's protocol strictly and output only the requested compact action line or JSON.";
+
+fn planner_purpose(task: &TaskRecord) -> Option<&str> {
+    task.context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/attrs/purpose"))
+        .and_then(Value::as_str)
+}
+
+pub(super) fn is_lean_planner_task(task: &TaskRecord) -> bool {
+    matches!(planner_purpose(task), Some("plan_only" | "classify"))
+}
+
+fn is_visual_plan_only_task(task: &TaskRecord) -> bool {
+    planner_purpose(task) == Some("plan_only")
+}
+
+fn visual_thread_max_turns() -> u32 {
+    std::env::var("CUEMESH_VISUAL_THREAD_MAX_TURNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_VISUAL_THREAD_MAX_TURNS)
+}
+
+fn append_codex_lean_planner_overrides(command: &mut Vec<String>) {
+    if !is_codex_app_server_command(command) {
+        return;
+    }
+    for (prefix, kv) in [
+        ("notify=", "notify=[]"),
+        ("mcp_servers=", "mcp_servers={}"),
+        ("plugins=", "plugins={}"),
+        ("project_doc_max_bytes=", "project_doc_max_bytes=0"),
+    ] {
+        let already_set = command
+            .windows(2)
+            .any(|pair| pair[0] == "-c" && pair[1].starts_with(prefix));
+        if !already_set {
+            command.push("-c".into());
+            command.push(kv.into());
+        }
+    }
 }
 
 fn append_codex_cli_model_overrides(
@@ -871,9 +917,15 @@ pub(super) async fn prompt<'a>(
         !mcp_config_args.is_empty(),
     )
     .await?;
+    let lean_planner =
+        is_lean_planner_task(sink.task) && dcc.is_none() && mcp_config_args.is_empty();
+    let visual_plan_only = is_visual_plan_only_task(sink.task) && dcc.is_none();
     if let Some(command) = effective_entry.command.as_mut() {
         if !mcp_config_args.is_empty() {
             command.extend(mcp_config_args.iter().cloned());
+        }
+        if lean_planner {
+            append_codex_lean_planner_overrides(command);
         }
         append_codex_cli_model_overrides(command, effective_model, effective_effort);
     }
@@ -1010,16 +1062,27 @@ pub(super) async fn prompt<'a>(
         None => None,
     };
     if let Some(mut entry_warm) = warm_candidate.take() {
-        let ping_id = entry_warm.next_rpc_id;
-        entry_warm.next_rpc_id = entry_warm.next_rpc_id.wrapping_add(1).max(4);
-        let alive = exchange(
-            &mut entry_warm.process,
-            ping_id,
-            "config/read",
-            json!({ "cwd": effective_cwd, "includeLayers": false }),
-        )
-        .await
-        .is_ok();
+        let recently_used_alive = lean_planner
+            && entry_warm.last_used.elapsed() < Duration::from_secs(20)
+            && entry_warm
+                .process
+                .child
+                .id()
+                .is_some_and(cuemesh_lifecycle::is_alive);
+        let alive = if recently_used_alive {
+            true
+        } else {
+            let ping_id = entry_warm.next_rpc_id;
+            entry_warm.next_rpc_id = entry_warm.next_rpc_id.wrapping_add(1).max(4);
+            exchange(
+                &mut entry_warm.process,
+                ping_id,
+                "config/read",
+                json!({ "cwd": effective_cwd, "includeLayers": false }),
+            )
+            .await
+            .is_ok()
+        };
         if alive {
             warm_candidate = Some(entry_warm);
         } else {
@@ -1040,7 +1103,58 @@ pub(super) async fn prompt<'a>(
         thread_approval,
         was_resumed,
         mut next_rpc_id,
-    ) = if let Some(reused) = warm_candidate {
+        turns_on_thread,
+    ) = if let Some(mut reused) = warm_candidate {
+        let max_turns = visual_thread_max_turns();
+        let should_rotate = visual_plan_only
+            && target_resume_id.is_none()
+            && max_turns > 0
+            && reused.turns_on_thread >= max_turns;
+        if should_rotate {
+            // Keep the already-warm `codex app-server` OS process alive and
+            // start a clean ephemeral thread (~15 ms) so accumulated visual
+            // screenshots never bloat input context past ~20k tokens.
+            let rotate_rpc_id = reused.next_rpc_id;
+            reused.next_rpc_id = reused.next_rpc_id.wrapping_add(1).max(4);
+            let mut thread_params = json!({
+                "cwd": effective_cwd,
+                "ephemeral": true,
+                "sandbox": sandbox_mode,
+                "approvalPolicy": approval_policy,
+                "developerInstructions": instructions,
+                "baseInstructions": LEAN_PLANNER_BASE_INSTRUCTIONS,
+            });
+            if let Some(model) = effective_model {
+                thread_params["model"] = json!(model);
+            }
+            if let Some(effort) = effective_effort {
+                thread_params["config"] = json!({"model_reasoning_effort": effort});
+            }
+            match exchange(
+                &mut reused.process,
+                rotate_rpc_id,
+                "thread/start",
+                thread_params,
+            )
+            .await
+            {
+                Ok(thread) => {
+                    if let Some(tid) = thread["thread"]["id"].as_str() {
+                        reused.thread_id = tid.to_owned();
+                        if !thread["model"].is_null() {
+                            reused.thread_model = thread["model"].clone();
+                        }
+                        if !thread["reasoningEffort"].is_null() {
+                            reused.thread_effort = thread["reasoningEffort"].clone();
+                        }
+                        reused.turns_on_thread = 0;
+                    }
+                }
+                Err(_) => {
+                    // Fall through with existing thread if rotation was rejected.
+                }
+            }
+        }
         (
             reused.process,
             reused.thread_id,
@@ -1051,6 +1165,7 @@ pub(super) async fn prompt<'a>(
             reused.thread_approval,
             target_resume_id.is_some(),
             reused.next_rpc_id,
+            reused.turns_on_thread.saturating_add(1),
         )
     } else {
         let mut runtime = runtime.clone();
@@ -1086,6 +1201,9 @@ pub(super) async fn prompt<'a>(
             });
             if let Some(specs) = specs {
                 thread_params["dynamicTools"] = json!(specs);
+            }
+            if lean_planner {
+                thread_params["baseInstructions"] = json!(LEAN_PLANNER_BASE_INSTRUCTIONS);
             }
             if let Some(model) = effective_model {
                 thread_params["model"] = json!(model);
@@ -1168,6 +1286,7 @@ pub(super) async fn prompt<'a>(
             thread["approvalPolicy"].clone(),
             resumed,
             3u32,
+            1u32,
         )
     };
 
@@ -1948,6 +2067,7 @@ pub(super) async fn prompt<'a>(
                         thread_approval,
                         contract_hash: revision_key(reusable_revision),
                         next_rpc_id,
+                        turns_on_thread,
                         last_used: Instant::now(),
                     },
                 )
@@ -3687,6 +3807,7 @@ mod warm_steer_tests {
                     thread_approval: Value::Null,
                     contract_hash: "contract".into(),
                     next_rpc_id: 4,
+                    turns_on_thread: 1,
                     last_used: Instant::now(),
                 },
             );
@@ -5358,5 +5479,24 @@ for raw in sys.stdin:
             );
             pool.close_all().await;
         }
+    }
+
+    #[test]
+    fn lean_planner_overrides_strip_notify_mcp_plugins_and_docs_idempotently() {
+        let mut cmd = vec!["codex".to_owned(), "app-server".to_owned()];
+        append_codex_lean_planner_overrides(&mut cmd);
+        assert!(cmd.windows(2).any(|p| p == ["-c", "notify=[]"]));
+        assert!(cmd.windows(2).any(|p| p == ["-c", "mcp_servers={}"]));
+        assert!(cmd.windows(2).any(|p| p == ["-c", "plugins={}"]));
+        assert!(cmd
+            .windows(2)
+            .any(|p| p == ["-c", "project_doc_max_bytes=0"]));
+        let len_after_first = cmd.len();
+        append_codex_lean_planner_overrides(&mut cmd);
+        assert_eq!(cmd.len(), len_after_first, "must not duplicate -c flags");
+
+        let mut non_codex = vec!["claude".to_owned(), "acp".to_owned()];
+        append_codex_lean_planner_overrides(&mut non_codex);
+        assert_eq!(non_codex.len(), 2);
     }
 }

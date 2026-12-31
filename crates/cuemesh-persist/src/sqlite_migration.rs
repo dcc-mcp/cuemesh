@@ -72,6 +72,24 @@ fn version(connection: &rusqlite::Connection) -> Result<usize, PersistError> {
     Ok(version as usize)
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static EMBEDDED_NORMAL_SYNC: AtomicBool = AtomicBool::new(false);
+
+/// Opt an embedded in-process SDK host into WAL `PRAGMA synchronous = NORMAL`,
+/// avoiding per-delta NTFS `FlushFileBuffers` barriers (~80 ms each) while
+/// preserving full WAL crash consistency. Standalone servers keep `FULL`.
+pub fn set_embedded_normal_synchronous(enabled: bool) {
+    EMBEDDED_NORMAL_SYNC.store(enabled, Ordering::Relaxed);
+}
+
+fn use_normal_synchronous() -> bool {
+    EMBEDDED_NORMAL_SYNC.load(Ordering::Relaxed)
+        || std::env::var("CUEMESH_SQLITE_SYNCHRONOUS")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+}
+
 pub(super) fn configure(connection: &rusqlite::Connection) -> Result<(), PersistError> {
     let timeout = Duration::from_secs(5);
     connection.busy_timeout(timeout)?;
@@ -91,8 +109,14 @@ pub(super) fn configure(connection: &rusqlite::Connection) -> Result<(), Persist
             Err(e) => return Err(e.into()),
         }
     }
-    // A dispatch receipt must survive loss of power after the runtime acts.
-    connection.execute_batch("PRAGMA synchronous = FULL;")?;
+    // A dispatch receipt must survive loss of power after the runtime acts;
+    // embedded in-process SDK hosts opt into WAL `NORMAL` for sub-ms commits.
+    let sync_pragma = if use_normal_synchronous() {
+        "PRAGMA synchronous = NORMAL;"
+    } else {
+        "PRAGMA synchronous = FULL;"
+    };
+    connection.execute_batch(sync_pragma)?;
     Ok(())
 }
 

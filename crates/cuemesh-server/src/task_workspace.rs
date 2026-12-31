@@ -60,7 +60,7 @@ fn explicit_task_class(task: &TaskRecord) -> Option<TaskClass> {
             .and_then(|ctx| ctx.get("kind"))
             .and_then(|value| value.as_str())
         {
-            Some("dcc" | "ui") => Some(TaskClass::Other),
+            Some("dcc" | "ui" | "voice") => Some(TaskClass::Other),
             _ => None,
         },
         _ => None,
