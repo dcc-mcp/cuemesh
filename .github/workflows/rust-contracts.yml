@@ -109,7 +109,8 @@ jobs:
           vx cargo test --locked -p cuemesh-server --lib automation_mcp::desktop_actions:: -- --test-threads=2
           vx python -m unittest tests.test_capability_coverage -v
           vx cargo build --locked --bin cuemesh
-          vx python -I -B tests/e2e/capability-conformance.py --binary "${CARGO_TARGET_DIR:-target}/debug/cuemesh.exe"
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+          vx python -I -B tests/e2e/capability-conformance.py --binary "$targetDir/debug/cuemesh.exe"
 
   rust-contracts:
     runs-on: ubuntu-24.04

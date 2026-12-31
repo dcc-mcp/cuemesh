@@ -102,7 +102,7 @@ class CapabilityConformance(unittest.TestCase):
             }
         )
 
-    def test_capabilities_discovery_and_coverage_gate(self):
+    def test_capabilities_discovery_dual_client(self):
         with service(_BINARY, self.root, MANIFEST, "local") as owner:
             status, raw_inv = _raw_http(
                 owner.base_url, "GET", "/api/v1/capabilities", token=owner.token
@@ -114,6 +114,21 @@ class CapabilityConformance(unittest.TestCase):
                 len(raw_inv["surfaces"]["automation_mcp"]["tools"]),
                 len(sdk_inv["surfaces"]["automation_mcp"]["tools"]),
             )
+            manifest_data = json.loads(
+                (ROOT / "tests/e2e/capability-conformance-manifest.json").read_text(encoding="utf-8")
+            )
+            report = _COVERAGE.evaluate_coverage(sdk_inv, manifest_data)
+            self.assertTrue(report["ok"], f"coverage gate failed: {report['violations']}")
+            self._record(
+                "capabilities_discovery_dual_client",
+                "raw_http+python_sdk",
+                discovered_tools=report["discovered_tools"],
+                covered_tools=report["covered_tools"],
+            )
+
+    def test_isolated_account_capability_restrictions(self):
+        with service(_BINARY, self.root, MANIFEST, "local") as owner:
+            sdk_inv = owner.capabilities()
             alice_tok = owner.request("POST", "/api/v1/accounts", body={"id": "alice"})["token"]
             alice = sdk_client(owner, alice_tok)
             iso_inv = alice.capabilities()
@@ -127,31 +142,24 @@ class CapabilityConformance(unittest.TestCase):
             )
             self.assertTrue(report["ok"], f"coverage gate failed: {report['violations']}")
             self._record(
-                "capabilities_discovery_and_coverage_gate",
-                "raw_http+python_sdk",
-                discovered_tools=report["discovered_tools"],
-                covered_tools=report["covered_tools"],
+                "isolated_account_capability_restrictions",
+                "python_sdk",
                 restricted_checked=report["restricted_checked"],
             )
 
-    def test_schedule_roundtrip_and_denials_dual_client(self):
+    def test_unauthenticated_requests_rejected(self):
         with service(_BINARY, self.root, MANIFEST, "local") as owner:
-            # Negative: unauthenticated calls fail closed with 401.
             status, _ = _raw_http(owner.base_url, "GET", "/api/v1/capabilities")
             self.assertEqual(status, 401)
             status, _ = _raw_http(owner.base_url, "GET", "/api/v1/schedules")
             self.assertEqual(status, 401)
-
-            # Negative: malformed schedule payload rejected.
-            status, _ = _raw_http(
-                owner.base_url,
-                "POST",
-                "/api/v1/schedules",
-                token=owner.token,
-                body={"title": "Missing prompt"},
+            self._record(
+                "unauthenticated_requests_rejected",
+                "raw_http",
             )
-            self.assertIn(status, (400, 422))
 
+    def test_schedule_roundtrip_dual_client(self):
+        with service(_BINARY, self.root, MANIFEST, "local") as owner:
             # Positive: raw HTTP creates schedule, Python SDK reads it back.
             status, created = _raw_http(
                 owner.base_url,
@@ -174,13 +182,6 @@ class CapabilityConformance(unittest.TestCase):
             self.assertEqual(match[0]["title"], "Conformance check")
             self.assertEqual(match[0]["status"], "pending")
 
-            # Negative: isolated account cannot delete owner's schedule.
-            alice_tok = owner.request("POST", "/api/v1/accounts", body={"id": "alice"})["token"]
-            alice = sdk_client(owner, alice_tok)
-            with self.assertRaises(CueMeshError) as err:
-                alice.request("DELETE", f"/api/v1/schedules/{sched_id}")
-            self.assertEqual(err.exception.status, 404)
-
             # Positive: Python SDK cancels schedule, raw HTTP verifies readback.
             cancelled = owner.request("DELETE", f"/api/v1/schedules/{sched_id}")
             self.assertTrue(cancelled["ok"])
@@ -192,13 +193,51 @@ class CapabilityConformance(unittest.TestCase):
             self.assertEqual(len(after_match), 1)
             self.assertEqual(after_match[0]["status"], "cancelled")
 
+            self._record(
+                "schedule_roundtrip_dual_client",
+                "raw_http+python_sdk",
+            )
+
+    def test_schedule_denials_and_invalid_input(self):
+        with service(_BINARY, self.root, MANIFEST, "local") as owner:
+            # Negative: malformed schedule payload rejected.
+            status, _ = _raw_http(
+                owner.base_url,
+                "POST",
+                "/api/v1/schedules",
+                token=owner.token,
+                body={"title": "Missing prompt"},
+            )
+            self.assertIn(status, (400, 422))
+
+            status, created = _raw_http(
+                owner.base_url,
+                "POST",
+                "/api/v1/schedules",
+                token=owner.token,
+                body={
+                    "title": "Isolation check",
+                    "prompt": "Report status",
+                    "delay_seconds": 3600,
+                },
+            )
+            self.assertEqual(status, 201)
+            sched_id = created["schedule"]["id"]
+
+            # Negative: isolated account cannot delete owner's schedule.
+            alice_tok = owner.request("POST", "/api/v1/accounts", body={"id": "alice"})["token"]
+            alice = sdk_client(owner, alice_tok)
+            with self.assertRaises(CueMeshError) as err:
+                alice.request("DELETE", f"/api/v1/schedules/{sched_id}")
+            self.assertEqual(err.exception.status, 404)
+
             # Negative: cancelling unknown schedule returns 404.
             with self.assertRaises(CueMeshError) as missing_err:
                 owner.request("DELETE", "/api/v1/schedules/nonexistent-id")
             self.assertEqual(missing_err.exception.status, 404)
 
             self._record(
-                "schedule_roundtrip_and_denials_dual_client",
+                "schedule_denials_and_invalid_input",
                 "raw_http+python_sdk",
             )
 
