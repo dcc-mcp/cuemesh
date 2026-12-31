@@ -853,7 +853,7 @@ const LIVE_CODEX_APP_SERVER_ARGS: &[&str] = &[
 
 fn codex_auth_mtime(home: Option<&std::path::Path>) -> Option<std::time::SystemTime> {
     let dir = home
-        .map(std::path::PathBuf::from)
+        .map(|h| h.join(".codex"))
         .or_else(|| {
             std::env::var_os("CODEX_HOME")
                 .filter(|v| !v.is_empty())
@@ -1013,10 +1013,11 @@ impl DefaultLiveCallBackend {
                 }
             }
         }
-        let proc = Self::spawn_codex_rpc(&launch).await?;
         let home = launch.home.as_ref().map(|h| h.home.clone());
+        let auth_mtime = codex_auth_mtime(home.as_deref());
+        let proc = Self::spawn_codex_rpc(&launch).await?;
         let candidate = StandbyCodexLive {
-            auth_mtime: codex_auth_mtime(home.as_deref()),
+            auth_mtime,
             home,
             protected_tokens: launch.protected_tokens.clone(),
             spawned_at: std::time::Instant::now(),
@@ -1351,6 +1352,12 @@ impl LiveCallBackend for DefaultLiveCallBackend {
         Box::pin(async move {
             self.shutting_down
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(standby) = self.standby.lock().await.take() {
+                standby.kill().await;
+            }
+            // Wait for any in-flight `prewarm_codex_slot` refill to observe
+            // `shutting_down` and reap its candidate child before returning.
+            let _guard = self.prewarming.lock().await;
             if let Some(standby) = self.standby.lock().await.take() {
                 standby.kill().await;
             }

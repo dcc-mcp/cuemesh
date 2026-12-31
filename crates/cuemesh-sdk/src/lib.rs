@@ -202,6 +202,19 @@ async fn try_attach_warm_daemon(
     if !resp.status().is_success() {
         return None;
     }
+    let status: serde_json::Value = resp.json().await.ok()?;
+    let live_pid = status.get("pid").and_then(serde_json::Value::as_u64)?;
+    if live_pid != u64::from(rec.pid) {
+        return None;
+    }
+    if let Some(expected_instance) = rec.instance_id.as_deref() {
+        let live_instance = status
+            .get("instance_id")
+            .and_then(serde_json::Value::as_str)?;
+        if live_instance != expected_instance {
+            return None;
+        }
+    }
     Some(EmbeddedEndpoint {
         url,
         bind: rec.bind.to_string(),

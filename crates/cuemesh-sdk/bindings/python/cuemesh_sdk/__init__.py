@@ -134,8 +134,12 @@ class CuemeshClient:
             if getattr(self, "_closing", False) or not getattr(self, "_handle", None):
                 return
             self._closing = True
-            while self._active_requests > 0:
-                self._lock.wait()
+            try:
+                while self._active_requests > 0:
+                    self._lock.wait()
+            except BaseException:
+                self._closing = False
+                raise
             handle = self._handle
             self._handle = None
         self._lib.cuemesh_stop_v1(handle)
