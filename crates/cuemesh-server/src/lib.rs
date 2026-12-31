@@ -7893,7 +7893,8 @@ async fn agui_run(
                         .data
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("run cancelled");
+                        .map(stream_privacy::sanitize_error_diagnostic)
+                        .unwrap_or_else(|| "run cancelled".to_owned());
                     let _ = emit(&send, "RUN_ERROR", json!({ "message": message })).await;
                     return;
                 }

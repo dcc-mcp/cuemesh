@@ -327,6 +327,7 @@ mod tests {
             "goal_limit:max_cost_micros",
             "goal_limit:goal_closed",
             "goal_limit",
+            "The selected DCC process changed. Please choose it again.",
             "Session policy revision changed before dispatch; retry with updated policy",
             "Session policy revision is stale; reload before retrying",
             "Stale policy revision; reload before retrying",
@@ -371,6 +372,7 @@ mod tests {
             r"\\fileserver\share\project\scene.ma",
             "standalone-secret.txt",
             "unexpected upstream echo token-less-note",
+            "The selected DCC process changed. Please choose it again. extra-secret.txt",
         ] {
             assert_eq!(sanitize_error_diagnostic(unknown), "Provider turn failed");
         }

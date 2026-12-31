@@ -196,7 +196,7 @@ pub(super) async fn view(state: &AppState, task: &TaskRecord) -> Result<Value, S
         "app":submission.workflow.app,"instance_id":submission.instance_id,"status":task.status,
         "source":task.source,"bot_id":task.context.as_ref().and_then(|value| value.get("bot_id")),
         "schedule_id":task.context.as_ref().and_then(|value| value.get("schedule_id")),
-        "error":task.last_error,"steps":steps,"created_at":task.created_at,"updated_at":task.updated_at});
+        "error":task.last_error.as_deref().map(stream_privacy::sanitize_error_diagnostic),"steps":steps,"created_at":task.created_at,"updated_at":task.updated_at});
     if let Some(policy) = task.notification() {
         view["notification"] = json!(policy);
     }

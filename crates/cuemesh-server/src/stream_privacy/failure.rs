@@ -155,6 +155,9 @@ pub(crate) fn project_readback(message: &str) -> &'static str {
         "goal_limit:max_total_tokens" => return "goal_limit:max_total_tokens",
         "goal_limit:max_cost_micros" => return "goal_limit:max_cost_micros",
         "goal_limit:goal_closed" => return "goal_limit:goal_closed",
+        "The selected DCC process changed. Please choose it again." => {
+            return "The selected DCC process changed. Please choose it again.";
+        }
         _ => {}
     }
     let lower = message.to_ascii_lowercase();
