@@ -154,6 +154,7 @@ pub(crate) fn project_readback(message: &str) -> &'static str {
         "goal_limit:max_runs" => return "goal_limit:max_runs",
         "goal_limit:max_total_tokens" => return "goal_limit:max_total_tokens",
         "goal_limit:max_cost_micros" => return "goal_limit:max_cost_micros",
+        "goal_limit:goal_closed" => return "goal_limit:goal_closed",
         _ => {}
     }
     let lower = message.to_ascii_lowercase();

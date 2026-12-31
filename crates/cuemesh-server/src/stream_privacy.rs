@@ -325,6 +325,7 @@ mod tests {
             "goal_limit:max_runs",
             "goal_limit:max_total_tokens",
             "goal_limit:max_cost_micros",
+            "goal_limit:goal_closed",
             "goal_limit",
             "Session policy revision changed before dispatch; retry with updated policy",
             "Session policy revision is stale; reload before retrying",
