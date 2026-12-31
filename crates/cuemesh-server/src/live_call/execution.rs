@@ -275,7 +275,7 @@ impl Execution {
             None
         };
         let model = if let Some(models) = &native {
-            match_model(&requested, spoken, models.iter().map(|m| m.model.as_str()))
+            match_codex_model(&requested, spoken, models)
         } else {
             let catalog = run_options::catalog_in_team(directory.team(), agent);
             match_model(
@@ -316,11 +316,9 @@ impl Execution {
                         "Choose a reasoning effort advertised for this model.",
                     ));
                 }
-                self.effort = choice.default_effort();
+                self.effort = choice.preferred_live_effort();
             }
-            if !choice.supports("low") {
-                implicit_effort = choice.default_effort();
-            }
+            implicit_effort = choice.preferred_live_effort();
         }
         let options = run_options::RunOptions {
             model: Some(model.clone()),
@@ -401,30 +399,122 @@ async fn default_model(state: &AppState, agent_id: &str) -> Option<String> {
 }
 
 // Spoken punctuation and spacing are accepted only for a unique match in the
-// advertised catalog. Client IDs must match exactly.
+// advertised catalog. Client IDs must match exact slug (or unique display name
+// for custom/gateway catalogs such as "Alpha 4 Flash · Custom" -> "acme/alpha-4-flash").
+fn normalize_model_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+pub(super) fn match_codex_model(
+    requested: &str,
+    spoken: bool,
+    models: &[codex_app_server::Model],
+) -> Option<String> {
+    if let Some(exact) = models.iter().find(|m| m.model == requested) {
+        return Some(exact.model.clone());
+    }
+    // Exact display_name match (e.g. client or UI sends "Alpha 4 Flash · Custom").
+    let mut display_candidate: Option<&str> = None;
+    let mut display_ambiguous = false;
+    for m in models {
+        if m.display_name == requested {
+            if display_candidate.is_some_and(|prev| prev != m.model) {
+                display_ambiguous = true;
+            }
+            display_candidate = Some(m.model.as_str());
+        }
+    }
+    if let Some(found) = display_candidate.filter(|_| !display_ambiguous) {
+        return Some(found.to_owned());
+    }
+    if !spoken {
+        return None;
+    }
+    let query = normalize_model_key(requested);
+    if query.is_empty() {
+        return None;
+    }
+    let mut candidate: Option<&str> = None;
+    let mut ambiguous = false;
+    for m in models {
+        let slug_tail = m.model.rsplit('/').next().unwrap_or(m.model.as_str());
+        let display_head = m.display_name.split('·').next().unwrap_or(&m.display_name);
+        let matches = normalize_model_key(&m.model) == query
+            || normalize_model_key(slug_tail) == query
+            || normalize_model_key(&m.display_name) == query
+            || normalize_model_key(display_head) == query;
+        if matches {
+            if candidate.is_some_and(|prev| prev != m.model) {
+                ambiguous = true;
+            }
+            candidate = Some(m.model.as_str());
+        }
+    }
+    if ambiguous {
+        return None;
+    }
+    if let Some(found) = candidate {
+        return Some(found.to_owned());
+    }
+    // Fallback for mixed-script spoken names (e.g. localized brand prefix + ASCII
+    // version/tier suffix like "4 Flash"): only match when the ASCII suffix is
+    // specific (>= 4 chars with a digit), respects numeric token boundaries
+    // ("4flash" never matches "alpha14flash"), and resolves uniquely.
+    if query.len() >= 4 && query.chars().any(|c| c.is_ascii_digit()) {
+        let query_starts_digit = query.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        let matches_suffix = |haystack: &str| -> bool {
+            let Some(prefix) = haystack.strip_suffix(&query) else {
+                return false;
+            };
+            if query_starts_digit && prefix.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            true
+        };
+        let mut suffix_candidate: Option<&str> = None;
+        let mut suffix_ambiguous = false;
+        for m in models {
+            let slug_tail = normalize_model_key(m.model.rsplit('/').next().unwrap_or(&m.model));
+            let display_head =
+                normalize_model_key(m.display_name.split('·').next().unwrap_or(&m.display_name));
+            if matches_suffix(&slug_tail) || matches_suffix(&display_head) {
+                if suffix_candidate.is_some_and(|prev| prev != m.model) {
+                    suffix_ambiguous = true;
+                }
+                suffix_candidate = Some(m.model.as_str());
+            }
+        }
+        return suffix_candidate
+            .filter(|_| !suffix_ambiguous)
+            .map(str::to_owned);
+    }
+    None
+}
+
 fn match_model<'a>(
     requested: &str,
     spoken: bool,
     models: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    let key = |s: &str| {
-        s.chars()
-            .filter(|c| !matches!(c, ' ' | '-'))
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    let spoken_key = spoken.then(|| key(requested));
+    let spoken_key = spoken.then(|| normalize_model_key(requested));
     let mut candidate = None;
     let mut ambiguous = false;
     for model in models {
         if model == requested {
             return Some(model.to_owned());
         }
-        if spoken_key.as_ref().is_some_and(|q| *q == key(model)) {
-            if candidate.is_some_and(|last| last != model) {
-                ambiguous = true;
+        if let Some(q) = spoken_key.as_ref().filter(|q| !q.is_empty()) {
+            let tail = model.rsplit('/').next().unwrap_or(model);
+            if normalize_model_key(model) == *q || normalize_model_key(tail) == *q {
+                if candidate.is_some_and(|last| last != model) {
+                    ambiguous = true;
+                }
+                candidate = Some(model);
             }
-            candidate = Some(model);
         }
     }
     candidate.filter(|_| !ambiguous).map(str::to_owned)
@@ -816,11 +906,13 @@ pub(super) fn voice_model(text: &str) -> Option<&str> {
         "将执行模型切换到",
         "把模型切换到",
         "把模型切换成",
+        "把模型切到",
         "将模型切换到",
         "把模型换成",
         "执行模型切换到",
         "模型切换到",
         "模型切换为",
+        "模型切到",
         "模型换成",
         "切换执行模型到",
         "切换执行模型为",
@@ -828,6 +920,7 @@ pub(super) fn voice_model(text: &str) -> Option<&str> {
         "切换模型为",
         "切换模型 ",
         "切换到模型",
+        "切到模型",
         "更换模型为",
         "使用模型 ",
     ] {
