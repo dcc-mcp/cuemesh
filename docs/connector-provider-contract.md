@@ -51,9 +51,23 @@ contract version is rejected immediately with no legacy fallback.
 ## Idempotency, Signatures, and Sanitized Errors
 
 - **Invocation receipts**: Scoped by `(tenant_id, account_id, connection_id,
-  capability, idempotency_key)`. Replaying the same request returns the original
-  receipt with `"replayed": true`. Reusing the same key with a different
-  `payloadFingerprint` fails with `idempotency_conflict`.
+  capability, idempotency_key)` and persisted in
+  `cuemesh-persist::connector_receipts`. `ReceiptStatus` separates `accepted`
+  (platform accepted the request), `delivered` (independently verified delivery),
+  `read` (independently verified read), `failed`, `unsupported`, and `uncertain`
+  (outcome cannot be proven, e.g. dropped response after send or expired dedupe
+  window). `uncertain` and accepted/delivered/read receipts forbid automatic
+  resend; status transitions are strictly monotonic (`uncertain` -> `accepted`
+  -> `delivered` -> `read`). Replaying the same request inside the provider's
+  dedupe window (e.g. Feishu's 3600-second `uuid` window,
+  `FEISHU_SEND_DEDUPE_WINDOW_SECS`) returns the original receipt with
+  `"replayed": true`; replaying outside the window returns
+  `ReplayDecision::UncertainWindowExpired`. Reusing the same key with a
+  different `payloadFingerprint` fails with `idempotency_conflict`.
+- **Single-conversation authorization**: `AuthorizedConversationGrant` binds
+  outbound sending strictly to immutable `account_id` and `conversation_id`
+  values (separate from display names) for explicitly authorized official app
+  bot conversations, rejecting personal accounts, broadcasts, and wildcards.
 - **Signed events**: Signed with HMAC-SHA256 (`v1,<hex>`) over the compact JSON
   array `[provider,connectionId,eventId,eventType,timestamp,sha256(payload)]` to
   prevent delimiter ambiguity and bind `eventType`. Exact redelivery returns

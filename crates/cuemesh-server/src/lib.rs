@@ -8826,15 +8826,18 @@ async fn send_feishu_reply(
             ))
             .json(&json!({ "msg_type": "text", "content": content }))
     } else if let Some((receive_id_type, receive_id)) = feishu_receive_target(payload) {
+        let idempotency_uuid = payload
+            .pointer("/header/event_id")
+            .and_then(Value::as_str);
         client
             .post(format!(
                 "{base_url}/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
             ))
-            .json(&json!({
-                "receive_id": receive_id,
-                "msg_type": "text",
-                "content": content
-            }))
+            .json(&feishu::build_send_message_body(
+                receive_id,
+                &content,
+                idempotency_uuid,
+            ))
     } else {
         return Ok(false);
     };

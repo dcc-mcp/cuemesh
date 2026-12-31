@@ -16,7 +16,17 @@
       "enum": ["read", "change"]
     },
     "receiptStatus": {
-      "enum": ["succeeded", "denied", "failed", "revoked"]
+      "enum": [
+        "succeeded",
+        "accepted",
+        "delivered",
+        "read",
+        "denied",
+        "failed",
+        "revoked",
+        "unsupported",
+        "uncertain"
+      ]
     },
     "errorCode": {
       "enum": [

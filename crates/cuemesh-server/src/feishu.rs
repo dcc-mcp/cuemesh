@@ -1,10 +1,72 @@
 use aes::Aes256;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use cuemesh_core::connector_contract::ReceiptStatus;
 use http::HeaderMap;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+/// Max length allowed by Feishu `im/v1/messages` `uuid` deduplication field (1-hour window).
+pub(super) const FEISHU_MAX_UUID_LEN: usize = 50;
+
+/// Normalize a deterministic request identifier into Feishu's `uuid` format (<= 50 bytes).
+/// If longer than 50 bytes, hashes with SHA-256 and takes the first 50 hex chars.
+pub(super) fn feishu_idempotency_uuid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= FEISHU_MAX_UUID_LEN {
+        trimmed.to_string()
+    } else {
+        let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+        digest[..FEISHU_MAX_UUID_LEN].to_string()
+    }
+}
+
+/// Build the JSON payload for Feishu `im/v1/messages` including optional `uuid`
+/// so retries inside Feishu's 1-hour deduplication window reuse the same operation ID.
+pub(super) fn build_send_message_body(
+    receive_id: &str,
+    content: &str,
+    idempotency_uuid: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "receive_id": receive_id,
+        "msg_type": "text",
+        "content": content
+    });
+    if let Some(uuid) = idempotency_uuid.filter(|u| !u.trim().is_empty()) {
+        body["uuid"] = json!(feishu_idempotency_uuid(uuid));
+    }
+    body
+}
+
+/// Classify a Feishu send HTTP result into `ReceiptStatus`.
+/// - Transport error or malformed response after dispatch -> `Uncertain` (no auto-resend).
+/// - HTTP 2xx with `code == 0` -> `Accepted` (NOT `Delivered` or `Read`).
+/// - Explicit HTTP 4xx or non-zero `code` -> `Failed`.
+pub(super) fn classify_send_response(
+    result: Result<(reqwest::StatusCode, Result<Value, String>), String>,
+) -> ReceiptStatus {
+    match result {
+        Err(_) => ReceiptStatus::Uncertain,
+        Ok((status, Err(_))) => {
+            if status.is_server_error() || status.is_success() {
+                ReceiptStatus::Uncertain
+            } else {
+                ReceiptStatus::Failed
+            }
+        }
+        Ok((status, Ok(payload))) => {
+            if status.is_success() && payload.get("code").and_then(Value::as_i64) == Some(0) {
+                ReceiptStatus::Accepted
+            } else if status.is_server_error() {
+                ReceiptStatus::Uncertain
+            } else {
+                ReceiptStatus::Failed
+            }
+        }
+    }
+}
 
 pub(super) fn verify_event(
     headers: &HeaderMap,
@@ -162,5 +224,51 @@ mod tests {
         );
         assert!(verify_event(&headers, &body, None, None).is_err());
         assert!(verify_event(&headers, &body, Some(KEY), Some(TOKEN)).is_err());
+    }
+
+    #[test]
+    fn feishu_send_body_attaches_bounded_uuid_and_classifies_outcomes() {
+        let short = build_send_message_body("oc_test_1", "{\"text\":\"hi\"}", Some("req-001"));
+        assert_eq!(short["uuid"], json!("req-001"));
+
+        let long_id = "x".repeat(80);
+        let hashed = feishu_idempotency_uuid(&long_id);
+        assert_eq!(hashed.len(), FEISHU_MAX_UUID_LEN);
+        assert_eq!(hashed, feishu_idempotency_uuid(&long_id));
+
+        // 2xx + code 0 => Accepted (never conflated with Delivered/Read)
+        assert_eq!(
+            classify_send_response(Ok((
+                reqwest::StatusCode::OK,
+                Ok(json!({"code": 0, "data": {"message_id": "om_1"}}))
+            ))),
+            ReceiptStatus::Accepted
+        );
+        // Lost response / transport error after dispatch => Uncertain (forbids auto-resend)
+        assert_eq!(
+            classify_send_response(Err("connection reset".into())),
+            ReceiptStatus::Uncertain
+        );
+        assert!(classify_send_response(Err("timeout".into())).forbids_auto_resend());
+        // HTTP 200 with invalid JSON after accept => Uncertain
+        assert_eq!(
+            classify_send_response(Ok((reqwest::StatusCode::OK, Err("eof".into())))),
+            ReceiptStatus::Uncertain
+        );
+        // Explicit 4xx / non-zero code => Failed
+        assert_eq!(
+            classify_send_response(Ok((
+                reqwest::StatusCode::BAD_REQUEST,
+                Ok(json!({"code": 230001, "msg": "invalid receive_id"}))
+            ))),
+            ReceiptStatus::Failed
+        );
+        assert_eq!(
+            classify_send_response(Ok((
+                reqwest::StatusCode::OK,
+                Ok(json!({"code": 99991663, "msg": "token invalid"}))
+            ))),
+            ReceiptStatus::Failed
+        );
     }
 }

@@ -18,6 +18,7 @@ const STEPS: &[Step] = &[
     hybrid_memory,
     task_quotas,
     app_registry,
+    connector_receipts,
 ];
 
 pub(super) const SCHEMA_VERSION: usize = STEPS.len();
@@ -44,6 +45,11 @@ fn hybrid_memory(db: &Connection) -> Result<(), PersistError> {
 
 fn app_registry(db: &Connection) -> Result<(), PersistError> {
     db.execute_batch(include_str!("app_registry.sql"))?;
+    Ok(())
+}
+
+fn connector_receipts(db: &Connection) -> Result<(), PersistError> {
+    db.execute_batch(include_str!("connector_receipts.sql"))?;
     Ok(())
 }
 
