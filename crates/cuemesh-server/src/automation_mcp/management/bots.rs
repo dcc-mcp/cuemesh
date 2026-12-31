@@ -108,31 +108,39 @@ async fn authorize(scope: &Scope, tool: &str) -> Result<(), ServerError> {
     lead(state, &scope.agent, tool)
 }
 
-pub(in crate::automation_mcp) async fn extend(scope: &Scope, tools: &mut Vec<Value>) {
-    if authorize(scope, LIST).await.is_err() {
-        return;
-    }
-    tools.push(json!({
+pub(in crate::automation_mcp) fn list_tool() -> Value {
+    json!({
         "name":LIST,
         "description":"List permitted configured Bot runtime template IDs and extension-registered role templates without launching, authenticating or granting tools.",
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}
-    }));
+    })
+}
+
+pub(in crate::automation_mcp) fn create_tool() -> Value {
+    json!({
+        "name":CREATE,
+        "description":"Only when explicitly requested, save a new Bot profile with the exact runtime selected from list_bot_runtimes. Optional profession_id (and template_provider when ambiguous) copies extension-supplied role instructions, not resource grants. Ask if the choice is unclear. Does not start a run, deploy a Bot or connect a channel.",
+        "inputSchema":{
+            "type":"object","additionalProperties":false,"required":["name","template_id"],
+            "properties":{
+                "name":{"type":"string","minLength":1,"maxLength":240},
+                "template_id":{"type":"string","minLength":1,"maxLength":128},
+                "profession_id":{"type":"string","minLength":1,"maxLength":128},
+                "template_provider":{"type":"string","minLength":1,"maxLength":128}
+            }
+        },
+        "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}
+    })
+}
+
+pub(in crate::automation_mcp) async fn extend(scope: &Scope, tools: &mut Vec<Value>) {
+    if authorize(scope, LIST).await.is_err() {
+        return;
+    }
+    tools.push(list_tool());
     if authorize(scope, CREATE).await.is_ok() {
-        tools.push(json!({
-            "name":CREATE,
-            "description":"Only when explicitly requested, save a new Bot profile with the exact runtime selected from list_bot_runtimes. Optional profession_id (and template_provider when ambiguous) copies extension-supplied role instructions, not resource grants. Ask if the choice is unclear. Does not start a run, deploy a Bot or connect a channel.",
-            "inputSchema":{
-                "type":"object","additionalProperties":false,"required":["name","template_id"],
-                "properties":{
-                    "name":{"type":"string","minLength":1,"maxLength":240},
-                    "template_id":{"type":"string","minLength":1,"maxLength":128},
-                    "profession_id":{"type":"string","minLength":1,"maxLength":128},
-                    "template_provider":{"type":"string","minLength":1,"maxLength":128}
-                }
-            },
-            "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false}
-        }));
+        tools.push(create_tool());
     }
 }
 

@@ -782,6 +782,7 @@ pub fn router(state: AppState) -> Router {
         admission::Admission::from_env(&state.bind, state.token.is_some(), origins.clone());
     Router::new()
         .route("/api/v1/runtime", get(get_runtime))
+        .route("/api/v1/capabilities", get(get_capabilities))
         .merge(user_tasks::routes())
         .merge(sync::account_routes(&state))
         .merge(collaboration::memory_routes(&state))
@@ -1821,6 +1822,10 @@ async fn get_runtime(State(state): State<AppState>) -> Json<RuntimeResponse> {
             "web_ui": web_ui,
         }),
     })
+}
+
+async fn get_capabilities(accounts::ScopedState(state): accounts::ScopedState) -> Json<Value> {
+    Json(automation_mcp::public_inventory(&state))
 }
 
 async fn get_daemon_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {

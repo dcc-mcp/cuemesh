@@ -60,9 +60,35 @@ vx lock --check
 vx python -m unittest tests.test_ci_plan -v
 vx python -m unittest tests.test_crate_boundaries -v
 vx python scripts/check_crate_boundaries.py
+vx python -m unittest tests.test_capability_coverage -v
 vx cargo check --locked --workspace --all-targets
 rustfmt --edition 2021 --config skip_children=true --check <changed-rust-files>
 ```
+
+## Public capability conformance gate
+
+`GET /api/v1/capabilities` derives a machine-readable inventory directly from
+the registered `cuemesh_automation` tool catalog (`description`, `input_schema`,
+`domain`, `required_scope`, annotations, and scope-aware `availability` /
+`availability_reason`). No parallel static list is maintained.
+
+Run the coverage checker and dual-client conformance suite locally (or in Linux
+and Windows CI) against a disposable loopback `cuemesh` binary:
+
+```sh
+vx cargo build --locked --bin cuemesh
+vx python -I -B tests/e2e/capability-conformance.py \
+  --binary target/debug/cuemesh \
+  --json-out capability-conformance-report.json
+```
+
+`tests/e2e/capability-conformance-manifest.json` maps every discovered domain to
+its executable positive and negative/denial tests and declares expected
+restrictions for isolated accounts. The runner exercises raw Bearer-only HTTP
+and the official Python SDK (`cuemesh.CueMeshClient`) against the same
+authorized resources, asserts denial cases (`401`, `404`, `422`), and tags its
+JSON output with `"evidence_tier": "fixture_loopback"` so fixture checks are
+never conflated with native-provider or packaged-product evidence.
 
 With PostgreSQL 16 server binaries installed, the same database suite used by
 CI can be run directly:
