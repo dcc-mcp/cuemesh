@@ -186,6 +186,7 @@ impl ActiveCall {
                 actor,
             )
             .await?
+            .filter(|prepared| prepared.matches_registration(pending))
             .ok_or_else(|| LiveCallError::NotFound("approval already resolved".into()))?;
         if decision == "allow" {
             if let Some(target) = &self.dcc_target {
@@ -196,7 +197,7 @@ impl ActiveCall {
         let _admission = self.enter(state).await?;
         state
             .pending_run_approvals
-            .commit_decision(state, prepared)
+            .commit_decision(state, prepared.spoken())
             .await?;
         Ok(())
     }

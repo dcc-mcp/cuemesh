@@ -2,6 +2,199 @@
 use super::*;
 
 #[tokio::test]
+async fn spoken_decision_waits_for_one_card_and_cannot_be_replayed_on_another() {
+    let (state, call, _, _guard) = fixture().await;
+    enable_voice(&state).await;
+    let (run, approval, waiting) = pending(&state, &call).await;
+    let mut second = state
+        .pending_run_approvals
+        .register_test_approval_for_call(
+            "run_other",
+            "second",
+            Some(&call.session_id),
+            Some(&call.call_id),
+        )
+        .await;
+    for (key, answer) in [("ambiguous-allow", "yes"), ("ambiguous-deny", "no")] {
+        let (_, Json(result)) = say(&state, &call, key, answer).await.unwrap();
+        assert_eq!(result["approvalResolved"], false);
+        assert_eq!(result["requiresUi"], true);
+        assert_eq!(result["reason"], "ambiguous_approval");
+        assert_eq!(
+            state
+                .pending_run_approvals
+                .for_session(&call.session_id)
+                .await
+                .len(),
+            2
+        );
+        assert!(matches!(
+            second.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    let path = format!("/api/v1/live/sessions/{}/runs/{run}/control", call.call_id);
+    let (status, _) = request(
+        &state,
+        "POST",
+        &path,
+        json!({
+            "kind":"approval_decision", "idempotency_key":"choose-exact",
+            "payload":{"approval_id":approval, "decision":"allow"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "accept");
+    let (_, Json(replay)) = say(&state, &call, "ambiguous-deny", "no").await.unwrap();
+    assert_eq!(replay["reason"], "ambiguous_approval");
+    assert!(matches!(
+        second.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn voice_never_promotes_a_one_time_reply_to_a_persistent_decision() {
+    let (state, call, _, _guard) = fixture().await;
+    enable_voice(&state).await;
+    let (run, approval, waiting) = pending_options(
+        &state,
+        &call,
+        json!([
+            {"optionId":"always","name":"Always allow","kind":"allow_always"},
+            {"optionId":"accept","name":"Allow once","kind":"allow_once"},
+            {"optionId":"reject","name":"Decline","kind":"reject_once"}
+        ]),
+    )
+    .await;
+    announce_one(&state, &call, &approval).await;
+    let (_, Json(answer)) = say(&state, &call, "approve-once", "yes").await.unwrap();
+    assert_eq!(answer["runId"], run);
+    assert_eq!(answer["sessionId"], call.session_id);
+    assert_eq!(answer["approvalId"], approval);
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "accept");
+}
+
+#[tokio::test]
+async fn session_only_options_stay_pending_for_manual_review() {
+    let (state, call, _, _guard) = fixture().await;
+    enable_voice(&state).await;
+    let (_, _, _waiting) = pending_options(
+        &state,
+        &call,
+        json!([
+            {"optionId":"acceptForSession","name":"Allow for session","kind":"allow_always"},
+            {"optionId":"decline","name":"Decline","kind":"reject_once"}
+        ]),
+    )
+    .await;
+    let (_, Json(answer)) = say(&state, &call, "approve", "yes").await.unwrap();
+    assert_eq!(answer["requiresUi"], true);
+    assert_eq!(answer["approvalResolved"], false);
+    assert_eq!(
+        state
+            .pending_run_approvals
+            .for_session(&call.session_id)
+            .await
+            .len(),
+        1
+    );
+}
+
+async fn announce_one(state: &AppState, call: &ActiveCall, id: &str) {
+    let card = state
+        .pending_run_approvals
+        .voice_candidate(&call.session_id, Some(&call.call_id), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(card.approval_id, id);
+    call.announced_approvals
+        .lock()
+        .await
+        .insert((card.run_id, card.approval_id), card.registration);
+}
+
+#[tokio::test]
+async fn approval_answer_cannot_authorize_another_registration_or_a_later_card() {
+    let (state, call, _, _guard) = fixture().await;
+    enable_voice(&state).await;
+    let (_, Json(unmatched)) = say(&state, &call, "before-card", "yes").await.unwrap();
+    assert_eq!(unmatched["approvalResolved"], false);
+    let (run, id, waiting) = pending(&state, &call).await;
+    let key = (run.clone(), id.clone());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !call.announced_approvals.lock().await.contains_key(&key) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    let (_, Json(replayed)) = say(&state, &call, "before-card", "yes").await.unwrap();
+    assert_eq!(replayed, unmatched);
+    call.announced_approvals
+        .lock()
+        .await
+        .insert(key, Uuid::new_v4());
+    let (_, Json(stale)) = say(&state, &call, "other-registration", "yes")
+        .await
+        .unwrap();
+    assert_eq!(stale["requiresUi"], true);
+    assert_eq!(stale["approvalResolved"], false);
+    let (_, Json(stale_denial)) = say(&state, &call, "other-denial", "no").await.unwrap();
+    assert_eq!(stale_denial["requiresUi"], true);
+    assert_eq!(stale_denial["approvalResolved"], false);
+    announce_one(&state, &call, &id).await;
+    let (_, Json(replay)) = say(&state, &call, "other-registration", "yes")
+        .await
+        .unwrap();
+    assert_eq!(replay, stale);
+    let (_, Json(replay_denial)) = say(&state, &call, "other-denial", "no").await.unwrap();
+    assert_eq!(replay_denial, stale_denial);
+    let (_, Json(answer)) = say(&state, &call, "now", "no").await.unwrap();
+    assert_eq!(answer["decision"], "denied");
+    assert_eq!(answer["runId"], run);
+    assert_eq!(answer["approvalId"], id);
+    assert_eq!(answer["callId"], call.call_id);
+    assert_eq!(answer["sessionId"], call.session_id);
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "decline");
+}
+
+#[tokio::test]
+async fn concurrent_registration_fences_a_prepared_spoken_choice() {
+    let (state, call, _, _guard) = fixture().await;
+    let (run, id, waiting) = pending(&state, &call).await;
+    let pending = &state.pending_run_approvals;
+    let prepared = pending
+        .prepare_decision(
+            &state,
+            &run,
+            &id,
+            Some("decline"),
+            Some("deny"),
+            "voice",
+            "local-owner",
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .spoken();
+    let other = pending
+        .register_test_approval_for_call(
+            "second",
+            "new",
+            Some(&call.session_id),
+            Some(&call.call_id),
+        )
+        .await;
+    assert!(pending.commit_decision(&state, prepared).await.is_err());
+    assert_eq!(pending.for_session(&call.session_id).await.len(), 2);
+    drop(other);
+    let (_, Json(denied)) = say(&state, &call, "only-current", "no").await.unwrap();
+    assert_eq!(denied["approvalId"], id);
+    assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "decline");
+}
+
+#[tokio::test]
 async fn explicit_voice_controls_are_bound_to_the_call_and_use_its_risk_policy() {
     let (state, call, _, _registry) = fixture().await;
     let (run, approval, waiting) = pending(&state, &call).await;
@@ -370,7 +563,7 @@ async fn preview_and_resolution_agree_on_labels_and_uppercase_kinds() {
             .unwrap();
         assert_eq!(peek.allow_option_id.as_deref(), Some("chosen"));
         assert_eq!(peek.deny_option_id.as_deref(), Some("other"));
-        call.announced_approvals.lock().await.insert(approval_id);
+        announce_one(&state, &call, &approval_id).await;
         let (_, Json(answer)) = say(&state, &call, "approve", "yes").await.unwrap();
         assert_eq!(answer["decision"], "approved");
         assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "chosen");
@@ -381,18 +574,19 @@ async fn preview_and_resolution_agree_on_labels_and_uppercase_kinds() {
 async fn spoken_approval_requires_card_announcement_before_resolving() {
     let (state, call, _, _guard) = fixture().await;
     enable_voice(&state).await;
-    let (_, approval_id, waiting) = pending(&state, &call).await;
+    let (run, approval_id, waiting) = pending(&state, &call).await;
+    let key = (run, approval_id.clone());
     // Wait for the background event follower to announce this card once so it
     // cannot race the unannounced check below.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !call.announced_approvals.lock().await.contains(&approval_id) {
+    while !call.announced_approvals.lock().await.contains_key(&key) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "follower did not announce approval card {approval_id}"
         );
         tokio::task::yield_now().await;
     }
-    call.announced_approvals.lock().await.remove(&approval_id);
+    call.announced_approvals.lock().await.remove(&key);
 
     let (_, Json(blocked)) = say(&state, &call, "premature-yes", "yes").await.unwrap();
     assert_eq!(
@@ -412,7 +606,7 @@ async fn spoken_approval_requires_card_announcement_before_resolving() {
         1
     );
 
-    call.announced_approvals.lock().await.insert(approval_id);
+    announce_one(&state, &call, &approval_id).await;
     let (_, Json(approved)) = say(&state, &call, "confirmed-yes", "yes").await.unwrap();
     assert_eq!(approved["decision"], "approved");
     assert_eq!(waiting.await.unwrap().unwrap()["optionId"], "accept");
@@ -481,7 +675,7 @@ async fn voice_approval_requires_verified_read_only_scope_and_blocks_mixed_or_un
         enable_voice(&state).await;
         let (_, approval_id, waiting) = pending_with_params(&state, &call, params).await;
         // Ensure card is announced so this test isolates the capability-scope gate.
-        call.announced_approvals.lock().await.insert(approval_id);
+        announce_one(&state, &call, &approval_id).await;
         let (_, Json(answer)) = say(&state, &call, name, "yes").await.unwrap();
         if expect_approved {
             assert_eq!(answer["decision"], "approved", "case {name}: {answer}");

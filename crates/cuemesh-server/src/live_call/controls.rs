@@ -52,7 +52,7 @@ impl<'a> Control<'a> {
     }
 
     fn checked(&self, state: &AppState, receipt: Value) -> Result<Reply, LiveCallError> {
-        if receipt["approvalId"].is_string() {
+        if receipt["control"] == "approval" || receipt["approvalId"].is_string() {
             crate::artifacts::mcp_provider::require_scoped_approver(state, Some(self.principal))
                 .map_err(|_| LiveCallError::Forbidden)?;
         } else if receipt["control"] == "model" {

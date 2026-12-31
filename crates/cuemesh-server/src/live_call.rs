@@ -1521,9 +1521,8 @@ struct ActiveCall {
     /// Run IDs already confirmed cancelled by an explicit voice stop utterance so
     /// follower cancellation events do not speak a duplicate announcement.
     announced_cancelled: Mutex<std::collections::HashSet<String>>,
-    /// Approval IDs announced on this call so an unrelated "yes" spoken before
-    /// the card is presented cannot approve it.
-    announced_approvals: Mutex<std::collections::HashSet<String>>,
+    /// A spoken answer applies only to the exact card registration announced on this call.
+    announced_approvals: Mutex<std::collections::HashMap<(String, String), Uuid>>,
     /// Tracks the optional `liveVideoV1` share binding and fenced closed generations.
     video: Mutex<video::LiveVideoShareTracker>,
     closed: std::sync::atomic::AtomicBool,
@@ -2214,7 +2213,7 @@ pub(super) async fn create_session(
         #[cfg(test)]
         before_cancel: Mutex::new(None),
         announced_cancelled: Mutex::new(std::collections::HashSet::new()),
-        announced_approvals: Mutex::new(std::collections::HashSet::new()),
+        announced_approvals: Mutex::new(std::collections::HashMap::new()),
         video: Mutex::new(video::LiveVideoShareTracker::new(accepted_video.clone())),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2856,23 +2855,44 @@ async fn submit_live_input(
 
     // A task can ask for permission after its call has ended. Keep that card
     // in the original conversation without blocking new turns on this call.
-    let scope = call.dcc_target.as_ref().map(|_| call.call_id.as_str());
+    let scope = Some(call.call_id.as_str());
     // Only a complete approval reply can address the pending card. A
     // negation inside a new request (e.g. "do not move the light") is a
     // constraint on that request, not a decline or an answer to a form.
     let intent = parse_voice_approval_intent(text);
     let status_request = controls::kind(&req) == Some("status");
-    if let Some(pending) = state
-        .pending_run_approvals
-        .peek_for_call(&call.session_id, scope)
-        .await
-        .filter(|_| !status_request && !stopping && !matches!(intent, VoiceApprovalIntent::Other))
-    {
-        if pending.bound_call.as_deref() != scope {
-            return Err(LiveCallError::InvalidRequest(
-                "The pending approval belongs to another call".into(),
-            ));
+    let pending = if !status_request && !stopping && intent != VoiceApprovalIntent::Other {
+        match state
+            .pending_run_approvals
+            .voice_candidate(&call.session_id, scope, None)
+            .await
+        {
+            Ok(card) => card,
+            Err(run_approvals::VoiceChoiceError::Foreign) => {
+                return Err(LiveCallError::InvalidRequest(
+                    "The pending approval belongs to another call".into(),
+                ));
+            }
+            Err(run_approvals::VoiceChoiceError::Ambiguous) => {
+                crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(principal))?;
+                let response = call.record_control(&req.utterance_id, principal, json!({
+                    "accepted":true, "approvalResolved":false, "requiresUi":true, "reason":"ambiguous_approval", "sessionId":call.session_id, "callId":call.call_id
+                })).await;
+                call.emit("live.approval.audit", json!({
+                    "decision":"ambiguous", "source":"voice", "sessionId":call.session_id, "callId":call.call_id
+                })).await;
+                call.control_feedback(
+                    "approval",
+                    "More than one request is waiting. Choose a card to continue.",
+                )
+                .await;
+                return Ok(response);
+            }
         }
+    } else {
+        None
+    };
+    if let Some(pending) = pending {
         if let Some(target) = &call.dcc_target {
             target
                 .check_approval(&state, &call, &pending.run_id)
@@ -2885,117 +2905,70 @@ async fn submit_live_input(
             pending.verified_read_only,
             &config.approval.always_ui,
         );
-        match intent {
-            VoiceApprovalIntent::Approve => {
-                let actor = crate::artifacts::mcp_provider::require_scoped_approver(
-                    &state,
-                    Some(principal),
-                )?;
-                let announced = call
-                    .announced_approvals
-                    .lock()
-                    .await
-                    .contains(&pending.approval_id);
-                if let Some(opt_id) = pending
-                    .allow_option_id
-                    .as_deref()
-                    .filter(|_| announced && voice_may_approve(&config.approval, risk))
-                {
-                    call.decide(&state, &pending, opt_id, "allow", &actor)
-                        .await?;
-                    let reply = call
-                        .record_control(
-                            &req.utterance_id,
-                            principal,
-                            json!({
-                                "accepted":true, "approvalResolved":true,"decision":"approved",
-                                "approvalId":pending.approval_id
-                            }),
-                        )
-                        .await;
-                    let audit = json!({
-                        "approvalId": pending.approval_id,
-                        "runId": pending.run_id,
-                        "decision": "approved",
-                        "decided_by": actor,
-                        "optionId": opt_id,
-                        "risk": risk.as_str(),
-                        "source": "voice",
-                    });
-                    call.emit("live.approval.audit", audit.clone()).await;
-                    let _ = state
-                        .store
-                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
-                        .await;
-                    call.control_feedback("approval", "Approved.").await;
-                    return Ok(reply);
-                } else {
-                    let audit = json!({
-                        "approvalId": pending.approval_id,
-                        "runId": pending.run_id,
-                        "decision": "blocked_ui_required",
-                        "risk": risk.as_str(),
-                        "source": "voice",
-                    });
-                    call.emit("live.approval.audit", audit.clone()).await;
-                    let _ = state
-                        .store
-                        .append_event(&event(&call.session_id, "live.approval.audit", audit))
-                        .await;
-                    call.control_feedback("approval", "Review this action in the approval card.")
-                        .await;
-                    return Ok((
-                        StatusCode::ACCEPTED,
-                        Json(json!({
-                            "accepted": true,
-                            "approvalResolved": false,
-                            "requiresUi": true,
-                            "approvalId": pending.approval_id,
-                            "risk": risk.as_str(),
-                        })),
-                    ));
-                }
+        let actor =
+            crate::artifacts::mcp_provider::require_scoped_approver(&state, Some(principal))?;
+        let announced = call
+            .announced_approvals
+            .lock()
+            .await
+            .get(&(pending.run_id.clone(), pending.approval_id.clone()))
+            .copied();
+        let permit = pending.allow_option_id.as_deref().filter(|_| {
+            announced == Some(pending.registration) && voice_may_approve(&config.approval, risk)
+        });
+        let outcome = match (intent, permit) {
+            (VoiceApprovalIntent::Approve, Some(id)) => {
+                call.decide(&state, &pending, id, "allow", &actor).await?;
+                Some(("approved", "Approved.", Some(id)))
             }
-            VoiceApprovalIntent::Deny => {
-                let actor = crate::artifacts::mcp_provider::require_scoped_approver(
-                    &state,
-                    Some(principal),
-                )?;
-                if let Some(opt_id) = pending.deny_option_id.as_deref() {
-                    call.decide(&state, &pending, opt_id, "deny", &actor)
-                        .await?;
+            // An immediate refusal needs no read-only grant, but a known
+            // announcement for a replaced registration cannot address this one.
+            (VoiceApprovalIntent::Deny, _)
+                if announced.is_none_or(|id| id == pending.registration) =>
+            {
+                if let Some(id) = pending.deny_option_id.as_deref() {
+                    call.decide(&state, &pending, id, "deny", &actor).await?;
                 } else {
                     call.dismiss(&state, &pending, &actor).await?;
                 }
-                let reply = call
-                    .record_control(
-                        &req.utterance_id,
-                        principal,
-                        json!({
-                            "accepted":true, "approvalResolved":true,"decision":"denied",
-                            "approvalId":pending.approval_id
-                        }),
-                    )
-                    .await;
-                let audit = json!({
-                    "approvalId": pending.approval_id,
-                    "runId": pending.run_id,
-                    "decision": "denied",
-                    "decided_by": actor,
-                    "risk": risk.as_str(),
-                    "source": "voice",
-                });
-                call.emit("live.approval.audit", audit.clone()).await;
-                let _ = state
-                    .store
-                    .append_event(&event(&call.session_id, "live.approval.audit", audit))
-                    .await;
-                call.control_feedback("approval", "Declined.").await;
-                return Ok(reply);
+                Some(("denied", "Declined.", None))
             }
-            // A conversational turn never withdraws or resolves the card.
-            VoiceApprovalIntent::Other => {}
-        }
+            _ => None,
+        };
+        // Persist and publish the same identity only after the decision commits.
+        let mut receipt = json!({
+            "accepted":true, "approvalResolved":outcome.is_some(),
+            "sessionId":call.session_id, "callId":call.call_id,
+            "runId":pending.run_id, "approvalId":pending.approval_id,
+        });
+        let mut audit = json!({
+            "sessionId":call.session_id, "callId":call.call_id,
+            "runId":pending.run_id, "approvalId":pending.approval_id,
+            "source":"voice", "risk":risk.as_str(),
+        });
+        let feedback = if let Some((decision, message, option_id)) = outcome {
+            receipt["decision"] = json!(decision);
+            audit["decision"] = json!(decision);
+            audit["decided_by"] = json!(actor);
+            if let Some(id) = option_id {
+                audit["optionId"] = json!(id);
+            }
+            message
+        } else {
+            receipt["requiresUi"] = json!(true);
+            audit["decision"] = json!("blocked_ui_required");
+            "Review this action in the approval card."
+        };
+        let reply = call
+            .record_control(&req.utterance_id, principal, receipt)
+            .await;
+        call.emit("live.approval.audit", audit.clone()).await;
+        let _ = state
+            .store
+            .append_event(&event(&call.session_id, "live.approval.audit", audit))
+            .await;
+        call.control_feedback("approval", feedback).await;
+        return Ok(reply);
     }
 
     // Handle live progress queries and cancel/stop commands immediately when a
@@ -3024,12 +2997,10 @@ async fn submit_live_input(
 
     // A delayed approval must not become a new request after its card is gone.
     if intent != VoiceApprovalIntent::Other {
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "accepted":false, "ignored":true, "approvalResolved":false, "reason":"no_pending_approval"
-            })),
-        ));
+        return Ok(call.record_control(&req.utterance_id, principal, json!({
+            "accepted": false, "ignored": true, "approvalResolved": false, "reason": "no_pending_approval",
+            "sessionId": call.session_id, "callId": call.call_id
+        })).await);
     }
     let maybe_in_flight = {
         let mut candidate = call.active_run.lock().await.clone();
@@ -4043,6 +4014,10 @@ fn spawn_reply_follower(
                                 .get("detail")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+                            let Some(approval_id) = ev.data["approval_id"].as_str() else { continue };
+                            let Ok(Some(card)) = state.pending_run_approvals.voice_candidate(
+                                &call.session_id, Some(&call.call_id), Some((&run_id, approval_id)),
+                            ).await else { continue };
                             call.emit("live.approval.requested", ev.data.clone()).await;
                             let summary = if detail.trim().is_empty() {
                                 title.chars().take(120).collect::<String>()
@@ -4065,7 +4040,7 @@ fn spawn_reply_follower(
                                 verified_read_only,
                                 &cfg.approval.always_ui,
                             );
-                            let has_allow_option = run_approvals::has_allow_option(&ev.data);
+                            let has_allow_option = card.allow_option_id.is_some() && run_approvals::has_allow_option(&ev.data);
                             let voice_allowed = voice_may_approve(&cfg.approval, risk) && has_allow_option;
                             call.upstream
                                 .append_text(format!(
@@ -4083,14 +4058,16 @@ fn spawn_reply_follower(
                             };
                             let delivered = call.upstream.append_speech(spoken_prompt).await;
                             if delivered {
-                                if let Some(approval_id) =
-                                    ev.data.get("approval_id").and_then(Value::as_str)
-                                {
-                                    call.announced_approvals
-                                        .lock()
-                                        .await
-                                        .insert(approval_id.to_owned());
-                                }
+                                call.announced_approvals.lock().await.insert((card.run_id, card.approval_id), card.registration);
+                            }
+                        }
+                        "prompt.approval.resolved" => {
+                            if let Some(id) = ev.data["approval_id"].as_str() {
+                                call.announced_approvals.lock().await.remove(&(run_id.clone(), id.to_owned()));
+                                call.emit("live.approval.resolved", json!({
+                                    "sessionId":call.session_id, "callId":call.call_id,
+                                    "runId":run_id, "approvalId":id
+                                })).await;
                             }
                         }
                         "prompt.completed" => {
@@ -5517,22 +5494,43 @@ agents:
             .unwrap();
         assert_eq!(claim.id, run_id);
 
-        let appr_ev = event(
+        // A replayed request without a current slot must not be spoken.
+        let retired = event(
             &session.id,
             "prompt.approval.requested",
-            json!({
-                "run_id": run_id,
-                "approval_id": "appr_test_1",
-                "title": "Run command: Get-Volume",
-                "detail": "Inspect local disks",
-                "options": [{ "id": "accept", "label": "Allow once", "kind": "allow_once" }]
-            }),
+            json!({"run_id": run_id, "approval_id":"retired", "title":"Expired request"}),
         );
         state
             .store
-            .append_prompt_delta(&claim, &appr_ev)
+            .append_prompt_delta(&claim, &retired)
             .await
             .unwrap();
+
+        let privacy = stream_privacy::Stream::new(&state);
+        let params = json!({
+            "title":"Run command: Get-Volume", "detail":"Inspect local disks",
+            "options":[{"id":"accept","label":"Allow once","kind":"allow_once"}]
+        });
+        let mut request = Box::pin(run_approvals::request_acp_permission(
+            DeltaSink {
+                store: state.store.as_ref(),
+                task: &claim,
+                approvals: &state.pending_run_approvals,
+                media: None,
+                privacy: &privacy,
+                receipts: None,
+            },
+            &params,
+            None,
+        ));
+        tokio::select! {
+            result = &mut request => panic!("request must wait for a real decision, got {result:?}"),
+            observed = tokio::time::timeout(Duration::from_secs(3), async {
+                while spoken.lock().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }) => observed.expect("registered card was not announced"),
+        }
 
         let fail_ev = event(
             &session.id,
@@ -5555,6 +5553,7 @@ agents:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let messages = spoken.lock().await.clone();
+        assert!(!messages.iter().any(|m| m.contains("Expired request")));
         assert!(
             messages
                 .iter()
