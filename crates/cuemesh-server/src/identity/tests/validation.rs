@@ -132,14 +132,14 @@ async fn trusted_gateway_uses_separate_keys_and_a_short_lifetime() {
 
 #[tokio::test]
 async fn rsa_provider_checks_key_family_and_algorithm_policy() {
-    use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts, RsaPrivateKey};
+    use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts, PrivateKey};
     let f = Fixture::new().await;
-    let private = tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut OsRng, 2048).unwrap())
+    let private = tokio::task::spawn_blocking(PrivateKey::generate)
         .await
         .unwrap();
     let jwk = json!({
-        "kid":"rsa","kty":"RSA", "n":B64.encode(private.n().to_bytes_be()),
-        "e":B64.encode(private.e().to_bytes_be())
+        "kid":"rsa","kty":"RSA", "n":B64.encode(private.n().to_be_bytes_trimmed_vartime()),
+        "e":B64.encode(private.e().to_be_bytes_trimmed_vartime())
     });
     f.issuer
         .publish(StatusCode::OK, json!({"keys":[jwk, f.key.jwk()]}));
