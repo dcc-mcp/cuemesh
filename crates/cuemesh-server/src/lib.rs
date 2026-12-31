@@ -1,6 +1,7 @@
 pub mod accounts;
 mod admission;
 mod agent_env;
+mod app_registry_api;
 pub mod artifacts;
 pub mod audio;
 mod automation_mcp;
@@ -950,6 +951,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/import/execute", post(external_import::execute))
         .route("/api/v1/dcc/instances", get(dcc_context::instances))
         .route("/api/v1/dcc/context", get(dcc_context::capture))
+        .merge(app_registry_api::router())
         .route(
             "/api/v1/dcc/instances/{id}/canvas",
             get(dcc_context::canvas),
@@ -1735,6 +1737,25 @@ impl IntoResponse for ServerError {
                 _ => StatusCode::BAD_GATEWAY,
             },
             Self::ProviderTurnFailed(_) | Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            Self::Persist(PersistError::AppRegistry(
+                cuemesh_core::app_registry_contract::AppRegistryError::NotFound,
+            )) => StatusCode::NOT_FOUND,
+            Self::Persist(PersistError::AppRegistry(
+                cuemesh_core::app_registry_contract::AppRegistryError::Invalid(_)
+                | cuemesh_core::app_registry_contract::AppRegistryError::Incompatible
+                | cuemesh_core::app_registry_contract::AppRegistryError::InvalidDefinition,
+            )) => StatusCode::BAD_REQUEST,
+            Self::Persist(PersistError::AppRegistry(
+                cuemesh_core::app_registry_contract::AppRegistryError::AliasConflict(_)
+                | cuemesh_core::app_registry_contract::AppRegistryError::AmbiguousApp(_)
+                | cuemesh_core::app_registry_contract::AppRegistryError::RevisionConflict { .. }
+                | cuemesh_core::app_registry_contract::AppRegistryError::RevisionExhausted
+                | cuemesh_core::app_registry_contract::AppRegistryError::StaleBinding,
+            )) => StatusCode::CONFLICT,
+            Self::Persist(PersistError::AppRegistry(
+                cuemesh_core::app_registry_contract::AppRegistryError::ResolverUnavailable
+                | cuemesh_core::app_registry_contract::AppRegistryError::Harness(_),
+            )) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Persist(PersistError::Conflict(_) | PersistError::HandoffReturned { .. }) => {
                 StatusCode::CONFLICT
             }

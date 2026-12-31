@@ -105,9 +105,10 @@ MODULE_LAYERS: Dict[str, str] = {
     "surface_bridge": "adapter",
     "web_chat": "adapter",
     "work_trackers": "adapter",
-    # Shared infrastructure and assembly-support modules (33)
+    # Shared infrastructure and assembly-support modules (34)
     "accounts": "shared",
     "agent_env": "shared",
+    "app_registry_api": "shared",
     "artifacts": "shared",
     "backups": "shared",
     "collaboration": "shared",
