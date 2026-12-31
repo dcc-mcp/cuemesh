@@ -1306,10 +1306,6 @@ pub(super) async fn prompt<'a>(
         )
         .await;
         next_rpc_id += 1;
-        if let Err(err) = connection.probe_tools().await {
-            process.terminate().await;
-            return Err(err);
-        }
         if !status
             .as_ref()
             .is_ok_and(|reply| connection.confirms_codex(reply))

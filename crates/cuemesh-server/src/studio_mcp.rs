@@ -11,12 +11,14 @@ struct Scope {
     instance: String,
     binding: Option<dcc_route::Binding>,
     active: Arc<AtomicBool>,
+    initialized: Arc<AtomicBool>,
     listed: Arc<AtomicBool>,
 }
 
 pub(super) struct Connection {
     url: String,
     active: Arc<AtomicBool>,
+    initialized: Arc<AtomicBool>,
     listed: Arc<AtomicBool>,
     listener: tokio::task::JoinHandle<()>,
 }
@@ -53,6 +55,7 @@ impl Connection {
         })?;
         let path = format!("/mcp/{}", Uuid::new_v4().simple());
         let active = Arc::new(AtomicBool::new(true));
+        let initialized = Arc::new(AtomicBool::new(false));
         let listed = Arc::new(AtomicBool::new(false));
         let router = Router::new().route(&path, post(rpc)).with_state(Scope {
             state: state.clone(),
@@ -62,6 +65,7 @@ impl Connection {
             instance: instance.into(),
             binding,
             active: active.clone(),
+            initialized: initialized.clone(),
             listed: listed.clone(),
         });
         let listener = tokio::spawn(async move {
@@ -70,6 +74,7 @@ impl Connection {
         Ok(Some(Self {
             url: format!("http://{addr}{path}"),
             active,
+            initialized,
             listed,
             listener,
         }))
@@ -107,68 +112,19 @@ impl Connection {
         });
     }
 
-    /// Prove that the private scoped endpoint is reachable before Codex is
-    /// allowed to use the DCC tools. Some Codex providers report the MCP
-    /// server through ``mcpServerStatus/list`` without issuing a live
-    /// ``tools/list`` request. Relying only on that status leaves ``listed``
-    /// false and rejects an otherwise correctly isolated connection.
-    pub(super) async fn probe_tools(&self) -> Result<(), ServerError> {
-        let response = reqwest::Client::new()
-            .post(&self.url)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": "cuemesh-confirm-tools",
-                "method": "tools/list",
-                "params": {}
-            }))
-            .send()
-            .await
-            .map_err(|_| {
-                ServerError::AccessDenied(
-                    "The scoped DCC-MCP endpoint did not answer tools/list".into(),
-                )
-            })?;
-        if !response.status().is_success() {
-            return Err(ServerError::AccessDenied(
-                "The scoped DCC-MCP endpoint rejected tools/list".into(),
-            ));
-        }
-        let body = response.json::<Value>().await.map_err(|_| {
-            ServerError::AccessDenied("The scoped DCC-MCP tools/list reply was invalid".into())
-        })?;
-        let Some(tools) = body.pointer("/result/tools").and_then(Value::as_array) else {
-            return Err(ServerError::AccessDenied(
-                "The scoped DCC-MCP tools/list reply did not contain tools".into(),
-            ));
-        };
-        let valid = tools.iter().all(|tool| {
-            tool["name"].as_str().is_some_and(|name| {
-                matches!(
-                    name,
-                    "inspect_instance"
-                        | "list_scene_objects"
-                        | "list_skills"
-                        | "read_tool_output"
-                        | "call"
-                )
-            })
-        });
-        if !valid {
-            return Err(ServerError::AccessDenied(
-                "The scoped DCC-MCP tools/list reply contained an unscoped tool".into(),
-            ));
-        }
-        self.listed.store(true, Ordering::Release);
-        Ok(())
-    }
-
     /// Verify the actual thread after config layering. A name alone does not
     /// prove that the provider connected to this turn's private endpoint.
+    /// Require a genuine inbound MCP request from Codex (either `initialize`
+    /// for providers that report tools via `mcpServerStatus/list` without
+    /// issuing a live `tools/list`, or `tools/list` itself) before accepting
+    /// the status payload.
     pub(super) fn confirms_codex(&self, status: &Value) -> bool {
         let Some([server]) = status["data"].as_array().map(Vec::as_slice) else {
             return false;
         };
-        self.listed.load(Ordering::Acquire)
+        let connected =
+            self.listed.load(Ordering::Acquire) || self.initialized.load(Ordering::Acquire);
+        connected
             && status["nextCursor"].is_null()
             && server["name"] == "dcc"
             && server["tools"].as_object().is_some_and(|tools| {
@@ -242,6 +198,7 @@ async fn rpc(
     let has_scene = studio::supports_scene_inventory(&scope.app);
     let result = match method {
         "initialize" => {
+            scope.initialized.store(true, Ordering::Release);
             let version = request
                 .pointer("/params/protocolVersion")
                 .and_then(Value::as_str)
@@ -545,6 +502,7 @@ mod tests {
             instance: "instance-1".into(),
             binding: None,
             active: Arc::new(AtomicBool::new(true)),
+            initialized: Arc::new(AtomicBool::new(false)),
             listed: Arc::new(AtomicBool::new(false)),
         };
         (tmp, scope, store)
