@@ -2,9 +2,7 @@ use super::lanes::ensure_personal_session;
 use super::scheduler::{dispatch_autonomy_task_inner, dispatch_proactive_pulse_inner, Pulse};
 use super::types::*;
 use super::workspace::*;
-use crate::{
-    custom_agents, enqueue_turn, now, runtime_fallback, ServerError, TurnRequest,
-};
+use crate::{custom_agents, enqueue_turn, now, runtime_fallback, ServerError, TurnRequest};
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

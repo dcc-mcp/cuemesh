@@ -139,8 +139,8 @@ async fn wait_for_blender(state: &AppState) {
         Path("lead".into()),
         Json(request),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

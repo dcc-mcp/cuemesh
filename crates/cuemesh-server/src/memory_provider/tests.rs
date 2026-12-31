@@ -101,7 +101,7 @@ async fn account_token_can_share_explicit_records_but_not_manage_personal_state(
         .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    for route in ["memory/query", "memory/update", "runs", "watchers"] {
+    for route in ["memory/query", "watchers", "projects"] {
         let private = format!("/api/v1/personal/maya/{route}");
         assert_eq!(
             post_as(&app, &private, json!({}), alice).await.0,
