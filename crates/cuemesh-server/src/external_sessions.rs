@@ -215,6 +215,32 @@ pub enum ContinueMode {
     Fork,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    ManagementServiceUnavailable,
+    SessionNotVisible,
+    NativeReadOnlyUnsupported,
+    AuthorizedNativeWrite,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveryAssessment {
+    pub status: DeliveryStatus,
+    pub provider: String,
+    pub origin: SessionOrigin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    pub native_thread_id: String,
+    pub account_scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<i64>,
+    pub same_thread_verified: bool,
+    pub actionable_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability: Option<OriginTransportCapability>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedContinuePlan {
     pub mode: ContinueMode,
@@ -466,6 +492,110 @@ impl ExternalProviderRegistry {
             ));
         }
         Ok(plan)
+    }
+
+    pub fn assess_delivery(
+        &self,
+        source: &str,
+        summary: &FederatedSessionSummary,
+        requested_transport: Option<&str>,
+        account_scope: &str,
+    ) -> DeliveryAssessment {
+        let provider = self.resolve(source);
+        let canonical_source = provider
+            .as_ref()
+            .map(|p| p.descriptor().id.to_string())
+            .unwrap_or_else(|| source.to_string());
+        let origin = summary.origin.unwrap_or(SessionOrigin::Unknown);
+        let effective_transport = requested_transport
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(summary.transport.as_deref())
+            .map(ToString::to_string);
+        let capability = provider
+            .as_ref()
+            .and_then(|p| p.capability_for(origin, effective_transport.as_deref()));
+        let resume_spec = provider
+            .as_ref()
+            .and_then(|p| p.native_resume_spec(summary));
+        let transport_matches = match (
+            requested_transport.map(str::trim).filter(|s| !s.is_empty()),
+            summary.transport.as_deref(),
+        ) {
+            (Some(req_t), Some(sess_t)) => req_t.eq_ignore_ascii_case(sess_t),
+            _ => true,
+        };
+        let authorized = provider
+            .as_ref()
+            .is_some_and(|p| p.descriptor().capabilities.can_native_resume)
+            && capability
+                .as_ref()
+                .is_some_and(|c| c.native_send_resume == SupportStatus::Supported)
+            && transport_matches
+            && resume_spec.is_some();
+        let (status, error_code, actionable_reason) = if authorized {
+            (
+                DeliveryStatus::AuthorizedNativeWrite,
+                None,
+                "Authorized native transport is available for this exact provider, origin, and thread ID; same-thread receipt must still be verified after dispatch.".to_string(),
+            )
+        } else if !transport_matches {
+            (
+                DeliveryStatus::NativeReadOnlyUnsupported,
+                None,
+                "Requested transport does not match the session transport; refusing silent transport switch or fork.".to_string(),
+            )
+        } else if let Some(ref cap) = capability {
+            (
+                DeliveryStatus::NativeReadOnlyUnsupported,
+                cap.error_code,
+                cap.reason.to_string(),
+            )
+        } else {
+            (
+                DeliveryStatus::NativeReadOnlyUnsupported,
+                None,
+                "No supported native writeback transport is registered for this provider, origin, and transport; refusing silent fork or storage mutation.".to_string(),
+            )
+        };
+        DeliveryAssessment {
+            status,
+            provider: canonical_source,
+            origin,
+            transport: effective_transport,
+            native_thread_id: summary.external_id.clone(),
+            account_scope: account_scope.to_string(),
+            error_code,
+            same_thread_verified: false,
+            actionable_reason,
+            capability,
+        }
+    }
+
+    pub fn assess_session_not_visible(
+        &self,
+        source: &str,
+        external_id: &str,
+        account_scope: &str,
+    ) -> DeliveryAssessment {
+        let canonical_source = self
+            .resolve(source)
+            .map(|p| p.descriptor().id.to_string())
+            .unwrap_or_else(|| source.to_string());
+        DeliveryAssessment {
+            status: DeliveryStatus::SessionNotVisible,
+            provider: canonical_source,
+            origin: SessionOrigin::Unknown,
+            transport: None,
+            native_thread_id: external_id.to_string(),
+            account_scope: account_scope.to_string(),
+            error_code: None,
+            same_thread_verified: false,
+            actionable_reason:
+                "Exact native thread ID is not visible in the registered provider roots; title-based fallback is disabled."
+                    .to_string(),
+            capability: None,
+        }
     }
 
     pub fn resolve_continue_plan(
@@ -2947,6 +3077,24 @@ pub(crate) fn read_session_payload(
     mode: &str,
     max_chars: usize,
 ) -> Result<Value, String> {
+    read_session_payload_in_scope(
+        source,
+        external_id,
+        file_path_hint,
+        mode,
+        max_chars,
+        accounts::DEFAULT_ACCOUNT_ID,
+    )
+}
+
+pub(crate) fn read_session_payload_in_scope(
+    source: &str,
+    external_id: &str,
+    file_path_hint: Option<&str>,
+    mode: &str,
+    max_chars: usize,
+    account_scope: &str,
+) -> Result<Value, String> {
     let reg = ExternalProviderRegistry::default_registry();
     let provider = reg
         .resolve(source)
@@ -2954,17 +3102,26 @@ pub(crate) fn read_session_payload(
     let home = user_home_dir().ok_or_else(|| "unable to resolve home directory".to_string())?;
     let (summary, mut messages) = provider
         .read_session(&home, external_id, file_path_hint)
-        .ok_or_else(|| format!("external session {source}/{external_id} not found"))?;
+        .ok_or_else(|| {
+            let miss = reg.assess_session_not_visible(source, external_id, account_scope);
+            format!(
+                "session_not_visible: external session {}/{} not found in account scope '{}' (exact native ID required; title lookup is disabled)",
+                miss.provider, miss.native_thread_id, miss.account_scope
+            )
+        })?;
     let resume_spec = provider.native_resume_spec(&summary);
+    let delivery_assessment = reg.assess_delivery(source, &summary, None, account_scope);
 
     match mode {
         "digest" => {
             let digest = provider.build_digest(&summary, &messages, max_chars);
             Ok(json!({
                 "mode": "digest",
+                "account_scope": account_scope,
                 "session": summary,
                 "digest": digest,
                 "resume_spec": resume_spec,
+                "delivery_assessment": delivery_assessment,
             }))
         }
         "recent" => {
@@ -2973,9 +3130,11 @@ pub(crate) fn read_session_payload(
             }
             Ok(json!({
                 "mode": "recent",
+                "account_scope": account_scope,
                 "session": summary,
                 "messages": messages,
                 "resume_spec": resume_spec,
+                "delivery_assessment": delivery_assessment,
             }))
         }
         _ => {
@@ -2984,9 +3143,11 @@ pub(crate) fn read_session_payload(
             }
             Ok(json!({
                 "mode": "full",
+                "account_scope": account_scope,
                 "session": summary,
                 "messages": messages,
                 "resume_spec": resume_spec,
+                "delivery_assessment": delivery_assessment,
             }))
         }
     }
@@ -3234,13 +3395,15 @@ pub(super) async fn read_handler(
     require_owner_account(&state)?;
     let mode = q.mode.unwrap_or_else(|| "full".to_string());
     let max_chars = q.max_chars.unwrap_or(DEFAULT_DIGEST_MAX_CHARS);
+    let account_scope = state.account_id.clone();
     let payload = tokio::task::spawn_blocking(move || {
-        read_session_payload(
+        read_session_payload_in_scope(
             &source,
             &external_id,
             q.file_path.as_deref(),
             &mode,
             max_chars,
+            &account_scope,
         )
     })
     .await
@@ -3322,15 +3485,23 @@ async fn continue_session_in_home(
     let backend_clone = actual_backend.clone();
     let mode_clone = requested_mode.clone();
     let transport_clone = req.transport.clone();
+    let account_scope_clone = state.account_id.clone();
 
-    let (summary, digest, plan) = tokio::task::spawn_blocking(move || {
+    let (summary, digest, plan, delivery_assessment) = tokio::task::spawn_blocking(move || {
         let reg = ExternalProviderRegistry::default_registry();
         let provider = reg
             .resolve(&src_clone)
             .ok_or_else(|| format!("unknown external provider: {src_clone}"))?;
         let (summary, messages) = provider
             .read_session(&home, &ext_clone, hint_clone.as_deref())
-            .ok_or_else(|| format!("external session {src_clone}/{ext_clone} not found"))?;
+            .ok_or_else(|| {
+                let miss =
+                    reg.assess_session_not_visible(&src_clone, &ext_clone, &account_scope_clone);
+                format!(
+                    "session_not_visible: external session {}/{} not found in account scope '{}' (exact native ID required; title lookup is disabled)",
+                    miss.provider, miss.native_thread_id, miss.account_scope
+                )
+            })?;
         let digest = provider.build_digest(&summary, &messages, DEFAULT_DIGEST_MAX_CHARS);
         let plan = reg.resolve_continue_plan_checked_for_transport(
             &src_clone,
@@ -3339,7 +3510,13 @@ async fn continue_session_in_home(
             transport_clone.as_deref(),
             &summary,
         )?;
-        Ok::<_, String>((summary, digest, plan))
+        let delivery_assessment = reg.assess_delivery(
+            &src_clone,
+            &summary,
+            transport_clone.as_deref(),
+            &account_scope_clone,
+        );
+        Ok::<_, String>((summary, digest, plan, delivery_assessment))
     })
     .await
     .map_err(|e| ServerError::InvalidRequest(format!("continue join error: {e}")))?
@@ -3385,6 +3562,8 @@ async fn continue_session_in_home(
                 "executed": false,
                 "planned_only": true,
                 "plan": plan,
+                "delivery_assessment": delivery_assessment,
+                "account_scope": state.account_id,
                 "agent_id": agent_id,
                 "session": summary,
                 "digest": digest,
@@ -3457,6 +3636,8 @@ async fn continue_session_in_home(
                             "planned_only": false,
                             "replayed": true,
                             "plan": plan,
+                            "delivery_assessment": delivery_assessment,
+                            "account_scope": state.account_id,
                             "agent_id": existing_session.agent_id,
                             "cuemesh_session": projected,
                             "run": conversations::prompt_run(&existing_task),
@@ -3609,6 +3790,8 @@ async fn continue_session_in_home(
             "planned_only": false,
             "replayed": false,
             "plan": plan,
+            "delivery_assessment": delivery_assessment,
+            "account_scope": state.account_id,
             "agent_id": agent_id,
             "cuemesh_session": projected_session,
             "run": conversations::prompt_run(&task),
@@ -5529,5 +5712,135 @@ mod tests {
                 "substring should preserve default for origin={raw}"
             );
         }
+    }
+
+    #[test]
+    fn delivery_assessment_distinguishes_all_required_states() {
+        let reg = ExternalProviderRegistry::default_registry();
+
+        // 1. Authorized native write (Codex CLI/ACP and Claude Code CLI/ACP).
+        for (source, transport) in [
+            ("codex", "codex-app-server"),
+            ("claude-code", "claude-cli"),
+        ] {
+            let mut cli = sample_summary(source, source, true);
+            cli.origin = Some(SessionOrigin::CliAcp);
+            cli.transport = Some(transport.into());
+            let assessment = reg.assess_delivery(source, &cli, Some(transport), "local");
+            assert_eq!(assessment.status, DeliveryStatus::AuthorizedNativeWrite);
+            assert_eq!(assessment.provider, source);
+            assert_eq!(assessment.origin, SessionOrigin::CliAcp);
+            assert_eq!(assessment.transport.as_deref(), Some(transport));
+            assert_eq!(assessment.native_thread_id, cli.external_id);
+            assert_eq!(assessment.account_scope, "local");
+            assert!(!assessment.same_thread_verified);
+            assert_eq!(assessment.error_code, None);
+        }
+
+        // 2. Native read-only / unsupported (Antigravity App/IDE returns -32002, never verified).
+        let mut agy_ide = sample_summary("antigravity", "Antigravity", false);
+        agy_ide.origin = Some(SessionOrigin::AppIde);
+        agy_ide.transport = Some("acp".into());
+        let agy_assessment = reg.assess_delivery("antigravity", &agy_ide, Some("acp"), "local");
+        assert_eq!(
+            agy_assessment.status,
+            DeliveryStatus::NativeReadOnlyUnsupported
+        );
+        assert_eq!(agy_assessment.provider, "antigravity");
+        assert_eq!(agy_assessment.origin, SessionOrigin::AppIde);
+        assert_eq!(agy_assessment.error_code, Some(-32002));
+        assert!(!agy_assessment.same_thread_verified);
+        assert!(agy_assessment.actionable_reason.contains("-32002"));
+
+        // Transport mismatch is reported as native_read_only_unsupported without switching.
+        let mut codex_cli = sample_summary("codex", "Codex", true);
+        codex_cli.origin = Some(SessionOrigin::CliAcp);
+        codex_cli.transport = Some("codex-app-server".into());
+        let mismatch = reg.assess_delivery("codex", &codex_cli, Some("acp"), "local");
+        assert_eq!(mismatch.status, DeliveryStatus::NativeReadOnlyUnsupported);
+        assert!(!mismatch.same_thread_verified);
+        assert!(mismatch
+            .actionable_reason
+            .contains("refusing silent transport switch"));
+
+        // 3. Session not visible (exact native ID required; never falls back to title).
+        let missing = reg.assess_session_not_visible("antigravity", "missing-id", "local");
+        assert_eq!(missing.status, DeliveryStatus::SessionNotVisible);
+        assert_eq!(missing.provider, "antigravity");
+        assert_eq!(missing.native_thread_id, "missing-id");
+        assert_eq!(missing.account_scope, "local");
+        assert!(!missing.same_thread_verified);
+        assert!(missing.actionable_reason.contains("title-based fallback"));
+
+        // 4. Management service unavailable enum serializes stably for CLI/API consumers.
+        assert_eq!(
+            serde_json::to_value(DeliveryStatus::ManagementServiceUnavailable).unwrap(),
+            json!("management_service_unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_non_owner_account_cannot_assess_or_continue_external_sessions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cuemesh.db");
+        let store = Arc::new(cuemesh_persist::SqliteStore::open(&db_path).expect("open db"));
+        store.migrate().await.expect("migrate");
+        let manifests_dir = tmp.path().join("manifests");
+        fs::create_dir_all(&manifests_dir).expect("mkdir manifests");
+        fs::write(
+            manifests_dir.join("cuemesh.json"),
+            json!({
+                "apiVersion": "cuemesh.dev/v1",
+                "kind": "Team",
+                "metadata": {"name": "auth-check"},
+                "agents": []
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+        let state = AppState::new(
+            Directory::new(
+                cuemesh_manifest::ManifestSet::load(&manifests_dir).expect("load manifests"),
+            ),
+            store,
+            "local",
+            "127.0.0.1:0",
+            Some("owner-token".into()),
+        )
+        .expect("app state")
+        .with_accounts_directory(tmp.path().join("accounts"));
+        state
+            .accounts
+            .create_account(
+                "revoked-guest",
+                None,
+                std::collections::BTreeMap::new(),
+                false,
+            )
+            .expect("create non-owner account");
+        let guest_state = state
+            .for_account_id("revoked-guest")
+            .await
+            .expect("scope to non-owner account");
+
+        let err = continue_session_in_home(
+            &guest_state,
+            &HeaderMap::new(),
+            tmp.path().to_path_buf(),
+            "antigravity",
+            "disposable-thread",
+            ContinueRequest {
+                prompt: "marker".into(),
+                target_backend: Some("antigravity".into()),
+                mode: Some("resume".into()),
+                transport: Some("acp".into()),
+                file_path: None,
+                agent_id: None,
+                plan_only: true,
+            },
+        )
+        .await
+        .expect_err("non-owner account must be rejected");
+        assert!(matches!(err, ServerError::Forbidden));
     }
 }

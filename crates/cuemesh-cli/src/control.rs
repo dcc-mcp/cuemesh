@@ -558,7 +558,10 @@ impl Service {
         if let Some(body) = operation.body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = request
+            .send()
+            .await
+            .map_err(format_transport_error)?;
         let status = response.status();
         let bytes = read_body(response).await?;
         if !status.is_success() {
@@ -571,6 +574,17 @@ impl Service {
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+fn format_transport_error(err: reqwest::Error) -> Box<dyn std::error::Error> {
+    let err = err.without_url();
+    if err.is_connect() || err.is_timeout() {
+        return format!(
+            "management_service_unavailable: cannot reach the configured CueMesh management service ({err}); check `cuemesh daemon status` or pass --url"
+        )
+        .into();
+    }
+    Box::new(err)
 }
 
 async fn read_body(mut response: Response) -> Result<Vec<u8>> {
@@ -668,5 +682,32 @@ fn cell(value: &Value) -> String {
         Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_failure_reports_management_service_unavailable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .expect("build client");
+        let err = client
+            .get(format!("http://127.0.0.1:{port}/api/v1/sessions"))
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        let msg = format_transport_error(err).to_string();
+        assert!(msg.contains("management_service_unavailable"), "{msg}");
+        assert!(msg.contains("daemon status"), "{msg}");
+        assert!(!msg.contains(&port.to_string()), "must not leak URL/port: {msg}");
     }
 }
