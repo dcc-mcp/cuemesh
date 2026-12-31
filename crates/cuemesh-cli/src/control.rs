@@ -578,9 +578,26 @@ impl Service {
 
 fn format_transport_error(err: reqwest::Error) -> Box<dyn std::error::Error> {
     let err = err.without_url();
-    if err.is_connect() || err.is_timeout() {
+    if err.is_connect() {
         return format!(
             "management_service_unavailable: cannot reach the configured CueMesh management service ({err}); check `cuemesh daemon status` or pass --url"
+        )
+        .into();
+    }
+    if err.is_timeout() {
+        return format!(
+            "management_service_unavailable: the configured CueMesh management service did not respond in time ({err}); the request may have been processed, so check its state (for example `cuemesh daemon status`) before retrying"
+        )
+        .into();
+    }
+    Box::new(err)
+}
+
+fn format_body_read_error(err: reqwest::Error) -> Box<dyn std::error::Error> {
+    let err = err.without_url();
+    if err.is_timeout() {
+        return format!(
+            "management_service_unavailable: the configured CueMesh management service did not finish responding in time ({err}); a write may already have been processed, so check its state (for example `cuemesh daemon status`) before retrying"
         )
         .into();
     }
@@ -589,11 +606,7 @@ fn format_transport_error(err: reqwest::Error) -> Box<dyn std::error::Error> {
 
 async fn read_body(mut response: Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(format_body_read_error)? {
         if body.len() + chunk.len() > 64 * 1024 * 1024 {
             return Err("CueMesh response exceeds 64 MiB".into());
         }
@@ -708,6 +721,50 @@ mod tests {
         let msg = format_transport_error(err).to_string();
         assert!(msg.contains("management_service_unavailable"), "{msg}");
         assert!(msg.contains("daemon status"), "{msg}");
+        assert!(
+            !msg.contains(&port.to_string()),
+            "must not leak URL/port: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_read_timeout_reports_service_did_not_finish_responding() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                    .await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(200))
+            .no_proxy()
+            .build()
+            .expect("build client");
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/api/v1/sessions"))
+            .send()
+            .await
+            .expect("headers arrive before body stall");
+        let err = read_body(response)
+            .await
+            .expect_err("stalled body must time out");
+        server.abort();
+
+        let msg = err.to_string();
+        assert!(msg.contains("management_service_unavailable"), "{msg}");
+        assert!(msg.contains("did not finish responding in time"), "{msg}");
+        assert!(msg.contains("may already have been processed"), "{msg}");
         assert!(
             !msg.contains(&port.to_string()),
             "must not leak URL/port: {msg}"

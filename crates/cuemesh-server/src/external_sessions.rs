@@ -3087,6 +3087,89 @@ pub(crate) fn read_session_payload(
     )
 }
 
+#[derive(Debug)]
+enum ExternalSessionReadError {
+    NotVisible {
+        message: String,
+        assessment: Box<DeliveryAssessment>,
+    },
+    Message(String),
+}
+
+impl From<ExternalSessionReadError> for String {
+    fn from(err: ExternalSessionReadError) -> Self {
+        match err {
+            ExternalSessionReadError::NotVisible { message, .. } => message,
+            ExternalSessionReadError::Message(message) => message,
+        }
+    }
+}
+
+pub(super) enum ExternalHttpError {
+    Server(ServerError),
+    NotVisible {
+        message: String,
+        assessment: Box<DeliveryAssessment>,
+    },
+}
+
+impl From<ServerError> for ExternalHttpError {
+    fn from(err: ServerError) -> Self {
+        Self::Server(err)
+    }
+}
+
+impl From<cuemesh_persist::PersistError> for ExternalHttpError {
+    fn from(err: cuemesh_persist::PersistError) -> Self {
+        Self::Server(err.into())
+    }
+}
+
+impl From<ExternalSessionReadError> for ExternalHttpError {
+    fn from(err: ExternalSessionReadError) -> Self {
+        match err {
+            ExternalSessionReadError::NotVisible {
+                message,
+                assessment,
+            } => Self::NotVisible {
+                message,
+                assessment,
+            },
+            ExternalSessionReadError::Message(message) => {
+                Self::Server(ServerError::InvalidRequest(message))
+            }
+        }
+    }
+}
+
+impl From<ExternalHttpError> for ServerError {
+    fn from(err: ExternalHttpError) -> Self {
+        match err {
+            ExternalHttpError::Server(server_err) => server_err,
+            ExternalHttpError::NotVisible { message, .. } => ServerError::InvalidRequest(message),
+        }
+    }
+}
+
+impl axum::response::IntoResponse for ExternalHttpError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Server(err) => err.into_response(),
+            Self::NotVisible {
+                message,
+                assessment,
+            } => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": message,
+                    "delivery_assessment": assessment,
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
 pub(crate) fn read_session_payload_in_scope(
     source: &str,
     external_id: &str,
@@ -3095,19 +3178,44 @@ pub(crate) fn read_session_payload_in_scope(
     max_chars: usize,
     account_scope: &str,
 ) -> Result<Value, String> {
+    read_session_payload_in_scope_typed(
+        source,
+        external_id,
+        file_path_hint,
+        mode,
+        max_chars,
+        account_scope,
+    )
+    .map_err(String::from)
+}
+
+fn read_session_payload_in_scope_typed(
+    source: &str,
+    external_id: &str,
+    file_path_hint: Option<&str>,
+    mode: &str,
+    max_chars: usize,
+    account_scope: &str,
+) -> Result<Value, ExternalSessionReadError> {
     let reg = ExternalProviderRegistry::default_registry();
-    let provider = reg
-        .resolve(source)
-        .ok_or_else(|| format!("unknown external session provider: {source}"))?;
-    let home = user_home_dir().ok_or_else(|| "unable to resolve home directory".to_string())?;
+    let provider = reg.resolve(source).ok_or_else(|| {
+        ExternalSessionReadError::Message(format!("unknown external session provider: {source}"))
+    })?;
+    let home = user_home_dir().ok_or_else(|| {
+        ExternalSessionReadError::Message("unable to resolve home directory".to_string())
+    })?;
     let (summary, mut messages) = provider
         .read_session(&home, external_id, file_path_hint)
         .ok_or_else(|| {
             let miss = reg.assess_session_not_visible(source, external_id, account_scope);
-            format!(
+            let message = format!(
                 "session_not_visible: external session {}/{} not found in account scope '{}' (exact native ID required; title lookup is disabled)",
                 miss.provider, miss.native_thread_id, miss.account_scope
-            )
+            );
+            ExternalSessionReadError::NotVisible {
+                message,
+                assessment: Box::new(miss),
+            }
         })?;
     let resume_spec = provider.native_resume_spec(&summary);
     let delivery_assessment = reg.assess_delivery(source, &summary, None, account_scope);
@@ -3391,13 +3499,13 @@ pub(super) async fn read_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     AxumPath((source, external_id)): AxumPath<(String, String)>,
     Query(q): Query<ReadSessionQuery>,
-) -> Result<Json<Value>, ServerError> {
+) -> Result<Json<Value>, ExternalHttpError> {
     require_owner_account(&state)?;
     let mode = q.mode.unwrap_or_else(|| "full".to_string());
     let max_chars = q.max_chars.unwrap_or(DEFAULT_DIGEST_MAX_CHARS);
     let account_scope = state.account_id.clone();
     let payload = tokio::task::spawn_blocking(move || {
-        read_session_payload_in_scope(
+        read_session_payload_in_scope_typed(
             &source,
             &external_id,
             q.file_path.as_deref(),
@@ -3407,8 +3515,7 @@ pub(super) async fn read_handler(
         )
     })
     .await
-    .map_err(|e| ServerError::InvalidRequest(format!("external session join error: {e}")))?
-    .map_err(ServerError::InvalidRequest)?;
+    .map_err(|e| ServerError::InvalidRequest(format!("external session join error: {e}")))??;
     Ok(Json(payload))
 }
 
@@ -3416,24 +3523,26 @@ pub(super) async fn digest_handler(
     accounts::ScopedState(state): accounts::ScopedState,
     AxumPath((source, external_id)): AxumPath<(String, String)>,
     Json(body): Json<DigestRequest>,
-) -> Result<Json<Value>, ServerError> {
+) -> Result<Json<Value>, ExternalHttpError> {
     require_owner_account(&state)?;
     let max_chars = body.max_chars.unwrap_or(DEFAULT_DIGEST_MAX_CHARS);
+    let account_scope = state.account_id.clone();
     let payload = tokio::task::spawn_blocking(move || {
-        read_session_payload(
+        read_session_payload_in_scope_typed(
             &source,
             &external_id,
             body.file_path.as_deref(),
             "digest",
             max_chars,
+            &account_scope,
         )
     })
     .await
-    .map_err(|e| ServerError::InvalidRequest(format!("digest join error: {e}")))?
-    .map_err(ServerError::InvalidRequest)?;
+    .map_err(|e| ServerError::InvalidRequest(format!("digest join error: {e}")))??;
     Ok(Json(payload))
 }
 
+#[cfg(test)]
 async fn continue_session_in_home(
     state: &AppState,
     headers: &HeaderMap,
@@ -3442,6 +3551,19 @@ async fn continue_session_in_home(
     external_id: &str,
     req: ContinueRequest,
 ) -> Result<(StatusCode, Json<Value>), ServerError> {
+    continue_session_in_home_typed(state, headers, home, source, external_id, req)
+        .await
+        .map_err(Into::into)
+}
+
+async fn continue_session_in_home_typed(
+    state: &AppState,
+    headers: &HeaderMap,
+    home: PathBuf,
+    source: &str,
+    external_id: &str,
+    req: ContinueRequest,
+) -> Result<(StatusCode, Json<Value>), ExternalHttpError> {
     require_owner_account(state)?;
     conversations::validate_prompt(&req.prompt)?;
     let requested_mode = req
@@ -3454,7 +3576,8 @@ async fn continue_session_in_home(
         if !matches!(mode.as_str(), "auto" | "resume" | "fork") {
             return Err(ServerError::InvalidRequest(
                 "mode must be one of auto, resume, or fork".into(),
-            ));
+            )
+            .into());
         }
     }
     let idempotency_key = conversations::request_key(headers)?.map(str::to_owned);
@@ -3491,36 +3614,41 @@ async fn continue_session_in_home(
         let reg = ExternalProviderRegistry::default_registry();
         let provider = reg
             .resolve(&src_clone)
-            .ok_or_else(|| format!("unknown external provider: {src_clone}"))?;
+            .ok_or_else(|| ExternalSessionReadError::Message(format!("unknown external provider: {src_clone}")))?;
         let (summary, messages) = provider
             .read_session(&home, &ext_clone, hint_clone.as_deref())
             .ok_or_else(|| {
                 let miss =
                     reg.assess_session_not_visible(&src_clone, &ext_clone, &account_scope_clone);
-                format!(
+                let message = format!(
                     "session_not_visible: external session {}/{} not found in account scope '{}' (exact native ID required; title lookup is disabled)",
                     miss.provider, miss.native_thread_id, miss.account_scope
-                )
+                );
+                ExternalSessionReadError::NotVisible {
+                    message,
+                    assessment: Box::new(miss),
+                }
             })?;
         let digest = provider.build_digest(&summary, &messages, DEFAULT_DIGEST_MAX_CHARS);
-        let plan = reg.resolve_continue_plan_checked_for_transport(
-            &src_clone,
-            &backend_clone,
-            mode_clone.as_deref(),
-            transport_clone.as_deref(),
-            &summary,
-        )?;
+        let plan = reg
+            .resolve_continue_plan_checked_for_transport(
+                &src_clone,
+                &backend_clone,
+                mode_clone.as_deref(),
+                transport_clone.as_deref(),
+                &summary,
+            )
+            .map_err(ExternalSessionReadError::Message)?;
         let delivery_assessment = reg.assess_delivery(
             &src_clone,
             &summary,
             transport_clone.as_deref(),
             &account_scope_clone,
         );
-        Ok::<_, String>((summary, digest, plan, delivery_assessment))
+        Ok::<_, ExternalSessionReadError>((summary, digest, plan, delivery_assessment))
     })
     .await
-    .map_err(|e| ServerError::InvalidRequest(format!("continue join error: {e}")))?
-    .map_err(ServerError::InvalidRequest)?;
+    .map_err(|e| ServerError::InvalidRequest(format!("continue join error: {e}")))??;
 
     let mut context_payload = match plan.mode {
         ContinueMode::Resume => json!({
@@ -3610,7 +3738,8 @@ async fn continue_session_in_home(
             if existing_fp != fp {
                 return Err(ServerError::Conflict(
                     "Idempotency-Key was already used with a different continuation request".into(),
-                ));
+                )
+                .into());
             }
             if let (Some(existing_sid), Some(existing_rid)) = (
                 stored.get("session_id").and_then(Value::as_str),
@@ -3678,7 +3807,7 @@ async fn continue_session_in_home(
         Ok(projected) => projected,
         Err(err) => {
             hide_orphaned_session(state, &created_session.id).await;
-            return Err(err);
+            return Err(err.into());
         }
     };
 
@@ -3694,7 +3823,7 @@ async fn continue_session_in_home(
             Ok(gen_val) => gen_val,
             Err(err) => {
                 hide_orphaned_session(state, &created_session.id).await;
-                return Err(err);
+                return Err(err.into());
             }
         };
         context_payload["external_resume"]["binding_generation"] = json!(binding_gen);
@@ -3722,7 +3851,7 @@ async fn continue_session_in_home(
         Ok(prepared) => prepared,
         Err(err) => {
             hide_orphaned_session(state, &created_session.id).await;
-            return Err(err);
+            return Err(err.into());
         }
     };
 
@@ -3808,10 +3937,10 @@ pub(super) async fn continue_handler(
     headers: HeaderMap,
     AxumPath((source, external_id)): AxumPath<(String, String)>,
     Json(req): Json<ContinueRequest>,
-) -> Result<(StatusCode, Json<Value>), ServerError> {
+) -> Result<(StatusCode, Json<Value>), ExternalHttpError> {
     let home = user_home_dir()
         .ok_or_else(|| ServerError::InvalidRequest("unable to resolve home dir".into()))?;
-    continue_session_in_home(&state, &headers, home, &source, &external_id, req).await
+    continue_session_in_home_typed(&state, &headers, home, &source, &external_id, req).await
 }
 
 #[cfg(test)]
@@ -5839,5 +5968,31 @@ mod tests {
         .await
         .expect_err("non-owner account must be rejected");
         assert!(matches!(err, ServerError::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn missing_native_session_http_error_preserves_delivery_assessment() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        let reg = ExternalProviderRegistry::default_registry();
+        let miss = reg.assess_session_not_visible("antigravity", "missing-native-id", "local");
+        let resp = ExternalHttpError::NotVisible {
+            message: "session_not_visible: missing".into(),
+            assessment: Box::new(miss),
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read error body");
+        let body: Value = serde_json::from_slice(&bytes).expect("parse json");
+        assert_eq!(body["delivery_assessment"]["status"], "session_not_visible");
+        assert_eq!(
+            body["delivery_assessment"]["native_thread_id"],
+            "missing-native-id"
+        );
+        assert_eq!(body["delivery_assessment"]["account_scope"], "local");
+        assert_eq!(body["delivery_assessment"]["same_thread_verified"], false);
     }
 }

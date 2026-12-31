@@ -132,7 +132,7 @@ and CLI transport errors) while retaining exact `provider`, `origin`, `transport
 | --- | --- |
 | `management_service_unavailable` | Configured CueMesh management service cannot be reached (connection refused or timeout). Check `cuemesh daemon status` or pass `--url`. |
 | `session_not_visible` | Exact native thread ID is not visible in the registered provider roots for the current account scope. Title-based fallback is disabled. |
-| `native_read_only_unsupported` | Upstream does not expose a safe native writeback transport for this `(provider, origin, transport)` pair (for example, Antigravity App/IDE conversations return `-32002`). Refuses silent fork, new-session fallback, or internal storage mutation. |
+| `native_read_only_unsupported` | Upstream does not expose a safe native writeback transport for this `(provider, origin, transport)` pair (for example, Antigravity App/IDE conversations return `-32002`). Blocks native writeback and internal storage mutation only; it does not block a fork. A continue request without `mode`, or with `mode: "fork"`, still creates a digest-backed CueMesh fork. Send `mode: "resume"` to reject the request instead. With `mode` omitted, a `transport` that differs from the session transport is rejected before any fork. |
 | `authorized_native_write` | Supported native transport matches this exact provider, origin, and thread ID. `same_thread_verified` remains `false` until the target native thread actually receives and acknowledges the turn. |
 
 **Antigravity App/IDE limitation**: App/IDE-origin conversations are read-only
