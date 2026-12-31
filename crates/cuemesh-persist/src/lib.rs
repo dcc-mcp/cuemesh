@@ -3,6 +3,7 @@ pub mod artifact_catalog;
 pub mod backup;
 mod bots;
 pub mod coding_thread;
+pub mod connector_receipts;
 pub mod context_index;
 pub mod history_embeddings;
 pub mod live;
@@ -198,6 +199,32 @@ pub trait Store:
         request: &AppMutation,
         registration_id: Option<&str>,
     ) -> Result<app_registry::AppMutationReceipt, PersistError>;
+
+    /// Durable 5-tuple idempotent connector receipt operations mirroring
+    /// `cuemesh_core::connector_contract::ReceiptLedger`.
+    async fn lookup_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        now_epoch_secs: i64,
+        window_secs: Option<i64>,
+    ) -> Result<cuemesh_core::connector_contract::ReplayDecision, PersistError>;
+    async fn record_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        receipt: &cuemesh_core::connector_contract::InvocationReceipt,
+        recorded_at_epoch_secs: i64,
+        dedupe_window_secs: Option<i64>,
+    ) -> Result<cuemesh_core::connector_contract::InvocationReceipt, PersistError>;
+    async fn transition_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        next_status: cuemesh_core::connector_contract::ReceiptStatus,
+        error: Option<cuemesh_core::connector_contract::SanitizedError>,
+        updated_at_epoch_secs: i64,
+    ) -> Result<cuemesh_core::connector_contract::InvocationReceipt, PersistError>;
 
     async fn issue_snapshot(
         &self,
@@ -1004,6 +1031,58 @@ impl Store for RelationalStore {
         registration_id: Option<&str>,
     ) -> Result<app_registry::AppMutationReceipt, PersistError> {
         app_registry::mutate(&*self.connection()?, scope, request, registration_id)
+    }
+
+    async fn lookup_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        now_epoch_secs: i64,
+        window_secs: Option<i64>,
+    ) -> Result<cuemesh_core::connector_contract::ReplayDecision, PersistError> {
+        connector_receipts::lookup(
+            &*self.read_connection()?,
+            scope,
+            req,
+            now_epoch_secs,
+            window_secs,
+        )
+    }
+
+    async fn record_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        receipt: &cuemesh_core::connector_contract::InvocationReceipt,
+        recorded_at_epoch_secs: i64,
+        dedupe_window_secs: Option<i64>,
+    ) -> Result<cuemesh_core::connector_contract::InvocationReceipt, PersistError> {
+        connector_receipts::record(
+            &*self.connection()?,
+            scope,
+            req,
+            receipt,
+            recorded_at_epoch_secs,
+            dedupe_window_secs,
+        )
+    }
+
+    async fn transition_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        next_status: cuemesh_core::connector_contract::ReceiptStatus,
+        error: Option<cuemesh_core::connector_contract::SanitizedError>,
+        updated_at_epoch_secs: i64,
+    ) -> Result<cuemesh_core::connector_contract::InvocationReceipt, PersistError> {
+        connector_receipts::transition_status(
+            &*self.connection()?,
+            scope,
+            req,
+            next_status,
+            error,
+            updated_at_epoch_secs,
+        )
     }
 
     fn event_topics(&self) -> Option<live::Topics<()>> {

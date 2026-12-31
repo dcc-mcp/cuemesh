@@ -19,6 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 pub const CONNECTOR_CONTRACT_V1: &str = "cuemesh.connector-provider.v1";
+/// Feishu `im/v1/messages` deduplicates identical `uuid` values for 1 hour only.
+/// Replays outside this window must not assume upstream deduplication.
+pub const FEISHU_SEND_DEDUPE_WINDOW_SECS: i64 = 3600;
 pub const MAX_CONNECTOR_CAPABILITIES: usize = 64;
 pub const MAX_CONNECTOR_ID_BYTES: usize = 64;
 pub const MAX_EVENT_TYPES_PER_CAPABILITY: usize = 16;
@@ -736,9 +739,161 @@ impl InvocationRequest {
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptStatus {
     Succeeded,
+    /// Platform accepted the send request (e.g., HTTP 2xx / code 0), distinct from delivery/read.
+    Accepted,
+    /// Delivery to the target conversation is independently verified by the platform.
+    Delivered,
+    /// Read receipt is independently verified by the platform.
+    Read,
     Denied,
     Failed,
     Revoked,
+    /// The platform or adapter does not support this operation or receipt level.
+    Unsupported,
+    /// Outcome cannot be proven (e.g., lost response after send or expired dedupe window).
+    /// Automatic resend is strictly forbidden.
+    Uncertain,
+}
+
+impl ReceiptStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Accepted => "accepted",
+            Self::Delivered => "delivered",
+            Self::Read => "read",
+            Self::Denied => "denied",
+            Self::Failed => "failed",
+            Self::Revoked => "revoked",
+            Self::Unsupported => "unsupported",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    /// True when automatic resend could duplicate an already-accepted or ambiguous message.
+    pub fn forbids_auto_resend(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Accepted | Self::Delivered | Self::Read | Self::Uncertain
+        )
+    }
+
+    /// Monotonic status transition rules for delivery receipts.
+    /// Prevents downgrading confirmed delivery/read states back to `accepted`/`uncertain`.
+    pub fn can_transition_to(self, next: Self) -> bool {
+        if self == next {
+            return true;
+        }
+        matches!(
+            (self, next),
+            (
+                Self::Uncertain,
+                Self::Accepted
+                    | Self::Delivered
+                    | Self::Read
+                    | Self::Failed
+                    | Self::Denied
+                    | Self::Revoked
+            ) | (Self::Accepted, Self::Delivered | Self::Read | Self::Failed)
+                | (Self::Delivered, Self::Read)
+                | (Self::Succeeded, Self::Delivered | Self::Read)
+        )
+    }
+}
+
+/// Result of consulting a receipt ledger with a finite provider deduplication window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplayDecision {
+    /// No prior receipt exists for this 5-tuple; safe to attempt initial execution.
+    NotSeen,
+    /// Prior receipt exists with matching payload inside the dedupe window (or terminal/uncertain).
+    /// Do not resend; return `replayed = true`.
+    Replay(InvocationReceipt),
+    /// Prior receipt exists with matching payload, but the provider's finite dedupe window
+    /// has expired (`elapsed >= window_secs`). Do not auto-resend without explicit decision.
+    UncertainWindowExpired(InvocationReceipt),
+}
+
+/// Explicit single-conversation send authorization separating immutable platform IDs
+/// from human-readable display names. Never authorizes personal accounts, broadcasts,
+/// or targets matched only by display name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AuthorizedConversationGrant {
+    pub account_id: String,
+    pub conversation_id: String,
+    /// Display-only label for humans; never used for authorization matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// True only when explicitly bound to an official bot / authorized app account.
+    pub official_app_bot: bool,
+    pub allow_single_send: bool,
+}
+
+impl AuthorizedConversationGrant {
+    pub fn new(
+        account_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        display_name: Option<String>,
+        official_app_bot: bool,
+        allow_single_send: bool,
+    ) -> Result<Self, ConnectorContractError> {
+        let account_id = account_id.into();
+        let conversation_id = conversation_id.into();
+        if !valid_label(&account_id)
+            || !valid_label(&conversation_id)
+            || is_wildcard_target(&conversation_id)
+        {
+            return Err(ConnectorContractError::InvalidScope);
+        }
+        if let Some(ref name) = display_name {
+            if name.len() > MAX_LABEL_BYTES || name.chars().any(char::is_control) {
+                return Err(ConnectorContractError::InvalidScope);
+            }
+        }
+        Ok(Self {
+            account_id,
+            conversation_id,
+            display_name,
+            official_app_bot,
+            allow_single_send,
+        })
+    }
+
+    /// Authorize a single outbound message strictly on immutable `account_id` and
+    /// `conversation_id`. Rejects personal accounts, broadcasts, wildcard targets,
+    /// and mismatches even when display names are identical.
+    pub fn authorize_single_send(
+        &self,
+        target_account_id: &str,
+        target_conversation_id: &str,
+        is_personal_account: bool,
+        is_broadcast: bool,
+    ) -> Result<(), ConnectorContractError> {
+        if !self.allow_single_send || !self.official_app_bot || is_personal_account {
+            return Err(ConnectorContractError::CapabilityNotGranted(
+                "single_conversation_send".into(),
+            ));
+        }
+        if is_broadcast || is_wildcard_target(target_conversation_id) {
+            return Err(ConnectorContractError::CapabilityNotGranted(
+                "broadcast_forbidden".into(),
+            ));
+        }
+        if self.account_id != target_account_id || self.conversation_id != target_conversation_id {
+            return Err(ConnectorContractError::AccountMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn is_wildcard_target(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "*" | "all" | "@all" | "broadcast"
+        )
 }
 
 /// Typed invocation receipt returned by a connector provider.
@@ -812,6 +967,8 @@ impl InvocationReceipt {
 #[derive(Default)]
 pub struct ReceiptLedger {
     entries: BTreeMap<(String, String, String, String, String), InvocationReceipt>,
+    /// Tracks `(recorded_at_epoch_secs, dedupe_window_secs)` per 5-tuple.
+    windows: BTreeMap<(String, String, String, String, String), (i64, Option<i64>)>,
 }
 
 impl ReceiptLedger {
@@ -845,11 +1002,58 @@ impl ReceiptLedger {
         Ok(Some(replay))
     }
 
+    /// Lookup honoring a finite provider deduplication window (e.g., Feishu 3600s `uuid` window).
+    /// Returns `UncertainWindowExpired` once `now_epoch_secs - recorded_at >= window_secs`,
+    /// signaling that callers must not assume upstream deduplication or auto-resend.
+    pub fn lookup_with_window(
+        &self,
+        scope: &AccountScope,
+        req: &InvocationRequest,
+        now_epoch_secs: i64,
+        window_secs: Option<i64>,
+    ) -> Result<ReplayDecision, ConnectorContractError> {
+        let key = Self::key(scope, req);
+        let Some(existing) = self.entries.get(&key) else {
+            return Ok(ReplayDecision::NotSeen);
+        };
+        if existing.payload_fingerprint != req.payload_fingerprint() {
+            return Err(ConnectorContractError::IdempotencyConflict);
+        }
+        let mut replay = existing.clone();
+        replay.replayed = true;
+        if let Some((recorded_at, stored_window)) = self.windows.get(&key) {
+            let effective_window = window_secs.or(*stored_window);
+            if let Some(window) = effective_window {
+                let elapsed = now_epoch_secs.saturating_sub(*recorded_at);
+                if elapsed >= window
+                    && !matches!(
+                        replay.status,
+                        ReceiptStatus::Delivered | ReceiptStatus::Read
+                    )
+                {
+                    return Ok(ReplayDecision::UncertainWindowExpired(replay));
+                }
+            }
+        }
+        Ok(ReplayDecision::Replay(replay))
+    }
+
     pub fn record(
         &mut self,
         scope: &AccountScope,
         req: &InvocationRequest,
         receipt: InvocationReceipt,
+    ) -> Result<InvocationReceipt, ConnectorContractError> {
+        self.record_at(scope, req, receipt, 0, None)
+    }
+
+    pub fn record_at(
+        &mut self,
+        scope: &AccountScope,
+        req: &InvocationRequest,
+        receipt: InvocationReceipt,
+        recorded_at_epoch_secs: i64,
+        dedupe_window_secs: Option<i64>,
     ) -> Result<InvocationReceipt, ConnectorContractError> {
         if receipt.connection_id != scope.connection_id
             || receipt.connection_id != req.connection_id
@@ -870,8 +1074,44 @@ impl ReceiptLedger {
             return Ok(existing);
         }
         let key = Self::key(scope, req);
-        self.entries.insert(key, receipt.clone());
+        self.entries.insert(key.clone(), receipt.clone());
+        self.windows
+            .insert(key, (recorded_at_epoch_secs, dedupe_window_secs));
         Ok(receipt)
+    }
+
+    /// Monotonically advance an existing receipt's status (e.g. `Uncertain` -> `Accepted`
+    /// or `Accepted` -> `Delivered` -> `Read`). Rejects downgrades and payload mismatches.
+    pub fn transition_status(
+        &mut self,
+        scope: &AccountScope,
+        req: &InvocationRequest,
+        next_status: ReceiptStatus,
+        error: Option<SanitizedError>,
+    ) -> Result<InvocationReceipt, ConnectorContractError> {
+        let key = Self::key(scope, req);
+        let Some(existing) = self.entries.get_mut(&key) else {
+            return Err(ConnectorContractError::InvalidScope);
+        };
+        if existing.payload_fingerprint != req.payload_fingerprint() {
+            return Err(ConnectorContractError::IdempotencyConflict);
+        }
+        if !existing.status.can_transition_to(next_status) {
+            return Err(ConnectorContractError::InvalidScope);
+        }
+        existing.status = next_status;
+        if let Some(err) = error {
+            existing.error = Some(err);
+        } else if matches!(
+            next_status,
+            ReceiptStatus::Accepted
+                | ReceiptStatus::Delivered
+                | ReceiptStatus::Read
+                | ReceiptStatus::Succeeded
+        ) {
+            existing.error = None;
+        }
+        Ok(existing.clone())
     }
 }
 
@@ -1535,5 +1775,214 @@ mod tests {
         let value: Value = serde_json::from_str(fixture).unwrap();
         let parsed = ConnectorCatalog::parse(value.clone()).unwrap();
         assert_eq!(parsed.into_wire(), value);
+    }
+
+    #[test]
+    fn receipt_status_separates_accepted_delivered_read_unsupported_and_uncertain() {
+        assert!(ReceiptStatus::Accepted.forbids_auto_resend());
+        assert!(ReceiptStatus::Delivered.forbids_auto_resend());
+        assert!(ReceiptStatus::Read.forbids_auto_resend());
+        assert!(ReceiptStatus::Uncertain.forbids_auto_resend());
+        assert!(!ReceiptStatus::Failed.forbids_auto_resend());
+        assert!(!ReceiptStatus::Unsupported.forbids_auto_resend());
+
+        assert!(ReceiptStatus::Uncertain.can_transition_to(ReceiptStatus::Accepted));
+        assert!(ReceiptStatus::Accepted.can_transition_to(ReceiptStatus::Delivered));
+        assert!(ReceiptStatus::Delivered.can_transition_to(ReceiptStatus::Read));
+        // Downgrades are rejected
+        assert!(!ReceiptStatus::Read.can_transition_to(ReceiptStatus::Accepted));
+        assert!(!ReceiptStatus::Delivered.can_transition_to(ReceiptStatus::Uncertain));
+    }
+
+    #[test]
+    fn bounded_dedupe_window_replays_inside_and_marks_uncertain_outside() {
+        let scope = AccountScope::new("tenant-a", "acct-a", "ws-a", "conn-feishu").unwrap();
+        let req = InvocationRequest::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "feishu",
+            "capability": "feishu/send_message",
+            "catalogRevision": 1,
+            "connectionId": "conn-feishu",
+            "idempotencyKey": "uuid-msg-001",
+            "input": {"conversationId": "oc_test_1", "text": "hello"}
+        }))
+        .unwrap();
+        let receipt = InvocationReceipt::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "feishu",
+            "capability": "feishu/send_message",
+            "catalogRevision": 1,
+            "connectionId": "conn-feishu",
+            "idempotencyKey": "uuid-msg-001",
+            "receiptId": "rcpt-feishu-001",
+            "bindingRevision": 1,
+            "status": "accepted",
+            "payloadFingerprint": req.payload_fingerprint(),
+            "replayed": false
+        }))
+        .unwrap();
+
+        let mut ledger = ReceiptLedger::default();
+        assert_eq!(
+            ledger
+                .lookup_with_window(&scope, &req, 1_000, Some(FEISHU_SEND_DEDUPE_WINDOW_SECS))
+                .unwrap(),
+            ReplayDecision::NotSeen
+        );
+
+        ledger
+            .record_at(
+                &scope,
+                &req,
+                receipt,
+                1_000,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap();
+
+        // Inside 1-hour window -> Replay
+        match ledger
+            .lookup_with_window(
+                &scope,
+                &req,
+                1_000 + FEISHU_SEND_DEDUPE_WINDOW_SECS - 1,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap()
+        {
+            ReplayDecision::Replay(r) => {
+                assert!(r.replayed);
+                assert_eq!(r.status, ReceiptStatus::Accepted);
+            }
+            other => panic!("expected Replay inside window, got {other:?}"),
+        }
+
+        // At/outside 1-hour window -> UncertainWindowExpired (forbids auto-resend)
+        match ledger
+            .lookup_with_window(
+                &scope,
+                &req,
+                1_000 + FEISHU_SEND_DEDUPE_WINDOW_SECS,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap()
+        {
+            ReplayDecision::UncertainWindowExpired(r) => {
+                assert!(r.replayed);
+                assert!(r.status.forbids_auto_resend());
+            }
+            other => panic!("expected UncertainWindowExpired at boundary, got {other:?}"),
+        }
+
+        // Monotonic transition from Uncertain (with error) to Accepted clears stale error
+        let uncertain_req = InvocationRequest::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "feishu",
+            "capability": "feishu/send_message",
+            "catalogRevision": 1,
+            "connectionId": "conn-feishu",
+            "idempotencyKey": "uuid-msg-002",
+            "input": {"conversationId": "oc_test_1", "text": "retry check"}
+        }))
+        .unwrap();
+        let uncertain_receipt = InvocationReceipt::parse(json!({
+            "contract": CONNECTOR_CONTRACT_V1,
+            "provider": "feishu",
+            "capability": "feishu/send_message",
+            "catalogRevision": 1,
+            "connectionId": "conn-feishu",
+            "idempotencyKey": "uuid-msg-002",
+            "receiptId": "rcpt-feishu-002",
+            "bindingRevision": 1,
+            "status": "uncertain",
+            "payloadFingerprint": uncertain_req.payload_fingerprint(),
+            "replayed": false,
+            "error": {
+                "code": "upstream_failed",
+                "message": "timeout after send",
+                "retryable": false
+            }
+        }))
+        .unwrap();
+        ledger
+            .record_at(
+                &scope,
+                &uncertain_req,
+                uncertain_receipt,
+                1_000,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap();
+        let resolved = ledger
+            .transition_status(&scope, &uncertain_req, ReceiptStatus::Accepted, None)
+            .unwrap();
+        assert_eq!(resolved.status, ReceiptStatus::Accepted);
+        assert!(resolved.error.is_none());
+
+        // Monotonic transition to Delivered -> now replay returns Delivered even after window
+        ledger
+            .transition_status(&scope, &req, ReceiptStatus::Delivered, None)
+            .unwrap();
+        assert!(matches!(
+            ledger.transition_status(&scope, &req, ReceiptStatus::Accepted, None),
+            Err(ConnectorContractError::InvalidScope)
+        ));
+        match ledger
+            .lookup_with_window(
+                &scope,
+                &req,
+                1_000 + FEISHU_SEND_DEDUPE_WINDOW_SECS + 500,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap()
+        {
+            ReplayDecision::Replay(r) => assert_eq!(r.status, ReceiptStatus::Delivered),
+            other => panic!("expected Replay for confirmed Delivered receipt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_conversation_grant_rejects_display_name_only_personal_and_broadcast() {
+        let grant = AuthorizedConversationGrant::new(
+            "acct-bot-1",
+            "oc_authorized_1",
+            Some("Test Room".into()),
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert!(grant
+            .authorize_single_send("acct-bot-1", "oc_authorized_1", false, false)
+            .is_ok());
+
+        // Personal account rejected
+        assert!(matches!(
+            grant.authorize_single_send("acct-bot-1", "oc_authorized_1", true, false),
+            Err(ConnectorContractError::CapabilityNotGranted(_))
+        ));
+        // Broadcast / wildcard rejected
+        assert!(matches!(
+            grant.authorize_single_send("acct-bot-1", "oc_authorized_1", false, true),
+            Err(ConnectorContractError::CapabilityNotGranted(_))
+        ));
+        assert!(matches!(
+            grant.authorize_single_send("acct-bot-1", "@all", false, false),
+            Err(ConnectorContractError::CapabilityNotGranted(_))
+        ));
+        // Different conversation ID rejected even if display name matches
+        assert!(matches!(
+            grant.authorize_single_send("acct-bot-1", "Test Room", false, false),
+            Err(ConnectorContractError::AccountMismatch)
+        ));
+        assert!(matches!(
+            grant.authorize_single_send("acct-other", "oc_authorized_1", false, false),
+            Err(ConnectorContractError::AccountMismatch)
+        ));
+        // Wildcard grant creation rejected
+        assert!(matches!(
+            AuthorizedConversationGrant::new("acct-bot-1", "*", None, true, true),
+            Err(ConnectorContractError::InvalidScope)
+        ));
     }
 }

@@ -408,12 +408,11 @@ async fn sqlite_append_migration_preserves_existing_settings() {
         .await
         .unwrap();
     drop(store);
-    // Build the immediately preceding schema in this disposable fixture only.
+    // Build the schema immediately preceding app_registry (step 11 -> user_version 10).
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch("DROP TABLE app_registry_receipts; DROP TABLE app_registry_records;")
         .unwrap();
-    raw.pragma_update(None, "user_version", SqliteStore::SCHEMA_VERSION as i64 - 1)
-        .unwrap();
+    raw.pragma_update(None, "user_version", 10i64).unwrap();
     drop(raw);
     let upgraded = SqliteStore::open(&path).unwrap();
     upgraded.migrate().await.unwrap();

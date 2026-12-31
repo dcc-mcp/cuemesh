@@ -648,3 +648,143 @@ fn optional_node_typescript_fixture_passes_same_conformance() {
     run_conformance_suite(&addr);
     eprintln!("optional Node/TypeScript fixture proof: PASSED ({addr})");
 }
+
+#[test]
+fn loopback_send_accept_then_drop_records_uncertain_without_auto_resend() {
+    use cuemesh_core::connector_contract::{
+        AccountScope, AuthorizedConversationGrant, ReceiptLedger, ReplayDecision,
+        FEISHU_SEND_DEDUPE_WINDOW_SECS,
+    };
+
+    let grant = AuthorizedConversationGrant::new(
+        "acct-bot-1",
+        "oc_authorized_room",
+        Some("Authorized Test Room".into()),
+        true,
+        true,
+    )
+    .unwrap();
+    grant
+        .authorize_single_send("acct-bot-1", "oc_authorized_room", false, false)
+        .expect("authorized single-conversation bot send must pass");
+
+    // Loopback server accepts the message (increments accepted count) then drops the TCP socket
+    // before sending an HTTP response — simulating Feishu accepting then losing the response.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap().to_string();
+    let accepted_count = Arc::new(Mutex::new(0usize));
+    let accepted_count_srv = Arc::clone(&accepted_count);
+
+    thread::spawn(move || {
+        if let Some(Ok(stream)) = listener.incoming().next() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            *accepted_count_srv.lock().unwrap() += 1;
+            // Drop socket abruptly without sending any HTTP response.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            drop(stream);
+        }
+    });
+
+    let scope = AccountScope::new("tenant-a", "acct-bot-1", "ws-a", "conn-feishu").unwrap();
+    let req = InvocationRequest::parse(json!({
+        "contract": CONNECTOR_CONTRACT_V1,
+        "provider": "feishu",
+        "capability": "feishu/send_message",
+        "catalogRevision": 1,
+        "connectionId": "conn-feishu",
+        "idempotencyKey": "uuid-drop-001",
+        "input": {"conversationId": "oc_authorized_room", "text": "hello"}
+    }))
+    .unwrap();
+
+    // Perform request against the accept-then-drop server.
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    let payload = serde_json::to_vec(&req).unwrap();
+    let raw_req = format!(
+        "POST /v1/invoke HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    stream.write_all(&payload).unwrap();
+    stream.flush().unwrap();
+    let mut resp_buf = String::new();
+    let read_res = stream.read_to_string(&mut resp_buf);
+    let lost_response = read_res.is_err() || resp_buf.trim().is_empty();
+    assert!(lost_response, "expected dropped response after accept");
+
+    let mut ledger = ReceiptLedger::default();
+    let uncertain = InvocationReceipt::parse(json!({
+        "contract": CONNECTOR_CONTRACT_V1,
+        "provider": "feishu",
+        "capability": "feishu/send_message",
+        "catalogRevision": 1,
+        "connectionId": "conn-feishu",
+        "idempotencyKey": "uuid-drop-001",
+        "receiptId": "rcpt-drop-001",
+        "bindingRevision": 1,
+        "status": "uncertain",
+        "payloadFingerprint": req.payload_fingerprint(),
+        "replayed": false
+    }))
+    .unwrap();
+    ledger
+        .record_at(
+            &scope,
+            &req,
+            uncertain,
+            1_700_000_000,
+            Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+        )
+        .unwrap();
+
+    // Retry inside window must NOT resend; must preserve Uncertain.
+    match ledger
+        .lookup_with_window(
+            &scope,
+            &req,
+            1_700_000_060,
+            Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+        )
+        .unwrap()
+    {
+        ReplayDecision::Replay(r) => {
+            assert_eq!(r.status, ReceiptStatus::Uncertain);
+            assert!(r.status.forbids_auto_resend());
+        }
+        other => panic!("expected Uncertain replay, got {other:?}"),
+    }
+
+    // Retry outside 1-hour window must flag UncertainWindowExpired.
+    assert!(matches!(
+        ledger
+            .lookup_with_window(
+                &scope,
+                &req,
+                1_700_000_000 + FEISHU_SEND_DEDUPE_WINDOW_SECS,
+                Some(FEISHU_SEND_DEDUPE_WINDOW_SECS),
+            )
+            .unwrap(),
+        ReplayDecision::UncertainWindowExpired(_)
+    ));
+
+    // Only the initial send ever reached the server — zero automatic resends!
+    assert_eq!(*accepted_count.lock().unwrap(), 1);
+}

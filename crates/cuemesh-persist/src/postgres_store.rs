@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("artifact_catalog.sql"),
     include_str!("postgres/013_tool_catalog.sql"),
     include_str!("app_registry.sql"),
+    include_str!("connector_receipts.sql"),
 ];
 const MAX_POOL_SIZE: usize = 32;
 
@@ -471,6 +472,64 @@ impl Store for PostgresStore {
             &scope,
             &request,
             registration_id.as_deref()
+        )
+    }
+
+    async fn lookup_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        now_epoch_secs: i64,
+        window_secs: Option<i64>,
+    ) -> Result<cuemesh_core::connector_contract::ReplayDecision, PersistError> {
+        let (scope, req) = (scope.clone(), req.clone());
+        dispatch!(
+            self,
+            Store::lookup_connector_receipt,
+            &scope,
+            &req,
+            now_epoch_secs,
+            window_secs
+        )
+    }
+
+    async fn record_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        receipt: &cuemesh_core::connector_contract::InvocationReceipt,
+        recorded_at_epoch_secs: i64,
+        dedupe_window_secs: Option<i64>,
+    ) -> Result<cuemesh_core::connector_contract::InvocationReceipt, PersistError> {
+        let (scope, req, receipt) = (scope.clone(), req.clone(), receipt.clone());
+        dispatch!(
+            self,
+            Store::record_connector_receipt,
+            &scope,
+            &req,
+            &receipt,
+            recorded_at_epoch_secs,
+            dedupe_window_secs
+        )
+    }
+
+    async fn transition_connector_receipt(
+        &self,
+        scope: &cuemesh_core::connector_contract::AccountScope,
+        req: &cuemesh_core::connector_contract::InvocationRequest,
+        next_status: cuemesh_core::connector_contract::ReceiptStatus,
+        error: Option<cuemesh_core::connector_contract::SanitizedError>,
+        updated_at_epoch_secs: i64,
+    ) -> Result<cuemesh_core::connector_contract::InvocationReceipt, PersistError> {
+        let (scope, req) = (scope.clone(), req.clone());
+        dispatch!(
+            self,
+            Store::transition_connector_receipt,
+            &scope,
+            &req,
+            next_status,
+            error,
+            updated_at_epoch_secs
         )
     }
 
