@@ -5,16 +5,16 @@
 //! Scopes are derived strictly server-side from the authenticated account;
 //! no executable paths, environment variables, or grants cross this boundary.
 
-use crate::accounts::ScopedState;
+use crate::accounts::{self, ScopedState};
 use crate::{AppState, ServerError};
-use axum::extract::{Path, Query};
+use axum::extract::{Extension, Path, Query};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cuemesh_core::app_registry_contract::{
     resolve_alias, AppMutation, AppMutationAction, AppRegistryError, AppScope,
     APP_REGISTRY_CONTRACT_V1,
 };
-use cuemesh_core::platform::DEFAULT_WORKSPACE_ID;
+use cuemesh_core::platform::{Principal, DEFAULT_WORKSPACE_ID};
 use cuemesh_persist::PersistError;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -88,10 +88,12 @@ async fn list_apps(
         .filter(|s| !s.is_empty());
 
     let apps = if alias_query.is_some() {
-        // When resolving an alias, scan all active registrations in the scope
-        // (paged up to 1000 rows) so alias matching never misses a second page.
+        // Scan all active registrations in the scope (up to 10 pages / 1000 rows).
+        // If the limit is reached with a full page, return an error instead of
+        // silently reporting `resolved: null` on a truncated scan.
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut complete = false;
         for _ in 0..10 {
             let page = state
                 .store
@@ -101,8 +103,14 @@ async fn list_apps(
             cursor = page.last().map(|app| app.id().to_owned());
             all.extend(page);
             if count < 100 {
+                complete = true;
                 break;
             }
+        }
+        if !complete {
+            return Err(ServerError::InvalidRequest(
+                "app registry alias scan incomplete: exceeded 1000 registrations".into(),
+            ));
         }
         all
     } else {
@@ -150,9 +158,11 @@ async fn get_app(
 
 async fn mutate_app(
     ScopedState(state): ScopedState,
+    Extension(principal): Extension<Principal>,
     Query(query): Query<ScopeQuery>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ServerError> {
+    accounts::require_owner(&principal)?;
     let scope = build_scope(&state, query.project_id.as_deref())?;
     let mutation = AppMutation::parse(body)
         .map_err(|err| ServerError::Persist(PersistError::AppRegistry(err)))?;
@@ -269,6 +279,22 @@ mod tests {
         assert!(matches!(
             err,
             PersistError::AppRegistry(AppRegistryError::RevisionConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn member_principal_cannot_mutate_account_app_registry() {
+        let member = Principal {
+            subject_id: "member:alice".into(),
+            tenant_id: "default".into(),
+            workspace_id: DEFAULT_WORKSPACE_ID.into(),
+            roles: vec!["account-user".into()],
+            scopes: vec!["account:read".into(), "account:write".into()],
+            auth_method: AuthMethod::StaticToken,
+        };
+        assert!(matches!(
+            accounts::require_owner(&member),
+            Err(ServerError::Forbidden)
         ));
     }
 }

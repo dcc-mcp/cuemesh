@@ -99,6 +99,17 @@ impl LiveCallBackend for LocalWebRtc {
         Some(config)
     }
 
+    fn prewarm<'a>(
+        &'a self,
+        req: PrewarmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, LiveCallError>> + Send + 'a>> {
+        self.fallback.prewarm(req)
+    }
+
+    fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.fallback.shutdown()
+    }
+
     fn negotiate<'a>(
         &'a self,
         req: NegotiateRequest,

@@ -851,9 +851,26 @@ const LIVE_CODEX_APP_SERVER_ARGS: &[&str] = &[
     "project_doc_max_bytes=0",
 ];
 
+fn codex_auth_mtime(home: Option<&std::path::Path>) -> Option<std::time::SystemTime> {
+    let dir = home
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|p| std::path::PathBuf::from(p).join(".codex"))
+        })?;
+    std::fs::metadata(dir.join("auth.json")).ok()?.modified().ok()
+}
+
 struct StandbyCodexLive {
     home: Option<std::path::PathBuf>,
     protected_tokens: Vec<String>,
+    auth_mtime: Option<std::time::SystemTime>,
     spawned_at: std::time::Instant,
     proc: CodexLiveRpc,
 }
@@ -861,7 +878,10 @@ struct StandbyCodexLive {
 impl StandbyCodexLive {
     fn matches_launch(&self, launch: &agent_env::Launch) -> bool {
         let launch_home = launch.home.as_ref().map(|h| h.home.clone());
-        self.home == launch_home && self.protected_tokens == launch.protected_tokens
+        let launch_auth_mtime = codex_auth_mtime(launch_home.as_deref());
+        self.home == launch_home
+            && self.protected_tokens == launch.protected_tokens
+            && self.auth_mtime == launch_auth_mtime
     }
 
     async fn kill(mut self) {
@@ -991,8 +1011,10 @@ impl DefaultLiveCallBackend {
             }
         }
         let proc = Self::spawn_codex_rpc(&launch).await?;
+        let home = launch.home.as_ref().map(|h| h.home.clone());
         let candidate = StandbyCodexLive {
-            home: launch.home.as_ref().map(|h| h.home.clone()),
+            auth_mtime: codex_auth_mtime(home.as_deref()),
+            home,
             protected_tokens: launch.protected_tokens.clone(),
             spawned_at: std::time::Instant::now(),
             proc,
@@ -1127,9 +1149,9 @@ impl DefaultLiveCallBackend {
                     self.refill_standby_in_background(req.launch.clone());
                     return Ok(negotiated);
                 }
-                Err(LiveCallError::Upstream(_)) => {
-                    // Standby process closed or broke before completing negotiation;
-                    // transparently fall back to a fresh cold process.
+                Err(LiveCallError::Upstream(_) | LiveCallError::AuthRequired(_)) => {
+                    // Standby process closed, broke, or lost auth before completing
+                    // negotiation; transparently fall back to a fresh cold process.
                 }
                 Err(err) => return Err(err),
             }
