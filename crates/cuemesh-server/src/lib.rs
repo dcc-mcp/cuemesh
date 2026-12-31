@@ -5354,6 +5354,20 @@ elif mode == "mismatch_result":
         "result": "wrong sid",
         "session_id": "claude-other-99"
     }), flush=True)
+elif mode == "missing_session_id":
+    print(json.dumps({
+        "type": "system",
+        "subtype": "init",
+        "model": "claude-sonnet-4-5",
+        "cwd": os.getcwd(),
+        "permissionMode": "default"
+    }), flush=True)
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "result": "unconfirmed resume",
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    }), flush=True)
 elif mode == "error_list":
     print(json.dumps({
         "type": "result",
@@ -5529,6 +5543,7 @@ elif mode == "error_list":
         assert_eq!(payload["model"], "claude-sonnet-4-5");
         assert_eq!(payload["permission_mode"], "default");
         assert_eq!(payload["resumed"], true);
+        assert_eq!(payload["session_id_verified"], true);
         assert!(payload.get("cwd").is_some());
 
         let binding =
@@ -5634,6 +5649,7 @@ elif mode == "error_list":
         for (mode, expected_substr) in [
             ("mismatch_init", "unexpected session_id"),
             ("mismatch_result", "unexpected session_id"),
+            ("missing_session_id", "without confirming session_id"),
             ("error_list", "Session not found"),
         ] {
             let (state, store) = build_state_with_agents(
@@ -5871,6 +5887,7 @@ async fn claude_cli_send_prompt(
             let mut subturn_text = String::new();
             let mut model = None;
             let mut native_session_id: Option<String> = resume_session_id.map(str::to_owned);
+            let mut resume_session_verified = resume_session_id.is_none();
             let mut streamed = false;
             let mut streamed_thinking = false;
             let mut active_tool_ids: Vec<String> = Vec::new();
@@ -6221,6 +6238,7 @@ async fn claude_cli_send_prompt(
                                         "Claude CLI resumed unexpected session_id".into(),
                                     ));
                                 }
+                                resume_session_verified = true;
                             }
                             native_session_id = Some(sid.to_owned());
                         }
@@ -6325,6 +6343,10 @@ async fn claude_cli_send_prompt(
                                     "resumed": resume_session_id.is_some(),
                                     "sync_state": if policy_readback_committed { "effective" } else { "unverified" },
                                 });
+                                if resume_session_id.is_some() {
+                                    accepted["session_id_verified"] =
+                                        json!(resume_session_verified);
+                                }
                                 if let Some(rev) = effective_policy_revision {
                                     accepted["policy_revision"] = json!(rev);
                                 }
@@ -6466,8 +6488,15 @@ async fn claude_cli_send_prompt(
                                 "Claude CLI returned unexpected session_id".into(),
                             ));
                         }
+                        resume_session_verified = true;
                     }
                     native_session_id = Some(result_sid.to_owned());
+                }
+                if resume_session_id.is_some() && !resume_session_verified {
+                    process.terminate().await;
+                    return Err(ServerError::InvalidRequest(
+                        "Claude CLI completed --resume without confirming session_id".into(),
+                    ));
                 }
                 if verified_claude_policy.is_none() && policy_plan.explicit_claude_mode {
                     let expected = policy_plan
