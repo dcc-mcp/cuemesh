@@ -45,6 +45,8 @@ MANIFEST = {
         {
             "id": "maya",
             "type": "generic",
+            "role": "lead",
+            "capabilities": {"acp": "supported", "sessions": "supported"},
             "entrypoints": {
                 "acp": {
                     "command": [
@@ -60,6 +62,8 @@ MANIFEST = {
 
 _BINARY: Path | None = None
 _RESULTS: list[dict[str, object]] = []
+_INVENTORY: dict[str, object] | None = None
+_ISOLATED_INVENTORY: dict[str, object] | None = None
 
 
 def _raw_http(base_url: str, method: str, path: str, *, token: str | None = None, body: object = None):
@@ -91,18 +95,21 @@ class CapabilityConformance(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def _record(self, case_id: str, client_pair: str, status: str = "passed", **extra):
+    def _record(self, case_id: str, client_pair: str, status: str = "passed",
+                operations: dict[str, str] | None = None, **extra):
         _RESULTS.append(
             {
                 "case": case_id,
                 "clients": client_pair,
                 "evidence_tier": "fixture_loopback",
                 "status": status,
+                "operations": operations or {},
                 **extra,
             }
         )
 
     def test_capabilities_discovery_dual_client(self):
+        global _INVENTORY
         with service(_BINARY, self.root, MANIFEST, "local") as owner:
             status, raw_inv = _raw_http(
                 owner.base_url, "GET", "/api/v1/capabilities", token=owner.token
@@ -114,37 +121,26 @@ class CapabilityConformance(unittest.TestCase):
                 len(raw_inv["surfaces"]["automation_mcp"]["tools"]),
                 len(sdk_inv["surfaces"]["automation_mcp"]["tools"]),
             )
-            manifest_data = json.loads(
-                (ROOT / "tests/e2e/capability-conformance-manifest.json").read_text(encoding="utf-8")
-            )
-            report = _COVERAGE.evaluate_coverage(sdk_inv, manifest_data)
-            self.assertTrue(report["ok"], f"coverage gate failed: {report['violations']}")
+            _INVENTORY = sdk_inv
+            # Inventory evidence only: this route is not the registered
+            # get_effective_capabilities automation tool.
             self._record(
                 "capabilities_discovery_dual_client",
                 "raw_http+python_sdk",
-                discovered_tools=report["discovered_tools"],
-                covered_tools=report["covered_tools"],
             )
 
     def test_isolated_account_capability_restrictions(self):
+        global _ISOLATED_INVENTORY
         with service(_BINARY, self.root, MANIFEST, "local") as owner:
             sdk_inv = owner.capabilities()
             alice_tok = owner.request("POST", "/api/v1/accounts", body={"id": "alice"})["token"]
             alice = sdk_client(owner, alice_tok)
             iso_inv = alice.capabilities()
             self.assertTrue(iso_inv["account_scoped"])
-
-            manifest_data = json.loads(
-                (ROOT / "tests/e2e/capability-conformance-manifest.json").read_text(encoding="utf-8")
-            )
-            report = _COVERAGE.evaluate_coverage(
-                sdk_inv, manifest_data, isolated_inventory=iso_inv
-            )
-            self.assertTrue(report["ok"], f"coverage gate failed: {report['violations']}")
+            _ISOLATED_INVENTORY = iso_inv
             self._record(
                 "isolated_account_capability_restrictions",
                 "python_sdk",
-                restricted_checked=report["restricted_checked"],
             )
 
     def test_unauthenticated_requests_rejected(self):
@@ -156,6 +152,7 @@ class CapabilityConformance(unittest.TestCase):
             self._record(
                 "unauthenticated_requests_rejected",
                 "raw_http",
+                operations={"list_schedules": "passed"},
             )
 
     def test_schedule_roundtrip_dual_client(self):
@@ -196,6 +193,11 @@ class CapabilityConformance(unittest.TestCase):
             self._record(
                 "schedule_roundtrip_dual_client",
                 "raw_http+python_sdk",
+                operations={
+                    "create_schedule": "passed",
+                    "list_schedules": "passed",
+                    "delete_schedule": "passed",
+                },
             )
 
     def test_schedule_denials_and_invalid_input(self):
@@ -239,6 +241,60 @@ class CapabilityConformance(unittest.TestCase):
             self._record(
                 "schedule_denials_and_invalid_input",
                 "raw_http+python_sdk",
+                operations={
+                    "create_schedule": "passed",
+                    "delete_schedule": "passed",
+                },
+            )
+
+    def test_project_creation_and_readback_dual_client(self):
+        with service(_BINARY, self.root, MANIFEST, "local") as owner:
+            path = "/api/v1/personal/maya/projects"
+            # Positive: raw HTTP creates a registered project, Python SDK reads it back.
+            status, created = _raw_http(
+                owner.base_url, "POST", path, token=owner.token,
+                body={"name": "Conformance Lighting"},
+            )
+            self.assertEqual(status, 201)
+            self.assertTrue(created["created"])
+            project = created["project"]
+            project_id = project["id"]
+            self.assertEqual(project["title"], "Conformance Lighting")
+
+            listed = owner.request("GET", path)["projects"]
+            matches = [item for item in listed if item["id"] == project_id]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["title"], "Conformance Lighting")
+            self.assertEqual(matches[0]["path"], project["path"])
+
+            # Positive: Python SDK retries the same name, raw HTTP verifies the same id.
+            retried = owner.request("POST", path, body={"name": "Conformance Lighting"})
+            self.assertTrue(retried["reused"])
+            self.assertEqual(retried["project"]["id"], project_id)
+            status, after = _raw_http(owner.base_url, "GET", path, token=owner.token)
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                [item["id"] for item in after["projects"] if item["id"] == project_id],
+                [project_id],
+            )
+
+            # Negative: path traversal and unknown fields are rejected.
+            for payload in ({"name": "../escape"}, {"name": "Bad", "path": "outside"}):
+                status, _ = _raw_http(
+                    owner.base_url, "POST", path, token=owner.token, body=payload
+                )
+                self.assertIn(status, (400, 422))
+            with self.assertRaises(CueMeshError) as unauth:
+                sdk_client(owner, None).request("GET", path)
+            self.assertEqual(unauth.exception.status, 401)
+
+            self._record(
+                "project_creation_and_readback_dual_client",
+                "raw_http+python_sdk",
+                operations={
+                    "create_project": "passed",
+                    "list_projects": "passed",
+                },
             )
 
 
@@ -254,10 +310,23 @@ def main() -> int:
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
 
+    manifest_data = json.loads(
+        (ROOT / "tests/e2e/capability-conformance-manifest.json").read_text(encoding="utf-8")
+    )
+    coverage_report = None
+    if _INVENTORY is not None:
+        coverage_report = _COVERAGE.evaluate_coverage(
+            _INVENTORY,
+            manifest_data,
+            isolated_inventory=_ISOLATED_INVENTORY,
+            execution_reports=[{"ok": result.wasSuccessful(), "cases": _RESULTS}],
+        )
+
     summary = {
         "evidence_tier": "fixture_loopback",
-        "ok": result.wasSuccessful(),
+        "ok": bool(result.wasSuccessful() and coverage_report and coverage_report["ok"]),
         "cases": _RESULTS,
+        "coverage": coverage_report,
         "tests_run": result.testsRun,
         "failures": len(result.failures),
         "errors": len(result.errors),
@@ -267,7 +336,7 @@ def main() -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(text, encoding="utf-8")
     print(text, end="")
-    return 0 if result.wasSuccessful() else 1
+    return 0 if summary["ok"] else 1
 
 
 if __name__ == "__main__":

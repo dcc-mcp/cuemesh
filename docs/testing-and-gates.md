@@ -83,12 +83,32 @@ vx python -I -B tests/e2e/capability-conformance.py \
 ```
 
 `tests/e2e/capability-conformance-manifest.json` maps every discovered domain to
-its executable positive and negative/denial tests and declares expected
-restrictions for isolated accounts. The runner exercises raw Bearer-only HTTP
-and the official Python SDK (`cuemesh.CueMeshClient`) against the same
-authorized resources, asserts denial cases (`401`, `404`, `422`), and tags its
-JSON output with `"evidence_tier": "fixture_loopback"` so fixture checks are
-never conflated with native-provider or packaged-product evidence.
+its contract-level positive and negative/denial tests and declares expected
+restrictions for isolated accounts. Per-operation overrides under `tools` name
+the executed conformance case for a registered tool; domain inheritance is
+reported separately and is never counted as named execution evidence. The
+runner exercises raw Bearer-only HTTP and the official Python SDK
+(`cuemesh.CueMeshClient`) against the same authorized resources, asserts denial
+cases (`400`, `401`, `404`, `422`), and tags its JSON output with
+`"evidence_tier": "fixture_loopback"` so fixture checks are never conflated with
+native-provider or packaged-product evidence. Its `--json-out` report includes
+`coverage.executed_tools`, `coverage.by_inheritance`, and a per-operation
+`coverage.operations` map with observed case names and outcomes; skipped or
+failed cases never count as executed coverage.
+
+To verify the same evidence from the standalone checker, pass the live
+inventory and the conformance report:
+
+```sh
+vx python -I -B scripts/check_capability_coverage.py \
+  --inventory capability-inventory.json \
+  --execution-report capability-conformance-report.json
+```
+
+For affected-crate Rust coverage, `cargo llvm-cov` with `--branch` requires a
+nightly compiler; stable toolchains emit line coverage only. Run the workspace
+unit suite under the instrumented toolchain and aggregate line and branch
+coverage separately for the crates touched by a change.
 
 With PostgreSQL 16 server binaries installed, the same database suite used by
 CI can be run directly:
