@@ -21,6 +21,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::*;
 
@@ -224,7 +225,7 @@ pub enum DeliveryStatus {
     AuthorizedNativeWrite,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryAssessment {
     pub status: DeliveryStatus,
     pub provider: String,
@@ -239,6 +240,168 @@ pub struct DeliveryAssessment {
     pub actionable_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability: Option<OriginTransportCapability>,
+    /// Queued admission is not a native write. Only `true` after an authorized
+    /// native readback confirms the exact thread received the marker.
+    pub native_delivery_confirmed: bool,
+}
+
+/// Explicit dispatch input for an opt-in exact-native-thread provider.
+///
+/// Admission checks only the declared target identity, authorization scope,
+/// supported transport and synthetic prompt. It never reads or mutates native
+/// conversation storage and never invokes a model; `NativeDeliveryReceipt`
+/// remains unverified until an authorized native readback confirms the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDispatchRequest {
+    pub provider: String,
+    pub origin: SessionOrigin,
+    pub transport: String,
+    pub account_scope: String,
+    pub native_thread_id: String,
+    pub prompt: String,
+    pub authorization: DispatchAuthorization,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchAuthorization {
+    pub instance_owner: bool,
+    pub explicit_target_grant: bool,
+    pub disposable_test_target: bool,
+    pub no_model_spend: bool,
+}
+
+/// Outcome of an admitted offline dispatch. `same_thread_verified` is always
+/// `false` here: only a readback from the exact native thread can set it true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDeliveryReceipt {
+    pub status: DeliveryStatus,
+    pub provider: String,
+    pub origin: SessionOrigin,
+    pub transport: String,
+    pub account_scope: String,
+    pub native_thread_id: String,
+    pub prompt_fingerprint: String,
+    pub same_thread_verified: bool,
+    pub native_delivery_confirmed: bool,
+    pub readback_contract: &'static str,
+    pub actionable_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeDispatchError {
+    UnsupportedProvider,
+    UnsupportedOriginTransport {
+        error_code: Option<i64>,
+        reason: String,
+    },
+    MissingAuthorization,
+    InvalidTargetIdentity,
+    EmptyPrompt,
+}
+
+impl NativeDispatchError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedProvider => "unsupported_provider",
+            Self::UnsupportedOriginTransport { .. } => "unsupported_origin_transport",
+            Self::MissingAuthorization => "missing_authorization",
+            Self::InvalidTargetIdentity => "invalid_target_identity",
+            Self::EmptyPrompt => "empty_prompt",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnsupportedProvider => {
+                "No registered native writeback provider for this dispatch.".to_string()
+            }
+            Self::UnsupportedOriginTransport { error_code, reason } => {
+                let suffix = error_code
+                    .map(|code| format!(" (code {code})"))
+                    .unwrap_or_default();
+                format!("Unsupported origin/transport{suffix}: {reason}")
+            }
+            Self::MissingAuthorization => {
+                "Explicit instance-owner, target-grant, disposable-target and no-model-spend authorization is required."
+                    .to_string()
+            }
+            Self::InvalidTargetIdentity => {
+                "Stable exact native thread ID and matching account scope are required; title fallback, fork and new-conversation substitution are rejected."
+                    .to_string()
+            }
+            Self::EmptyPrompt => "Synthetic dispatch prompt must not be empty.".to_string(),
+        }
+    }
+}
+
+/// Admit an offline synthetic native-thread dispatch through the existing
+/// `(provider, origin, transport)` capability matrix. Fail closed on every
+/// unsupported or unverified path.
+pub fn assess_native_dispatch(
+    registry: &ExternalProviderRegistry,
+    req: &NativeDispatchRequest,
+) -> Result<NativeDeliveryReceipt, NativeDispatchError> {
+    let provider = registry
+        .resolve(&req.provider)
+        .ok_or(NativeDispatchError::UnsupportedProvider)?;
+    let descriptor = provider.descriptor();
+    let capability = provider
+        .capability_for(req.origin, Some(&req.transport))
+        .ok_or_else(|| NativeDispatchError::UnsupportedOriginTransport {
+            error_code: None,
+            reason: "No capability row for the requested origin and transport.".to_string(),
+        })?;
+    if capability.native_send_resume != SupportStatus::Supported
+        || !descriptor.capabilities.can_native_resume
+    {
+        return Err(NativeDispatchError::UnsupportedOriginTransport {
+            error_code: capability.error_code,
+            reason: capability.reason.to_string(),
+        });
+    }
+    let auth = &req.authorization;
+    if !(auth.instance_owner
+        && auth.explicit_target_grant
+        && auth.disposable_test_target
+        && auth.no_model_spend)
+    {
+        return Err(NativeDispatchError::MissingAuthorization);
+    }
+    if req.native_thread_id.trim().is_empty()
+        || req.account_scope.trim().is_empty()
+        || req.transport.trim().is_empty()
+    {
+        return Err(NativeDispatchError::InvalidTargetIdentity);
+    }
+    if req.prompt.trim().is_empty() {
+        return Err(NativeDispatchError::EmptyPrompt);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(descriptor.id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.account_scope.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.native_thread_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.prompt.as_bytes());
+    let prompt_fingerprint = hex::encode(hasher.finalize());
+    Ok(NativeDeliveryReceipt {
+        status: DeliveryStatus::AuthorizedNativeWrite,
+        provider: descriptor.id.to_string(),
+        origin: req.origin,
+        transport: capability.transport.to_string(),
+        account_scope: req.account_scope.clone(),
+        native_thread_id: req.native_thread_id.clone(),
+        prompt_fingerprint,
+        same_thread_verified: false,
+        native_delivery_confirmed: false,
+        readback_contract: "exact_native_thread_turn_marker_plus_no_new_conversation",
+        actionable_reason: "Offline admission only; same-thread receipt requires an authorized readback of the exact native thread and an unchanged scoped conversation inventory."
+            .to_string(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -569,6 +732,7 @@ impl ExternalProviderRegistry {
             same_thread_verified: false,
             actionable_reason,
             capability,
+            native_delivery_confirmed: false,
         }
     }
 
@@ -595,6 +759,7 @@ impl ExternalProviderRegistry {
                 "Exact native thread ID is not visible in the registered provider roots; title-based fallback is disabled."
                     .to_string(),
             capability: None,
+            native_delivery_confirmed: false,
         }
     }
 
@@ -1716,7 +1881,9 @@ impl ExternalSessionProvider for CodexProvider {
                 stream_subscribe: SupportStatus::Unsupported,
                 attachments_model_approval: Cow::Borrowed("partial_run_only"),
                 error_code: None,
-                reason: Cow::Borrowed("CLI/app-server sessions support thread/resume and run-scoped turn/steer; external client live updates are not subscribed."),
+                reason: Cow::Borrowed(
+                    "CLI/app-server sessions support thread/resume and run-scoped turn/steer; external client live updates are not subscribed.",
+                ),
             },
             OriginTransportCapability {
                 origin: SessionOrigin::AppIde,
@@ -1728,7 +1895,9 @@ impl ExternalSessionProvider for CodexProvider {
                 stream_subscribe: SupportStatus::Unsupported,
                 attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: Some(-32002),
-                reason: Cow::Borrowed("App/IDE-origin conversations are not guaranteed enumerable or resumable over app-server/ACP (-32002)."),
+                reason: Cow::Borrowed(
+                    "App/IDE-origin conversations are not guaranteed enumerable or resumable over app-server/ACP (-32002).",
+                ),
             },
         ]
     }
@@ -1948,7 +2117,9 @@ impl ExternalSessionProvider for ClaudeCodeProvider {
                 stream_subscribe: SupportStatus::Unsupported,
                 attachments_model_approval: Cow::Borrowed("partial_run_only"),
                 error_code: None,
-                reason: Cow::Borrowed("CLI sessions support --resume with persistence and next-step UUID input; external client live updates are not subscribed."),
+                reason: Cow::Borrowed(
+                    "CLI sessions support --resume with persistence and next-step UUID input; external client live updates are not subscribed.",
+                ),
             },
             OriginTransportCapability {
                 origin: SessionOrigin::AppIde,
@@ -1960,7 +2131,9 @@ impl ExternalSessionProvider for ClaudeCodeProvider {
                 stream_subscribe: SupportStatus::Unsupported,
                 attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: Some(-32002),
-                reason: Cow::Borrowed("App/IDE-origin conversations are not guaranteed enumerable or resumable over CLI/ACP (-32002)."),
+                reason: Cow::Borrowed(
+                    "App/IDE-origin conversations are not guaranteed enumerable or resumable over CLI/ACP (-32002).",
+                ),
             },
         ]
     }
@@ -2111,7 +2284,9 @@ impl ExternalSessionProvider for AntigravityProvider {
                 stream_subscribe: SupportStatus::Unsupported,
                 attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: None,
-                reason: Cow::Borrowed("CLI/ACP session resume is documented upstream but not yet wired in CueMesh runtime; explicit fork only."),
+                reason: Cow::Borrowed(
+                    "CLI/ACP session resume is documented upstream but not yet wired in CueMesh runtime; explicit fork only.",
+                ),
             },
             OriginTransportCapability {
                 origin: SessionOrigin::AppIde,
@@ -2123,7 +2298,9 @@ impl ExternalSessionProvider for AntigravityProvider {
                 stream_subscribe: SupportStatus::Unsupported,
                 attachments_model_approval: Cow::Borrowed("unsupported"),
                 error_code: Some(-32002),
-                reason: Cow::Borrowed("App/IDE-origin conversations are not enumerated and load/resume/fork returns -32002 per official ACP session contract."),
+                reason: Cow::Borrowed(
+                    "App/IDE-origin conversations are not enumerated and load/resume/fork returns -32002 per official ACP session contract.",
+                ),
             },
         ]
     }
@@ -2573,7 +2750,9 @@ impl ExternalSessionProvider for OpenMausBotProvider {
             stream_subscribe: SupportStatus::Unsupported,
             attachments_model_approval: Cow::Borrowed("unsupported"),
             error_code: None,
-            reason: Cow::Borrowed("Read-only SQLite registry index only; no verified upstream native writeback transport."),
+            reason: Cow::Borrowed(
+                "Read-only SQLite registry index only; no verified upstream native writeback transport.",
+            ),
         }]
     }
 
@@ -5994,5 +6173,135 @@ mod tests {
         );
         assert_eq!(body["delivery_assessment"]["account_scope"], "local");
         assert_eq!(body["delivery_assessment"]["same_thread_verified"], false);
+    }
+
+    fn authorized_dispatch() -> NativeDispatchRequest {
+        NativeDispatchRequest {
+            provider: "codex".into(),
+            origin: SessionOrigin::CliAcp,
+            transport: "codex-app-server".into(),
+            account_scope: "disposable-test-account".into(),
+            native_thread_id: "disposable-native-thread".into(),
+            prompt: "SYNTHETIC-FIXTURE-MARKER".into(),
+            authorization: DispatchAuthorization {
+                instance_owner: true,
+                explicit_target_grant: true,
+                disposable_test_target: true,
+                no_model_spend: true,
+            },
+        }
+    }
+
+    #[test]
+    fn native_dispatch_admission_requires_supported_transport_authorization_and_identity() {
+        let reg = ExternalProviderRegistry::default_registry();
+        let req = authorized_dispatch();
+        let receipt = assess_native_dispatch(&reg, &req).expect("admit offline fixture");
+        assert_eq!(receipt.status, DeliveryStatus::AuthorizedNativeWrite);
+        assert_eq!(receipt.provider, "codex");
+        assert_eq!(receipt.native_thread_id, req.native_thread_id);
+        assert_eq!(receipt.account_scope, req.account_scope);
+        assert!(!receipt.same_thread_verified);
+        assert!(!receipt.native_delivery_confirmed);
+        assert_eq!(
+            receipt.readback_contract,
+            "exact_native_thread_turn_marker_plus_no_new_conversation"
+        );
+        assert_eq!(receipt.prompt_fingerprint.len(), 64);
+        // Stable identity binding: any target, scope, or prompt change changes the fingerprint.
+        let mut changed = req.clone();
+        changed.native_thread_id = "other-thread".into();
+        assert_ne!(
+            receipt.prompt_fingerprint,
+            assess_native_dispatch(&reg, &changed)
+                .expect("admit")
+                .prompt_fingerprint
+        );
+
+        let mut no_owner = req.clone();
+        no_owner.authorization.instance_owner = false;
+        assert_eq!(
+            assess_native_dispatch(&reg, &no_owner)
+                .expect_err("owner required")
+                .code(),
+            "missing_authorization"
+        );
+        let mut no_grant = req.clone();
+        no_grant.authorization.explicit_target_grant = false;
+        assert_eq!(
+            assess_native_dispatch(&reg, &no_grant)
+                .expect_err("target grant required")
+                .code(),
+            "missing_authorization"
+        );
+        let mut no_disposable = req.clone();
+        no_disposable.authorization.disposable_test_target = false;
+        assert_eq!(
+            assess_native_dispatch(&reg, &no_disposable)
+                .expect_err("disposable target required")
+                .code(),
+            "missing_authorization"
+        );
+        let mut with_spend = req.clone();
+        with_spend.authorization.no_model_spend = false;
+        assert_eq!(
+            assess_native_dispatch(&reg, &with_spend)
+                .expect_err("no model spend required")
+                .code(),
+            "missing_authorization"
+        );
+        let mut blank_target = req.clone();
+        blank_target.native_thread_id = "  ".into();
+        assert_eq!(
+            assess_native_dispatch(&reg, &blank_target)
+                .expect_err("stable target ID required")
+                .code(),
+            "invalid_target_identity"
+        );
+        let mut blank_prompt = req.clone();
+        blank_prompt.prompt = String::new();
+        assert_eq!(
+            assess_native_dispatch(&reg, &blank_prompt)
+                .expect_err("synthetic prompt required")
+                .code(),
+            "empty_prompt"
+        );
+    }
+
+    #[test]
+    fn native_dispatch_rejects_app_ide_sidecar_and_unknown_paths() {
+        let reg = ExternalProviderRegistry::default_registry();
+        let mut req = authorized_dispatch();
+        req.origin = SessionOrigin::AppIde;
+        let err = assess_native_dispatch(&reg, &req).expect_err("app/ide blocked");
+        assert_eq!(err.code(), "unsupported_origin_transport");
+        assert!(err.message().contains("code -32002"));
+
+        let mut agy = authorized_dispatch();
+        agy.provider = "antigravity".into();
+        agy.origin = SessionOrigin::AppIde;
+        agy.transport = "agentapi".into();
+        let err = assess_native_dispatch(&reg, &agy).expect_err("sidecar not wired");
+        assert_eq!(err.code(), "unsupported_origin_transport");
+        assert!(err.message().contains("No capability row"));
+
+        let mut workbuddy = authorized_dispatch();
+        workbuddy.provider = "workbuddy".into();
+        workbuddy.transport = "local-snapshot".into();
+        assert_eq!(
+            assess_native_dispatch(&reg, &workbuddy)
+                .expect_err("fork-only rejected")
+                .code(),
+            "unsupported_origin_transport"
+        );
+
+        let mut unknown = authorized_dispatch();
+        unknown.provider = "unknown-runtime".into();
+        assert_eq!(
+            assess_native_dispatch(&reg, &unknown)
+                .expect_err("unknown provider rejected")
+                .code(),
+            "unsupported_provider"
+        );
     }
 }
