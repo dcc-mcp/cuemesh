@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use axum::Json;
 use axum::extract::{Path as AxumPath, Query};
 use axum::http::StatusCode;
+use axum::Json;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -4446,15 +4446,12 @@ mod tests {
         let agy = AntigravityProvider;
 
         // Outside-root file_path hint must be rejected.
-        assert!(
-            codex
-                .read_session(home, "escape-1", Some(outside_codex.to_str().unwrap()))
-                .is_none()
-        );
-        assert!(
-            agy.read_session(home, "conv-a", Some(outside_agy.to_str().unwrap()))
-                .is_none()
-        );
+        assert!(codex
+            .read_session(home, "escape-1", Some(outside_codex.to_str().unwrap()))
+            .is_none());
+        assert!(agy
+            .read_session(home, "conv-a", Some(outside_agy.to_str().unwrap()))
+            .is_none());
 
         // Traversal external_id must be rejected.
         for bad_id in ["../outside", "..\\outside", "a/b", "a\\b", "..", "."] {
@@ -4469,15 +4466,12 @@ mod tests {
         }
 
         // Stale/wrong file_path hint pointing to session B while requesting session A must be rejected.
-        assert!(
-            codex
-                .read_session(home, "thr-a", Some(codex_b.to_str().unwrap()))
-                .is_none()
-        );
-        assert!(
-            agy.read_session(home, "conv-a", Some(agy_b.to_str().unwrap()))
-                .is_none()
-        );
+        assert!(codex
+            .read_session(home, "thr-a", Some(codex_b.to_str().unwrap()))
+            .is_none());
+        assert!(agy
+            .read_session(home, "conv-a", Some(agy_b.to_str().unwrap()))
+            .is_none());
 
         // Valid exact hints succeed and return the exact requested identity.
         let (sa, _) = codex
@@ -4851,11 +4845,9 @@ mod tests {
             assert_eq!(summary.source, source);
             assert_eq!(summary.external_id, external_id);
             assert_eq!(messages.len(), 2, "{source} normalized turns");
-            assert!(
-                messages
-                    .iter()
-                    .any(|message| message.text == "Inspect AuroraView")
-            );
+            assert!(messages
+                .iter()
+                .any(|message| message.text == "Inspect AuroraView"));
 
             let digest = provider.build_digest(&summary, &messages, 1200);
             assert_eq!(digest.external_id, external_id);
@@ -5030,12 +5022,10 @@ mod tests {
         assert_eq!(fork_resp["agent_id"], "claude-dev");
         assert_eq!(fork_resp["plan"]["mode"], "fork");
         assert_eq!(fork_resp["plan"]["bidirectional"], false);
-        assert!(
-            fork_resp["composed_prompt"]
-                .as_str()
-                .unwrap()
-                .contains("Inspect UV layout")
-        );
+        assert!(fork_resp["composed_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect UV layout"));
         let created_sid = fork_resp["cuemesh_session"]["id"]
             .as_str()
             .unwrap()
@@ -5561,13 +5551,11 @@ mod tests {
         let empty_query: conversations::EventQuery = serde_json::from_value(json!({})).unwrap();
         let parsed_after = conversations::cursor(empty_query, &cursor_headers).unwrap();
         assert_eq!(parsed_after, cursor);
-        assert!(
-            store
-                .event_page(claude_sid, None, parsed_after)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(store
+            .event_page(claude_sid, None, parsed_after)
+            .await
+            .unwrap()
+            .is_empty());
 
         // Source transcripts remain completely untouched.
         assert_eq!(fs::read_to_string(&codex_file).unwrap(), codex_raw);
@@ -5856,11 +5844,9 @@ mod tests {
         assert!(err_b.contains("-32002"));
 
         // Stale/non-existent native ID must never resolve by title.
-        assert!(
-            codex
-                .read_session(home, "Shared Disposable Title", None)
-                .is_none()
-        );
+        assert!(codex
+            .read_session(home, "Shared Disposable Title", None)
+            .is_none());
         assert!(codex.read_session(home, "stale-native-id", None).is_none());
     }
 
@@ -6078,11 +6064,9 @@ mod tests {
         let mismatch = reg.assess_delivery("codex", &codex_cli, Some("acp"), "local");
         assert_eq!(mismatch.status, DeliveryStatus::NativeReadOnlyUnsupported);
         assert!(!mismatch.same_thread_verified);
-        assert!(
-            mismatch
-                .actionable_reason
-                .contains("refusing silent transport switch")
-        );
+        assert!(mismatch
+            .actionable_reason
+            .contains("refusing silent transport switch"));
 
         // 3. Session not visible (exact native ID required; never falls back to title).
         let missing = reg.assess_session_not_visible("antigravity", "missing-id", "local");
@@ -6218,6 +6202,7 @@ mod tests {
         assert_eq!(receipt.native_thread_id, req.native_thread_id);
         assert_eq!(receipt.account_scope, req.account_scope);
         assert!(!receipt.same_thread_verified);
+        assert!(!receipt.native_delivery_confirmed);
         assert_eq!(
             receipt.readback_contract,
             "exact_native_thread_turn_marker_plus_no_new_conversation"
