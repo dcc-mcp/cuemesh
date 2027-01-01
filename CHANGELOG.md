@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.20.0](https://github.com/dcc-mcp/cuemesh/compare/v0.19.0...v0.20.0) (2027-01-01)
+
+
+### Features
+
+* **connectors:** persist delivery receipts and bounded dedupe windows ([#366](https://github.com/dcc-mcp/cuemesh/issues/366)) ([8a3fcc6](https://github.com/dcc-mcp/cuemesh/commit/8a3fcc66118fbb484a35dfa73e22898f2270623c))
+* **federation:** add opt-in exact-thread dispatch admission contract ([#372](https://github.com/dcc-mcp/cuemesh/issues/372)) ([a1153ea](https://github.com/dcc-mcp/cuemesh/commit/a1153eab125176ecb267c29af3aff6f7e194c9e8))
+* **sdk,server,persist:** add cuemesh-sdk DLL, lean visual planner fast-path, WAL normal sync for embedded mode, and live-call video SDP support ([cde800d](https://github.com/dcc-mcp/cuemesh/commit/cde800d84a1dab59986d4d65ebaa440055542c33))
+* **sdk,server,persist:** cuemesh-sdk in-process DLL, lean visual planner fast-path, and live-call video support ([6ae4093](https://github.com/dcc-mcp/cuemesh/commit/6ae4093c59a9e15e45b835dfa16628c1d1c8da1b))
+* **server:** expose cuemesh.app-registry.v1 HTTP endpoints ([84abb3a](https://github.com/dcc-mcp/cuemesh/commit/84abb3a802c33d82d69118fe7a191e995d48b528))
+* verify scoped desktop conversation controls and share launcher discovery ([901fa27](https://github.com/dcc-mcp/cuemesh/commit/901fa27bc709007cd5acb5bfac8d057557e7767b))
+
+
+### Bug Fixes
+
+* **ci:** declare cuemesh-sdk boundary and restore contract invariants ([8ce613d](https://github.com/dcc-mcp/cuemesh/commit/8ce613def8100fb1543ab4e0a60b43fcb7f7ad5d))
+* **claude-cli:** require session_id echo before confirming --resume ([#365](https://github.com/dcc-mcp/cuemesh/issues/365)) ([435857f](https://github.com/dcc-mcp/cuemesh/commit/435857fae01ea358aef98a0a6a662e4524ea7468))
+* **live-call:** support custom Codex catalogs, fast live effort, and ASR hygiene ([#363](https://github.com/dcc-mcp/cuemesh/issues/363)) ([5407577](https://github.com/dcc-mcp/cuemesh/commit/540757794446e4a11c8a2730ef56b5acbb106511))
+* **personal:** allow account-scoped access to isolated personal routes ([#362](https://github.com/dcc-mcp/cuemesh/issues/362)) ([aad6388](https://github.com/dcc-mcp/cuemesh/commit/aad6388dc88236a2731be8fa8873bbb9eac2d726))
+* **release:** preserve release-please markers in Cargo.lock and count workspace members ([86f43e4](https://github.com/dcc-mcp/cuemesh/commit/86f43e4e4e961e203fce9a91e553ecf2eb33420f))
+* **sdk,server:** harden embedded lifecycle, timeouts, and planner rotation ([b1f032e](https://github.com/dcc-mcp/cuemesh/commit/b1f032ee2daace680e8768649f89a52b4d5e5ae1))
+* **sdk,server:** verify warm daemon identity, resume close, and harden standby auth ([f4811cd](https://github.com/dcc-mcp/cuemesh/commit/f4811cd635a762be7bc4c995dd20ac8b5b8e2c0d))
+* **server:** enforce app-registry owner auth, keep history, and track standby auth ([18afdb2](https://github.com/dcc-mcp/cuemesh/commit/18afdb26f83b583d921805fd7ecf8bfacd0790fe))
+
+
+### Performance Improvements
+
+* **live-call:** add /api/v1/live/prewarm and standby Codex voice RPC ([d29f86a](https://github.com/dcc-mcp/cuemesh/commit/d29f86ae8130f10802e81e761d1e372d45555509))
+
 ## [0.19.0](https://github.com/dcc-mcp/cuemesh/compare/v0.18.0...v0.19.0) (2026-12-31)
 
 
