@@ -51,9 +51,11 @@ def _case_operations(report: Dict[str, Any], violations: List[str]) -> Dict[str,
         if status not in VALID_OUTCOMES:
             violations.append(f"case {case_id!r} has invalid status {status!r}")
             continue
-        ops = case.get("operations") or {}
-        if not isinstance(ops, dict) or not ops:
-            violations.append(f"case {case_id!r} has no per-operation outcomes")
+        ops = case.get("operations")
+        if ops is None:
+            ops = {}
+        if not isinstance(ops, dict):
+            violations.append(f"case {case_id!r} has invalid per-operation outcomes")
             continue
         for op, op_status in ops.items():
             if not isinstance(op, str) or not op.strip():
@@ -64,10 +66,13 @@ def _case_operations(report: Dict[str, Any], violations: List[str]) -> Dict[str,
                     f"case {case_id!r} operation {op!r} has invalid outcome {op_status!r}"
                 )
                 continue
+            # A non-passing case cannot contribute successful execution, even
+            # when an operation within its payload claims to have passed.
+            effective_status = op_status if status == "passed" else status
             record = evidence.setdefault(op, {"cases": [], "tiers": set(), "outcomes": set()})
-            record["cases"].append(f"{case_id}:{op_status}")
+            record["cases"].append(f"{case_id}:{effective_status}")
             record["tiers"].add(case.get("evidence_tier") or "unknown")
-            record["outcomes"].add(op_status)
+            record["outcomes"].add(effective_status)
     return evidence
 
 

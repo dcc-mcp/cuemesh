@@ -122,10 +122,11 @@ class CapabilityConformance(unittest.TestCase):
                 len(sdk_inv["surfaces"]["automation_mcp"]["tools"]),
             )
             _INVENTORY = sdk_inv
+            # Inventory evidence only: this route is not the registered
+            # get_effective_capabilities automation tool.
             self._record(
                 "capabilities_discovery_dual_client",
                 "raw_http+python_sdk",
-                operations={"get_effective_capabilities": "passed"},
             )
 
     def test_isolated_account_capability_restrictions(self):
@@ -140,7 +141,6 @@ class CapabilityConformance(unittest.TestCase):
             self._record(
                 "isolated_account_capability_restrictions",
                 "python_sdk",
-                operations={"get_effective_capabilities": "passed"},
             )
 
     def test_unauthenticated_requests_rejected(self):
@@ -152,10 +152,7 @@ class CapabilityConformance(unittest.TestCase):
             self._record(
                 "unauthenticated_requests_rejected",
                 "raw_http",
-                operations={
-                    "get_effective_capabilities": "passed",
-                    "list_schedules": "passed",
-                },
+                operations={"list_schedules": "passed"},
             )
 
     def test_schedule_roundtrip_dual_client(self):

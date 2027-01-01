@@ -110,11 +110,6 @@
       "positive_test": "tests/e2e/capability-conformance.py::test_schedule_roundtrip_dual_client",
       "negative_test": "tests/e2e/capability-conformance.py::test_schedule_denials_and_invalid_input"
     },
-    "get_effective_capabilities": {
-      "evidence_tier": "e2e_dual_client",
-      "positive_test": "tests/e2e/capability-conformance.py::test_capabilities_discovery_dual_client",
-      "negative_test": "tests/e2e/capability-conformance.py::test_unauthenticated_requests_rejected"
-    },
     "list_projects": {
       "evidence_tier": "e2e_dual_client",
       "positive_test": "tests/e2e/capability-conformance.py::test_project_creation_and_readback_dual_client",

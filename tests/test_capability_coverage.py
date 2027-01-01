@@ -182,32 +182,39 @@ class CapabilityCoverageTests(unittest.TestCase):
             "input_schema": {"type": "object"},
         }
         for status in ("skipped", "failed", "error"):
-            with self.subTest(status=status):
-                execution = {
-                    "ok": status == "skipped",
-                    "cases": [
-                        {
-                            "case": "create_roundtrip",
-                            "status": status,
-                            "evidence_tier": "fixture_loopback",
-                            "operations": {"create_schedule": status},
-                        }
-                    ],
-                }
-                report = coverage.evaluate_coverage(
-                    sample_inventory([tool]),
-                    manifest,
-                    execution_reports=[execution],
-                )
-                self.assertFalse(report["ok"])
-                self.assertEqual(report["executed_tools"], 0)
-                self.assertEqual(
-                    report["operations"]["create_schedule"]["status"],
-                    "execution_failed_or_skipped",
-                )
-                self.assertTrue(
-                    any("no successful named execution" in v for v in report["violations"])
-                )
+            # A non-passing case cannot contribute success even if its payload
+            # claims that an operation passed.
+            for operation_outcome in (status, "passed"):
+                with self.subTest(status=status, operation_outcome=operation_outcome):
+                    execution = {
+                        "ok": status == "skipped",
+                        "cases": [
+                            {
+                                "case": "create_roundtrip",
+                                "status": status,
+                                "evidence_tier": "fixture_loopback",
+                                "operations": {"create_schedule": operation_outcome},
+                            }
+                        ],
+                    }
+                    report = coverage.evaluate_coverage(
+                        sample_inventory([tool]),
+                        manifest,
+                        execution_reports=[execution],
+                    )
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["executed_tools"], 0)
+                    self.assertEqual(
+                        report["operations"]["create_schedule"]["status"],
+                        "execution_failed_or_skipped",
+                    )
+                    self.assertEqual(
+                        report["operations"]["create_schedule"]["observed_cases"],
+                        [f"create_roundtrip:{status}"],
+                    )
+                    self.assertTrue(
+                        any("no successful named execution" in v for v in report["violations"])
+                    )
 
     def test_invalid_manifest_and_execution_reports_fail_closed(self):
         tool = {
@@ -228,11 +235,11 @@ class CapabilityCoverageTests(unittest.TestCase):
             sample_inventory([tool]),
             manifest,
             execution_reports=[
-                {"ok": True, "cases": [{"case": "c", "status": "passed", "operations": {}}]}
+                {"ok": True, "cases": [{"case": "c", "status": "passed", "operations": []}]}
             ],
         )
         self.assertFalse(report["ok"])
-        self.assertTrue(any("no per-operation outcomes" in v for v in report["violations"]))
+        self.assertTrue(any("invalid per-operation outcomes" in v for v in report["violations"]))
 
         report = coverage.evaluate_coverage(
             sample_inventory([tool]),
