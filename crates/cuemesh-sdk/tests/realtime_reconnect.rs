@@ -1,0 +1,518 @@
+//! Synthetic two-client acceptance for the narrow SSE readback/reconnect slice.
+//!
+//! Client A is an embedded Rust SDK client; client B emulates a browser
+//! `EventSource` UI over the same authoritative session SSE endpoints. Both
+//! consume one isolated on-disk CueMesh database, with no new broker,
+//! scheduler, storage, or publication path.
+
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use cuemesh_core::{Directory, EventRecord, SessionRecord};
+use cuemesh_manifest::{ManifestSet, TeamManifest};
+use cuemesh_persist::{SqliteStore, Store};
+use cuemesh_sdk::{
+    realtime::{
+        next_sse_chunk, open_sse_tail, parse_sse_frames, readback_page, reconcile_readback,
+        resume_from_cursor, RealtimeError, RecoveryOutcome, ReplayCursor, SseFrame,
+    },
+    CuemeshEmbedded, EmbeddedConfig,
+};
+use cuemesh_server::{router, AppState};
+use serde_json::json;
+use std::{path::Path, sync::Arc, time::Duration};
+
+fn now() -> String {
+    "2027-01-02T00:00:00Z".into()
+}
+
+async fn fixture_state(path: &Path, session_id: &str) -> AppState {
+    fixture_state_with_token(path, session_id, None).await
+}
+
+async fn fixture_state_with_token(
+    path: &Path,
+    session_id: &str,
+    token: Option<String>,
+) -> AppState {
+    let store = Arc::new(SqliteStore::open(path).expect("open sqlite"));
+    store.migrate().await.expect("migrate");
+    store
+        .upsert_session(&SessionRecord {
+            id: session_id.into(),
+            agent_id: "agent".into(),
+            status: "active".into(),
+            created_at: now(),
+            updated_at: now(),
+            closed_at: None,
+        })
+        .await
+        .expect("upsert session");
+    AppState::new(
+        Directory::new(ManifestSet {
+            team: TeamManifest::default(),
+            files: vec![],
+        }),
+        store,
+        "local",
+        "127.0.0.1:0",
+        token,
+    )
+    .expect("AppState")
+}
+
+fn bearer(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    headers
+}
+
+async fn append(state: &AppState, session_id: &str, event_type: &str, data: serde_json::Value) {
+    let seq = state.store.event_cursor(session_id).await.expect("cursor") + 1;
+    state
+        .store
+        .append_event(&EventRecord {
+            id: format!("evt-{session_id}-{seq}"),
+            session_id: session_id.into(),
+            seq,
+            event_type: event_type.into(),
+            data,
+            created_at: now(),
+        })
+        .await
+        .expect("append durable event");
+}
+
+fn durable_frames(frames: &[SseFrame]) -> Vec<(i64, String, String)> {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let seq = frame.id.as_deref()?.parse::<i64>().ok()?;
+            Some((
+                seq,
+                frame.event.clone().unwrap_or_default(),
+                frame.data.clone().unwrap_or_default(),
+            ))
+        })
+        .collect()
+}
+
+/// Collect durable SSE frames from a tail until `expected` events arrive.
+async fn collect_durable(
+    stream: &mut axum::body::BodyDataStream,
+    expected: usize,
+) -> Vec<(i64, String, String)> {
+    let mut collected = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while collected.len() < expected {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for {expected} SSE frames"
+        );
+        let frames = next_sse_chunk(stream, remaining)
+            .await
+            .expect("next SSE chunk");
+        collected.extend(durable_frames(&frames));
+    }
+    collected
+}
+
+/// Both clients observe identical durable progress, approval, receipt and
+/// artifact events; client A disconnects mid-stream and resumes via bounded
+/// readback + `Last-Event-ID` with zero lost or duplicated durable events.
+#[tokio::test]
+async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("cuemesh.db");
+    let session = "session-reconnect";
+    let state = fixture_state(&db, session).await;
+    let app = router(state.clone());
+    let headers = HeaderMap::new();
+
+    let mut sdk_cursor = ReplayCursor::new(-1);
+    let mut ui_cursor = ReplayCursor::new(-1);
+    let mut sdk_received = Vec::new();
+    let mut ui_received = Vec::new();
+
+    // Both clients start with an authoritative live tail.
+    let (_, retry_ms, mut sdk_tail, sdk_initial) = open_sse_tail(&app, &headers, session, -1)
+        .await
+        .expect("sdk tail");
+    let (_, ui_retry, mut ui_tail, ui_initial) = open_sse_tail(&app, &headers, session, -1)
+        .await
+        .expect("ui tail");
+    assert!(retry_ms >= 1000 && ui_retry >= 1000);
+    assert_eq!(sdk_initial.len(), 1);
+    assert_eq!(sdk_initial[0].event.as_deref(), Some("live.config"));
+    assert_eq!(
+        sdk_initial[0].data.as_deref(),
+        Some("{\"keepalive_ms\":15000}")
+    );
+
+    let (progress, approval, receipt, artifact) = (
+        json!({"kind":"progress","percent":40}),
+        json!({"kind":"approval","decision":"required"}),
+        json!({"kind":"receipt","outcome":"completed"}),
+        json!({"kind":"artifact","name":"report"}),
+    );
+    append(&state, session, "prompt.delta", progress.clone()).await;
+    append(
+        &state,
+        session,
+        "prompt.approval.requested",
+        approval.clone(),
+    )
+    .await;
+
+    for (frames, cursor, received) in [
+        (&sdk_initial, &mut sdk_cursor, &mut sdk_received),
+        (&ui_initial, &mut ui_cursor, &mut ui_received),
+    ] {
+        for frame in frames {
+            if let Some(seq) = cursor.apply_frame(frame) {
+                received.push(seq);
+            }
+        }
+    }
+    let sdk_chunk = collect_durable(&mut sdk_tail, 2).await;
+    let ui_chunk = collect_durable(&mut ui_tail, 2).await;
+    assert_eq!(sdk_chunk.len(), 2);
+    assert_eq!(ui_chunk.len(), 2);
+    for (events, cursor, received) in [
+        (&sdk_chunk, &mut sdk_cursor, &mut sdk_received),
+        (&ui_chunk, &mut ui_cursor, &mut ui_received),
+    ] {
+        for (seq, _, _) in events {
+            if let Some(seq) = cursor.apply_frame(&SseFrame {
+                id: Some(seq.to_string()),
+                event: None,
+                data: None,
+                retry_ms: None,
+            }) {
+                received.push(seq);
+            }
+        }
+    }
+    assert_eq!(sdk_received, vec![0, 1]);
+    assert_eq!(ui_received, vec![0, 1]);
+
+    // Client A (headless Rust SDK) stops/disconnects; client B stays connected.
+    drop(sdk_tail);
+
+    // Durable events produced while A is offline, including approval resolution
+    // and an artifact update after the final receipt.
+    append(
+        &state,
+        session,
+        "prompt.approval.resolved",
+        json!({"decision":"approved"}),
+    )
+    .await;
+    append(&state, session, "run.receipt", receipt.clone()).await;
+    append(&state, session, "artifact.updated", artifact.clone()).await;
+
+    // UI client receives the offline window live, in order, exactly once.
+    let ui_live = collect_durable(&mut ui_tail, 3).await;
+    assert_eq!(
+        ui_live.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    for (seq, _, _) in &ui_live {
+        if let Some(seq) = ui_cursor.apply_frame(&SseFrame {
+            id: Some(seq.to_string()),
+            event: None,
+            data: None,
+            retry_ms: None,
+        }) {
+            ui_received.push(seq);
+        }
+    }
+
+    // Headless client reconnects via bounded readback + Last-Event-ID.
+    let (replayed, resumed, mut sdk_tail, sdk_initial, _) =
+        resume_from_cursor(&app, &headers, session, sdk_cursor.value(), 16)
+            .await
+            .expect("sdk resume");
+    assert_eq!(sdk_initial.len(), 1);
+    assert_eq!(sdk_initial[0].event.as_deref(), Some("live.config"));
+    assert_eq!(resumed, 4);
+    assert_eq!(
+        replayed.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert_eq!(replayed[0].data, json!({"decision":"approved"}));
+    assert_eq!(replayed[1].data, receipt);
+    assert_eq!(replayed[2].data, artifact);
+    for event in &replayed {
+        let replay_frame = SseFrame {
+            id: Some(event.seq.to_string()),
+            event: Some(event.event_type.clone()),
+            data: Some(event.data.to_string()),
+            retry_ms: None,
+        };
+        if let Some(seq) = sdk_cursor.apply_frame(&replay_frame) {
+            sdk_received.push(seq);
+        }
+        // Replay of the same durable event must be idempotent in consumer state.
+        assert_eq!(sdk_cursor.apply_frame(&replay_frame), None);
+    }
+
+    // A post-reconnect live event is observed by both clients exactly once.
+    append(
+        &state,
+        session,
+        "prompt.completed",
+        json!({"kind":"completed"}),
+    )
+    .await;
+    let sdk_live = collect_durable(&mut sdk_tail, 1).await;
+    let ui_final = collect_durable(&mut ui_tail, 1).await;
+    assert_eq!(sdk_live.len(), 1);
+    assert_eq!(ui_final.len(), 1);
+    for (events, cursor, received) in [
+        (&sdk_live, &mut sdk_cursor, &mut sdk_received),
+        (&ui_final, &mut ui_cursor, &mut ui_received),
+    ] {
+        for (seq, _, _) in events {
+            if let Some(seq) = cursor.apply_frame(&SseFrame {
+                id: Some(seq.to_string()),
+                event: None,
+                data: None,
+                retry_ms: None,
+            }) {
+                received.push(seq);
+            }
+        }
+    }
+
+    let expected = vec![0, 1, 2, 3, 4, 5];
+    assert_eq!(sdk_received, expected);
+    assert_eq!(ui_received, expected);
+    assert_eq!(sdk_cursor.value(), 5);
+    assert_eq!(ui_cursor.value(), 5);
+
+    // Drop the server state to simulate process restart with the same database,
+    // then confirm both clients recover from their durable cursors.
+    drop(app);
+    drop(state);
+    let restarted = fixture_state(&db, session).await;
+    let restarted_app = router(restarted.clone());
+    append(
+        &restarted,
+        session,
+        "run.receipt",
+        json!({"restarted":true}),
+    )
+    .await;
+    let (replayed, resumed, _, _, _) =
+        resume_from_cursor(&restarted_app, &headers, session, sdk_cursor.value(), 16)
+            .await
+            .expect("sdk restart resume");
+    assert_eq!(resumed, 6);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].seq, 6);
+    let ui_page = readback_page(&restarted_app, &headers, session, ui_cursor.value(), 16)
+        .await
+        .expect("ui restart readback");
+    assert_eq!(ui_page.events.len(), 1);
+    assert_eq!(ui_page.events[0].seq, 6);
+}
+
+/// Cursor gaps and bounded replay overflow demand explicit authoritative
+/// snapshot recovery instead of silently skipping or duplicating events.
+#[tokio::test]
+async fn cursor_gap_and_replay_bound_require_snapshot_recovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("cuemesh.db");
+    let state = fixture_state(&db, "session-gap").await;
+    let app = router(state.clone());
+    let headers = HeaderMap::new();
+
+    append(&state, "session-gap", "prompt.delta", json!({"n":0})).await;
+    // Simulate a pruned/expired ledger prefix: durable seq 1 is no longer retained.
+    {
+        let raw = rusqlite::Connection::open(&db).expect("open raw sqlite");
+        raw.execute(
+            "INSERT INTO events(id, session_id, seq, event_type, data_json, created_at)
+             VALUES ('evt-session-gap-2', 'session-gap', 2, 'prompt.delta', '{\"n\":2}', ?1)",
+            [now()],
+        )
+        .expect("insert gap event");
+    }
+
+    let gap_page = readback_page(&app, &headers, "session-gap", -1, 16)
+        .await
+        .expect("gap readback");
+    assert_eq!(
+        reconcile_readback(-1, &gap_page),
+        RecoveryOutcome::SnapshotRequired {
+            gap_after: 0,
+            next_after: 2,
+        }
+    );
+    assert!(matches!(
+        resume_from_cursor(&app, &headers, "session-gap", -1, 16).await,
+        Err(RealtimeError::SnapshotRequired {
+            gap_after: 0,
+            next_after: 2
+        })
+    ));
+
+    // A contiguous ledger whose backlog exceeds max_replay is also a snapshot signal.
+    append(&state, "session-gap", "prompt.delta", json!({"n":3})).await;
+    assert!(matches!(
+        resume_from_cursor(&app, &headers, "session-gap", 1, 1).await,
+        Err(RealtimeError::SnapshotRequired {
+            gap_after: 1,
+            next_after: 3
+        })
+    ));
+}
+
+/// Existing owner token authorization and account isolation still apply to
+/// both the readback and SSE endpoints used by the SDK slice.
+#[tokio::test]
+async fn sdk_replay_and_sse_respect_existing_authorization_and_account_boundary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = fixture_state_with_token(
+        &dir.path().join("cuemesh.db"),
+        "session-auth",
+        Some("owner-token".into()),
+    )
+    .await;
+    let app = router(state.clone());
+    append(
+        &state,
+        "session-auth",
+        "prompt.delta",
+        json!({"secret":"owner-only"}),
+    )
+    .await;
+
+    let unauthorized = HeaderMap::new();
+    let owner = bearer("owner-token");
+    let foreign_account = bearer("cm_acct_foreign");
+
+    assert!(matches!(
+        readback_page(&app, &unauthorized, "session-auth", -1, 16).await,
+        Err(RealtimeError::Transport(msg)) if msg.contains("401")
+    ));
+    assert!(matches!(
+        open_sse_tail(&app, &unauthorized, "session-auth", -1).await,
+        Err(RealtimeError::Transport(msg)) if msg.contains("401")
+    ));
+    assert!(matches!(
+        readback_page(&app, &foreign_account, "session-auth", -1, 16).await,
+        Err(RealtimeError::Transport(msg)) if msg.contains("401") || msg.contains("403")
+    ));
+    assert!(matches!(
+        open_sse_tail(&app, &foreign_account, "session-auth", -1).await,
+        Err(RealtimeError::Transport(msg)) if msg.contains("401") || msg.contains("403")
+    ));
+
+    let page = readback_page(&app, &owner, "session-auth", -1, 16)
+        .await
+        .expect("owner readback");
+    assert_eq!(page.events.len(), 1);
+    let (status, _, tail, frames) = open_sse_tail(&app, &owner, "session-auth", 0)
+        .await
+        .expect("owner SSE");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(frames.len(), 1);
+    drop(tail);
+}
+
+/// Duplicate SSE frame delivery (transport retries) is idempotent in cursor state.
+#[test]
+fn parse_sse_frames_and_cursor_dedupe_duplicates_and_control_frames() {
+    let raw = b": keep-alive\n\nevent: live.config\nretry: 2000\ndata: {\"keepalive_ms\":30000}\n\nid: 0\nevent: prompt.delta\ndata: {\"n\":0}\n\nid: 0\nevent: prompt.delta\ndata: {\"n\":0}\n\nid: 1\nevent: run.receipt\ndata: {\"ok\":true}\n\n";
+    let frames = parse_sse_frames(raw);
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0].retry_ms, Some(2000));
+    let mut cursor = ReplayCursor::new(-1);
+    let accepted: Vec<i64> = frames
+        .iter()
+        .filter_map(|frame| cursor.apply_frame(frame))
+        .collect();
+    assert_eq!(accepted, vec![0, 1]);
+    assert_eq!(cursor.value(), 1);
+}
+
+/// The real embedded SDK server participates in the same SSE contract, with
+/// its existing owner token and no extra configuration.
+#[tokio::test]
+async fn embedded_sdk_server_serves_readback_and_sse_over_owner_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let embedded = CuemeshEmbedded::attach_or_start(EmbeddedConfig {
+        home: Some(dir.path().to_path_buf()),
+        prefer_warm_daemon: Some(false),
+        ..Default::default()
+    })
+    .await
+    .expect("start embedded cuemesh");
+
+    // Seed one session in the embedded server's own SQLite lineage.
+    let store = Arc::new(
+        SqliteStore::open(&dir.path().join("data").join("cuemesh.db"))
+            .expect("open embedded sqlite"),
+    );
+    store.migrate().await.expect("migrate");
+    store
+        .upsert_session(&SessionRecord {
+            id: "embedded-session".into(),
+            agent_id: "agent".into(),
+            status: "active".into(),
+            created_at: now(),
+            updated_at: now(),
+            closed_at: None,
+        })
+        .await
+        .expect("upsert session");
+    store
+        .append_event(&EventRecord {
+            id: "evt-embedded-0".into(),
+            session_id: "embedded-session".into(),
+            seq: 0,
+            event_type: "prompt.delta".into(),
+            data: json!({"delta":"hello"}),
+            created_at: now(),
+        })
+        .await
+        .expect("append event");
+    drop(store);
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client
+        .get(format!(
+            "{}/api/v1/sessions/embedded-session/events.json?after=-1",
+            embedded.url()
+        ))
+        .bearer_auth(embedded.token())
+        .send()
+        .await
+        .expect("GET events.json");
+    assert!(
+        resp.status().is_success(),
+        "readback returned {}",
+        resp.status()
+    );
+    let page: serde_json::Value = resp.json().await.expect("readback JSON");
+    assert_eq!(page["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page["next_after"], 0);
+
+    let sse = client
+        .get(format!(
+            "{}/api/v1/sessions/embedded-session/events",
+            embedded.url()
+        ))
+        .bearer_auth(embedded.token())
+        .header("last-event-id", "0")
+        .send()
+        .await
+        .expect("GET events SSE");
+    assert!(sse.status().is_success(), "SSE returned {}", sse.status());
+
+    embedded.shutdown().await;
+}

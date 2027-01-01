@@ -591,16 +591,20 @@ dependencies = [
 name = "cuemesh-sdk"
 version = "0.20.0" # x-release-please-version
 dependencies = [
+ "axum",
  "cuemesh-core",
  "cuemesh-lifecycle",
  "cuemesh-manifest",
  "cuemesh-persist",
  "cuemesh-server",
+ "futures-util",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tower",
  "uuid",
 ]
 

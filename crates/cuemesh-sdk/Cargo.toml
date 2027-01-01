@@ -12,6 +12,9 @@ path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+tower = "0.5"
 cuemesh-core = { path = "../cuemesh-core" }
 cuemesh-lifecycle = { path = "../cuemesh-lifecycle" }
 cuemesh-manifest = { path = "../cuemesh-manifest" }
@@ -24,4 +27,5 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 tempfile = "3"
