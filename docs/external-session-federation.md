@@ -140,6 +140,36 @@ transcript snapshots (`discover_read: snapshot_only`, `native_send_resume: block
 `error_code: -32002`). CLI/ACP session paths cannot stand in for App/IDE-origin threads.
 Do not advertise completion until the same native thread confirms receipt.
 
+**Native transport documentation and opt-in offline contract**: The official
+[Antigravity ACP sessions](https://antigravity.google/docs/ide/extensions/acp/#sessions)
+document `session/load`, `session/resume`, `session/list`, and `session/fork` for
+CLI/ACP sessions, while App/IDE-origin conversations are excluded and return
+`-32002` (also returned for unknown IDs, so classify by known source origin rather
+than the raw error). Antigravity's official
+[Sidecars](https://antigravity.google/docs/sidecars/) documentation describes
+`agentapi send-message <conversation_id> <prompt>`, but it is supplied inside a
+host-managed sidecar, not on an ordinary shell PATH; no list/read API, busy
+ordering, result readback, or cross-project coverage is documented. It is
+therefore **not wired** in CueMesh and must not be enabled or inferred as a grant.
+The official [Codex app-server rejoin](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#rejoining-a-running-thread)
+documents best-effort replay after `thread/resume`; idle append and active
+steering are separate checks, and authoritative native history must be
+reconciled after reconnect.
+
+`assess_native_dispatch` in `external_sessions.rs` is a fail-closed offline
+admission contract for a disposable synthetic test target. It requires all four
+explicit authorizations (`instance_owner`, `explicit_target_grant`,
+`disposable_test_target`, `no_model_spend`), a stable exact native thread ID and
+account scope, and a supported `(provider, origin, transport)` capability row.
+It never reads or mutates native storage, forks a conversation, sends to a live
+thread, or invokes a paid model. A `NativeDeliveryReceipt` sets both
+`same_thread_verified` and `native_delivery_confirmed` to `false`; `DeliveryAssessment`
+likewise carries `native_delivery_confirmed: false`. Only an authorized readback
+from the exact native thread showing a unique marker with no new conversation in
+the scoped inventory can confirm `same_thread_verified`. WorkBuddy, CodeBuddy,
+CLI-only forks, imported history, and sidecar-created conversations remain
+explicitly unsupported for exact same-thread writeback.
+
 ### Built-In Turn MCP Tools (`cuemesh_automation`)
 
 - `list_external_providers`
