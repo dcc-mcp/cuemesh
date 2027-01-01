@@ -83,14 +83,18 @@ pub fn parse_sse_frames(bytes: &[u8]) -> Vec<SseFrame> {
     frames
 }
 
-/// Incremental SSE frame parser that retains unfinished trailing bytes until
-/// the next chunk supplies a blank-line terminator.
+/// Incremental SSE frame parser that buffers raw bytes until a blank-line
+/// terminator arrives, so split frames and multibyte UTF-8 characters are
+/// decoded intact.
 #[derive(Clone, Debug, Default)]
 pub struct SseFrameParser {
-    pending: String,
+    pending: Vec<u8>,
     current: SseFrame,
     data_lines: Vec<String>,
     saw_any: bool,
+    /// Number of complete comment-only lines seen while parsing the current
+    /// push, used by callers to recognize a keep-alive chunk.
+    completed_comments: usize,
 }
 
 impl SseFrameParser {
@@ -99,17 +103,26 @@ impl SseFrameParser {
         Self::default()
     }
 
+    /// Number of complete SSE comment lines consumed by the last [`Self::push`].
+    #[must_use]
+    pub fn completed_comments(&self) -> usize {
+        self.completed_comments
+    }
+
     /// Feed a raw chunk and return only frames terminated by a blank line.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
-        self.pending.push_str(&String::from_utf8_lossy(bytes));
+        self.pending.extend_from_slice(bytes);
         let mut frames = Vec::new();
         let mut consumed = 0;
-        for line in self.pending.split_inclusive('\n') {
-            if !line.ends_with('\n') {
+        self.completed_comments = 0;
+        let lines = self.pending.split_inclusive(|b| *b == b'\n');
+        for line in lines {
+            if !line.ends_with(b"\n") {
                 break;
             }
             consumed += line.len();
-            let line = line.trim_end_matches(['\n', '\r']);
+            let line = String::from_utf8_lossy(&line[..line.len() - 1]);
+            let line: &str = line.trim_end_matches('\r');
             if line.is_empty() {
                 if self.saw_any {
                     self.current.data = Some(self.data_lines.join("\n"));
@@ -128,6 +141,7 @@ impl SseFrameParser {
                 continue;
             }
             if line.starts_with(':') {
+                self.completed_comments += 1;
                 continue;
             }
             let (name, value) = match line.split_once(':') {
@@ -325,15 +339,27 @@ pub async fn readback_page(
 /// Resume an SSE tail from `cursor`, sending `Last-Event-ID` when resuming.
 ///
 /// Returns the first chunk of parsed frames together with the reconnect delay
-/// advertised by the server (`live.config`) and the HTTP status. Callers own
-/// the response body stream and can drop it to disconnect; reconnect by
-/// calling this again with the same `cursor` updated only by durable frames.
+/// advertised by the server (`live.config`), the HTTP status, the response body
+/// stream, and its live parser. Pass that parser to every subsequent
+/// [`next_sse_chunk`] call so partial frames and multibyte characters survive
+/// across body chunks. Callers own the stream and can drop it to disconnect;
+/// reconnect by calling this again with the same `cursor` updated only by
+/// durable frames.
 pub async fn open_sse_tail(
     app: &Router,
     headers: &HeaderMap,
     session_id: &str,
     cursor: i64,
-) -> Result<(StatusCode, u64, axum::body::BodyDataStream, Vec<SseFrame>), RealtimeError> {
+) -> Result<
+    (
+        StatusCode,
+        u64,
+        axum::body::BodyDataStream,
+        SseFrameParser,
+        Vec<SseFrame>,
+    ),
+    RealtimeError,
+> {
     let mut request_headers = headers.clone();
     // Never let an inherited header override the caller's explicit cursor.
     request_headers.remove(HeaderName::from_static("last-event-id"));
@@ -381,13 +407,10 @@ pub async fn open_sse_tail(
         };
         let frames = parser.push(chunk.as_ref());
         if frames.is_empty() {
-            // A comment-only keep-alive frame needs no event ID or data.
-            if chunk
-                .as_ref()
-                .iter()
-                .all(|b| *b == b':' || b.is_ascii_whitespace())
-            {
-                return Ok((status, 1000, stream, Vec::new()));
+            // Complete comment-only keep-alives (e.g. `: keep-alive`) need no
+            // event ID or data; incomplete bytes stay buffered in the parser.
+            if parser.completed_comments() > 0 {
+                return Ok((status, 1000, stream, parser, Vec::new()));
             }
             continue;
         }
@@ -395,19 +418,17 @@ pub async fn open_sse_tail(
             .iter()
             .find_map(|frame| frame.retry_ms)
             .unwrap_or(1000);
-        return Ok((status, retry_ms, stream, frames));
+        return Ok((status, retry_ms, stream, parser, frames));
     }
 }
 
-/// Read the next chunk of SSE frames from an open tail.
+/// Read the next chunk of SSE frames from an open tail using a fresh parser.
 ///
-/// Returns `Ok(vec![])` only for a live keep-alive/comment chunk; stream
-/// closure is reported as a transport error so callers can reconnect.
-///
-/// Initial incomplete bytes in a streamed response chunk are buffered until
-/// the next chunk completes them. Callers that own the `BodyDataStream` should
-/// pass a parser across consecutive `next_sse_chunk` calls when partial frames
-/// are possible.
+/// Prefer [`next_sse_chunk_with_parser`] with the parser returned by
+/// [`open_sse_tail`] or [`resume_from_cursor`], which preserves partial frame
+/// bytes across body chunks. Returns `Ok(vec![])` only for a live
+/// keep-alive/comment chunk; stream closure is a transport error so callers
+/// can reconnect.
 pub async fn next_sse_chunk(
     stream: &mut axum::body::BodyDataStream,
     timeout: Duration,
@@ -434,13 +455,9 @@ pub async fn next_sse_chunk_with_parser(
         if !frames.is_empty() {
             return Ok(frames);
         }
-        // A comment-only keep-alive chunk is a live event; partial field bytes
+        // A completed comment line is a live keep-alive; partial frame bytes
         // stay buffered in the parser for the next chunk.
-        if chunk
-            .as_ref()
-            .iter()
-            .all(|b| *b == b':' || b.is_ascii_whitespace())
-        {
+        if parser.completed_comments() > 0 {
             return Ok(Vec::new());
         }
     }
@@ -463,6 +480,7 @@ pub async fn resume_from_cursor(
         Vec<EventRecord>,
         i64,
         axum::body::BodyDataStream,
+        SseFrameParser,
         Vec<SseFrame>,
         u64,
     ),
@@ -498,8 +516,9 @@ pub async fn resume_from_cursor(
             next_after: expected,
         });
     }
-    let (_, retry_ms, stream, frames) = open_sse_tail(app, headers, session_id, expected).await?;
-    Ok((events, expected, stream, frames, retry_ms))
+    let (_, retry_ms, stream, parser, frames) =
+        open_sse_tail(app, headers, session_id, expected).await?;
+    Ok((events, expected, stream, parser, frames, retry_ms))
 }
 
 /// Helper for tests and headless consumers: returns `Some(())` for a live
