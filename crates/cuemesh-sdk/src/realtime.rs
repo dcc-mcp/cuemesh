@@ -16,7 +16,7 @@ use std::{collections::HashSet, time::Duration};
 use tower::ServiceExt;
 
 /// Sse frame parsed from the existing server SSE response body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SseFrame {
     /// Value of the `id:` field, if present (`None` for `live.config` and keep-alives).
     pub id: Option<String>,
@@ -28,10 +28,11 @@ pub struct SseFrame {
     pub retry_ms: Option<u64>,
 }
 
-/// Parse SSE frames from a raw byte buffer.
+/// Parse complete SSE frames from a raw byte buffer.
 ///
 /// Frames are separated by a blank line; `:` lines are comments (keep-alives).
-/// Unrecognized or incomplete trailing lines are ignored, as in standard SSE.
+/// Unrecognized fields and trailing bytes without a blank-line terminator are
+/// ignored, as in standard SSE, so a partial frame cannot be emitted early.
 #[must_use]
 pub fn parse_sse_frames(bytes: &[u8]) -> Vec<SseFrame> {
     let mut frames = Vec::new();
@@ -41,7 +42,7 @@ pub fn parse_sse_frames(bytes: &[u8]) -> Vec<SseFrame> {
         data: None,
         retry_ms: None,
     };
-    let mut data_lines: Vec<&str> = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
     let mut saw_any = false;
     let text = String::from_utf8_lossy(bytes);
     for line in text.lines() {
@@ -63,8 +64,7 @@ pub fn parse_sse_frames(bytes: &[u8]) -> Vec<SseFrame> {
             }
             continue;
         }
-        if let Some(field) = line.strip_prefix(':') {
-            let _ = field;
+        if line.starts_with(':') {
             continue;
         }
         let (name, value) = match line.split_once(':') {
@@ -74,17 +74,78 @@ pub fn parse_sse_frames(bytes: &[u8]) -> Vec<SseFrame> {
         match name {
             "id" if !value.contains('\0') => current.id = Some(value.to_owned()),
             "event" => current.event = Some(value.to_owned()),
-            "data" => data_lines.push(value),
+            "data" => data_lines.push(value.to_owned()),
             "retry" => current.retry_ms = value.parse::<u64>().ok(),
             _ => {}
         }
         saw_any = true;
     }
-    if saw_any {
-        current.data = Some(data_lines.join("\n"));
-        frames.push(current);
-    }
     frames
+}
+
+/// Incremental SSE frame parser that retains unfinished trailing bytes until
+/// the next chunk supplies a blank-line terminator.
+#[derive(Clone, Debug, Default)]
+pub struct SseFrameParser {
+    pending: String,
+    current: SseFrame,
+    data_lines: Vec<String>,
+    saw_any: bool,
+}
+
+impl SseFrameParser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed a raw chunk and return only frames terminated by a blank line.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
+        self.pending.push_str(&String::from_utf8_lossy(bytes));
+        let mut frames = Vec::new();
+        let mut consumed = 0;
+        for line in self.pending.split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break;
+            }
+            consumed += line.len();
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                if self.saw_any {
+                    self.current.data = Some(self.data_lines.join("\n"));
+                    frames.push(std::mem::replace(
+                        &mut self.current,
+                        SseFrame {
+                            id: None,
+                            event: None,
+                            data: None,
+                            retry_ms: None,
+                        },
+                    ));
+                    self.data_lines.clear();
+                    self.saw_any = false;
+                }
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (name, value) = match line.split_once(':') {
+                Some((name, value)) => (name, value.strip_prefix(' ').unwrap_or(value)),
+                None => (line, ""),
+            };
+            match name {
+                "id" if !value.contains('\0') => self.current.id = Some(value.to_owned()),
+                "event" => self.current.event = Some(value.to_owned()),
+                "data" => self.data_lines.push(value.to_owned()),
+                "retry" => self.current.retry_ms = value.parse::<u64>().ok(),
+                _ => {}
+            }
+            self.saw_any = true;
+        }
+        self.pending.drain(..consumed);
+        frames
+    }
 }
 
 /// Durable event record from `/api/v1/sessions/{id}/events.json`.
@@ -274,6 +335,8 @@ pub async fn open_sse_tail(
     cursor: i64,
 ) -> Result<(StatusCode, u64, axum::body::BodyDataStream, Vec<SseFrame>), RealtimeError> {
     let mut request_headers = headers.clone();
+    // Never let an inherited header override the caller's explicit cursor.
+    request_headers.remove(HeaderName::from_static("last-event-id"));
     if cursor >= 0 {
         let value = HeaderValue::from_str(&cursor.to_string())
             .map_err(|e| RealtimeError::Transport(format!("invalid Last-Event-ID: {e}")))?;
@@ -305,35 +368,82 @@ pub async fn open_sse_tail(
         )));
     }
     let mut stream = response.into_body().into_data_stream();
+    let mut parser = SseFrameParser::new();
     // `live.config` is the first frame; it carries `retry` and no event ID.
-    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .map_err(|_| RealtimeError::Transport("SSE config frame timed out".into()))?
-        .transpose()
-        .map_err(|e| RealtimeError::Transport(format!("SSE body error: {e}")))?;
-    let frames = first
-        .map(|chunk| parse_sse_frames(chunk.as_ref()))
-        .unwrap_or_default();
-    let retry_ms = frames
-        .iter()
-        .find_map(|frame| frame.retry_ms)
-        .unwrap_or(1000);
-    Ok((status, retry_ms, stream, frames))
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .map_err(|_| RealtimeError::Transport("SSE config frame timed out".into()))?
+            .transpose()
+            .map_err(|e| RealtimeError::Transport(format!("SSE body error: {e}")))?;
+        let Some(chunk) = chunk else {
+            return Err(RealtimeError::Transport("SSE stream closed".into()));
+        };
+        let frames = parser.push(chunk.as_ref());
+        if frames.is_empty() {
+            // A comment-only keep-alive frame needs no event ID or data.
+            if chunk
+                .as_ref()
+                .iter()
+                .all(|b| *b == b':' || b.is_ascii_whitespace())
+            {
+                return Ok((status, 1000, stream, Vec::new()));
+            }
+            continue;
+        }
+        let retry_ms = frames
+            .iter()
+            .find_map(|frame| frame.retry_ms)
+            .unwrap_or(1000);
+        return Ok((status, retry_ms, stream, frames));
+    }
 }
 
 /// Read the next chunk of SSE frames from an open tail.
+///
+/// Returns `Ok(vec![])` only for a live keep-alive/comment chunk; stream
+/// closure is reported as a transport error so callers can reconnect.
+///
+/// Initial incomplete bytes in a streamed response chunk are buffered until
+/// the next chunk completes them. Callers that own the `BodyDataStream` should
+/// pass a parser across consecutive `next_sse_chunk` calls when partial frames
+/// are possible.
 pub async fn next_sse_chunk(
     stream: &mut axum::body::BodyDataStream,
     timeout: Duration,
 ) -> Result<Vec<SseFrame>, RealtimeError> {
-    let chunk = tokio::time::timeout(timeout, stream.next())
-        .await
-        .map_err(|_| RealtimeError::Transport("SSE chunk timed out".into()))?
-        .transpose()
-        .map_err(|e| RealtimeError::Transport(format!("SSE body error: {e}")))?;
-    Ok(chunk
-        .map(|bytes| parse_sse_frames(bytes.as_ref()))
-        .unwrap_or_default())
+    next_sse_chunk_with_parser(stream, &mut SseFrameParser::new(), timeout).await
+}
+
+/// Chunk reader with caller-owned incremental parser state for split SSE frames.
+pub async fn next_sse_chunk_with_parser(
+    stream: &mut axum::body::BodyDataStream,
+    parser: &mut SseFrameParser,
+    timeout: Duration,
+) -> Result<Vec<SseFrame>, RealtimeError> {
+    loop {
+        let chunk = tokio::time::timeout(timeout, stream.next())
+            .await
+            .map_err(|_| RealtimeError::Transport("SSE chunk timed out".into()))?
+            .transpose()
+            .map_err(|e| RealtimeError::Transport(format!("SSE body error: {e}")))?;
+        let Some(chunk) = chunk else {
+            return Err(RealtimeError::Transport("SSE stream closed".into()));
+        };
+        let frames = parser.push(chunk.as_ref());
+        if !frames.is_empty() {
+            return Ok(frames);
+        }
+        // A comment-only keep-alive chunk is a live event; partial field bytes
+        // stay buffered in the parser for the next chunk.
+        if chunk
+            .as_ref()
+            .iter()
+            .all(|b| *b == b':' || b.is_ascii_whitespace())
+        {
+            return Ok(Vec::new());
+        }
+    }
 }
 
 /// Bounded tail catch-up: replay from `cursor` via `/events.json`, verify no
@@ -358,27 +468,38 @@ pub async fn resume_from_cursor(
     ),
     RealtimeError,
 > {
-    let page = readback_page(app, headers, session_id, cursor, max_replay + 1).await?;
-    if page.events.len() > max_replay {
-        return Err(RealtimeError::SnapshotRequired {
-            gap_after: cursor,
-            next_after: page.next_after,
-        });
-    }
-    match reconcile_readback(cursor, &page) {
-        RecoveryOutcome::SnapshotRequired {
-            gap_after,
-            next_after,
-        } => Err(RealtimeError::SnapshotRequired {
-            gap_after,
-            next_after,
-        }),
-        RecoveryOutcome::Contiguous { cursor: resumed } => {
-            let (_, retry_ms, stream, frames) =
-                open_sse_tail(app, headers, session_id, resumed).await?;
-            Ok((page.events, resumed, stream, frames, retry_ms))
+    let mut events = Vec::new();
+    let mut expected = cursor;
+    loop {
+        let page = readback_page(app, headers, session_id, expected, max_replay + 1).await?;
+        match reconcile_readback(expected, &page) {
+            RecoveryOutcome::SnapshotRequired {
+                gap_after,
+                next_after,
+            } => {
+                return Err(RealtimeError::SnapshotRequired {
+                    gap_after,
+                    next_after,
+                })
+            }
+            RecoveryOutcome::Contiguous { cursor: resumed } => {
+                let full_page = page.events.len() >= 128;
+                events.extend(page.events);
+                expected = resumed;
+                if events.len() > max_replay || !full_page {
+                    break;
+                }
+            }
         }
     }
+    if events.len() > max_replay {
+        return Err(RealtimeError::SnapshotRequired {
+            gap_after: cursor,
+            next_after: expected,
+        });
+    }
+    let (_, retry_ms, stream, frames) = open_sse_tail(app, headers, session_id, expected).await?;
+    Ok((events, expected, stream, frames, retry_ms))
 }
 
 /// Helper for tests and headless consumers: returns `Some(())` for a live

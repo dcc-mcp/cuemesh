@@ -5,20 +5,22 @@
 //! consume one isolated on-disk CueMesh database, with no new broker,
 //! scheduler, storage, or publication path.
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use cuemesh_core::{Directory, EventRecord, SessionRecord};
 use cuemesh_manifest::{ManifestSet, TeamManifest};
 use cuemesh_persist::{SqliteStore, Store};
 use cuemesh_sdk::{
     realtime::{
         next_sse_chunk, open_sse_tail, parse_sse_frames, readback_page, reconcile_readback,
-        resume_from_cursor, RealtimeError, RecoveryOutcome, ReplayCursor, SseFrame,
+        resume_from_cursor, RealtimeError, RecoveryOutcome, ReplayCursor, SseFrame, SseFrameParser,
     },
     CuemeshEmbedded, EmbeddedConfig,
 };
 use cuemesh_server::{router, AppState};
+use futures_util::StreamExt;
 use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
+use tower::ServiceExt;
 
 fn now() -> String {
     "2027-01-02T00:00:00Z".into()
@@ -84,15 +86,17 @@ async fn append(state: &AppState, session_id: &str, event_type: &str, data: serd
         .expect("append durable event");
 }
 
-fn durable_frames(frames: &[SseFrame]) -> Vec<(i64, String, String)> {
+fn durable_frames(frames: &[SseFrame]) -> Vec<(i64, String, String, serde_json::Value)> {
     frames
         .iter()
         .filter_map(|frame| {
             let seq = frame.id.as_deref()?.parse::<i64>().ok()?;
+            let data = serde_json::from_str(frame.data.as_deref()?).expect("valid SSE JSON");
             Some((
                 seq,
                 frame.event.clone().unwrap_or_default(),
                 frame.data.clone().unwrap_or_default(),
+                data,
             ))
         })
         .collect()
@@ -102,7 +106,7 @@ fn durable_frames(frames: &[SseFrame]) -> Vec<(i64, String, String)> {
 async fn collect_durable(
     stream: &mut axum::body::BodyDataStream,
     expected: usize,
-) -> Vec<(i64, String, String)> {
+) -> Vec<(i64, String, String, serde_json::Value)> {
     let mut collected = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while collected.len() < expected {
@@ -119,6 +123,24 @@ async fn collect_durable(
     collected
 }
 
+fn apply_live_frames(
+    events: &[(i64, String, String, serde_json::Value)],
+    cursor: &mut ReplayCursor,
+    received: &mut Vec<(i64, String, serde_json::Value)>,
+) {
+    for (seq, event_type, raw, data) in events {
+        let frame = SseFrame {
+            id: Some(seq.to_string()),
+            event: Some(event_type.clone()),
+            data: Some(raw.clone()),
+            retry_ms: None,
+        };
+        if let Some(seq) = cursor.apply_frame(&frame) {
+            received.push((seq, event_type.clone(), data.clone()));
+        }
+    }
+}
+
 /// Both clients observe identical durable progress, approval, receipt and
 /// artifact events; client A disconnects mid-stream and resumes via bounded
 /// readback + `Last-Event-ID` with zero lost or duplicated durable events.
@@ -133,8 +155,8 @@ async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
 
     let mut sdk_cursor = ReplayCursor::new(-1);
     let mut ui_cursor = ReplayCursor::new(-1);
-    let mut sdk_received = Vec::new();
-    let mut ui_received = Vec::new();
+    let mut sdk_received: Vec<(i64, String, serde_json::Value)> = Vec::new();
+    let mut ui_received: Vec<(i64, String, serde_json::Value)> = Vec::new();
 
     // Both clients start with an authoritative live tail.
     let (_, retry_ms, mut sdk_tail, sdk_initial) = open_sse_tail(&app, &headers, session, -1)
@@ -172,7 +194,7 @@ async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
     ] {
         for frame in frames {
             if let Some(seq) = cursor.apply_frame(frame) {
-                received.push(seq);
+                received.push((seq, String::new(), serde_json::Value::Null));
             }
         }
     }
@@ -184,19 +206,14 @@ async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
         (&sdk_chunk, &mut sdk_cursor, &mut sdk_received),
         (&ui_chunk, &mut ui_cursor, &mut ui_received),
     ] {
-        for (seq, _, _) in events {
-            if let Some(seq) = cursor.apply_frame(&SseFrame {
-                id: Some(seq.to_string()),
-                event: None,
-                data: None,
-                retry_ms: None,
-            }) {
-                received.push(seq);
-            }
-        }
+        apply_live_frames(events, cursor, received);
     }
-    assert_eq!(sdk_received, vec![0, 1]);
-    assert_eq!(ui_received, vec![0, 1]);
+    let first_two = vec![
+        (0, "prompt.delta".to_string(), progress.clone()),
+        (1, "prompt.approval.requested".to_string(), approval.clone()),
+    ];
+    assert_eq!(sdk_received, first_two);
+    assert_eq!(ui_received, first_two);
 
     // Client A (headless Rust SDK) stops/disconnects; client B stays connected.
     drop(sdk_tail);
@@ -216,19 +233,13 @@ async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
     // UI client receives the offline window live, in order, exactly once.
     let ui_live = collect_durable(&mut ui_tail, 3).await;
     assert_eq!(
-        ui_live.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(),
+        ui_live
+            .iter()
+            .map(|(seq, _, _, _)| *seq)
+            .collect::<Vec<_>>(),
         vec![2, 3, 4]
     );
-    for (seq, _, _) in &ui_live {
-        if let Some(seq) = ui_cursor.apply_frame(&SseFrame {
-            id: Some(seq.to_string()),
-            event: None,
-            data: None,
-            retry_ms: None,
-        }) {
-            ui_received.push(seq);
-        }
-    }
+    apply_live_frames(&ui_live, &mut ui_cursor, &mut ui_received);
 
     // Headless client reconnects via bounded readback + Last-Event-ID.
     let (replayed, resumed, mut sdk_tail, sdk_initial, _) =
@@ -253,20 +264,15 @@ async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
             retry_ms: None,
         };
         if let Some(seq) = sdk_cursor.apply_frame(&replay_frame) {
-            sdk_received.push(seq);
+            sdk_received.push((seq, event.event_type.clone(), event.data.clone()));
         }
         // Replay of the same durable event must be idempotent in consumer state.
         assert_eq!(sdk_cursor.apply_frame(&replay_frame), None);
     }
 
     // A post-reconnect live event is observed by both clients exactly once.
-    append(
-        &state,
-        session,
-        "prompt.completed",
-        json!({"kind":"completed"}),
-    )
-    .await;
+    let completed = json!({"kind":"completed"});
+    append(&state, session, "prompt.completed", completed.clone()).await;
     let sdk_live = collect_durable(&mut sdk_tail, 1).await;
     let ui_final = collect_durable(&mut ui_tail, 1).await;
     assert_eq!(sdk_live.len(), 1);
@@ -275,19 +281,21 @@ async fn two_clients_reconnect_without_lost_or_duplicated_durable_events() {
         (&sdk_live, &mut sdk_cursor, &mut sdk_received),
         (&ui_final, &mut ui_cursor, &mut ui_received),
     ] {
-        for (seq, _, _) in events {
-            if let Some(seq) = cursor.apply_frame(&SseFrame {
-                id: Some(seq.to_string()),
-                event: None,
-                data: None,
-                retry_ms: None,
-            }) {
-                received.push(seq);
-            }
-        }
+        apply_live_frames(events, cursor, received);
     }
 
-    let expected = vec![0, 1, 2, 3, 4, 5];
+    let expected = vec![
+        (0, "prompt.delta".to_string(), progress),
+        (1, "prompt.approval.requested".to_string(), approval),
+        (
+            2,
+            "prompt.approval.resolved".to_string(),
+            json!({"decision":"approved"}),
+        ),
+        (3, "run.receipt".to_string(), receipt),
+        (4, "artifact.updated".to_string(), artifact),
+        (5, "prompt.completed".to_string(), completed),
+    ];
     assert_eq!(sdk_received, expected);
     assert_eq!(ui_received, expected);
     assert_eq!(sdk_cursor.value(), 5);
@@ -369,6 +377,74 @@ async fn cursor_gap_and_replay_bound_require_snapshot_recovery() {
             next_after: 3
         })
     ));
+
+    // A gap beyond the first 128-event page must also be detected before SSE opens.
+    let dir_paged = tempfile::tempdir().expect("tempdir");
+    let db_paged = dir_paged.path().join("cuemesh.db");
+    let paged_state = fixture_state(&db_paged, "session-paged").await;
+    let paged_app = router(paged_state.clone());
+    {
+        let mut raw = rusqlite::Connection::open(&db_paged).expect("open raw sqlite");
+        let tx = raw.transaction().expect("transaction");
+        for seq in -1..127 {
+            tx.execute(
+                "INSERT INTO events(id, session_id, seq, event_type, data_json, created_at)
+                 VALUES (?1, 'session-paged', ?2, 'prompt.delta', '{}', ?3)",
+                rusqlite::params![format!("evt-paged-{seq}"), seq, now()],
+            )
+            .expect("insert contiguous event");
+        }
+        tx.execute(
+            "INSERT INTO events(id, session_id, seq, event_type, data_json, created_at)
+             VALUES ('evt-paged-129', 'session-paged', 129, 'prompt.delta', '{}', ?1)",
+            [now()],
+        )
+        .expect("insert gap event");
+        tx.commit().expect("commit");
+    }
+    assert!(matches!(
+        resume_from_cursor(&paged_app, &headers, "session-paged", -1, 256).await,
+        Err(RealtimeError::SnapshotRequired {
+            gap_after: 126,
+            next_after: 129
+        })
+    ));
+    drop(paged_app);
+    drop(paged_state);
+
+    // A contiguous backlog of 129 events exceeds max_replay=128 even across pages.
+    let dir_backlog = tempfile::tempdir().expect("tempdir");
+    let db_backlog = dir_backlog.path().join("cuemesh.db");
+    let backlog_state = fixture_state(&db_backlog, "session-backlog").await;
+    let backlog_app = router(backlog_state.clone());
+    {
+        let mut raw = rusqlite::Connection::open(&db_backlog).expect("open raw sqlite");
+        let tx = raw.transaction().expect("transaction");
+        for seq in 0..129 {
+            tx.execute(
+                "INSERT INTO events(id, session_id, seq, event_type, data_json, created_at)
+                 VALUES (?1, 'session-backlog', ?2, 'prompt.delta', '{}', ?3)",
+                rusqlite::params![format!("evt-backlog-{seq}"), seq, now()],
+            )
+            .expect("insert backlog event");
+        }
+        tx.commit().expect("commit");
+    }
+    assert!(matches!(
+        resume_from_cursor(&backlog_app, &headers, "session-backlog", -1, 128).await,
+        Err(RealtimeError::SnapshotRequired {
+            gap_after: -1,
+            next_after: 128
+        })
+    ));
+    let (replayed, resumed, mut tail, _, _) =
+        resume_from_cursor(&backlog_app, &headers, "session-backlog", -1, 129)
+            .await
+            .expect("paged resume");
+    assert_eq!(replayed.len(), 129);
+    assert_eq!(resumed, 128);
+    assert_eq!(replayed.last().map(|event| event.seq), Some(128));
+    tail.next().await;
 }
 
 /// Existing owner token authorization and account isolation still apply to
@@ -376,12 +452,22 @@ async fn cursor_gap_and_replay_bound_require_snapshot_recovery() {
 #[tokio::test]
 async fn sdk_replay_and_sse_respect_existing_authorization_and_account_boundary() {
     let dir = tempfile::tempdir().expect("tempdir");
+    // Provision a real isolated account before AppState loads the registry, so
+    // the router's own registry authenticates it and opens its isolated scope.
+    let accounts_dir = dir.path().join("accounts");
+    let (_, foreign_token) = cuemesh_server::accounts::AccountRegistry::new(
+        Some(accounts_dir.clone()),
+        uuid::Uuid::new_v4(),
+    )
+    .create_account("foreign", None, Default::default(), false)
+    .expect("provision isolated account");
     let state = fixture_state_with_token(
         &dir.path().join("cuemesh.db"),
         "session-auth",
         Some("owner-token".into()),
     )
-    .await;
+    .await
+    .with_accounts_directory(accounts_dir);
     let app = router(state.clone());
     append(
         &state,
@@ -393,7 +479,37 @@ async fn sdk_replay_and_sse_respect_existing_authorization_and_account_boundary(
 
     let unauthorized = HeaderMap::new();
     let owner = bearer("owner-token");
-    let foreign_account = bearer("cm_acct_foreign");
+    let foreign_account = bearer(&foreign_token);
+    let invalid_account = bearer("cm_acct_unprovisioned");
+
+    // A valid account token authenticates, but its isolated store has no owner session.
+    let me = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/api/v1/accounts/me")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {foreign_token}"),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("accounts/me request");
+    assert_eq!(me.status(), StatusCode::OK);
+    let mut owner_headers = owner.clone();
+    owner_headers.insert(
+        HeaderName::from_static("last-event-id"),
+        HeaderValue::from_static("10"),
+    );
+    // An inherited Last-Event-ID must not override an explicit cursor of -1.
+    let (_, _, inherited_tail, _) = open_sse_tail(&app, &owner_headers, "session-auth", -1)
+        .await
+        .expect("SSE from beginning despite inherited header");
+    let mut beginning = inherited_tail;
+    let beginning_frames = collect_durable(&mut beginning, 1).await;
+    assert_eq!(beginning_frames[0].0, 0);
+    drop(beginning);
 
     assert!(matches!(
         readback_page(&app, &unauthorized, "session-auth", -1, 16).await,
@@ -403,14 +519,16 @@ async fn sdk_replay_and_sse_respect_existing_authorization_and_account_boundary(
         open_sse_tail(&app, &unauthorized, "session-auth", -1).await,
         Err(RealtimeError::Transport(msg)) if msg.contains("401")
     ));
-    assert!(matches!(
-        readback_page(&app, &foreign_account, "session-auth", -1, 16).await,
-        Err(RealtimeError::Transport(msg)) if msg.contains("401") || msg.contains("403")
-    ));
-    assert!(matches!(
-        open_sse_tail(&app, &foreign_account, "session-auth", -1).await,
-        Err(RealtimeError::Transport(msg)) if msg.contains("401") || msg.contains("403")
-    ));
+    for headers in [&foreign_account, &invalid_account] {
+        assert!(matches!(
+            readback_page(&app, headers, "session-auth", -1, 16).await,
+            Err(RealtimeError::Transport(msg)) if msg.contains("404") || msg.contains("401") || msg.contains("403")
+        ));
+        assert!(matches!(
+            open_sse_tail(&app, headers, "session-auth", -1).await,
+            Err(RealtimeError::Transport(msg)) if msg.contains("404") || msg.contains("401") || msg.contains("403")
+        ));
+    }
 
     let page = readback_page(&app, &owner, "session-auth", -1, 16)
         .await
@@ -438,6 +556,61 @@ fn parse_sse_frames_and_cursor_dedupe_duplicates_and_control_frames() {
         .collect();
     assert_eq!(accepted, vec![0, 1]);
     assert_eq!(cursor.value(), 1);
+}
+
+/// Incomplete trailing frames are not emitted, and incremental chunks retain
+/// partial bytes until the terminating blank line arrives.
+#[test]
+fn sse_parser_ignores_incomplete_frames_and_reassembles_incremental_chunks() {
+    assert!(parse_sse_frames(b"id: 12\ndata: {\"n\":").is_empty());
+
+    let mut parser = SseFrameParser::new();
+    assert!(parser.push(b"id: 12\ndata: {\"n\":").is_empty());
+    let frames = parser.push(b"12}\n\n");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].id.as_deref(), Some("12"));
+    assert_eq!(frames[0].data.as_deref(), Some("{\"n\":12}"));
+    let mut cursor = ReplayCursor::new(11);
+    assert_eq!(cursor.apply_frame(&frames[0]), Some(12));
+    assert_eq!(cursor.value(), 12);
+}
+
+/// Stream closure is surfaced as a transport error instead of an empty frame
+/// list indistinguishable from a live keep-alive chunk.
+#[tokio::test]
+async fn closed_sse_stream_is_reported_as_transport_error() {
+    let app = axum::Router::new().route(
+        "/events",
+        axum::routing::get(|| async {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = tx.send(());
+            });
+            let stream = futures_util::stream::once(async move {
+                let _ = rx.await;
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b""))
+            });
+            axum::body::Body::from_stream(stream)
+        }),
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::get("/events")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("keep-alive response");
+    let mut stream = response.into_body().into_data_stream();
+    let frames = next_sse_chunk(&mut stream, Duration::from_secs(1))
+        .await
+        .expect("empty frame chunk");
+    assert!(frames.is_empty());
+    assert!(matches!(
+        next_sse_chunk(&mut stream, Duration::from_secs(1)).await,
+        Err(RealtimeError::Transport(msg)) if msg.contains("closed")
+    ));
 }
 
 /// The real embedded SDK server participates in the same SSE contract, with
