@@ -22,7 +22,7 @@ def sample_manifest():
         "contract_version": "cuemesh-automation/v1",
         "domains": {
             "schedules": {
-                "evidence_tier": "e2e_dual_client",
+                "evidence_tier": "unit",
                 "positive_test": "test_pos",
                 "negative_test": "test_neg",
             }
@@ -60,6 +60,9 @@ class CapabilityCoverageTests(unittest.TestCase):
         self.assertTrue(report["ok"], report["violations"])
         self.assertEqual(report["discovered_tools"], 1)
         self.assertEqual(report["covered_tools"], 1)
+        self.assertEqual(report["executed_tools"], 0)
+        self.assertEqual(report["by_inheritance"], {"domain": 1, "operation": 0})
+        self.assertEqual(report["operations"]["create_schedule"]["status"], "inherited_domain_only")
         self.assertEqual(report["restricted_checked"], 1)
 
     def test_unmapped_tool_fails_closed(self):
@@ -128,6 +131,116 @@ class CapabilityCoverageTests(unittest.TestCase):
         )
         self.assertFalse(report["ok"])
         self.assertTrue(any("changed reason" in v for v in report["violations"]))
+
+    def test_named_operation_execution_distinguishes_inheritance(self):
+        manifest = sample_manifest()
+        manifest["restricted"] = {}
+        manifest["tools"]["create_schedule"] = {
+            "evidence_tier": "e2e_dual_client",
+            "positive_test": "case::positive",
+            "negative_test": "case::negative",
+        }
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        execution = {
+            "ok": True,
+            "cases": [
+                {
+                    "case": "create_roundtrip",
+                    "status": "passed",
+                    "evidence_tier": "fixture_loopback",
+                    "operations": {"create_schedule": "passed"},
+                }
+            ],
+        }
+        report = coverage.evaluate_coverage(
+            sample_inventory([tool]),
+            manifest,
+            execution_reports=[execution],
+        )
+        self.assertTrue(report["ok"], report["violations"])
+        self.assertEqual(report["executed_tools"], 1)
+        self.assertEqual(report["by_inheritance"], {"domain": 0, "operation": 1})
+        self.assertEqual(
+            report["operations"]["create_schedule"]["observed_cases"],
+            ["create_roundtrip:passed"],
+        )
+
+    def test_skipped_or_failed_execution_never_counts_as_covered(self):
+        manifest = sample_manifest()
+        manifest["restricted"] = {}
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        for status in ("skipped", "failed", "error"):
+            with self.subTest(status=status):
+                execution = {
+                    "ok": status == "skipped",
+                    "cases": [
+                        {
+                            "case": "create_roundtrip",
+                            "status": status,
+                            "evidence_tier": "fixture_loopback",
+                            "operations": {"create_schedule": status},
+                        }
+                    ],
+                }
+                report = coverage.evaluate_coverage(
+                    sample_inventory([tool]),
+                    manifest,
+                    execution_reports=[execution],
+                )
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["executed_tools"], 0)
+                self.assertEqual(
+                    report["operations"]["create_schedule"]["status"],
+                    "execution_failed_or_skipped",
+                )
+                self.assertTrue(
+                    any("no successful named execution" in v for v in report["violations"])
+                )
+
+    def test_invalid_manifest_and_execution_reports_fail_closed(self):
+        tool = {
+            "name": "create_schedule",
+            "description": "Create a schedule",
+            "domain": "schedules",
+            "required_scope": "agent_turn",
+            "input_schema": {"type": "object"},
+        }
+        manifest = sample_manifest()
+        manifest["domains"]["schedules"]["evidence_tier"] = "unproven"
+        report = coverage.evaluate_coverage(sample_inventory([tool]), manifest)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("invalid evidence_tier" in v for v in report["violations"]))
+
+        manifest = sample_manifest()
+        report = coverage.evaluate_coverage(
+            sample_inventory([tool]),
+            manifest,
+            execution_reports=[
+                {"ok": True, "cases": [{"case": "c", "status": "passed", "operations": {}}]}
+            ],
+        )
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("no per-operation outcomes" in v for v in report["violations"]))
+
+        report = coverage.evaluate_coverage(
+            sample_inventory([tool]),
+            manifest,
+            execution_reports=[{"ok": False, "cases": []}],
+        )
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("not ok" in v for v in report["violations"]))
 
 
 if __name__ == "__main__":

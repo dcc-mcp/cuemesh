@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "contract_version": "cuemesh-automation/v1",
-  "note": "Maps live discovered cuemesh_automation capabilities to executable positive and negative/denial tests. Counts are computed dynamically from the live inventory.",
+  "note": "Maps live discovered cuemesh_automation capabilities to executable positive and negative/denial tests. Counts are computed dynamically from the live inventory. Domain mappings are contract inventory only; per-operation overrides with executed case evidence distinguish named executed tests from domain inheritance.",
   "domains": {
     "schedules": {
-      "evidence_tier": "e2e_dual_client",
+      "evidence_tier": "unit",
       "transports": ["mcp", "http", "sdk"],
-      "positive_test": "tests/e2e/capability-conformance.py::test_schedule_roundtrip_dual_client",
-      "negative_test": "tests/e2e/capability-conformance.py::test_schedule_denials_and_invalid_input"
+      "positive_test": "crates/cuemesh-server/src/automation_mcp.rs::tests",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::tests"
     },
     "conversations": {
       "evidence_tier": "unit",
@@ -52,10 +52,10 @@
       "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::tests"
     },
     "capabilities": {
-      "evidence_tier": "e2e_dual_client",
+      "evidence_tier": "unit",
       "transports": ["mcp", "http", "sdk"],
-      "positive_test": "tests/e2e/capability-conformance.py::test_capabilities_discovery_dual_client",
-      "negative_test": "tests/e2e/capability-conformance.py::test_unauthenticated_requests_rejected"
+      "positive_test": "crates/cuemesh-server/src/automation_mcp.rs::public_inventory_reflects_registered_tools_and_scope_restrictions",
+      "negative_test": "crates/cuemesh-server/src/automation_mcp.rs::public_inventory_reflects_registered_tools_and_scope_restrictions"
     },
     "projects": {
       "evidence_tier": "e2e_fixture",
@@ -94,7 +94,38 @@
       "negative_test": "crates/cuemesh-server/src/automation_mcp/tracker_connections/tests/grants.rs"
     }
   },
-  "tools": {},
+  "tools": {
+    "create_schedule": {
+      "evidence_tier": "e2e_dual_client",
+      "positive_test": "tests/e2e/capability-conformance.py::test_schedule_roundtrip_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_schedule_denials_and_invalid_input"
+    },
+    "list_schedules": {
+      "evidence_tier": "e2e_dual_client",
+      "positive_test": "tests/e2e/capability-conformance.py::test_schedule_roundtrip_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_unauthenticated_requests_rejected"
+    },
+    "delete_schedule": {
+      "evidence_tier": "e2e_dual_client",
+      "positive_test": "tests/e2e/capability-conformance.py::test_schedule_roundtrip_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_schedule_denials_and_invalid_input"
+    },
+    "get_effective_capabilities": {
+      "evidence_tier": "e2e_dual_client",
+      "positive_test": "tests/e2e/capability-conformance.py::test_capabilities_discovery_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_unauthenticated_requests_rejected"
+    },
+    "list_projects": {
+      "evidence_tier": "e2e_dual_client",
+      "positive_test": "tests/e2e/capability-conformance.py::test_project_creation_and_readback_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_project_creation_and_readback_dual_client"
+    },
+    "create_project": {
+      "evidence_tier": "e2e_dual_client",
+      "positive_test": "tests/e2e/capability-conformance.py::test_project_creation_and_readback_dual_client",
+      "negative_test": "tests/e2e/capability-conformance.py::test_project_creation_and_readback_dual_client"
+    }
+  },
   "restricted": {
     "list_external_providers": {
       "when": "isolated_account",
