@@ -163,7 +163,17 @@ pub(crate) async fn get(
         return Err(ServerError::Forbidden);
     }
     let directory = custom_agents::for_agent(&state, &id).await?;
-    let agent = directory.agent(&id)?;
+    let fallback_agent;
+    let agent = match directory.agent(&id) {
+        Ok(agent) => agent,
+        Err(DirectoryError::AgentNotFound(_)) => {
+            fallback_agent = runtime_discovery::resolve_installed_builtin_agent(&state, &id)
+                .await
+                .ok_or_else(|| DirectoryError::AgentNotFound(id.clone()))?;
+            &fallback_agent
+        }
+        Err(err) => return Err(err.into()),
+    };
     state.require_runtime(agent, Operation::Read)?;
     state.require_provider(agent, Operation::Read)?;
     if agent.enabled == Some(false) {
@@ -228,5 +238,72 @@ mod tests {
             "first"
         );
         assert!(acp_models(&[model.clone(), model]).is_err());
+    }
+
+    #[tokio::test]
+    async fn model_catalog_falls_back_to_locally_discovered_builtin_runtime() {
+        use axum::body::Body;
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("claude.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: partial-team}
+agents:
+  - id: claude
+    type: claude
+    entrypoints:
+      acp:
+        command: [claude]
+        protocol: claude-cli
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let mut state = AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+            .unwrap()
+            .with_manifest_directory(dir.path().to_path_buf());
+        state.local_discovery = Some(runtime_discovery::Discovery::static_for_test(
+            dir.path().to_path_buf(),
+            &["claude-code"],
+        ));
+        let app = router(state);
+
+        let fetch = |id: &str| {
+            let app = app.clone();
+            let uri = format!("/api/v1/agents/{id}/model-catalog");
+            async move {
+                let response = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        let (status, body) = fetch("claude-code").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["agent_id"], "claude-code");
+        assert_eq!(body["provider"], "claude-cli");
+        assert!(body["models"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["value"] == "sonnet")));
+
+        // Uninstalled built-in runtime and unknown agent still return 404.
+        let (status, _) = fetch("auggie").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = fetch("nonexistent-agent").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

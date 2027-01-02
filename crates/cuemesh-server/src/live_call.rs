@@ -837,8 +837,8 @@ fn codex_rpc_error(method: &str, message: &str) -> LiveCallError {
 const STANDBY_CODEX_TTL: Duration = Duration::from_secs(600);
 
 /// Voice-only `codex app-server` flags: live voice threads disable all tools
-/// via `LIVE_THREAD_FEATURES`, so skip loading user MCP servers, plugins, and
-/// project docs to cut process startup latency by several seconds.
+/// via `LIVE_THREAD_FEATURES`, so skip loading user MCP servers, plugins,
+/// apps, hooks, and project docs to cut process startup latency by several seconds.
 const LIVE_CODEX_APP_SERVER_ARGS: &[&str] = &[
     "app-server",
     "-c",
@@ -849,6 +849,12 @@ const LIVE_CODEX_APP_SERVER_ARGS: &[&str] = &[
     "plugins={}",
     "-c",
     "project_doc_max_bytes=0",
+    "-c",
+    "features.hooks=false",
+    "-c",
+    "features.plugins=false",
+    "-c",
+    "features.apps=false",
 ];
 
 fn codex_auth_mtime(home: Option<&std::path::Path>) -> Option<std::time::SystemTime> {
@@ -4799,6 +4805,15 @@ agents:
             "view_image",
         ] {
             assert!(LIVE_THREAD_FEATURES.contains(&(disabled, false)));
+        }
+        for flag in [
+            "features.hooks=false",
+            "features.plugins=false",
+            "features.apps=false",
+        ] {
+            assert!(LIVE_CODEX_APP_SERVER_ARGS
+                .windows(2)
+                .any(|pair| pair == ["-c", flag]));
         }
     }
 

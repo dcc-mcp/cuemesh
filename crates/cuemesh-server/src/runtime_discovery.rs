@@ -354,6 +354,40 @@ impl Discovery {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn static_for_test(workspace: PathBuf, installed_ids: &[&str]) -> Self {
+        let runtimes = LOCAL_RUNTIMES.map(|definition| {
+            let availability = if installed_ids.contains(&definition.id) {
+                Availability::Available
+            } else {
+                Availability::Missing
+            };
+            DetectedRuntime::new(definition, availability)
+        });
+        let discovery = Arc::new(Mutex::new(LocalDiscovery {
+            workspace,
+            launch: Launch::default(),
+            runtimes,
+            started: Some(Instant::now()),
+            generation: 1,
+            probe_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+        }));
+        Self {
+            shared: Some(discovery),
+        }
+    }
+
+    pub(super) async fn known_installed(&self, id: &str) -> Option<bool> {
+        let cache = self.shared.as_ref()?;
+        let guard = cache.lock().await;
+        guard.started?;
+        guard
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.id == id)
+            .map(|runtime| runtime.installed)
+    }
+
     pub(super) async fn snapshot(
         &self,
         state: &super::AppState,
@@ -549,24 +583,63 @@ impl LocalDiscovery {
     pub(super) fn agents(workspace: &Path) -> Vec<AgentManifest> {
         LOCAL_RUNTIMES
             .iter()
-            .map(|definition| AgentManifest {
-                id: definition.id.into(),
-                name: Some(definition.name.into()),
-                provider: Some(definition.provider.into()),
-                agent_type: definition.agent_type,
-                entrypoints: [("acp".into(), definition.entrypoint(workspace))].into(),
-                capabilities: Capabilities {
-                    sessions: Capability::Supported,
-                    acp: Capability::Supported,
-                    ..Capabilities::default()
-                },
-                ..AgentManifest::default()
-            })
+            .map(|definition| definition.agent_manifest(workspace))
             .collect()
     }
 }
 
+/// Synthesize the default manifest for a known built-in local CLI runtime when
+/// the server was started with explicit manifests (so `with_local_runtime_defaults`
+/// was not enabled) and the runtime is locally discovered on this host.
+///
+/// Restricted strictly to direct loopback local-host requests in the default
+/// non-isolated account so remote, relayed, or isolated callers never probe host
+/// `PATH` installations.
+pub(super) async fn resolve_installed_builtin_agent(
+    state: &super::AppState,
+    id: &str,
+) -> Option<AgentManifest> {
+    if state.ingress != super::Ingress::Listener
+        || !super::runtime_policy::local_policy_environment(state)
+    {
+        return None;
+    }
+    let definition = LOCAL_RUNTIMES.iter().copied().find(|def| def.id == id)?;
+    let discovered = match &state.local_discovery {
+        Some(discovery) => discovery
+            .known_installed(id)
+            .await
+            .unwrap_or_else(|| installation(definition)),
+        None => installation(definition),
+    };
+    if !discovered {
+        return None;
+    }
+    let workspace = state
+        .manifest_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+    Some(definition.agent_manifest(&workspace))
+}
+
 impl RuntimeDefinition {
+    fn agent_manifest(&self, workspace: &Path) -> AgentManifest {
+        AgentManifest {
+            id: self.id.into(),
+            name: Some(self.name.into()),
+            provider: Some(self.provider.into()),
+            agent_type: self.agent_type,
+            entrypoints: [("acp".into(), self.entrypoint(workspace))].into(),
+            capabilities: Capabilities {
+                sessions: Capability::Supported,
+                acp: Capability::Supported,
+                ..Capabilities::default()
+            },
+            ..AgentManifest::default()
+        }
+    }
+
     fn entrypoint(&self, workspace: &Path) -> Entrypoint {
         let mut entry = Entrypoint::default();
         if self.protocol == Some(openmausbot::PROTOCOL) {
