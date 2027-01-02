@@ -65,7 +65,7 @@ async function start(args = [], customEnv = env) {
   }
 }
 
-const cleanPath = { ...env, PATH: "", Path: "", LOCALAPPDATA: root };
+const cleanPath = { ...env, PATH: "", Path: "", LOCALAPPDATA: root, HOME: root };
 let service = await start([], cleanPath);
 try {
   const { data: catalog } = await service.request("/runtimes");
@@ -76,7 +76,7 @@ try {
     "cursor", "opencode", "gemini-cli", "github-copilot",
     "qwen-code", "kimi-cli", "goose", "kiro-cli",
     "hermes-agent", "openclaw", "cline", "qoder",
-    "auggie", "mistral-vibe", "pi", "pi-acp", "dsh", "openmausbot",
+    "auggie", "mistral-vibe", "pi", "pi-acp", "dsh", "openmausbot", "antigravity",
   ];
   for (const item of catalog.local_discovery.runtimes) {
     // A desktop installation alone cannot authorize the Bot API.
@@ -135,7 +135,7 @@ async function writeShim(name, mode) {
 await writeShim("agent", "auth-required");
 await writeShim("gemini", "auth-required");
 await writeShim("opencode", "ready");
-const discoveredEnv = { ...env, PATH: shimDir };
+const discoveredEnv = { ...env, PATH: shimDir, LOCALAPPDATA: root, HOME: root };
 if (process.platform === "win32") discoveredEnv.Path = shimDir;
 service = await start([], discoveredEnv);
 try {
@@ -155,7 +155,7 @@ try {
   assert.ok(catalog.installed_commands.some((item) => item.id === "gemini-cli" && item.command === "gemini"));
   assert.ok(catalog.installed_commands.some((item) => item.id === "opencode" && item.command === "opencode"));
   const { data: refreshed } = await service.request("/runtimes?refresh=true");
-  assert.equal(refreshed.local_discovery.runtimes.length, 22);
+  assert.equal(refreshed.local_discovery.runtimes.length, 23);
   const settled = await until(async () => {
     const { data } = await service.request("/runtimes");
     return !data.discovery_pending && data;
@@ -431,4 +431,4 @@ try {
   await service.stop();
   await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
-console.log("First-run no-runtime handling, 22-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");
+console.log("First-run no-runtime handling, 23-runtime discovery, explicit preference CAS, ACP options, restart and session isolation passed.");

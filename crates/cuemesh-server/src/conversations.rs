@@ -923,9 +923,17 @@ async fn encode_turn(
             let opts = if request.options.execution.is_some() {
                 Some(serde_json::to_string(&request.options)?)
             } else {
-                request
+                let encoded = request
                     .options
-                    .encode_with_skills(entrypoint, &allowed_skills)?
+                    .encode_with_skills(entrypoint, &allowed_skills)?;
+                run_options::validate_cached_acp_options(
+                    state,
+                    agent,
+                    entrypoint,
+                    &request.options,
+                )
+                .await?;
+                encoded
             };
             let bound_project_dir = if request.options.execution.is_some()
                 || request.source == cuemesh_persist::coding_thread::SOURCE
