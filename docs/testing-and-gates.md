@@ -8,9 +8,15 @@ fail for the regression it claims to prevent.
 
 ## PR gates
 
-- **Rust contracts** run the workspace tests and the offline process, gateway,
-  subscription and sync scenarios. PostgreSQL-backed `#[ignore]` tests are not
-  part of a normal `cargo test` run.
+- **Rust contracts** run workspace tests and offline process, gateway,
+  subscription and sync scenarios in two independent Linux jobs. The E2E
+  job builds the exact checked-out dev executable once, reuses it for every
+  scenario, and reports build time separately from the real leader lease
+  recovery. The stable `rust-contracts` aggregate requires both jobs to
+  succeed; cancelled or skipped jobs do not pass. Both build-backed jobs
+  retain the 20-minute budget, while scenario groups have bounded step
+  timeouts. Windows daemon contracts remain a separate gate.
+  PostgreSQL-backed `#[ignore]` tests are not part of a normal `cargo test` run.
 - **Container E2E** builds the image, runs the three-container fixture, keeps
   its evidence receipt, then checks PostgreSQL persistence and delivery.
 - **Distribution** builds and runs the packaged binary on Windows, Linux and
