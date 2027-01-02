@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.21.0](https://github.com/dcc-mcp/cuemesh/compare/v0.20.0...v0.21.0) (2027-01-02)
+
+
+### Features
+
+* **sdk:** durable SSE readback and reconnect slice ([#374](https://github.com/dcc-mcp/cuemesh/issues/374)) ([b1b3321](https://github.com/dcc-mcp/cuemesh/commit/b1b332167115152624d80038c28a17273cb2580d))
+* **server:** add built-in antigravity runtime discovery and dynamic ACP catalog options ([#380](https://github.com/dcc-mcp/cuemesh/issues/380)) ([79272f1](https://github.com/dcc-mcp/cuemesh/commit/79272f127031b7fe62f909716c00785f3ba1b116))
+
+
+### Bug Fixes
+
+* **ci:** split Rust workspace and offline contract budgets ([#377](https://github.com/dcc-mcp/cuemesh/issues/377)) ([304de85](https://github.com/dcc-mcp/cuemesh/commit/304de8593ef7d7809acb278e006400cb2f068911))
+* **server:** fall back to discovered local runtimes for run-options and streamline catalog probes ([#378](https://github.com/dcc-mcp/cuemesh/issues/378)) ([4d2d533](https://github.com/dcc-mcp/cuemesh/commit/4d2d533c6bcb0cacc005563632102ee535021dfe))
+
 ## [0.20.0](https://github.com/dcc-mcp/cuemesh/compare/v0.19.0...v0.20.0) (2027-01-01)
 
 
