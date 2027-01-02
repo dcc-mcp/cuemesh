@@ -180,10 +180,18 @@ pub(super) async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
-    Ok(Json(catalog_in_team(
-        directory.team(),
-        directory.agent(&id)?,
-    )))
+    match directory.agent(&id) {
+        Ok(agent) => Ok(Json(catalog_in_team(directory.team(), agent))),
+        Err(DirectoryError::AgentNotFound(_)) => {
+            let agent = runtime_discovery::resolve_installed_builtin_agent(&state, &id)
+                .await
+                .ok_or_else(|| DirectoryError::AgentNotFound(id.clone()))?;
+            state.require_runtime(&agent, Operation::Read)?;
+            state.require_provider(&agent, Operation::Read)?;
+            Ok(Json(catalog(&agent)))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 impl RunOptions {
@@ -420,5 +428,151 @@ impl RunOptions {
         runtime_policy::map_codex_permission_mode(self.permission_mode.as_deref()?)
             .ok()
             .map(|(sandbox, _)| sandbox)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use cuemesh_manifest::ManifestSet;
+    use cuemesh_persist::SqliteStore;
+    use tower::ServiceExt;
+
+    async fn build_partial_manifest_state(
+        dir: &std::path::Path,
+        mode: &str,
+        bind: &str,
+        installed_ids: &[&str],
+    ) -> AppState {
+        std::fs::write(
+            dir.join("claude.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: partial-team}
+agents:
+  - id: claude
+    type: claude
+    entrypoints:
+      acp:
+        command: [claude]
+        protocol: claude-cli
+        models: [custom-sonnet]
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let mut state = AppState::new(directory, store, mode, bind, None)
+            .unwrap()
+            .with_manifest_directory(dir.to_path_buf());
+        state.local_discovery = Some(runtime_discovery::Discovery::static_for_test(
+            dir.to_path_buf(),
+            installed_ids,
+        ));
+        state
+    }
+
+    async fn fetch_run_options(app: &Router, agent_id: &str) -> (StatusCode, Value) {
+        fetch_run_options_with_token(app, agent_id, None).await
+    }
+
+    async fn fetch_run_options_with_token(
+        app: &Router,
+        agent_id: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().uri(format!("/api/v1/agents/{agent_id}/run-options"));
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn run_options_falls_back_to_locally_discovered_builtin_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = build_partial_manifest_state(
+            dir.path(),
+            "local",
+            "127.0.0.1:7474",
+            &["codex", "claude-code", "pi"],
+        )
+        .await;
+        let app = router(state);
+
+        // Explicit manifest agent uses its declared models directly.
+        let (status, claude) = fetch_run_options(&app, "claude").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claude["models"], json!(["custom-sonnet"]));
+
+        // Built-in locally discovered runtimes absent from `--dir` succeed gracefully.
+        let (status, codex) = fetch_run_options(&app, "codex").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(codex["models"], json!([]));
+        assert_eq!(codex["tiers"], json!(["standard"]));
+        assert!(codex["efforts"].as_array().is_some_and(|e| !e.is_empty()));
+
+        let (status, claude_code) = fetch_run_options(&app, "claude-code").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claude_code["models"], json!(["sonnet", "haiku", "opus"]));
+        assert_eq!(claude_code["tiers"], json!(["standard"]));
+
+        let (status, pi) = fetch_run_options(&app, "pi").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pi["tiers"], json!(["standard"]));
+
+        // Uninstalled built-in runtime and unknown agent IDs still return 404.
+        let (status, _) = fetch_run_options(&app, "auggie").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = fetch_run_options(&app, "nonexistent-agent").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn run_options_fallback_respects_resource_policy_and_host_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, "runtimes:\n  codex: disabled\n").unwrap();
+        let state = build_partial_manifest_state(
+            dir.path(),
+            "local",
+            "127.0.0.1:7474",
+            &["codex", "claude-code"],
+        )
+        .await
+        .with_resource_policy(policy_path)
+        .unwrap();
+        let app = router(state.clone());
+
+        let (status, _) = fetch_run_options(&app, "codex").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = fetch_run_options(&app, "claude-code").await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Cloud Relay ingress and non-local modes must never fall back to host PATH runtimes.
+        let mut authed_state = state.clone();
+        authed_state.token = Some("relay-owner-token".into());
+        let relayed = router(authed_state.relay_ingress());
+        let (status, _) =
+            fetch_run_options_with_token(&relayed, "claude-code", Some("relay-owner-token")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let team_state =
+            build_partial_manifest_state(dir.path(), "team", "127.0.0.1:7474", &["codex"]).await;
+        let team_app = router(team_state);
+        let (status, _) = fetch_run_options(&team_app, "codex").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

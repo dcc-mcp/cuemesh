@@ -216,21 +216,55 @@ pub(super) async fn warm_pool_status_handler(
     ))
 }
 
-fn codex_home_config_fingerprint(entry: &cuemesh_manifest::Entrypoint) -> Option<String> {
-    let home = entry
+fn entry_env_codex_home(entry: &cuemesh_manifest::Entrypoint) -> Option<&str> {
+    entry
+        .extra
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get("CODEX_HOME"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn entry_codex_home_field(entry: &cuemesh_manifest::Entrypoint) -> Option<&str> {
+    entry
         .extra
         .get("codex_home")
         .and_then(Value::as_str)
-        .or_else(|| {
-            entry
-                .extra
-                .get("env")
-                .and_then(Value::as_object)
-                .and_then(|env| env.get("CODEX_HOME"))
-                .and_then(Value::as_str)
-        })
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+}
+
+fn entry_codex_home(entry: &cuemesh_manifest::Entrypoint) -> Option<&str> {
+    entry_env_codex_home(entry).or_else(|| entry_codex_home_field(entry))
+}
+
+/// Resolve the effective `.codex` home directory for an entrypoint and launch
+/// scope. Isolated accounts always stay pinned to their account-scoped home and
+/// never fall back to host `CODEX_HOME` or `~/.codex`.
+fn resolve_codex_home_dir(
+    entry: &cuemesh_manifest::Entrypoint,
+    launch: &agent_env::Launch,
+) -> Option<std::path::PathBuf> {
+    if let Some(home) = &launch.home {
+        return Some(home.home.join(".codex"));
+    }
+    entry_codex_home(entry)
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .or_else(|| {
+            let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            std::env::var_os(home).map(|p| std::path::PathBuf::from(p).join(".codex"))
+        })
+}
+
+fn codex_home_config_fingerprint(entry: &cuemesh_manifest::Entrypoint) -> Option<String> {
+    let home = entry_codex_home(entry)?;
     let watch = entry
         .extra
         .get("watch_config_toml")
@@ -381,6 +415,9 @@ fn append_codex_lean_planner_overrides_for_home(
         ("mcp_servers=", "mcp_servers={}"),
         ("plugins=", "plugins={}"),
         ("project_doc_max_bytes=", "project_doc_max_bytes=0"),
+        ("features.hooks=", "features.hooks=false"),
+        ("features.plugins=", "features.plugins=false"),
+        ("features.apps=", "features.apps=false"),
     ] {
         let already_set = command
             .windows(2)
@@ -972,27 +1009,15 @@ pub(super) async fn prompt<'a>(
     let lean_planner =
         is_lean_planner_task(sink.task) && dcc.is_none() && mcp_config_args.is_empty();
     let visual_plan_only = is_visual_plan_only_task(sink.task) && dcc.is_none();
+    let lean_codex_home = lean_planner
+        .then(|| resolve_codex_home_dir(&effective_entry, runtime))
+        .flatten();
     if let Some(command) = effective_entry.command.as_mut() {
         if !mcp_config_args.is_empty() {
             command.extend(mcp_config_args.iter().cloned());
         }
         if lean_planner {
-            let codex_home = effective_entry
-                .extra
-                .get("codex_home")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    effective_entry
-                        .extra
-                        .get("env")
-                        .and_then(Value::as_object)
-                        .and_then(|env| env.get("CODEX_HOME"))
-                        .and_then(Value::as_str)
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(std::path::Path::new);
-            append_codex_lean_planner_overrides_for_home(command, codex_home);
+            append_codex_lean_planner_overrides_for_home(command, lean_codex_home.as_deref());
         }
         append_codex_cli_model_overrides(command, effective_model, effective_effort);
     }
@@ -3518,11 +3543,8 @@ impl Catalogs {
         let key = CatalogKey {
             command: entry.command.clone(),
             cwd: entrypoint_cwd(entry),
-            codex_home: entry
-                .extra
-                .get("codex_home")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            codex_home: resolve_codex_home_dir(entry, &launch)
+                .map(|path| path.to_string_lossy().into_owned()),
         };
         let slot = self.0.lock().await.entry(key).or_default().clone();
         if refresh {
@@ -3713,15 +3735,11 @@ pub(super) fn parse_codex_models_file(path: &std::path::Path) -> Vec<Model> {
     out
 }
 
-fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
-    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let Some(codex_dir) = launch
-        .home
-        .as_ref()
-        .map(|h| h.home.clone())
-        .or_else(|| std::env::var_os(home).map(std::path::PathBuf::from))
-        .map(|p| p.join(".codex"))
-    else {
+fn codex_models_cache_fallback(
+    entry: &cuemesh_manifest::Entrypoint,
+    launch: &agent_env::Launch,
+) -> Vec<Model> {
+    let Some(codex_dir) = resolve_codex_home_dir(entry, launch) else {
         return Vec::new();
     };
     if let Some(custom_catalog) = configured_codex_model_catalog_path(&codex_dir) {
@@ -3733,49 +3751,86 @@ fn codex_models_cache_fallback(launch: &agent_env::Launch) -> Vec<Model> {
     parse_codex_models_file(&codex_dir.join("models_cache.json"))
 }
 
+fn prepare_catalog_probe_entry(
+    entry: &cuemesh_manifest::Entrypoint,
+    launch: &agent_env::Launch,
+) -> cuemesh_manifest::Entrypoint {
+    let mut probe_entry = entry.clone();
+    // `Launch::configure` only exports `extra.env` to non-isolated child
+    // processes, not `extra.codex_home`. Propagate `codex_home` into
+    // `env.CODEX_HOME` when absent so the spawned probe and cache fallback
+    // always target the exact same Codex home. Isolated launches keep their
+    // own `launch.home/.codex` precedence untouched.
+    if launch.home.is_none() && entry_env_codex_home(&probe_entry).is_none() {
+        if let Some(home) = entry_codex_home_field(entry).map(str::to_owned) {
+            match probe_entry.extra.get_mut("env") {
+                Some(Value::Object(env)) => {
+                    env.insert("CODEX_HOME".into(), json!(home));
+                }
+                _ => {
+                    probe_entry
+                        .extra
+                        .insert("env".into(), json!({ "CODEX_HOME": home }));
+                }
+            }
+        }
+    }
+    let codex_home = resolve_codex_home_dir(&probe_entry, launch);
+    if let Some(command) = probe_entry.command.as_mut() {
+        append_codex_lean_planner_overrides_for_home(command, codex_home.as_deref());
+    }
+    probe_entry
+}
+
 async fn catalog(
     entry: &cuemesh_manifest::Entrypoint,
     launch: &agent_env::Launch,
 ) -> Result<Vec<Model>, ServerError> {
+    let probe_entry = prepare_catalog_probe_entry(entry, launch);
     let live = async {
-        let mut process = initialize(launch, entry.into(), false).await?;
+        let mut process = initialize(launch, (&probe_entry).into(), false).await?;
         let mut models = Vec::new();
         let mut cursor = Value::Null;
-        for id in 2..=21 {
-            let page = exchange(
-                &mut process,
-                id,
-                "model/list",
-                json!({"cursor":cursor,"includeHidden":false}),
-            )
-            .await?;
-            models.extend(
-                serde_json::from_value::<Vec<Model>>(page["data"].clone())?
-                    .into_iter()
-                    .filter(|model| !model.hidden),
-            );
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
-                return Ok::<Vec<Model>, ServerError>(models);
+        let result = async {
+            for id in 2..=21 {
+                let page = exchange(
+                    &mut process,
+                    id,
+                    "model/list",
+                    json!({"cursor":cursor,"includeHidden":false}),
+                )
+                .await?;
+                models.extend(
+                    serde_json::from_value::<Vec<Model>>(page["data"].clone())?
+                        .into_iter()
+                        .filter(|model| !model.hidden),
+                );
+                cursor = page["nextCursor"].clone();
+                if cursor.is_null() {
+                    return Ok::<Vec<Model>, ServerError>(models);
+                }
             }
+            Err(ServerError::InvalidRequest(
+                "Codex model catalog exceeded the page limit".into(),
+            ))
         }
-        Err(ServerError::InvalidRequest(
-            "Codex model catalog exceeded the page limit".into(),
-        ))
+        .await;
+        process.terminate().await;
+        result
     }
     .await;
 
     match live {
         Ok(models) if !models.is_empty() => Ok(models),
         Err(err) => {
-            let fallback = codex_models_cache_fallback(launch);
+            let fallback = codex_models_cache_fallback(entry, launch);
             if !fallback.is_empty() {
                 Ok(fallback)
             } else {
                 Err(err)
             }
         }
-        Ok(_) => Ok(codex_models_cache_fallback(launch)),
+        Ok(_) => Ok(codex_models_cache_fallback(entry, launch)),
     }
 }
 
@@ -5626,6 +5681,11 @@ for raw in sys.stdin:
         assert!(cmd
             .windows(2)
             .any(|p| p == ["-c", "project_doc_max_bytes=0"]));
+        assert!(cmd.windows(2).any(|p| p == ["-c", "features.hooks=false"]));
+        assert!(cmd
+            .windows(2)
+            .any(|p| p == ["-c", "features.plugins=false"]));
+        assert!(cmd.windows(2).any(|p| p == ["-c", "features.apps=false"]));
         let len_after_first = cmd.len();
         append_codex_lean_planner_overrides(&mut cmd);
         assert_eq!(cmd.len(), len_after_first, "must not duplicate -c flags");
@@ -5655,5 +5715,158 @@ for raw in sys.stdin:
             len_once,
             "per-server disables must be idempotent"
         );
+    }
+
+    #[test]
+    fn catalog_probe_applies_lean_overrides_and_cache_fallback_respects_codex_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom_home = dir.path().join("custom-home");
+        std::fs::create_dir_all(&custom_home).expect("create custom home");
+        std::fs::write(
+            custom_home.join("config.toml"),
+            "[mcp_servers.heavy]\ncommand = \"heavy-mcp\"\n",
+        )
+        .expect("write config.toml");
+        std::fs::write(
+            custom_home.join("models_cache.json"),
+            r#"{"models":[{"slug":"cached-model-a","display_name":"Cached Model A","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}]}"#,
+        )
+        .expect("write models_cache.json");
+
+        let entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": ["codex", "app-server"],
+            "protocol": "codex-app-server",
+            "codex_home": custom_home,
+            "env": { "CUSTOM_MARKER": "keep-me" },
+        }))
+        .expect("entrypoint");
+        let launch = agent_env::Launch::default();
+
+        let probe = prepare_catalog_probe_entry(&entry, &launch);
+        let cmd = probe.command.as_deref().expect("probe command");
+        assert!(cmd.windows(2).any(|p| p == ["-c", "features.hooks=false"]));
+        assert!(cmd.windows(2).any(|p| p == ["-c", "mcp_servers={}"]));
+        assert!(cmd
+            .windows(2)
+            .any(|p| p == ["-c", "mcp_servers.heavy.enabled=false"]));
+        // Non-isolated `codex_home` without `env.CODEX_HOME` is propagated so
+        // `Launch::configure` passes the exact same `CODEX_HOME` to the probe
+        // child process as `codex_models_cache_fallback` reads.
+        assert_eq!(
+            probe.extra["env"]["CODEX_HOME"],
+            json!(custom_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(probe.extra["env"]["CUSTOM_MARKER"], json!("keep-me"));
+        let mut probe_cmd = Command::new("codex");
+        launch
+            .configure(&mut probe_cmd, &probe)
+            .expect("configure probe command");
+        let configured_codex_home = probe_cmd
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "CODEX_HOME").then_some(v.map(|val| val.to_os_string())));
+        assert_eq!(
+            configured_codex_home,
+            Some(Some(custom_home.as_os_str().to_os_string()))
+        );
+
+        // Non-isolated manifest with ONLY `codex_home` and no `env` object at all
+        // also creates `env.CODEX_HOME` cleanly for the probe child process.
+        let bare_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": ["codex", "app-server"],
+            "protocol": "codex-app-server",
+            "codex_home": custom_home,
+        }))
+        .expect("bare entrypoint");
+        let bare_probe = prepare_catalog_probe_entry(&bare_entry, &launch);
+        assert_eq!(
+            bare_probe.extra["env"]["CODEX_HOME"],
+            json!(custom_home.to_string_lossy().as_ref())
+        );
+
+        // Cache fallback reads from the entrypoint's configured `codex_home`.
+        let fallback = codex_models_cache_fallback(&entry, &launch);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].model, "cached-model-a");
+
+        // When both `codex_home` and `env.CODEX_HOME` are present, the explicit
+        // `env.CODEX_HOME` exported to the child wins for both probe and cache.
+        let other_home = dir.path().join("env-override-home");
+        std::fs::create_dir_all(&other_home).expect("create env override home");
+        std::fs::write(
+            other_home.join("models_cache.json"),
+            r#"{"models":[{"slug":"env-override-model","display_name":"Env Override"}]}"#,
+        )
+        .expect("write env override cache");
+        let both_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": ["codex", "app-server"],
+            "protocol": "codex-app-server",
+            "codex_home": custom_home,
+            "env": { "CODEX_HOME": other_home },
+        }))
+        .expect("both entrypoint");
+        let both_probe = prepare_catalog_probe_entry(&both_entry, &launch);
+        assert_eq!(
+            both_probe.extra["env"]["CODEX_HOME"],
+            json!(other_home.to_string_lossy().as_ref())
+        );
+        let both_fallback = codex_models_cache_fallback(&both_entry, &launch);
+        assert_eq!(both_fallback.len(), 1);
+        assert_eq!(both_fallback[0].model, "env-override-model");
+
+        // Entrypoint with `env.CODEX_HOME` also resolves cleanly.
+        let env_entry: cuemesh_manifest::Entrypoint = serde_json::from_value(json!({
+            "command": ["node", "fixture-peer.cjs"],
+            "protocol": "codex-app-server",
+            "env": { "CODEX_HOME": custom_home },
+        }))
+        .expect("env entrypoint");
+        let env_probe = prepare_catalog_probe_entry(&env_entry, &launch);
+        assert_eq!(
+            env_probe.command.as_deref(),
+            Some(&["node".to_owned(), "fixture-peer.cjs".to_owned()][..]),
+            "non-codex test fixture commands must remain untouched"
+        );
+        let env_fallback = codex_models_cache_fallback(&env_entry, &launch);
+        assert_eq!(env_fallback.len(), 1);
+        assert_eq!(env_fallback[0].model, "cached-model-a");
+
+        // Isolated account home always takes precedence over host `codex_home`.
+        let isolated_root = dir.path().join("isolated");
+        let isolation = crate::isolation::Isolation::new(isolated_root).expect("isolation");
+        let isolated_home = isolation
+            .for_account("acct-isolated")
+            .expect("account home");
+        let isolated_codex_dir = isolated_home.home.join(".codex");
+        std::fs::create_dir_all(&isolated_codex_dir).expect("create isolated .codex");
+        std::fs::write(
+            isolated_codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"isolated-only-model","display_name":"Isolated Only"}]}"#,
+        )
+        .expect("write isolated cache");
+        let isolated_launch = agent_env::Launch {
+            home: Some(isolated_home),
+            ..agent_env::Launch::default()
+        };
+        let isolated_probe = prepare_catalog_probe_entry(&entry, &isolated_launch);
+        assert!(
+            isolated_probe.extra["env"].get("CODEX_HOME").is_none(),
+            "isolated probe must never inject host codex_home into env"
+        );
+        let mut isolated_cmd = Command::new("codex");
+        isolated_launch
+            .configure(&mut isolated_cmd, &isolated_probe)
+            .expect("configure isolated probe command");
+        let isolated_env_home = isolated_cmd
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "CODEX_HOME").then_some(v.map(|val| val.to_os_string())));
+        assert_eq!(
+            isolated_env_home,
+            Some(Some(isolated_codex_dir.as_os_str().to_os_string()))
+        );
+        let isolated_fallback = codex_models_cache_fallback(&entry, &isolated_launch);
+        assert_eq!(isolated_fallback.len(), 1);
+        assert_eq!(isolated_fallback[0].model, "isolated-only-model");
     }
 }
