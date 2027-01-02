@@ -48,6 +48,29 @@ the successful subscription acknowledgement, either in `body` or at the top
 level. They clamp it to 5–60 s and default to 30 s. Missed ticks do not cause
 a burst of pings. The scheduler renews task leases independently.
 
+## Rust SDK readback and reconnect slice
+
+`cuemesh_sdk::realtime` provides transport-neutral SSE frame parsing, bounded
+`/events.json` readback, `Last-Event-ID` resume, and an idempotent `ReplayCursor`
+for headless consumers. It reuses the existing session/run ledger, endpoints and
+authorization; it adds no scheduler, broker, storage or publication path.
+
+A consumer recovers from its last acknowledged durable `seq` using
+`resume_from_cursor`. The readback window is bounded by `max_replay`; a ledger
+gap or an oversized backlog returns `SnapshotRequired`, requiring the caller to
+fetch an authoritative snapshot/history and reconcile without re-dispatching any
+operation. Control frames (`live.config`) and keep-alive comments never advance
+the durable cursor, and duplicate `id:` values are ignored.
+
+The synthetic two-client acceptance test in
+`crates/cuemesh-sdk/tests/realtime_reconnect.rs` drives one headless SDK client
+and one HTTP/UI-style client against one isolated SQLite lineage: progress,
+approval, final receipt and artifact events are observed, the headless client
+disconnects and reconnects, server state is dropped and reopened, and both
+clients finish with the same strictly increasing durable sequence and no
+duplicates. Authorization and account boundary checks remain those of the
+existing endpoints; no new side effect occurs on replay.
+
 ## Web Chat
 
 Web Chat defers initial session loading until the document is visible. Hiding

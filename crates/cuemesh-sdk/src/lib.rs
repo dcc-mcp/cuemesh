@@ -12,6 +12,7 @@
 //!    returning the live endpoint URL + bearer token in milliseconds.
 
 pub mod abi;
+pub mod realtime;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
