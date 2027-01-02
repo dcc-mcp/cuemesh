@@ -343,7 +343,7 @@ pub async fn readback_page(
 /// Returns the first chunk of parsed frames together with the reconnect delay
 /// advertised by the server (`live.config`), the HTTP status, the response body
 /// stream, and its live parser. Pass that parser to every subsequent
-/// [`next_sse_chunk`] call so partial frames and multibyte characters survive
+/// [`next_sse_chunk_with_parser`] call so partial frames and multibyte characters survive
 /// across body chunks. Callers own the stream and can drop it to disconnect;
 /// reconnect by calling this again with the same `cursor` updated only by
 /// durable frames.
@@ -491,7 +491,14 @@ pub async fn resume_from_cursor(
     let mut events = Vec::new();
     let mut expected = cursor;
     loop {
-        let page = readback_page(app, headers, session_id, expected, max_replay + 1).await?;
+        let page = readback_page(
+            app,
+            headers,
+            session_id,
+            expected,
+            max_replay.saturating_add(1),
+        )
+        .await?;
         match reconcile_readback(expected, &page) {
             RecoveryOutcome::SnapshotRequired {
                 gap_after,

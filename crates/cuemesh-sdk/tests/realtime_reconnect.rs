@@ -382,6 +382,17 @@ async fn cursor_gap_and_replay_bound_require_snapshot_recovery() {
         })
     ));
 
+    // An unbounded replay limit must not overflow when computing the readback window.
+    let (replayed, resumed, _, _, _, _) =
+        resume_from_cursor(&app, &headers, "session-gap", 1, usize::MAX)
+            .await
+            .expect("unbounded replay limit");
+    assert_eq!(
+        replayed.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert_eq!(resumed, 3);
+
     // A gap beyond the first 128-event page must also be detected before SSE opens.
     let dir_paged = tempfile::tempdir().expect("tempdir");
     let db_paged = dir_paged.path().join("cuemesh.db");
