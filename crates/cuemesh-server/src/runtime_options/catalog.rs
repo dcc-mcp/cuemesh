@@ -4,16 +4,117 @@ use super::*;
 use runtime_policy::PolicyProvider;
 
 const ACP_CATALOG_TTL: Duration = Duration::from_secs(60);
+const ACP_CATALOG_FAILURE_TTL: Duration = Duration::from_secs(8);
 
 type CacheMap = HashMap<(String, &'static str), Arc<CacheSlot>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Cache(Arc<Mutex<CacheMap>>);
 
+#[derive(Clone)]
+enum CachedEntry {
+    Ready(Value),
+    Failed(String),
+}
+
+impl CachedEntry {
+    fn is_fresh(&self, loaded: Instant) -> bool {
+        let ttl = match self {
+            Self::Ready(_) => ACP_CATALOG_TTL,
+            Self::Failed(_) => ACP_CATALOG_FAILURE_TTL,
+        };
+        loaded.elapsed() < ttl
+    }
+
+    fn into_result(self) -> Result<Value, ServerError> {
+        match self {
+            Self::Ready(value) => Ok(value),
+            Self::Failed(message) => Err(ServerError::Unavailable(message)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CacheSnapshot {
+    generation: u64,
+    loaded: Instant,
+    entry: CachedEntry,
+}
+
 #[derive(Default)]
 struct CacheSlot {
-    snapshot: tokio::sync::RwLock<Option<(Instant, Value)>>,
+    snapshot: tokio::sync::RwLock<Option<CacheSnapshot>>,
     loading: Arc<Mutex<()>>,
+}
+
+impl CacheSlot {
+    async fn cached_ready(&self) -> Option<Value> {
+        if let Some(CacheSnapshot {
+            loaded,
+            entry: CachedEntry::Ready(value),
+            ..
+        }) = &*self.snapshot.read().await
+        {
+            if loaded.elapsed() < ACP_CATALOG_TTL {
+                return Some(value.clone());
+            }
+        }
+        None
+    }
+
+    async fn get_or_load<F, Fut>(&self, refresh: bool, loader: F) -> Result<Value, ServerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, ServerError>>,
+    {
+        let seen_generation = {
+            let guard = self.snapshot.read().await;
+            if let Some(snap) = guard.as_ref() {
+                if !refresh && snap.entry.is_fresh(snap.loaded) {
+                    return snap.entry.clone().into_result();
+                }
+                snap.generation
+            } else {
+                0
+            }
+        };
+        let _loading = self.loading.lock().await;
+        let next_generation = {
+            let guard = self.snapshot.read().await;
+            if let Some(snap) = guard.as_ref() {
+                if (!refresh && snap.entry.is_fresh(snap.loaded))
+                    || (refresh && snap.generation > seen_generation)
+                {
+                    return snap.entry.clone().into_result();
+                }
+                snap.generation.saturating_add(1)
+            } else {
+                1
+            }
+        };
+        match loader().await {
+            Ok(fresh) => {
+                *self.snapshot.write().await = Some(CacheSnapshot {
+                    generation: next_generation,
+                    loaded: Instant::now(),
+                    entry: CachedEntry::Ready(fresh.clone()),
+                });
+                Ok(fresh)
+            }
+            Err(err) => {
+                let message = match &err {
+                    ServerError::Unavailable(msg) => msg.clone(),
+                    _ => "A model list is not available for this runtime".to_owned(),
+                };
+                *self.snapshot.write().await = Some(CacheSnapshot {
+                    generation: next_generation,
+                    loaded: Instant::now(),
+                    entry: CachedEntry::Failed(message),
+                });
+                Err(err)
+            }
+        }
+    }
 }
 
 impl Cache {
@@ -21,7 +122,15 @@ impl Cache {
     pub(crate) async fn seed_for_test(&self, program: &str, provider: PolicyProvider, data: Value) {
         let key = (program.to_ascii_lowercase(), provider.as_str());
         let slot = self.0.lock().await.entry(key).or_default().clone();
-        *slot.snapshot.write().await = Some((Instant::now(), data));
+        let mut guard = slot.snapshot.write().await;
+        let next_generation = guard
+            .as_ref()
+            .map_or(1, |snap| snap.generation.saturating_add(1));
+        *guard = Some(CacheSnapshot {
+            generation: next_generation,
+            loaded: Instant::now(),
+            entry: CachedEntry::Ready(data),
+        });
     }
 }
 
@@ -357,6 +466,21 @@ async fn probe_command(
     result
 }
 
+/// Return the cached projected run-options catalog for an approved ACP probe
+/// without spawning a new subprocess. Returns `None` if no fresh ready snapshot
+/// is currently cached.
+pub(crate) async fn cached_run_options(
+    state: &AppState,
+    entry: &cuemesh_manifest::Entrypoint,
+    provider: PolicyProvider,
+) -> Option<Value> {
+    let (program, _) = approved_probe_command(entry, provider).ok()?;
+    let key = (program.to_ascii_lowercase(), provider.as_str());
+    let slot = state.acp_catalogs.0.lock().await.get(&key).cloned()?;
+    let cached = slot.cached_ready().await?;
+    project_run_options(&cached).ok()
+}
+
 pub(crate) async fn probe_acp_cached(
     state: &AppState,
     entry: &cuemesh_manifest::Entrypoint,
@@ -373,29 +497,16 @@ pub(crate) async fn probe_acp_cached(
         .entry(key)
         .or_default()
         .clone();
-    if !refresh {
-        if let Some((loaded, cached)) = &*slot.snapshot.read().await {
-            if loaded.elapsed() < ACP_CATALOG_TTL {
-                return Ok(cached.clone());
-            }
-        }
-    }
-    let requested = Instant::now();
-    let _loading = slot.loading.lock().await;
-    if let Some((loaded, cached)) = &*slot.snapshot.read().await {
-        if (!refresh && loaded.elapsed() < ACP_CATALOG_TTL) || (refresh && *loaded >= requested) {
-            return Ok(cached.clone());
-        }
-    }
-    runtime_discovery::resolve_command(&program).ok_or_else(unavailable)?;
-    let launch = state.runtime_launch()?;
-    // Let the launch adapter resolve the approved program name and its
-    // platform-specific CLI dialect together, including Windows npm shims.
-    let mut cmd = vec![program];
-    cmd.extend(args.iter().map(|s| (*s).to_string()));
-    let fresh = probe_command(&launch, cmd, provider).await?;
-    *slot.snapshot.write().await = Some((Instant::now(), fresh.clone()));
-    Ok(fresh)
+    slot.get_or_load(refresh, || async {
+        runtime_discovery::resolve_command(&program).ok_or_else(unavailable)?;
+        let launch = state.runtime_launch()?;
+        // Let the launch adapter resolve the approved program name and its
+        // platform-specific CLI dialect together, including Windows npm shims.
+        let mut cmd = vec![program];
+        cmd.extend(args.iter().map(|s| (*s).to_string()));
+        probe_command(&launch, cmd, provider).await
+    })
+    .await
 }
 
 pub(crate) async fn get(
@@ -769,5 +880,91 @@ agents:
         assert_eq!(body["efforts"], json!(["low", "high"]));
         assert_eq!(body["current_effort"], "high");
         assert_eq!(body["models"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_acp_probes_deduplicate_across_concurrent_waiters_and_refresh_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slot = Arc::new(CacheSlot::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let first_slot = slot.clone();
+        let first_attempts = attempts.clone();
+        let first_started = started.clone();
+        let first_release = release.clone();
+        let first = tokio::spawn(async move {
+            first_slot
+                .get_or_load(false, || async move {
+                    first_attempts.fetch_add(1, Ordering::SeqCst);
+                    first_started.notify_one();
+                    first_release.notified().await;
+                    Err(ServerError::Unavailable(
+                        "antigravity-acp requires sign-in to list models".into(),
+                    ))
+                })
+                .await
+        });
+
+        started.notified().await;
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let waiter_slot = slot.clone();
+            let waiter_attempts = attempts.clone();
+            waiters.push(tokio::spawn(async move {
+                waiter_slot
+                    .get_or_load(false, || async move {
+                        waiter_attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(ServerError::Unavailable(
+                            "unexpected duplicate probe".into(),
+                        ))
+                    })
+                    .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let first_res = first.await.unwrap();
+        assert!(matches!(
+            first_res,
+            Err(ServerError::Unavailable(ref msg)) if msg.contains("requires sign-in")
+        ));
+        for waiter in waiters {
+            let res = waiter.await.unwrap();
+            assert!(matches!(
+                res,
+                Err(ServerError::Unavailable(ref msg)) if msg.contains("requires sign-in")
+            ));
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "all concurrent waiters must share the single failed probe"
+        );
+
+        // Non-refresh call within the negative TTL returns the cached failure immediately.
+        let cached_err = slot
+            .get_or_load(false, || async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"models": []}))
+            })
+            .await;
+        assert!(cached_err.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Explicit `refresh = true` bypasses the negative TTL and retries immediately.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let retried = slot
+            .get_or_load(true, || async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"models": [{"value": "recovered-model", "name": "Recovered"}]}))
+            })
+            .await
+            .expect("explicit refresh must bypass failure cache");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(retried["models"][0]["value"], "recovered-model");
     }
 }

@@ -600,6 +600,155 @@ async fn saved_options(
     Ok((revision, Vec::new()))
 }
 
+fn find_config_id(options: &[Value], category: &str) -> Result<String, ServerError> {
+    options
+        .iter()
+        .find(|item| {
+            item["type"] == "select"
+                && (item["category"] == category
+                    || (item["category"].is_null() && item["id"] == category))
+        })
+        .and_then(|item| item["id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ServerError::InvalidRequest("ACP runtime did not advertise this option".into())
+        })
+}
+
+fn current_config_value(options: &[Value], config_id: &str) -> Option<String> {
+    options
+        .iter()
+        .find(|item| item["id"] == config_id)
+        .and_then(|item| item["currentValue"].as_str())
+        .map(str::to_owned)
+}
+
+pub(super) struct RunOptionRestore {
+    previous: Vec<SetAcpOption>,
+}
+
+impl RunOptionRestore {
+    pub(super) async fn restore(
+        self,
+        process: &mut AcpProcess,
+        upstream: &str,
+        confirmation: &dyn OptionConfirmation,
+    ) -> bool {
+        // Restore model before dependent options (e.g. thought_level).
+        for option in self.previous {
+            if current_config_value(&process.config_options, &option.config_id).as_deref()
+                == Some(option.value.as_str())
+            {
+                continue;
+            }
+            if validate_option(&process.config_options, &option).is_err()
+                || apply_option(process, upstream, &option, confirmation)
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Apply single-turn `RunOptions` (`model` and `effort` -> `thought_level`) on a
+/// managed Antigravity ACP process right before sending `session/prompt`.
+///
+/// Validates strictly against the live process's advertised `configOptions`,
+/// applies `model` before `thought_level` (because model switches can change the
+/// available thought levels), and returns any modified prior selections so the
+/// caller can restore persistent session options after the turn completes.
+pub(super) async fn apply_run_options(
+    state: &AppState,
+    agent: &cuemesh_manifest::AgentManifest,
+    task: &TaskRecord,
+    process: &mut AcpProcess,
+    upstream: &str,
+) -> Result<Option<RunOptionRestore>, ServerError> {
+    if runtime_policy::PolicyProvider::for_agent(agent)
+        != runtime_policy::PolicyProvider::AntigravityAcp
+    {
+        return Ok(None);
+    }
+    let Some(raw) = task.options_json.as_deref() else {
+        return Ok(None);
+    };
+    let opts: run_options::RunOptions = serde_json::from_str(raw)?;
+    if opts.model.is_none() && opts.effort.is_none() {
+        return Ok(None);
+    }
+    let entry = agent
+        .entrypoints
+        .get("acp")
+        .ok_or_else(|| ServerError::InvalidRequest("agent has no ACP entrypoint".into()))?;
+    let confirmation = state.runtime_options.confirmation(agent, entry);
+
+    // Snapshot original model and thought_level before any mutation so a model
+    // switch that coerces thought_level can still be restored cleanly.
+    let mut initial = Vec::new();
+    if let Ok(model_id) = find_config_id(&process.config_options, "model") {
+        if let Some(value) = current_config_value(&process.config_options, &model_id) {
+            initial.push(SetAcpOption {
+                config_id: model_id,
+                value,
+            });
+        }
+    }
+    if let Ok(thought_id) = find_config_id(&process.config_options, "thought_level") {
+        if let Some(value) = current_config_value(&process.config_options, &thought_id) {
+            initial.push(SetAcpOption {
+                config_id: thought_id,
+                value,
+            });
+        }
+    }
+    let mut changed = false;
+
+    if let Some(model) = opts.model.as_deref() {
+        let config_id = find_config_id(&process.config_options, "model")?;
+        let current = current_config_value(&process.config_options, &config_id);
+        let requested = SetAcpOption {
+            config_id,
+            value: model.to_owned(),
+        };
+        validate_option(&process.config_options, &requested)?;
+        if current.as_deref() != Some(model) {
+            apply_option(process, upstream, &requested, confirmation.as_ref()).await?;
+            changed = true;
+        }
+    }
+
+    if let Some(effort) = opts.effort.as_deref() {
+        let apply_effort = async {
+            let config_id = find_config_id(&process.config_options, "thought_level")?;
+            let current = current_config_value(&process.config_options, &config_id);
+            let requested = SetAcpOption {
+                config_id,
+                value: effort.to_owned(),
+            };
+            validate_option(&process.config_options, &requested)?;
+            if current.as_deref() != Some(effort) {
+                apply_option(process, upstream, &requested, confirmation.as_ref()).await?;
+                changed = true;
+            }
+            Ok::<(), ServerError>(())
+        }
+        .await;
+        if let Err(err) = apply_effort {
+            if changed && !initial.is_empty() {
+                let _ = RunOptionRestore { previous: initial }
+                    .restore(process, upstream, confirmation.as_ref())
+                    .await;
+            }
+            return Err(err);
+        }
+    }
+
+    Ok((changed && !initial.is_empty()).then_some(RunOptionRestore { previous: initial }))
+}
+
 pub(super) async fn emit_accepted(
     sink: Option<DeltaSink<'_>>,
     options: &[Value],
@@ -608,7 +757,10 @@ pub(super) async fn emit_accepted(
     let current = |category: &str| {
         options
             .iter()
-            .find(|option| option["category"] == category)
+            .find(|option| {
+                option["category"] == category
+                    || (option["category"].is_null() && option["id"] == category)
+            })
             .and_then(|option| option["currentValue"].as_str())
     };
     let (model, effort) = (current("model"), current("thought_level"));
@@ -710,5 +862,294 @@ agents:
         let (_, primary_after) = saved_options(&state, &session.id, "primary").await.unwrap();
         assert_eq!(primary_after.len(), 1);
         assert_eq!(primary_after[0].value, "primary-only-model");
+    }
+
+    #[tokio::test]
+    async fn antigravity_run_options_apply_model_and_thought_level_and_restore_session_defaults() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-agy-run-opts.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+let model = "model-alpha";
+let thought = "medium";
+let mode = "default";
+const configOptions = () => [
+  {
+    id: "model",
+    category: "model",
+    type: "select",
+    currentValue: model,
+    options: [
+      { value: "model-alpha", name: "Alpha" },
+      { value: "model-beta", name: "Beta" }
+    ]
+  },
+  {
+    id: "thought_level",
+    category: "thought_level",
+    type: "select",
+    currentValue: thought,
+    options: (model === "model-beta" ? ["low", "high"] : ["low", "medium", "high", "xhigh"])
+      .map(value => ({ value, name: value }))
+  },
+  {
+    id: "mode",
+    category: "mode",
+    type: "select",
+    currentValue: mode,
+    options: [{ value: "default", name: "Default" }]
+  }
+];
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  if (!line.trim()) return;
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1 } });
+  } else if (method === "session/new") {
+    send({ id, result: { sessionId: "sess-1", configOptions: configOptions() } });
+  } else if (method === "session/set_config_option") {
+    if (params.configId === "model") {
+      model = params.value;
+      if (model === "model-beta" && !["low", "high"].includes(thought)) thought = "high";
+    } else if (params.configId === "thought_level") {
+      thought = params.value;
+    } else if (params.configId === "mode") {
+      mode = params.value;
+    }
+    send({ id, result: { configOptions: configOptions() } });
+  } else if (method === "session/prompt") {
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "sess-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `reply:${model}:${thought}` }
+        }
+      }
+    });
+    send({ id, result: { stopReason: "end_turn" } });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let manifest = json!({
+            "apiVersion": "cuemesh.dev/v1",
+            "kind": "Team",
+            "metadata": { "name": "agy-run-opts-test" },
+            "agents": [{
+                "id": "antigravity",
+                "type": "generic",
+                "capabilities": { "sessions": "supported", "acp": "supported" },
+                "entrypoints": {
+                    "acp": {
+                        "protocol": "antigravity-acp",
+                        "command": ["node", script.to_string_lossy()],
+                        "cwd": dir.path()
+                    }
+                }
+            }]
+        });
+        std::fs::write(dir.path().join("team.cuemesh.yaml"), manifest.to_string()).unwrap();
+
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::new(directory, store.clone(), "local", "127.0.0.1:7474", None)
+            .unwrap()
+            .with_manifest_directory(dir.path().to_path_buf());
+        let app = router(state.clone());
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"agent_id":"antigravity"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let sid = serde_json::from_slice::<Value>(
+            &axum::body::to_bytes(created.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Submit a run with advertised model, effort, and standard tier.
+        let submitted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{sid}/runs"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({
+                            "content": "hello",
+                            "options": {
+                                "model": "model-beta",
+                                "effort": "low",
+                                "tier": "standard"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+        let run_id = serde_json::from_slice::<Value>(
+            &axum::body::to_bytes(submitted.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let claimed = store
+            .claim_next_task(&now(), &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .expect("queued task");
+        assert_eq!(claimed.id, run_id);
+        conversations::execute_task(&state, claimed).await;
+
+        let finished = store.get_task(&run_id).await.unwrap().expect("run record");
+        assert_eq!(finished.status, "completed", "{finished:?}");
+        let messages = store.list_messages(&sid).await.unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content == "reply:model-beta:low"),
+            "expected reply produced under model-beta/low, got: {messages:?}"
+        );
+
+        let events = store.event_page(&sid, Some(&run_id), -1).await.unwrap();
+        assert!(events.iter().any(|ev| {
+            ev.event_type == "prompt.options.accepted"
+                && ev.data["run_id"] == run_id
+                && ev.data["model"] == "model-beta"
+                && ev.data["effort"] == "low"
+        }));
+
+        // Session-level options must be restored back to defaults after the single-turn override.
+        let opts_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{sid}/acp-options"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opts_resp.status(), StatusCode::OK);
+        let opts_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(opts_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opts_body["configOptions"][0]["currentValue"], "model-alpha");
+        assert_eq!(opts_body["configOptions"][1]["currentValue"], "medium");
+
+        // An effort unsupported by `model-beta` ("xhigh") fails closed before dispatch
+        // and restores `model-alpha` on the live ACP process.
+        let bad_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{sid}/runs"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({
+                            "content": "should fail",
+                            "options": {
+                                "model": "model-beta",
+                                "effort": "xhigh",
+                                "tier": "standard"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_run.status(), StatusCode::ACCEPTED);
+        let bad_id = serde_json::from_slice::<Value>(
+            &axum::body::to_bytes(bad_run.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bad_claimed = store
+            .claim_next_task(&now(), &timestamp_after_seconds(120), "worker")
+            .await
+            .unwrap()
+            .expect("second task");
+        assert_eq!(bad_claimed.id, bad_id);
+        conversations::execute_task(&state, bad_claimed).await;
+        let bad_finished = store
+            .get_task(&bad_id)
+            .await
+            .unwrap()
+            .expect("failed run record");
+        assert_eq!(bad_finished.status, "failed");
+
+        // Verify live session still remains on `model-alpha` / `medium` after the rejected turn.
+        let opts_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{sid}/acp-options"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let opts_after_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(opts_after.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            opts_after_body["configOptions"][0]["currentValue"],
+            "model-alpha"
+        );
+        assert_eq!(
+            opts_after_body["configOptions"][1]["currentValue"],
+            "medium"
+        );
+
+        let handle = state.runtime_sessions.get(&sid).await;
+        handle
+            .session
+            .lock()
+            .await
+            .disconnect(&state, "antigravity", &sid)
+            .await;
     }
 }

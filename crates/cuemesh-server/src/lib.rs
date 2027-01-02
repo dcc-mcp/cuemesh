@@ -4121,6 +4121,52 @@ async fn acp_request(
     acp_request_inner(&state, &id, request, None, None, None).await
 }
 
+async fn evict_acp_session(
+    state: &AppState,
+    key: &AcpSessionKey,
+    process_arc: &Arc<Mutex<AcpProcess>>,
+) {
+    let mut sessions = state.acp_sessions.lock().await;
+    if sessions
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, process_arc))
+    {
+        sessions.remove(key);
+        if let Ok(mut caps) = state.acp_agent_capabilities.write() {
+            caps.remove(key);
+        }
+    }
+}
+
+/// Restore temporary single-turn ACP run options on `process`, or evict and
+/// terminate the cached ACP process if restoration fails. Returns `true` when
+/// the process remains usable and `false` when it was evicted.
+async fn restore_or_evict_acp_options(
+    state: &AppState,
+    key: &AcpSessionKey,
+    session_id: &str,
+    process_arc: &Arc<Mutex<AcpProcess>>,
+    mut process: tokio::sync::MutexGuard<'_, AcpProcess>,
+    restore: Option<(
+        session_runtime::RunOptionRestore,
+        Arc<dyn session_runtime::OptionConfirmation>,
+    )>,
+) -> bool {
+    let Some((restore, confirmation)) = restore else {
+        return true;
+    };
+    if restore
+        .restore(&mut process, session_id, confirmation.as_ref())
+        .await
+    {
+        return true;
+    }
+    drop(process);
+    evict_acp_session(state, key, process_arc).await;
+    process_arc.lock().await.terminate().await;
+    false
+}
+
 async fn acp_request_inner(
     state: &AppState,
     id: &str,
@@ -4483,6 +4529,7 @@ async fn acp_request_inner(
                 let mut process = process_arc.lock().await;
                 process.output.clear();
                 let mut permission = None;
+                let mut run_option_restore = None;
                 if request.method == "session/prompt" {
                     if let Some(sink) = delta_sink {
                         permission = session_runtime::permissions::prepare(
@@ -4493,15 +4540,45 @@ async fn acp_request_inner(
                             &session_id,
                         )
                         .await?;
+                        run_option_restore = session_runtime::apply_run_options(
+                            state,
+                            agent,
+                            sink.task,
+                            &mut process,
+                            &session_id,
+                        )
+                        .await?
+                        .map(|restore| {
+                            (
+                                restore,
+                                state.runtime_options.confirmation(agent, entrypoint),
+                            )
+                        });
                     }
-                    session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
-                    // Same ordering on an already connected runtime: the marker is the
-                    // last durable write before the prompt bytes leave the process.
-                    if let Some(sink) = delta_sink {
-                        sink.arm_dispatch().await?;
-                        if let Some(verified) = &permission {
-                            verified.dispatch(state, sink.task).await?;
+                    let pre_dispatch = async {
+                        session_runtime::emit_accepted(delta_sink, &process.config_options).await?;
+                        // Same ordering on an already connected runtime: the marker is the
+                        // last durable write before the prompt bytes leave the process.
+                        if let Some(sink) = delta_sink {
+                            sink.arm_dispatch().await?;
+                            if let Some(verified) = &permission {
+                                verified.dispatch(state, sink.task).await?;
+                            }
                         }
+                        Ok::<(), ServerError>(())
+                    }
+                    .await;
+                    if let Err(err) = pre_dispatch {
+                        restore_or_evict_acp_options(
+                            state,
+                            &key,
+                            &session_id,
+                            &process_arc,
+                            process,
+                            run_option_restore,
+                        )
+                        .await;
+                        return Err(err);
                     }
                 }
                 let response = match acp_send_request(
@@ -4516,33 +4593,47 @@ async fn acp_request_inner(
                     Ok(response) => response,
                     Err(error) => {
                         let _ = std::mem::take(&mut process.output);
-                        drop(process);
-                        if matches!(error, ServerError::Timeout(_)) {
-                            let mut sessions = state.acp_sessions.lock().await;
-                            if sessions
-                                .get(&key)
-                                .is_some_and(|current| Arc::ptr_eq(current, &process_arc))
-                            {
-                                sessions.remove(&key);
-                                if let Ok(mut caps) = state.acp_agent_capabilities.write() {
-                                    caps.remove(&key);
-                                }
-                            }
-                            drop(sessions);
+                        let is_timeout = matches!(error, ServerError::Timeout(_));
+                        if is_timeout {
+                            drop(process);
+                            evict_acp_session(state, &key, &process_arc).await;
+                            state.bot_sessions.close(&key).await;
+                        } else if !restore_or_evict_acp_options(
+                            state,
+                            &key,
+                            &session_id,
+                            &process_arc,
+                            process,
+                            run_option_restore,
+                        )
+                        .await
+                        {
                             state.bot_sessions.close(&key).await;
                         }
                         return Err(error);
                     }
                 };
-                if response.get("error").is_none() {
+                let finish_result = if response.get("error").is_none() {
                     if let (Some(sink), Some(verified)) = (delta_sink, permission.as_mut()) {
-                        verified.finish(state, sink.task, &process).await?;
+                        verified.finish(state, sink.task, &process).await
+                    } else {
+                        Ok(())
                     }
-                }
-                return Ok(Json(add_acp_output(
-                    response,
-                    std::mem::take(&mut process.output),
-                )));
+                } else {
+                    Ok(())
+                };
+                let output = std::mem::take(&mut process.output);
+                restore_or_evict_acp_options(
+                    state,
+                    &key,
+                    &session_id,
+                    &process_arc,
+                    process,
+                    run_option_restore,
+                )
+                .await;
+                finish_result?;
+                return Ok(Json(add_acp_output(response, output)));
             }
         }
         return Err(ServerError::InvalidRequest(

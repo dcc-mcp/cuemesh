@@ -234,6 +234,47 @@ pub(super) async fn get(
     }
 }
 
+pub(super) async fn validate_cached_acp_options(
+    state: &AppState,
+    agent: &cuemesh_manifest::AgentManifest,
+    entrypoint: &cuemesh_manifest::Entrypoint,
+    options: &RunOptions,
+) -> Result<(), ServerError> {
+    if options.model.is_none() && options.effort.is_none() {
+        return Ok(());
+    }
+    let provider = runtime_policy::PolicyProvider::for_agent(agent);
+    if provider != runtime_policy::PolicyProvider::AntigravityAcp {
+        return Ok(());
+    }
+    let Some(catalog) =
+        runtime_options::catalog::cached_run_options(state, entrypoint, provider).await
+    else {
+        return Ok(());
+    };
+    if let Some(model) = options.model.as_deref() {
+        if !catalog["models"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(model)))
+        {
+            return Err(ServerError::InvalidRequest(format!(
+                "Model '{model}' is not advertised for this agent"
+            )));
+        }
+    }
+    if let Some(effort) = options.effort.as_deref() {
+        if !catalog["efforts"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(effort)))
+        {
+            return Err(ServerError::InvalidRequest(format!(
+                "Effort '{effort}' is not advertised for this agent"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl RunOptions {
     pub(super) fn with_notification(
         mut self,
@@ -359,7 +400,12 @@ impl RunOptions {
             || self.tier.is_some()
             || self.skill_ids.is_some();
         if has_model_or_effort_opts {
-            if codex_app_server::matches(entrypoint) || pi_rpc::matches(entrypoint) {
+            let is_antigravity = runtime_policy::PolicyProvider::for_entrypoint(entrypoint)
+                == runtime_policy::PolicyProvider::AntigravityAcp;
+            if codex_app_server::matches(entrypoint)
+                || pi_rpc::matches(entrypoint)
+                || is_antigravity
+            {
                 if let Some(model) = self.model.as_deref() {
                     if model.is_empty()
                         || model.starts_with('-')
@@ -373,14 +419,22 @@ impl RunOptions {
                         )));
                     }
                 }
-                if self
-                    .effort
-                    .as_deref()
-                    .is_some_and(|effort| !EFFORT.contains(&effort))
-                {
-                    return Err(ServerError::InvalidRequest(
-                        "Effort is unavailable for this agent".into(),
-                    ));
+                if let Some(effort) = self.effort.as_deref() {
+                    let effort_ok = if is_antigravity {
+                        !effort.is_empty()
+                            && !effort.starts_with('-')
+                            && effort.len() <= 128
+                            && effort
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+                    } else {
+                        EFFORT.contains(&effort)
+                    };
+                    if !effort_ok {
+                        return Err(ServerError::InvalidRequest(
+                            "Effort is unavailable for this agent".into(),
+                        ));
+                    }
                 }
                 if self.tier.as_deref().is_some_and(|tier| tier != "standard") {
                     return Err(ServerError::InvalidRequest(
@@ -656,11 +710,71 @@ agents:
         assert_eq!(body["tiers"], json!(["standard"]));
 
         // Relayed ingress must never trigger local ACP discovery fallback.
-        let mut authed = state;
+        let mut authed = state.clone();
         authed.token = Some("relay-owner-token".into());
         let relayed = router(authed.relay_ingress());
         let (status, _) =
             fetch_run_options_with_token(&relayed, "antigravity", Some("relay-owner-token")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Advertised model, effort, and standard tier pass run admission while
+        // unadvertised or invalid values are rejected cleanly.
+        let agy_agent = runtime_discovery::resolve_installed_builtin_agent(&state, "antigravity")
+            .await
+            .expect("discovered antigravity agent");
+        let agy_entry = agy_agent.entrypoints.get("acp").expect("acp entrypoint");
+
+        let valid = RunOptions {
+            model: Some("model-alpha".into()),
+            effort: Some("xhigh".into()),
+            tier: Some("standard".into()),
+            ..Default::default()
+        };
+        assert!(valid.encode_with_skills(agy_entry, &[]).unwrap().is_some());
+        assert!(
+            validate_cached_acp_options(&state, &agy_agent, agy_entry, &valid)
+                .await
+                .is_ok()
+        );
+
+        let bad_tier = RunOptions {
+            tier: Some("fast".into()),
+            ..Default::default()
+        };
+        assert!(bad_tier.encode_with_skills(agy_entry, &[]).is_err());
+
+        let bad_model_syntax = RunOptions {
+            model: Some("--inject".into()),
+            ..Default::default()
+        };
+        assert!(bad_model_syntax.encode_with_skills(agy_entry, &[]).is_err());
+
+        let bad_effort_syntax = RunOptions {
+            effort: Some("--inject".into()),
+            ..Default::default()
+        };
+        assert!(bad_effort_syntax
+            .encode_with_skills(agy_entry, &[])
+            .is_err());
+
+        let unadvertised_model = RunOptions {
+            model: Some("model-unadvertised".into()),
+            ..Default::default()
+        };
+        assert!(
+            validate_cached_acp_options(&state, &agy_agent, agy_entry, &unadvertised_model)
+                .await
+                .is_err()
+        );
+
+        let unadvertised_effort = RunOptions {
+            effort: Some("ultra".into()),
+            ..Default::default()
+        };
+        assert!(
+            validate_cached_acp_options(&state, &agy_agent, agy_entry, &unadvertised_effort)
+                .await
+                .is_err()
+        );
     }
 }
