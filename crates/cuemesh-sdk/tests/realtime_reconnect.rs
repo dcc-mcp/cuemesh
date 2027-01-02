@@ -11,9 +11,9 @@ use cuemesh_manifest::{ManifestSet, TeamManifest};
 use cuemesh_persist::{SqliteStore, Store};
 use cuemesh_sdk::{
     realtime::{
-        next_sse_chunk, next_sse_chunk_with_parser, open_sse_tail, parse_sse_frames, readback_page,
-        reconcile_readback, resume_from_cursor, RealtimeError, RecoveryOutcome, ReplayCursor,
-        SseFrame, SseFrameParser,
+        is_transport_frame, next_sse_chunk, next_sse_chunk_with_parser, open_sse_tail,
+        parse_sse_frames, readback_page, reconcile_readback, resume_from_cursor, ReadbackPage,
+        RealtimeError, RecoveryOutcome, ReplayCursor, SseFrame, SseFrameParser,
     },
     CuemeshEmbedded, EmbeddedConfig,
 };
@@ -647,6 +647,133 @@ fn sse_parser_detects_completed_keep_alive_comments() {
     let frames = parser.push(b"0}\n\n");
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].data.as_deref(), Some("{\"n\":0}"));
+}
+
+/// A readback page whose `next_after` jumps forward (empty or truncated page)
+/// must demand a snapshot rather than silently skipping durable events.
+#[test]
+fn reconcile_readback_rejects_forward_next_after_jump() {
+    let empty_page = ReadbackPage {
+        session_id: "session-forward".into(),
+        events: vec![],
+        next_after: 3,
+    };
+    assert_eq!(
+        reconcile_readback(-1, &empty_page),
+        RecoveryOutcome::SnapshotRequired {
+            gap_after: -1,
+            next_after: 3,
+        }
+    );
+
+    let truncated_page = ReadbackPage {
+        session_id: "session-forward".into(),
+        events: vec![cuemesh_sdk::realtime::EventRecord {
+            seq: 0,
+            event_type: "prompt.delta".into(),
+            data: json!({"n":0}),
+        }],
+        next_after: 2,
+    };
+    assert_eq!(
+        reconcile_readback(-1, &truncated_page),
+        RecoveryOutcome::SnapshotRequired {
+            gap_after: 0,
+            next_after: 2,
+        }
+    );
+
+    let contiguous_page = ReadbackPage {
+        session_id: "session-forward".into(),
+        events: vec![cuemesh_sdk::realtime::EventRecord {
+            seq: 0,
+            event_type: "prompt.delta".into(),
+            data: json!({"n":0}),
+        }],
+        next_after: 0,
+    };
+    assert_eq!(
+        reconcile_readback(-1, &contiguous_page),
+        RecoveryOutcome::Contiguous { cursor: 0 }
+    );
+}
+
+/// `resume_from_cursor` must not open an SSE tail at a jumped `next_after`,
+/// otherwise the events between the consumer cursor and that position are lost.
+#[tokio::test]
+async fn resume_from_cursor_rejects_forward_readback_jump_before_opening_sse() {
+    let app = axum::Router::new()
+        .route(
+            "/api/v1/sessions/{id}/events.json",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "session_id": "session-forward",
+                    "events": [],
+                    "next_after": 5
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/sessions/{id}/events",
+            axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+    assert!(matches!(
+        resume_from_cursor(&app, &HeaderMap::new(), "session-forward", -1, 16).await,
+        Err(RealtimeError::SnapshotRequired {
+            gap_after: -1,
+            next_after: 5
+        })
+    ));
+}
+
+/// Control frames without a `data:` line carry `None`, making the
+/// `is_transport_frame` data-less branch reachable in both parsers.
+#[test]
+fn sse_control_frames_without_data_are_transport_frames() {
+    let raw = b": keep-alive\n\nevent: live.config\nretry: 2000\n\n";
+    let frames = parse_sse_frames(raw);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event.as_deref(), Some("live.config"));
+    assert_eq!(frames[0].retry_ms, Some(2000));
+    assert_eq!(frames[0].data, None);
+    assert!(frames.iter().all(is_transport_frame));
+
+    let mut parser = SseFrameParser::new();
+    let mut streamed = Vec::new();
+    for chunk in raw.chunks(7) {
+        streamed.extend(parser.push(chunk));
+    }
+    assert_eq!(streamed, frames);
+    assert!(streamed.iter().all(is_transport_frame));
+
+    let mut cursor = ReplayCursor::new(-1);
+    assert_eq!(cursor.apply_frame(&frames[0]), None);
+    assert_eq!(cursor.value(), -1);
+}
+
+/// Monotonic cursor state rejects duplicates and out-of-order frames without
+/// retaining per-sequence history.
+#[test]
+fn replay_cursor_dedupes_without_bounded_growth() {
+    let mut cursor = ReplayCursor::new(-1);
+    for seq in 0..10_000 {
+        let frame = SseFrame {
+            id: Some(seq.to_string()),
+            event: Some("prompt.delta".into()),
+            data: Some("{}".into()),
+            retry_ms: None,
+        };
+        assert_eq!(cursor.apply_frame(&frame), Some(seq));
+        assert_eq!(cursor.apply_frame(&frame), None);
+    }
+    let stale = SseFrame {
+        id: Some("500".into()),
+        event: Some("prompt.delta".into()),
+        data: Some("{}".into()),
+        retry_ms: None,
+    };
+    assert_eq!(cursor.apply_frame(&stale), None);
+    assert_eq!(cursor.value(), 9_999);
 }
 
 /// Parser state must survive across body chunks so an event split mid-frame

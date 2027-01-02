@@ -12,7 +12,7 @@ use axum::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 use tower::ServiceExt;
 
 /// Sse frame parsed from the existing server SSE response body.
@@ -49,7 +49,7 @@ pub fn parse_sse_frames(bytes: &[u8]) -> Vec<SseFrame> {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             if saw_any {
-                current.data = Some(data_lines.join("\n"));
+                current.data = (!data_lines.is_empty()).then(|| data_lines.join("\n"));
                 frames.push(std::mem::replace(
                     &mut current,
                     SseFrame {
@@ -125,7 +125,8 @@ impl SseFrameParser {
             let line: &str = line.trim_end_matches('\r');
             if line.is_empty() {
                 if self.saw_any {
-                    self.current.data = Some(self.data_lines.join("\n"));
+                    self.current.data =
+                        (!self.data_lines.is_empty()).then(|| self.data_lines.join("\n"));
                     frames.push(std::mem::replace(
                         &mut self.current,
                         SseFrame {
@@ -211,7 +212,10 @@ pub fn reconcile_readback(cursor: i64, page: &ReadbackPage) -> RecoveryOutcome {
         }
         expected = event.seq;
     }
-    if page.next_after < expected {
+    // A forward jump means the readback page was empty or truncated while the
+    // ledger already holds seq values beyond `expected`; those events would be
+    // silently skipped if the tail resumed at `page.next_after`.
+    if page.next_after != expected {
         return RecoveryOutcome::SnapshotRequired {
             gap_after: expected,
             next_after: page.next_after,
@@ -231,16 +235,12 @@ pub fn reconcile_readback(cursor: i64, page: &ReadbackPage) -> RecoveryOutcome {
 #[derive(Clone, Debug)]
 pub struct ReplayCursor {
     cursor: i64,
-    seen: HashSet<i64>,
 }
 
 impl ReplayCursor {
     #[must_use]
     pub fn new(cursor: i64) -> Self {
-        Self {
-            cursor,
-            seen: HashSet::new(),
-        }
+        Self { cursor }
     }
 
     #[must_use]
@@ -253,7 +253,9 @@ impl ReplayCursor {
     pub fn apply_frame(&mut self, frame: &SseFrame) -> Option<i64> {
         let id = frame.id.as_deref()?;
         let seq = id.parse::<i64>().ok()?;
-        if seq <= self.cursor || !self.seen.insert(seq) {
+        // `cursor` is monotonically increasing, so `seq <= cursor` rejects both
+        // duplicates and out-of-order frames without unbounded history state.
+        if seq <= self.cursor {
             return None;
         }
         self.cursor = seq;
@@ -521,8 +523,9 @@ pub async fn resume_from_cursor(
     Ok((events, expected, stream, parser, frames, retry_ms))
 }
 
-/// Helper for tests and headless consumers: returns `Some(())` for a live
-/// `live.config` control frame or keep-alive comment, `None` for data frames.
+/// Helper for tests and headless consumers: returns `true` for a live
+/// `live.config` control frame or a frame without data (keep-alive/comment),
+/// `false` for data frames.
 #[must_use]
 pub fn is_transport_frame(frame: &SseFrame) -> bool {
     frame.id.is_none() && (frame.event.as_deref() == Some("live.config") || frame.data.is_none())
