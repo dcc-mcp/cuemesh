@@ -192,6 +192,7 @@ pub struct AppState {
     desktop_html_workspace: Option<Arc<std::path::Path>>,
     desktop_foreground: Option<Arc<foreground::Guard>>,
     runtime_options: runtime_options::Registry,
+    acp_catalogs: runtime_options::catalog::Cache,
     pub(crate) custom_runtimes: runtime_registry::RuntimeRegistry,
     codex_catalogs: codex_app_server::Catalogs,
     codex_warm: codex_app_server::WarmSessions,
@@ -652,6 +653,7 @@ impl AppState {
             desktop_html_workspace: None,
             desktop_foreground: None,
             runtime_options: runtime_options::Registry::default(),
+            acp_catalogs: runtime_options::catalog::Cache::default(),
             custom_runtimes: runtime_registry::RuntimeRegistry::new(
                 std::env::var_os("CUEMESH_RUNTIMES_DIR").map(Into::into),
             ),

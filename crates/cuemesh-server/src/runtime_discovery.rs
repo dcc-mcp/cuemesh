@@ -42,7 +42,7 @@ struct RuntimeDefinition {
     protocol: Option<&'static str>,
 }
 
-const LOCAL_RUNTIMES: [RuntimeDefinition; 22] = [
+const LOCAL_RUNTIMES: [RuntimeDefinition; 23] = [
     RuntimeDefinition {
         id: "claude-code",
         name: "Claude Code",
@@ -272,6 +272,22 @@ const LOCAL_RUNTIMES: [RuntimeDefinition; 22] = [
         agent_type: AgentType::CloudBot,
         args: &[],
         protocol: Some(openmausbot::PROTOCOL),
+    },
+    RuntimeDefinition {
+        id: "antigravity",
+        name: "Antigravity",
+        program: "agy",
+        aliases: &[],
+        provider: "google",
+        agent_type: AgentType::Generic,
+        args: &[
+            "acp",
+            "--stdio",
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ],
+        protocol: None,
     },
 ];
 
@@ -775,6 +791,9 @@ pub(super) fn resolve_command(program: &str) -> Option<PathBuf> {
     if program.eq_ignore_ascii_case("claude") {
         return find_claude_command(program);
     }
+    if program.eq_ignore_ascii_case("agy") {
+        return find_agy_command(program);
+    }
     if program.eq_ignore_ascii_case("grok-bot") {
         return find_grok_command();
     }
@@ -1088,6 +1107,7 @@ pub(super) fn installed_commands() -> Vec<InstalledCommand> {
         ("opencode", "OpenCode", "opencode"),
         ("dsh", "DeepSeek Harness (DSH)", "dsh"),
         ("openmausbot", "OpenMausBot", "openmausbot"),
+        ("antigravity", "Antigravity", "agy"),
         ("monica", "Monica", "monica"),
         ("multica", "Multica", "multica"),
         ("cursor", "Cursor", "cursor-agent"),
@@ -1132,6 +1152,35 @@ pub(super) fn find_command(program: &str) -> Option<PathBuf> {
             }
             executable(&candidate).then_some(candidate)
         })
+}
+
+pub(super) fn find_agy_command(program: &str) -> Option<PathBuf> {
+    if let Some(found) = find_command(program) {
+        return Some(found);
+    }
+    let local_app_data = env::var_os("LOCALAPPDATA");
+    let home = env::var_os("HOME");
+    find_agy_in_dirs(local_app_data.as_deref(), home.as_deref())
+}
+
+fn find_agy_in_dirs(
+    local_app_data: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = home;
+        let base = local_app_data.filter(|value| !value.is_empty())?;
+        let candidate = Path::new(base).join("agy").join("bin").join("agy.exe");
+        executable(&candidate).then_some(candidate)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        let base = home.filter(|value| !value.is_empty())?;
+        let candidate = Path::new(base).join(".local").join("bin").join("agy");
+        executable(&candidate).then_some(candidate)
+    }
 }
 
 pub(super) fn find_claude_command(program: &str) -> Option<PathBuf> {
@@ -1413,6 +1462,14 @@ mod tests {
                 Ready("pi-acp"),
             ),
             (
+                fill(&[
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Missing, Missing,
+                    Missing, Missing, Missing, Missing, Missing, Missing, Available,
+                ]),
+                Ready("antigravity"),
+            ),
+            (
                 fill(&[Missing, NeedsLogin, Unavailable, Missing, NeedsVerification]),
                 Recommendation::None,
             ),
@@ -1487,6 +1544,7 @@ mod tests {
                 "pi-acp",
                 "dsh",
                 "openmausbot",
+                "antigravity",
             ]
         );
         for agent in &agents {
@@ -1505,6 +1563,68 @@ mod tests {
                 .agent_type,
             AgentType::OpenCode
         );
+        let agy = agents
+            .iter()
+            .find(|a| a.id == "antigravity")
+            .expect("antigravity default runtime must be registered");
+        assert_eq!(agy.name.as_deref(), Some("Antigravity"));
+        assert_eq!(agy.provider.as_deref(), Some("google"));
+        assert_eq!(agy.agent_type, AgentType::Generic);
+        let agy_entry = agy.entrypoints.get("acp").expect("antigravity acp");
+        assert_eq!(
+            agy_entry.command.as_deref(),
+            Some(
+                &[
+                    "agy".to_owned(),
+                    "acp".to_owned(),
+                    "--stdio".to_owned(),
+                    "--sandbox".to_owned(),
+                    "--disable-telemetry".to_owned(),
+                    "--include-default-customizations=false".to_owned(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            crate::runtime_policy::PolicyProvider::for_agent(agy),
+            crate::runtime_policy::PolicyProvider::AntigravityAcp
+        );
+    }
+
+    #[test]
+    fn find_agy_in_dirs_checks_platform_install_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(find_agy_in_dirs(None, None).is_none());
+        assert!(
+            find_agy_in_dirs(Some(dir.path().as_os_str()), Some(dir.path().as_os_str())).is_none()
+        );
+
+        #[cfg(windows)]
+        {
+            let bin = dir.path().join("agy").join("bin").join("agy.exe");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, b"MZ").unwrap();
+            assert_eq!(
+                find_agy_in_dirs(Some(dir.path().as_os_str()), None),
+                Some(bin)
+            );
+            assert!(find_agy_in_dirs(Some(std::ffi::OsStr::new("")), None).is_none());
+        }
+
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.path().join(".local").join("bin").join("agy");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            // Non-executable file must not be returned.
+            assert!(find_agy_in_dirs(None, Some(dir.path().as_os_str())).is_none());
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                find_agy_in_dirs(None, Some(dir.path().as_os_str())),
+                Some(bin)
+            );
+            assert!(find_agy_in_dirs(None, Some(std::ffi::OsStr::new(""))).is_none());
+        }
     }
 
     #[cfg(windows)]

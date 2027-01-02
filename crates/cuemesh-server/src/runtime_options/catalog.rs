@@ -3,6 +3,28 @@
 use super::*;
 use runtime_policy::PolicyProvider;
 
+const ACP_CATALOG_TTL: Duration = Duration::from_secs(60);
+
+type CacheMap = HashMap<(String, &'static str), Arc<CacheSlot>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Cache(Arc<Mutex<CacheMap>>);
+
+#[derive(Default)]
+struct CacheSlot {
+    snapshot: tokio::sync::RwLock<Option<(Instant, Value)>>,
+    loading: Arc<Mutex<()>>,
+}
+
+impl Cache {
+    #[cfg(test)]
+    pub(crate) async fn seed_for_test(&self, program: &str, provider: PolicyProvider, data: Value) {
+        let key = (program.to_ascii_lowercase(), provider.as_str());
+        let slot = self.0.lock().await.entry(key).or_default().clone();
+        *slot.snapshot.write().await = Some((Instant::now(), data));
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Browse {
     #[serde(default)]
@@ -18,6 +40,49 @@ fn clean(text: &str) -> bool {
         && text.len() <= 256
         && text.trim() == text
         && !text.chars().any(char::is_control)
+}
+
+fn project_efforts(
+    data: &Value,
+) -> (
+    Vec<String>,
+    std::collections::BTreeMap<String, String>,
+    Option<String>,
+) {
+    let mut efforts = Vec::new();
+    let mut labels = std::collections::BTreeMap::new();
+    let mut ids = std::collections::HashSet::new();
+    if let Some(rows) = data["efforts"].as_array() {
+        for row in rows.iter().take(64) {
+            if row["disabled"] == true || row["available"] == false || row["readOnly"] == true {
+                continue;
+            }
+            let Some(id) = row
+                .as_str()
+                .or_else(|| row["value"].as_str())
+                .filter(|id| clean(id))
+            else {
+                continue;
+            };
+            if !ids.insert(id.to_owned()) {
+                continue;
+            }
+            if let Some(label) = row["label"]
+                .as_str()
+                .or_else(|| row["name"].as_str())
+                .or_else(|| data["effort_labels"][id].as_str())
+                .filter(|name| clean(name))
+            {
+                labels.insert(id.to_owned(), label.to_owned());
+            }
+            efforts.push(id.to_owned());
+        }
+    }
+    let current = data["current_effort"]
+        .as_str()
+        .filter(|id| ids.contains(*id))
+        .map(str::to_owned);
+    (efforts, labels, current)
 }
 
 fn project(agent: &str, provider: &str, data: Value) -> Result<Value, ServerError> {
@@ -50,7 +115,106 @@ fn project(agent: &str, provider: &str, data: Value) -> Result<Value, ServerErro
     let current = data["current_model"]
         .as_str()
         .filter(|id| ids.contains(*id));
-    Ok(json!({"agent_id":agent,"provider":provider,"current_model":current,"models":models}))
+    let (efforts, effort_labels, current_effort) = project_efforts(&data);
+    let mut view =
+        json!({"agent_id":agent,"provider":provider,"current_model":current,"models":models});
+    if !efforts.is_empty() {
+        view["efforts"] = json!(efforts);
+        if !effort_labels.is_empty() {
+            view["effort_labels"] = json!(effort_labels);
+        }
+        if let Some(current_effort) = current_effort {
+            view["current_effort"] = json!(current_effort);
+        }
+    }
+    Ok(view)
+}
+
+/// Convert a sanitized ACP catalog probe snapshot into the `GET /api/v1/agents/{id}/run-options`
+/// payload format so pickers receive live models, display labels, and `thought_level` efforts.
+pub(crate) fn project_run_options(data: &Value) -> Result<Value, ServerError> {
+    let rows = data["models"].as_array().ok_or_else(unavailable)?;
+    if rows.len() > 512 {
+        return Err(unavailable());
+    }
+    let mut models = Vec::new();
+    let mut model_labels = std::collections::BTreeMap::new();
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        if row["disabled"] == true || row["available"] == false || row["readOnly"] == true {
+            continue;
+        }
+        let Some(id) = row
+            .as_str()
+            .or_else(|| row["value"].as_str())
+            .filter(|id| clean(id))
+        else {
+            continue;
+        };
+        if !ids.insert(id.to_owned()) {
+            return Err(unavailable());
+        }
+        if let Some(label) = row["label"]
+            .as_str()
+            .or_else(|| row["name"].as_str())
+            .or_else(|| data["model_labels"][id].as_str())
+            .filter(|name| clean(name))
+        {
+            model_labels.insert(id.to_owned(), label.to_owned());
+        }
+        models.push(id.to_owned());
+    }
+    let current_model = data["current_model"]
+        .as_str()
+        .filter(|id| ids.contains(*id));
+    let (efforts, effort_labels, current_effort) = project_efforts(data);
+    let mut payload = json!({
+        "models": models,
+        "model_labels": model_labels,
+        "efforts": efforts,
+        "tiers": ["standard"],
+        "fast_models": [],
+    });
+    if let Some(current_model) = current_model {
+        payload["current_model"] = json!(current_model);
+    }
+    if !effort_labels.is_empty() {
+        payload["effort_labels"] = json!(effort_labels);
+    }
+    if let Some(current_effort) = current_effort {
+        payload["current_effort"] = json!(current_effort);
+    }
+    Ok(payload)
+}
+
+fn flatten_select_options(option: &Value) -> Result<Vec<Value>, ServerError> {
+    let mut rows = Vec::new();
+    for item in option["options"].as_array().ok_or_else(unavailable)? {
+        if let Some(group) = item["options"].as_array() {
+            rows.extend(group.iter().cloned());
+        } else {
+            rows.push(item.clone());
+        }
+    }
+    Ok(rows)
+}
+
+fn acp_efforts(config: &[Value]) -> Option<(Vec<Value>, Value)> {
+    let candidates = config
+        .iter()
+        .filter(|option| {
+            option["category"] == "thought_level"
+                || (option["category"].is_null() && option["id"] == "thought_level")
+        })
+        .collect::<Vec<_>>();
+    let [effort] = candidates.as_slice() else {
+        return None;
+    };
+    if effort["type"] != "select" {
+        return None;
+    }
+    let rows = flatten_select_options(effort).ok()?;
+    Some((rows, effort["currentValue"].clone()))
 }
 
 fn acp_models(config: &[Value]) -> Result<Value, ServerError> {
@@ -67,22 +231,21 @@ fn acp_models(config: &[Value]) -> Result<Value, ServerError> {
     if model["type"] != "select" {
         return Err(unavailable());
     }
-    let mut rows = Vec::new();
-    for option in model["options"].as_array().ok_or_else(unavailable)? {
-        if let Some(group) = option["options"].as_array() {
-            rows.extend(group.iter());
-        } else {
-            rows.push(option);
+    let rows = flatten_select_options(model)?;
+    let mut payload = json!({"models": rows, "current_model": model["currentValue"]});
+    if let Some((efforts, current_effort)) = acp_efforts(config) {
+        payload["efforts"] = Value::Array(efforts);
+        if !current_effort.is_null() {
+            payload["current_effort"] = current_effort;
         }
     }
-    Ok(json!({"models":rows,"current_model":model["currentValue"]}))
+    Ok(payload)
 }
 
-async fn probe(
-    state: &AppState,
+fn approved_probe_command(
     entry: &cuemesh_manifest::Entrypoint,
     provider: PolicyProvider,
-) -> Result<Value, ServerError> {
+) -> Result<(String, &'static [&'static str]), ServerError> {
     let command = entry.command.as_ref().ok_or_else(unavailable)?;
     let program = command.first().ok_or_else(unavailable)?;
     // Never accept custom command arguments, project hooks, or a caller's
@@ -94,6 +257,7 @@ async fn probe(
     let args: &[&str] = match (provider, stem.to_ascii_lowercase().as_str()) {
         (PolicyProvider::AntigravityAcp, "agy") => &[
             "acp",
+            "--stdio",
             "--sandbox",
             "--disable-telemetry",
             "--include-default-customizations=false",
@@ -117,40 +281,121 @@ async fn probe(
     {
         return Err(unavailable());
     }
-    runtime_discovery::resolve_command(program).ok_or_else(unavailable)?;
+    Ok((program.clone(), args))
+}
+
+async fn probe_command(
+    launch: &agent_env::Launch,
+    cmd: Vec<String>,
+    provider: PolicyProvider,
+) -> Result<Value, ServerError> {
     let workspace = tempfile::tempdir().map_err(|_| unavailable())?;
     let cwd = workspace.path().to_str().ok_or_else(unavailable)?;
-    let launch = state.runtime_launch()?;
-    // Let the launch adapter resolve the approved program name and its
-    // platform-specific CLI dialect together, including Windows npm shims.
-    let mut cmd = vec![program.clone()];
-    cmd.extend(args.iter().map(|s| s.to_string()));
     let entry: cuemesh_manifest::Entrypoint =
         serde_json::from_value(json!({"command":cmd,"cwd":cwd}))?;
     let mut process =
-        spawn_agent_process(&launch, &entry, None, None, None, None, Some(cwd)).await?;
+        spawn_agent_process(launch, &entry, None, None, None, None, Some(cwd)).await?;
     process.allow_implicit_permission = false;
     let limits = turn_timeouts::TurnLimits::fixed(Duration::from_secs(12));
-    let result=async {
-        let hello=acp_send_request(&mut process,json!({"jsonrpc":"2.0","id":"catalog-init","method":"initialize",
-            "params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"cuemesh","version":env!("CARGO_PKG_VERSION")}}}),limits,None,None).await?;
-        let login = || ServerError::Unavailable(format!("{} requires sign-in to list models",provider.as_str()));
-        if runtime_discovery::is_acp_auth_error(&hello){return Err(login());}
-        if hello["result"]["protocolVersion"]!=1 {return Err(unavailable());}
-        let response=acp_send_request(&mut process,json!({"jsonrpc":"2.0","id":"catalog-models","method":"session/new",
-            "params":{"cwd":cwd,"mcpServers":[]}}),limits,None,None).await?;
-        if runtime_discovery::is_acp_auth_error(&response){return Err(login());}
-        if response.get("error").is_some(){return Err(unavailable());}
-        let choices=acp_models(&process.config_options);
-        if hello.pointer("/result/agentCapabilities/sessionCapabilities/close").is_some_and(|v|v.is_object())
-            && response["result"]["sessionId"].is_string() {
-            let _=acp_send_request(&mut process,json!({"jsonrpc":"2.0","id":"catalog-close","method":"session/close",
-                "params":{"sessionId":response["result"]["sessionId"]}}),turn_timeouts::TurnLimits::fixed(Duration::from_secs(2)),None,None).await;
+    let result = async {
+        let hello = acp_send_request(
+            &mut process,
+            json!({"jsonrpc":"2.0","id":"catalog-init","method":"initialize",
+                "params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"cuemesh","version":env!("CARGO_PKG_VERSION")}}}),
+            limits,
+            None,
+            None,
+        )
+        .await?;
+        let login = || {
+            ServerError::Unavailable(format!(
+                "{} requires sign-in to list models",
+                provider.as_str()
+            ))
+        };
+        if runtime_discovery::is_acp_auth_error(&hello) {
+            return Err(login());
+        }
+        if hello["result"]["protocolVersion"] != 1 {
+            return Err(unavailable());
+        }
+        let response = acp_send_request(
+            &mut process,
+            json!({"jsonrpc":"2.0","id":"catalog-models","method":"session/new",
+                "params":{"cwd":cwd,"mcpServers":[]}}),
+            limits,
+            None,
+            None,
+        )
+        .await?;
+        if runtime_discovery::is_acp_auth_error(&response) {
+            return Err(login());
+        }
+        if response.get("error").is_some() {
+            return Err(unavailable());
+        }
+        let choices = acp_models(&process.config_options);
+        if hello
+            .pointer("/result/agentCapabilities/sessionCapabilities/close")
+            .is_some_and(|v| v.is_object())
+            && response["result"]["sessionId"].is_string()
+        {
+            let _ = acp_send_request(
+                &mut process,
+                json!({"jsonrpc":"2.0","id":"catalog-close","method":"session/close",
+                    "params":{"sessionId":response["result"]["sessionId"]}}),
+                turn_timeouts::TurnLimits::fixed(Duration::from_secs(2)),
+                None,
+                None,
+            )
+            .await;
         }
         choices
-    }.await;
+    }
+    .await;
     process.terminate().await;
     result
+}
+
+pub(crate) async fn probe_acp_cached(
+    state: &AppState,
+    entry: &cuemesh_manifest::Entrypoint,
+    provider: PolicyProvider,
+    refresh: bool,
+) -> Result<Value, ServerError> {
+    let (program, args) = approved_probe_command(entry, provider)?;
+    let key = (program.to_ascii_lowercase(), provider.as_str());
+    let slot = state
+        .acp_catalogs
+        .0
+        .lock()
+        .await
+        .entry(key)
+        .or_default()
+        .clone();
+    if !refresh {
+        if let Some((loaded, cached)) = &*slot.snapshot.read().await {
+            if loaded.elapsed() < ACP_CATALOG_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let requested = Instant::now();
+    let _loading = slot.loading.lock().await;
+    if let Some((loaded, cached)) = &*slot.snapshot.read().await {
+        if (!refresh && loaded.elapsed() < ACP_CATALOG_TTL) || (refresh && *loaded >= requested) {
+            return Ok(cached.clone());
+        }
+    }
+    runtime_discovery::resolve_command(&program).ok_or_else(unavailable)?;
+    let launch = state.runtime_launch()?;
+    // Let the launch adapter resolve the approved program name and its
+    // platform-specific CLI dialect together, including Windows npm shims.
+    let mut cmd = vec![program];
+    cmd.extend(args.iter().map(|s| (*s).to_string()));
+    let fresh = probe_command(&launch, cmd, provider).await?;
+    *slot.snapshot.write().await = Some((Instant::now(), fresh.clone()));
+    Ok(fresh)
 }
 
 pub(crate) async fn get(
@@ -193,10 +438,11 @@ pub(crate) async fn get(
             codex_app_server::preview_models(&state, entry, query.refresh).await?
         }
         PolicyProvider::AntigravityAcp | PolicyProvider::WorkbuddyCode => {
-            probe(
+            probe_acp_cached(
                 &state,
                 agent.entrypoints.get("acp").ok_or_else(unavailable)?,
                 provider,
+                query.refresh,
             )
             .await?
         }
@@ -305,5 +551,223 @@ agents:
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = fetch("nonexistent-agent").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn acp_models_and_project_extract_thought_levels_and_strip_private_fields() {
+        let raw = json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "model-alpha",
+                "options": [
+                    { "value": "model-alpha", "name": "Alpha Model", "secret": "drop-me" },
+                    { "value": "model-beta", "name": "Beta Model", "disabled": true }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "low", "name": "Low", "internal": "skip" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+                    { "value": "xhigh", "name": "Extra" }
+                ]
+            },
+            {
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [{ "value": "default", "name": "Default" }]
+            }
+        ]);
+        let extracted = acp_models(raw.as_array().unwrap()).unwrap();
+        let catalog_view = project("antigravity", "antigravity-acp", extracted.clone()).unwrap();
+        assert_eq!(catalog_view["current_model"], "model-alpha");
+        assert_eq!(
+            catalog_view["efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(catalog_view["current_effort"], "high");
+        assert_eq!(catalog_view["effort_labels"]["xhigh"], "Extra");
+        assert!(!catalog_view.to_string().contains("drop-me"));
+        assert!(!catalog_view.to_string().contains("skip"));
+
+        let run_opts = project_run_options(&extracted).unwrap();
+        assert_eq!(run_opts["models"], json!(["model-alpha"]));
+        assert_eq!(run_opts["model_labels"]["model-alpha"], "Alpha Model");
+        assert_eq!(run_opts["current_model"], "model-alpha");
+        assert_eq!(
+            run_opts["efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(run_opts["current_effort"], "high");
+        assert_eq!(run_opts["tiers"], json!(["standard"]));
+    }
+
+    #[tokio::test]
+    async fn antigravity_stdio_probe_reads_live_models_and_thought_levels_and_closes_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock-agy.cjs");
+        let closed_marker = dir.path().join("closed.txt");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require("node:fs");
+const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  if (!line.trim()) return;
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    send({
+      id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { close: {} } }
+      }
+    });
+  } else if (method === "session/new") {
+    send({
+      id,
+      result: {
+        sessionId: "sess-agy-1",
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            type: "select",
+            currentValue: "provider-fast",
+            options: [
+              { value: "provider-fast", name: "Provider Fast" },
+              { value: "provider-pro", name: "Provider Pro" }
+            ]
+          },
+          {
+            id: "thought_level",
+            category: "thought_level",
+            type: "select",
+            currentValue: "medium",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" }
+            ]
+          }
+        ]
+      }
+    });
+  } else if (method === "session/close") {
+    fs.writeFileSync(process.argv[2], String(params?.sessionId ?? ""));
+    send({ id, result: {} });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let launch = agent_env::Launch::default();
+        let probed = probe_command(
+            &launch,
+            vec![
+                "node".into(),
+                script.to_string_lossy().into_owned(),
+                closed_marker.to_string_lossy().into_owned(),
+            ],
+            PolicyProvider::AntigravityAcp,
+        )
+        .await
+        .expect("stdio ACP probe should succeed");
+
+        let view = project("antigravity", "antigravity-acp", probed.clone()).unwrap();
+        assert_eq!(view["current_model"], "provider-fast");
+        assert_eq!(view["models"].as_array().unwrap().len(), 2);
+        assert_eq!(view["efforts"], json!(["low", "medium", "high"]));
+        assert_eq!(view["current_effort"], "medium");
+        assert_eq!(
+            std::fs::read_to_string(&closed_marker).unwrap(),
+            "sess-agy-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_returns_cached_antigravity_models_and_thought_levels() {
+        use axum::body::Body;
+        use cuemesh_manifest::ManifestSet;
+        use cuemesh_persist::SqliteStore;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("claude.cuemesh.yaml"),
+            r#"
+apiVersion: cuemesh.dev/v1
+kind: Team
+metadata: {name: partial-team}
+agents:
+  - id: claude
+    type: claude
+    entrypoints:
+      acp:
+        command: [claude]
+        protocol: claude-cli
+"#,
+        )
+        .unwrap();
+        let directory = Directory::new(ManifestSet::load(dir.path()).unwrap());
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        store.migrate().await.unwrap();
+        let mut state = AppState::new(directory, store, "local", "127.0.0.1:7474", None)
+            .unwrap()
+            .with_manifest_directory(dir.path().to_path_buf());
+        state.local_discovery = Some(runtime_discovery::Discovery::static_for_test(
+            dir.path().to_path_buf(),
+            &["antigravity"],
+        ));
+        state
+            .acp_catalogs
+            .seed_for_test(
+                "agy",
+                PolicyProvider::AntigravityAcp,
+                json!({
+                    "models": [
+                        { "value": "model-one", "name": "Model One" },
+                        { "value": "model-two", "name": "Model Two" }
+                    ],
+                    "current_model": "model-one",
+                    "efforts": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ],
+                    "current_effort": "high"
+                }),
+            )
+            .await;
+
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/agents/antigravity/model-catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["agent_id"], "antigravity");
+        assert_eq!(body["provider"], "antigravity-acp");
+        assert_eq!(body["current_model"], "model-one");
+        assert_eq!(body["efforts"], json!(["low", "high"]));
+        assert_eq!(body["current_effort"], "high");
+        assert_eq!(body["models"].as_array().unwrap().len(), 2);
     }
 }

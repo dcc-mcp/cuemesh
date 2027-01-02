@@ -175,22 +175,62 @@ pub(super) fn catalog(agent: &cuemesh_manifest::AgentManifest) -> Value {
         "efforts": EFFORT, "tiers": tiers, "fast_models": fast})
 }
 
+async fn dynamic_acp_run_options(
+    state: &AppState,
+    principal: Option<&cuemesh_core::platform::Principal>,
+    agent: &cuemesh_manifest::AgentManifest,
+) -> Option<Value> {
+    if state.ingress != Ingress::Listener
+        || !runtime_policy::local_policy_environment(state)
+        || !principal.is_some_and(|p| p.has_role("owner"))
+        || agent.enabled == Some(false)
+    {
+        return None;
+    }
+    let provider = runtime_policy::PolicyProvider::for_agent(agent);
+    if provider != runtime_policy::PolicyProvider::AntigravityAcp {
+        return None;
+    }
+    if state.require_runtime(agent, Operation::Read).is_err()
+        || state.require_provider(agent, Operation::Read).is_err()
+    {
+        return None;
+    }
+    let entry = agent.entrypoints.get("acp")?;
+    let probed = runtime_options::catalog::probe_acp_cached(state, entry, provider, false)
+        .await
+        .ok()?;
+    runtime_options::catalog::project_run_options(&probed).ok()
+}
+
 pub(super) async fn get(
     accounts::ScopedState(state): accounts::ScopedState,
+    principal: Option<axum::Extension<cuemesh_core::platform::Principal>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let directory = custom_agents::for_agent(&state, &id).await?;
-    match directory.agent(&id) {
-        Ok(agent) => Ok(Json(catalog_in_team(directory.team(), agent))),
+    let fallback_agent;
+    let (agent, from_fallback) = match directory.agent(&id) {
+        Ok(agent) => (agent, false),
         Err(DirectoryError::AgentNotFound(_)) => {
-            let agent = runtime_discovery::resolve_installed_builtin_agent(&state, &id)
+            fallback_agent = runtime_discovery::resolve_installed_builtin_agent(&state, &id)
                 .await
                 .ok_or_else(|| DirectoryError::AgentNotFound(id.clone()))?;
-            state.require_runtime(&agent, Operation::Read)?;
-            state.require_provider(&agent, Operation::Read)?;
-            Ok(Json(catalog(&agent)))
+            state.require_runtime(&fallback_agent, Operation::Read)?;
+            state.require_provider(&fallback_agent, Operation::Read)?;
+            (&fallback_agent, true)
         }
-        Err(err) => Err(err.into()),
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(dynamic) =
+        dynamic_acp_run_options(&state, principal.as_ref().map(|ext| &ext.0), agent).await
+    {
+        return Ok(Json(dynamic));
+    }
+    if from_fallback {
+        Ok(Json(catalog(agent)))
+    } else {
+        Ok(Json(catalog_in_team(directory.team(), agent)))
     }
 }
 
@@ -573,6 +613,54 @@ agents:
             build_partial_manifest_state(dir.path(), "team", "127.0.0.1:7474", &["codex"]).await;
         let team_app = router(team_state);
         let (status, _) = fetch_run_options(&team_app, "codex").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn run_options_dynamically_returns_antigravity_models_and_thought_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            build_partial_manifest_state(dir.path(), "local", "127.0.0.1:7474", &["antigravity"])
+                .await;
+        state
+            .acp_catalogs
+            .seed_for_test(
+                "agy",
+                runtime_policy::PolicyProvider::AntigravityAcp,
+                json!({
+                    "models": [
+                        { "value": "model-alpha", "name": "Alpha Model" },
+                        { "value": "model-beta", "name": "Beta Model" }
+                    ],
+                    "current_model": "model-alpha",
+                    "efforts": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ],
+                    "current_effort": "high"
+                }),
+            )
+            .await;
+
+        let app = router(state.clone());
+        let (status, body) = fetch_run_options(&app, "antigravity").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["models"], json!(["model-alpha", "model-beta"]));
+        assert_eq!(body["model_labels"]["model-alpha"], "Alpha Model");
+        assert_eq!(body["current_model"], "model-alpha");
+        assert_eq!(body["efforts"], json!(["low", "medium", "high", "xhigh"]));
+        assert_eq!(body["effort_labels"]["xhigh"], "Extra");
+        assert_eq!(body["current_effort"], "high");
+        assert_eq!(body["tiers"], json!(["standard"]));
+
+        // Relayed ingress must never trigger local ACP discovery fallback.
+        let mut authed = state;
+        authed.token = Some("relay-owner-token".into());
+        let relayed = router(authed.relay_ingress());
+        let (status, _) =
+            fetch_run_options_with_token(&relayed, "antigravity", Some("relay-owner-token")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
